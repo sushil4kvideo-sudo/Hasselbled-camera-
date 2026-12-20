@@ -1,0 +1,710 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.example.R
+import com.example.data.CameraSettings
+import com.example.data.CompositionGrid
+import com.example.data.PhotoFormat
+import com.example.data.PhotoOrientation
+import com.example.data.SettingsTab
+import com.example.data.VolumeAction
+import com.example.ui.components.BackArrowIcon
+import com.example.ui.theme.AccentOrange
+import com.example.ui.theme.DarkButtonBg
+import com.example.ui.theme.InterFontFamily
+import com.example.ui.theme.JakartaFontFamily
+import com.example.ui.theme.MutedGrey
+import com.example.ui.theme.PrimaryWhite
+import com.example.ui.theme.PureBlack
+import com.example.ui.theme.SettingsCardBg
+import com.example.ui.theme.SettingsDividerColor
+import com.example.ui.theme.SettingsSegmentedActive
+import com.example.ui.theme.SettingsSegmentedTrack
+import com.example.ui.theme.ToggleOffTrack
+
+private enum class ActiveSettingsDialog {
+    NONE,
+    COMPOSITION_GRID,
+    FORMATS,
+    PRESERVE_SETTINGS,
+    VOLUME_ACTION,
+    PHOTO_ORIENTATION
+}
+
+/**
+ * Exact 1:1 recreation of Screenshot 1:
+ * Pure black Settings screen with circular back button, segmented pill (General | Photo),
+ * grouped #141416 cards with hairline dividers, orange ON toggles, and dark option dialogs.
+ */
+@Composable
+fun SettingsScreen(
+    settings: CameraSettings,
+    activeTab: SettingsTab,
+    onTabSelected: (SettingsTab) -> Unit,
+    onUpdateSettings: ((CameraSettings) -> CameraSettings) -> Unit,
+    onResetDefaults: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BackHandler(onBack = onBack)
+    var activeDialog by remember { mutableStateOf(ActiveSettingsDialog.NONE) }
+    val backCd = stringResource(R.string.cd_back)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(PureBlack)
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .navigationBarsPadding()
+            .testTag("settings_screen")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 600.dp)
+                .align(Alignment.TopCenter)
+        ) {
+            // Top bar: Circular back button + "Settings" title (Screenshot 1)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onBack
+                        )
+                        .semantics { contentDescription = backCd }
+                        .testTag("settings_back_button"),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(DarkButtonBg),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        BackArrowIcon(color = PrimaryWhite, size = 20.dp)
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.settings_title),
+                    fontFamily = JakartaFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 21.sp,
+                    color = PrimaryWhite
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Segmented Pill Tabs: General | Photo (Screenshot 1)
+            SettingsSegmentedTabs(
+                activeTab = activeTab,
+                onTabSelected = onTabSelected,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Scrollable grouped cards
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+            ) {
+                if (activeTab == SettingsTab.GENERAL) {
+                    SettingsSectionHeader(stringResource(R.string.settings_section_general))
+                    SettingsGroupCard {
+                        SettingsRowValue(
+                            title = stringResource(R.string.settings_watermark),
+                            value = if (settings.watermarkEnabled) "On" else "Off",
+                            onClick = { onUpdateSettings { it.copy(watermarkEnabled = !it.watermarkEnabled) } },
+                            testTag = "setting_watermark"
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = stringResource(R.string.settings_composition),
+                            value = if (settings.compositionGrid == CompositionGrid.OFF) "" else settings.compositionGrid.label,
+                            onClick = { activeDialog = ActiveSettingsDialog.COMPOSITION_GRID },
+                            testTag = "setting_composition"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = stringResource(R.string.settings_shutter_sound),
+                            checked = settings.shutterSound,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(shutterSound = v) } },
+                            testTag = "setting_shutter_sound"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = stringResource(R.string.settings_mirror_selfie),
+                            checked = settings.mirrorSelfie,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(mirrorSelfie = v) } },
+                            testTag = "setting_mirror_selfie"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = stringResource(R.string.settings_location_tags),
+                            checked = settings.locationTags,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(locationTags = v) } },
+                            testTag = "setting_location_tags"
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = stringResource(R.string.settings_formats),
+                            value = if (settings.photoFormat == PhotoFormat.JPEG) "" else "HEIF",
+                            onClick = { activeDialog = ActiveSettingsDialog.FORMATS },
+                            testTag = "setting_formats"
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = stringResource(R.string.settings_preserve_settings),
+                            value = "",
+                            onClick = { activeDialog = ActiveSettingsDialog.PRESERVE_SETTINGS },
+                            testTag = "setting_preserve_settings"
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(22.dp))
+                    SettingsSectionHeader(stringResource(R.string.settings_section_handy))
+                    SettingsGroupCard {
+                        SettingsRowValue(
+                            title = stringResource(R.string.settings_volume_action),
+                            value = settings.volumeButtonAction.label,
+                            isDropdown = true,
+                            onClick = { activeDialog = ActiveSettingsDialog.VOLUME_ACTION },
+                            testTag = "setting_volume_action"
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = stringResource(R.string.settings_photo_orientation),
+                            value = settings.photoOrientation.label,
+                            onClick = { activeDialog = ActiveSettingsDialog.PHOTO_ORIENTATION },
+                            testTag = "setting_photo_orientation"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = stringResource(R.string.settings_quick_launch),
+                            subtitle = stringResource(R.string.settings_quick_launch_desc),
+                            checked = settings.quickLaunch,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(quickLaunch = v) } },
+                            testTag = "setting_quick_launch"
+                        )
+                    }
+                } else {
+                    SettingsSectionHeader(stringResource(R.string.settings_section_photo))
+                    SettingsGroupCard {
+                        SettingsRowToggle(
+                            title = "Auto HDR",
+                            subtitle = "Balance highlights and shadows automatically",
+                            checked = settings.hdrEnabled,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(hdrEnabled = v) } },
+                            testTag = "setting_hdr"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Touch to capture",
+                            subtitle = "Tap anywhere on the viewfinder to shoot",
+                            checked = settings.touchToCapture,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(touchToCapture = v) } },
+                            testTag = "setting_touch_capture"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Save RAW in PRO mode",
+                            subtitle = "Requires sensor RAW support",
+                            checked = settings.saveRawInPro,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(saveRawInPro = v) } },
+                            testTag = "setting_save_raw"
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(22.dp))
+                    SettingsSectionHeader(stringResource(R.string.settings_section_video))
+                    SettingsGroupCard {
+                        SettingsRowToggle(
+                            title = "Video stabilization",
+                            checked = settings.videoStabilization,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(videoStabilization = v) } },
+                            testTag = "setting_video_stab"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Record audio",
+                            checked = settings.recordAudio,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(recordAudio = v) } },
+                            testTag = "setting_record_audio"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Haptic dial feedback",
+                            checked = settings.hapticFeedback,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(hapticFeedback = v) } },
+                            testTag = "setting_haptics"
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+                SettingsGroupCard {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onResetDefaults)
+                            .padding(horizontal = 18.dp, vertical = 16.dp)
+                            .testTag("setting_restore_defaults"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_reset_defaults),
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 15.sp,
+                            color = AccentOrange
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(28.dp))
+            }
+        }
+    }
+
+    // Sleek dark option selection dialogs matching reference styling
+    when (activeDialog) {
+        ActiveSettingsDialog.COMPOSITION_GRID -> {
+            SettingsOptionDialog(
+                title = stringResource(R.string.settings_composition),
+                options = CompositionGrid.entries.map { it.label to (it == settings.compositionGrid) },
+                onSelect = { idx ->
+                    onUpdateSettings { it.copy(compositionGrid = CompositionGrid.entries[idx]) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.FORMATS -> {
+            SettingsOptionDialog(
+                title = stringResource(R.string.settings_formats),
+                options = PhotoFormat.entries.map { it.label to (it == settings.photoFormat) },
+                onSelect = { idx ->
+                    onUpdateSettings { it.copy(photoFormat = PhotoFormat.entries[idx]) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.PRESERVE_SETTINGS -> {
+            SettingsOptionDialog(
+                title = stringResource(R.string.settings_preserve_settings),
+                options = listOf(
+                    "Remember last camera mode" to settings.preserveSettings,
+                    "Reset to Photo on launch" to !settings.preserveSettings
+                ),
+                onSelect = { idx ->
+                    onUpdateSettings { it.copy(preserveSettings = (idx == 0)) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.VOLUME_ACTION -> {
+            SettingsOptionDialog(
+                title = stringResource(R.string.settings_volume_action),
+                options = VolumeAction.entries.map { it.label to (it == settings.volumeButtonAction) },
+                onSelect = { idx ->
+                    onUpdateSettings { it.copy(volumeButtonAction = VolumeAction.entries[idx]) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.PHOTO_ORIENTATION -> {
+            SettingsOptionDialog(
+                title = stringResource(R.string.settings_photo_orientation),
+                options = PhotoOrientation.entries.map { it.label to (it == settings.photoOrientation) },
+                onSelect = { idx ->
+                    onUpdateSettings { it.copy(photoOrientation = PhotoOrientation.entries[idx]) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.NONE -> Unit
+    }
+}
+
+@Composable
+private fun SettingsSegmentedTabs(
+    activeTab: SettingsTab,
+    onTabSelected: (SettingsTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(CircleShape)
+            .background(SettingsSegmentedTrack)
+            .padding(3.dp)
+    ) {
+        val halfWidth = maxWidth / 2f
+        val offsetX by animateDpAsState(
+            targetValue = if (activeTab == SettingsTab.GENERAL) 0.dp else halfWidth,
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+            label = "settings_tab_pill_offset"
+        )
+
+        Box(
+            modifier = Modifier
+                .offset(x = offsetX)
+                .width(halfWidth)
+                .fillMaxHeight()
+                .clip(CircleShape)
+                .background(SettingsSegmentedActive)
+        )
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            SettingsTabItem(
+                label = stringResource(R.string.settings_tab_general),
+                selected = activeTab == SettingsTab.GENERAL,
+                onClick = { onTabSelected(SettingsTab.GENERAL) },
+                modifier = Modifier.weight(1f),
+                testTag = "settings_tab_general"
+            )
+            SettingsTabItem(
+                label = stringResource(R.string.settings_tab_photo),
+                selected = activeTab == SettingsTab.PHOTO,
+                onClick = { onTabSelected(SettingsTab.PHOTO) },
+                modifier = Modifier.weight(1f),
+                testTag = "settings_tab_photo"
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsTabItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = InterFontFamily,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontSize = 15.sp,
+            color = if (selected) PrimaryWhite else Color(0xCCFFFFFF)
+        )
+    }
+}
+
+@Composable
+private fun SettingsSectionHeader(title: String) {
+    Text(
+        text = title,
+        fontFamily = InterFontFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 13.sp,
+        color = MutedGrey,
+        modifier = Modifier.padding(start = 18.dp, bottom = 10.dp, top = 4.dp)
+    )
+}
+
+@Composable
+private fun SettingsGroupCard(content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(SettingsCardBg)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp)
+            .height(0.6.dp)
+            .background(SettingsDividerColor)
+    )
+}
+
+@Composable
+private fun SettingsRowValue(
+    title: String,
+    value: String,
+    onClick: () -> Unit,
+    testTag: String,
+    isDropdown: Boolean = false
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 17.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = title,
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Normal,
+            fontSize = 16.sp,
+            color = PrimaryWhite,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (value.isNotEmpty()) {
+                Text(
+                    text = value,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 14.sp,
+                    color = MutedGrey
+                )
+            }
+            Icon(
+                imageVector = if (isDropdown) Icons.Rounded.UnfoldMore else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MutedGrey,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsRowToggle(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String,
+    subtitle: String? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 18.dp, vertical = if (subtitle != null) 14.dp else 13.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 16.dp)
+        ) {
+            Text(
+                text = title,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Normal,
+                fontSize = 16.sp,
+                color = PrimaryWhite
+            )
+            if (subtitle != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = subtitle,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = MutedGrey,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        ReferenceOrangeSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+/**
+ * Exact pill switch matching Screenshot 1:
+ * vibrant orange track (#FF7E15) with crisp white circular thumb when ON,
+ * muted gray track (#48484A) with white thumb when OFF.
+ */
+@Composable
+fun ReferenceOrangeSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) AccentOrange else ToggleOffTrack,
+        label = "switch_track"
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 21.dp else 3.dp,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "switch_thumb"
+    )
+
+    Box(
+        modifier = modifier
+            .size(width = 48.dp, height = 28.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { onCheckedChange(!checked) }
+            ),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(PrimaryWhite)
+                .border(0.4.dp, Color(0x22000000), CircleShape)
+        )
+    }
+}
+
+@Composable
+private fun SettingsOptionDialog(
+    title: String,
+    options: List<Pair<String, Boolean>>,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(SettingsCardBg)
+                .border(0.7.dp, Color(0x28FFFFFF), RoundedCornerShape(24.dp))
+                .padding(vertical = 18.dp)
+        ) {
+            Text(
+                text = title,
+                fontFamily = JakartaFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp,
+                color = PrimaryWhite,
+                modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp)
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            options.forEachIndexed { idx, (label, selected) ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(idx) }
+                        .padding(horizontal = 22.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = label,
+                        fontFamily = InterFontFamily,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 15.sp,
+                        color = if (selected) AccentOrange else PrimaryWhite
+                    )
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = AccentOrange,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

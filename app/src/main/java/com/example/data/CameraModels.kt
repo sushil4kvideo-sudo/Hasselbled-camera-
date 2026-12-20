@@ -1,0 +1,248 @@
+package com.example.data
+
+import android.net.Uri
+import androidx.annotation.StringRes
+import com.example.R
+
+enum class PrimaryMode(@StringRes val labelRes: Int) {
+    PRO(R.string.mode_pro),
+    VIDEO(R.string.mode_video),
+    PHOTO(R.string.mode_photo),
+    PORTRAIT(R.string.mode_portrait),
+    MORE(R.string.mode_more)
+}
+
+enum class MoreSubMode(@StringRes val labelRes: Int, val isVideoMode: Boolean = false) {
+    NIGHT(R.string.mode_night),
+    HI_RES(R.string.mode_hi_res),
+    PANO(R.string.mode_pano),
+    MACRO(R.string.mode_macro),
+    PRO_VIDEO(R.string.mode_pro_video, isVideoMode = true),
+    SLO_MO(R.string.mode_slo_mo, isVideoMode = true),
+    TIME_LAPSE(R.string.mode_time_lapse, isVideoMode = true),
+    TEXT(R.string.mode_text),
+    TILT_SHIFT(R.string.mode_tilt_shift)
+}
+
+enum class FlashMode(val label: String) {
+    OFF("Off"),
+    ON("On"),
+    AUTO("Auto"),
+    ALWAYS_ON("Always on")
+}
+
+enum class AspectRatioOption(val label: String, val ratio: Float) {
+    RATIO_4_3("4:3", 3f / 4f),
+    RATIO_16_9("16:9", 9f / 16f),
+    RATIO_1_1("1:1", 1f),
+    FULL("Full", 9f / 19.5f)
+}
+
+enum class VideoResolution(val label: String, val shortLabel: String) {
+    RES_720P("720p", "720"),
+    RES_1080P("1080p", "1080"),
+    RES_4K("4K", "4K")
+}
+
+enum class VideoFrameRate(val label: String, val value: Int) {
+    FPS_30("30fps", 30),
+    FPS_60("60fps", 60)
+}
+
+enum class TimerOption(val label: String, val seconds: Int) {
+    OFF("Off", 0),
+    SEC_3("3s", 3),
+    SEC_10("10s", 10)
+}
+
+enum class ShootingMethod(val label: String) {
+    TAP("Tap"),
+    PALM("Palm"),
+    VOICE("Voice")
+}
+
+enum class ProParam(val label: String, val hasAuto: Boolean) {
+    ISO("ISO", true),
+    SHUTTER("Shutter", true),
+    EV("EV", false),
+    FOCUS("Focus", true),
+    WB("WB", true)
+}
+
+enum class ActivePanel {
+    NONE,
+    FLASH,
+    EV,
+    ZOOM_DIAL,
+    QUICK_SETTINGS,
+    VIDEO_QUALITY,
+    ASPECT_PICKER,
+    TIMER_PICKER,
+    SHOOTING_PICKER,
+    PORTRAIT_BLUR_PICKER,
+    NIGHT_FRAMES_PICKER,
+    PRO_SLIDER,
+    INFO_OVERLAY,
+    MODE_EDITOR
+}
+
+enum class CompositionGrid(val label: String) {
+    OFF("Off"),
+    GRID_3X3("3×3 Grid"),
+    GOLDEN_RATIO("Golden ratio"),
+    DIAGONAL("Diagonal")
+}
+
+enum class VolumeAction(val label: String) {
+    SHUTTER("Shutter"),
+    ZOOM("Zoom"),
+    VOLUME("Volume")
+}
+
+enum class PhotoOrientation(val label: String) {
+    FOLLOW_SYSTEM("Follow system"),
+    PORTRAIT("Portrait"),
+    LANDSCAPE("Landscape")
+}
+
+enum class PhotoFormat(val label: String) {
+    JPEG("JPEG"),
+    HEIF("HEIF (where supported)")
+}
+
+enum class SettingsTab {
+    GENERAL,
+    PHOTO
+}
+
+data class CameraSettings(
+    val watermarkEnabled: Boolean = false,
+    val watermarkText: String = "Shot on Pro Camera",
+    val compositionGrid: CompositionGrid = CompositionGrid.OFF,
+    val showLevelIndicator: Boolean = false,
+    val shutterSound: Boolean = true,
+    val mirrorSelfie: Boolean = true,
+    val locationTags: Boolean = true,
+    val photoFormat: PhotoFormat = PhotoFormat.JPEG,
+    val preserveSettings: Boolean = false,
+    val volumeButtonAction: VolumeAction = VolumeAction.SHUTTER,
+    val photoOrientation: PhotoOrientation = PhotoOrientation.FOLLOW_SYSTEM,
+    val quickLaunch: Boolean = false,
+    val hdrEnabled: Boolean = true,
+    val touchToCapture: Boolean = false,
+    val saveRawInPro: Boolean = false,
+    val videoStabilization: Boolean = true,
+    val recordAudio: Boolean = true,
+    val hapticFeedback: Boolean = true
+)
+
+data class CameraHardwareCaps(
+    val sensorName: String = "Primary Camera",
+    val activeCameraId: String = "0",
+    val activePhysicalId: String? = null,
+    val minZoom: Float = 1.0f,
+    val maxZoom: Float = 10f,
+    val hasUltraWide: Boolean = false,
+    val hasTelephoto: Boolean = false,
+    val hasFlash: Boolean = true,
+    val evMinIndex: Int = -6,
+    val evMaxIndex: Int = 6,
+    val evStep: Float = 0.33f,
+    val isoMin: Int = 100,
+    val isoMax: Int = 3200,
+    val minExposureTimeNs: Long = 250_000L,
+    val maxExposureTimeNs: Long = 1_000_000_000L,
+    val minFocusDistance: Float = 10f,
+    val supportsManualSensor: Boolean = false,
+    val supportsManualFocus: Boolean = false,
+    val supportsRawSensor: Boolean = false,
+    val supportsSustainedRawVideo: Boolean = false,
+    val supportsVideoStabilization: Boolean = false,
+    val supports4kVideo: Boolean = false,
+    val supports60fps: Boolean = false,
+    val supportedVideoResolutions: List<VideoResolution> = listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P),
+    val supportedFpsByRes: Map<VideoResolution, List<VideoFrameRate>> = mapOf(
+        VideoResolution.RES_720P to listOf(VideoFrameRate.FPS_30),
+        VideoResolution.RES_1080P to listOf(VideoFrameRate.FPS_30)
+    ),
+    val availableLensCount: Int = 2,
+    val rearLensLabels: List<String> = listOf("1×"),
+    val auxiliaryNote: String? = null,
+    val publicCameraIds: List<String> = emptyList(),
+    val logicalPhysicalMap: Map<String, Set<String>> = emptyMap(),
+    val apertureLabel: String = "f/1.8",
+    val focalLengthMm: String = "24 mm"
+)
+
+data class FocusPointUi(
+    val x: Float,
+    val y: Float,
+    val key: Long
+)
+
+data class CameraUiState(
+    val primaryMode: PrimaryMode = PrimaryMode.PHOTO,
+    val activeMoreSubMode: MoreSubMode? = null,
+    val isFrontCamera: Boolean = false,
+    val selectedRearLensIndex: Int = 0,
+    val flashMode: FlashMode = FlashMode.OFF,
+    val evValue: Float = 0.0f,
+    val zoomRatio: Float = 1.0f,
+    val aspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
+    val actionModeEnabled: Boolean = false,
+    val timerOption: TimerOption = TimerOption.OFF,
+    val shootingMethod: ShootingMethod = ShootingMethod.TAP,
+    val videoResolution: VideoResolution = VideoResolution.RES_1080P,
+    val videoFrameRate: VideoFrameRate = VideoFrameRate.FPS_30,
+    val lowLightVideoBoost: Boolean = true,
+    val portraitBlurLevel: Float = 0.55f,
+    val nightBurstFrames: Int = 5,
+    val nightTripodMode: Boolean = false,
+    val isProcessingCapture: Boolean = false,
+    val panoCapturedCount: Int = 0,
+    val activePanel: ActivePanel = ActivePanel.NONE,
+    val isSettingsOpen: Boolean = false,
+    val activeSettingsTab: SettingsTab = SettingsTab.GENERAL,
+    val isRecording: Boolean = false,
+    val recordingDurationSec: Long = 0L,
+    val countdownSec: Int = 0,
+    val lastCapturedUri: Uri? = null,
+    val isCapturingFlash: Boolean = false,
+    val focusPoint: FocusPointUi? = null,
+    // PRO manual parameters
+    val selectedProParam: ProParam = ProParam.ISO,
+    val isoAuto: Boolean = true,
+    val isoValue: Int = 100,
+    val shutterAuto: Boolean = true,
+    val shutterSpeedDenom: Int = 50,
+    val focusAuto: Boolean = true,
+    val focusValue: Float = 0.0f,
+    val wbAuto: Boolean = true,
+    val wbKelvin: Int = 2000,
+    // Extra mode visual state
+    val tiltShiftPos: Float = 0.5f,
+    val scanOverlayText: String? = null,
+    val statusToast: String? = null,
+    // Hardware & settings
+    val hardwareCaps: CameraHardwareCaps = CameraHardwareCaps(),
+    val settings: CameraSettings = CameraSettings(),
+    val primaryModeOrder: List<PrimaryMode> = listOf(
+        PrimaryMode.PRO,
+        PrimaryMode.VIDEO,
+        PrimaryMode.PHOTO,
+        PrimaryMode.PORTRAIT,
+        PrimaryMode.MORE
+    )
+) {
+    val isVideoActive: Boolean
+        get() = primaryMode == PrimaryMode.VIDEO || (activeMoreSubMode?.isVideoMode == true)
+
+    val isProActive: Boolean
+        get() = primaryMode == PrimaryMode.PRO || activeMoreSubMode == MoreSubMode.PRO_VIDEO
+
+    val effectiveAspectRatio: AspectRatioOption
+        get() = when {
+            isVideoActive -> AspectRatioOption.RATIO_16_9
+            else -> aspectRatio
+        }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Pro Camera",
+  "description": "Precision Android camera app with frosted glass controls, PRO manual mode, Photo, Video, Portrait, More modes, and real-time CameraX/Camera2 controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
