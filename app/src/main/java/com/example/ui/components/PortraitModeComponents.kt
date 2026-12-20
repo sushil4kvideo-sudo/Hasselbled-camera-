@@ -110,7 +110,7 @@ fun PortraitTopBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(48.dp)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -398,12 +398,12 @@ fun PortraitShutterDeck(
         label = "portrait_shutter_scale"
     )
     val coreCorner by animateDpAsState(
-        targetValue = if (isRecording) 8.dp else 36.dp,
+        targetValue = if (isRecording) 7.dp else 31.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "portrait_shutter_corner"
     )
     val coreSize by animateDpAsState(
-        targetValue = if (isRecording) 30.dp else 72.dp,
+        targetValue = if (isRecording) 26.dp else 62.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "portrait_shutter_size"
     )
@@ -411,37 +411,51 @@ fun PortraitShutterDeck(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(92.dp)
-            .padding(horizontal = 42.dp),
+            .height(68.dp)
+            .padding(horizontal = 37.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Left: Rounded-square gallery thumbnail
+        // Left: Rounded-square gallery thumbnail (41dp visual inside 48dp touch target)
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(Color(0xFF141416))
-                .border(1.dp, if (lastCapturedUri != null) Color(0x44FFFFFF) else GalleryBorderColor, RoundedCornerShape(11.dp))
-                .clickable(onClick = onGalleryClick)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onGalleryClick
+                )
                 .semantics { contentDescription = galleryCd }
                 .testTag("portrait_gallery_button"),
             contentAlignment = Alignment.Center
         ) {
-            if (lastCapturedUri != null) {
-                AsyncImage(
-                    model = lastCapturedUri,
-                    contentDescription = galleryCd,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
+            Box(
+                modifier = Modifier
+                    .size(41.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Color(0xFF141416))
+                    .border(
+                        width = 0.85.dp,
+                        color = if (lastCapturedUri != null) Color(0x44FFFFFF) else GalleryBorderColor,
+                        shape = RoundedCornerShape(9.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (lastCapturedUri != null) {
+                    AsyncImage(
+                        model = lastCapturedUri,
+                        contentDescription = galleryCd,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
 
         // Center: Large vibrant solid orange shutter (or red record button in Portrait Video)
         Box(
             modifier = Modifier
-                .size(78.dp)
+                .size(68.dp)
                 .scale(scale)
                 .clip(CircleShape)
                 .clickable(
@@ -474,7 +488,6 @@ fun PortraitShutterDeck(
         // Right: Clean white rotating double-arrow camera switch icon (matches Screenshot 2!)
         Box(
             modifier = Modifier
-                .minimumInteractiveComponentSize()
                 .size(48.dp)
                 .clip(CircleShape)
                 .clickable(
@@ -486,7 +499,7 @@ fun PortraitShutterDeck(
                 .testTag("portrait_switch_camera_button"),
             contentAlignment = Alignment.Center
         ) {
-            CameraSwitchIcon(color = PrimaryWhite, size = 28.dp)
+            CameraSwitchIcon(color = PrimaryWhite, size = 24.dp)
         }
     }
 }

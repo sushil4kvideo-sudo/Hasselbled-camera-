@@ -123,7 +123,7 @@ fun TopControlBar(
 
     // Hide top controls when on the MORE sheet (Screenshot 6)
     if (state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null) {
-        Spacer(modifier = modifier.fillMaxWidth().height(54.dp))
+        Spacer(modifier = modifier.fillMaxWidth().height(48.dp))
         return
     }
 
@@ -135,8 +135,8 @@ fun TopControlBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(54.dp)
-            .padding(horizontal = 16.dp),
+            .height(48.dp)
+            .padding(start = 14.dp, end = if (!isVideo && !isPro) 7.dp else 14.dp),
         contentAlignment = Alignment.Center
     ) {
         AnimatedContent(
@@ -166,6 +166,7 @@ fun TopControlBar(
                         .background(if (isVideo) Color(0xCC18181A) else DarkPillBg)
                         .border(0.75.dp, Color(0x28FFFFFF), CircleShape)
                         .padding(horizontal = 12.dp)
+                        .padding(end = if (!isVideo && !isPro) 7.dp else 0.dp)
                         .testTag("flash_expanded_pill"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -246,54 +247,68 @@ fun TopControlBar(
                             }
                         }
                     } else {
-                        // PHOTO / PORTRAIT combined pill: [Flash icon | EV 0.0] (Screenshots 4, 5, 7, 8)
-                        Row(
-                            modifier = Modifier
-                                .height(39.dp)
-                                .clip(CircleShape)
-                                .background(DarkPillBg)
-                                .border(0.6.dp, Color(0x20FFFFFF), CircleShape)
-                                .padding(start = 6.dp, end = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        // PHOTO / PORTRAIT combined pill: visual 33dp x ~86dp inside 48dp touch height
+                        Box(
+                            modifier = Modifier.height(48.dp),
+                            contentAlignment = Alignment.CenterStart
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(32.dp)
+                                    .height(33.dp)
                                     .clip(CircleShape)
-                                    .clickable(onClick = onFlashTogglePanel)
-                                    .semantics { contentDescription = flashCd }
-                                    .testTag("flash_button"),
-                                contentAlignment = Alignment.Center
+                                    .background(DarkPillBg)
+                                    .border(0.6.dp, Color(0x20FFFFFF), CircleShape)
+                                    .padding(start = 6.dp, end = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 FlashBurstIcon(
                                     mode = state.flashMode,
                                     color = if (state.flashMode != FlashMode.OFF) AccentOrange else PrimaryWhite,
-                                    size = 21.dp
+                                    size = 18.dp
                                 )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Row(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onEvTogglePanel)
-                                    .padding(horizontal = 4.dp, vertical = 4.dp)
-                                    .testTag("ev_indicator_button"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = stringResource(R.string.ev_label),
                                     fontFamily = InterFontFamily,
                                     fontWeight = FontWeight.Medium,
-                                    fontSize = 11.sp,
+                                    fontSize = 9.5.sp,
                                     color = if (state.activePanel == ActivePanel.EV || abs(state.evValue) > 0.05f) AccentOrange else SubtleWhite,
-                                    modifier = Modifier.padding(end = 4.dp, bottom = 3.dp)
+                                    modifier = Modifier.padding(end = 3.dp, bottom = 2.5.dp)
                                 )
                                 Text(
                                     text = formatEv(state.evValue),
                                     fontFamily = InterFontFamily,
                                     fontWeight = FontWeight.Medium,
-                                    fontSize = 14.sp,
+                                    fontSize = 12.5.sp,
                                     color = if (state.activePanel == ActivePanel.EV || abs(state.evValue) > 0.05f) AccentOrange else PrimaryWhite
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.matchParentSize(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(34.dp)
+                                        .height(48.dp)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            onClick = onFlashTogglePanel
+                                        )
+                                        .semantics { contentDescription = flashCd }
+                                        .testTag("flash_button")
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            onClick = onEvTogglePanel
+                                        )
+                                        .testTag("ev_indicator_button")
                                 )
                             }
                         }
@@ -329,7 +344,7 @@ fun TopControlBar(
                     // Right controls
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(if (!isVideo && !isPro) (-5).dp else 10.dp)
                     ) {
                         if (isVideo) {
                             // Video resolution·FPS pill (Screenshot 10: "1080·30")
@@ -365,23 +380,33 @@ fun TopControlBar(
                                 )
                             }
                         } else if (!isPro) {
-                            // Smart Scan / Lens button (Screenshots 4, 5, 7, 8)
+                            // Smart Scan / Lens button (33dp visual inside 48dp touch target, spaced 43dp center-to-center)
                             Box(
                                 modifier = Modifier
-                                    .size(39.dp)
-                                    .clip(CircleShape)
-                                    .background(DarkButtonBg)
-                                    .border(0.6.dp, Color(0x20FFFFFF), CircleShape)
-                                    .clickable(onClick = onLensScanClick)
+                                    .size(48.dp)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = onLensScanClick
+                                    )
                                     .semantics { contentDescription = scanCd }
                                     .testTag("lens_scan_button"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                LensScanIcon(color = PrimaryWhite, size = 20.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(33.dp)
+                                        .clip(CircleShape)
+                                        .background(DarkButtonBg)
+                                        .border(0.55.dp, Color(0x1CFFFFFF), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    LensScanIcon(color = PrimaryWhite, size = 17.dp)
+                                }
                             }
                         }
 
-                        // Six-dot Quick Settings button (turns solid white with black dots when open — Screenshot 8!)
+                        // Six-dot Quick Settings button (33dp visual in Photo / 39dp in Video inside 48dp touch target)
                         val dotsBg by animateColorAsState(
                             targetValue = when {
                                 isQuickOpen -> PrimaryWhite
@@ -394,9 +419,10 @@ fun TopControlBar(
                             targetValue = if (isQuickOpen) PureBlack else PrimaryWhite,
                             label = "quick_dots_fg"
                         )
+                        val dotsVisualSize = if (!isVideo && !isPro) 33.dp else 39.dp
                         Box(
                             modifier = Modifier
-                                .size(39.dp)
+                                .size(48.dp)
                                 .onGloballyPositioned { coords ->
                                     onQuickButtonBounds(
                                         Rect(
@@ -405,15 +431,28 @@ fun TopControlBar(
                                         )
                                     )
                                 }
-                                .clip(CircleShape)
-                                .background(dotsBg)
-                                .border(0.6.dp, Color(0x26FFFFFF), CircleShape)
-                                .clickable(onClick = onQuickSettingsToggle)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = onQuickSettingsToggle
+                                )
                                 .semantics { contentDescription = quickCd }
                                 .testTag("quick_settings_button"),
                             contentAlignment = Alignment.Center
                         ) {
-                            SixDotMenuIcon(color = dotsColor, size = 19.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(dotsVisualSize)
+                                    .clip(CircleShape)
+                                    .background(dotsBg)
+                                    .border(0.55.dp, Color(0x20FFFFFF), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                SixDotMenuIcon(
+                                    color = dotsColor,
+                                    size = if (!isVideo && !isPro) 16.dp else 19.dp
+                                )
+                            }
                         }
                     }
                 }
@@ -459,7 +498,8 @@ fun ZoomSelectorRow(
     rearLensOptions: List<com.example.data.RearLensUiOption> = emptyList(),
     selectedRearLensIndex: Int = 0,
     onSelectRearLens: (Int, Float) -> Unit = { _, z -> onSelectZoom(z) },
-    onBoundsChanged: (Rect) -> Unit = {}
+    onBoundsChanged: (Rect) -> Unit = {},
+    bottomAligned: Boolean = false
 ) {
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -538,7 +578,7 @@ fun ZoomSelectorRow(
             }
             .testTag("zoom_selector_row"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy((-12).dp)
     ) {
         items.forEach { item ->
             val isSelected = item == activeItem
@@ -553,7 +593,7 @@ fun ZoomSelectorRow(
             }
 
             val sizeDp by animateDpAsState(
-                targetValue = if (isSelected) 38.dp else 32.dp,
+                targetValue = if (isSelected) 33.dp else 28.dp,
                 animationSpec = spring(stiffness = Spring.StiffnessMedium),
                 label = "zoom_pill_size"
             )
@@ -578,12 +618,13 @@ fun ZoomSelectorRow(
             ) {
                 Box(
                     modifier = Modifier
+                        .padding(top = if (bottomAligned) 9.dp else 0.dp)
                         .size(sizeDp)
                         .clip(CircleShape)
-                        .background(if (isSelected) ZoomSelectedBg else Color(0x28000000))
+                        .background(if (isSelected) Color(0xB8565A62) else Color.Transparent)
                         .border(
-                            width = if (isSelected) 0.7.dp else 0.dp,
-                            color = if (isSelected) Color(0x33FFFFFF) else Color.Transparent,
+                            width = if (isSelected) 0.5.dp else 0.dp,
+                            color = if (isSelected) Color(0x28FFFFFF) else Color.Transparent,
                             shape = CircleShape
                         ),
                     contentAlignment = Alignment.Center
@@ -592,10 +633,19 @@ fun ZoomSelectorRow(
                         text = label,
                         fontFamily = InterFontFamily,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 13.sp,
+                        fontSize = 11.5.sp,
                         maxLines = 1,
                         softWrap = false,
-                        color = if (isSelected) AccentOrange else PrimaryWhite
+                        color = if (isSelected) AccentOrange else PrimaryWhite,
+                        style = androidx.compose.ui.text.TextStyle(
+                            shadow = if (!isSelected) {
+                                androidx.compose.ui.graphics.Shadow(
+                                    color = Color(0x99000000),
+                                    offset = Offset(0f, 1f),
+                                    blurRadius = 3f
+                                )
+                            } else null
+                        )
                     )
                 }
             }
@@ -628,12 +678,12 @@ fun ShutterDeck(
     )
 
     val innerCorner by animateDpAsState(
-        targetValue = if (state.isRecording) 8.dp else 32.dp,
+        targetValue = if (state.isRecording) 7.dp else 28.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "shutter_inner_corner"
     )
     val innerSize by animateDpAsState(
-        targetValue = if (state.isRecording) 29.dp else 62.dp,
+        targetValue = if (state.isRecording) 25.dp else 55.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "shutter_inner_size"
     )
@@ -641,40 +691,51 @@ fun ShutterDeck(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 36.dp),
+            .height(68.dp)
+            .padding(horizontal = 37.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Left: Gallery rounded-square thumbnail (Screenshot 3 shows photo, others show empty dark framed square)
+        // Left: Gallery rounded-square thumbnail (exact Original 41dp visual inside 48dp touch box)
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (state.isVideoActive && state.lastCapturedUri == null) Color(0xCC0A0A0C) else PureBlack)
-                .border(
-                    width = 1.dp,
-                    color = if (state.lastCapturedUri != null) Color(0x44FFFFFF) else GalleryBorderColor,
-                    shape = RoundedCornerShape(10.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onGalleryClick
                 )
-                .clickable(onClick = onGalleryClick)
                 .semantics { contentDescription = galleryCd }
                 .testTag("gallery_thumbnail_button"),
             contentAlignment = Alignment.Center
         ) {
-            if (state.lastCapturedUri != null) {
-                AsyncImage(
-                    model = state.lastCapturedUri,
-                    contentDescription = galleryCd,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
+            Box(
+                modifier = Modifier
+                    .size(41.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (state.isVideoActive && state.lastCapturedUri == null) Color(0xCC0A0A0C) else PureBlack)
+                    .border(
+                        width = 0.85.dp,
+                        color = if (state.lastCapturedUri != null) Color(0x44FFFFFF) else Color(0xFF3A3B3E),
+                        shape = RoundedCornerShape(9.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (state.lastCapturedUri != null) {
+                    AsyncImage(
+                        model = state.lastCapturedUri,
+                        contentDescription = galleryCd,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
 
-        // Center: Iconic Orange Photo Shutter or Red Video Shutter
+        // Center: Iconic Orange Photo Shutter or Red Video Shutter (exact Original 68dp ring / 55dp core)
         Box(
             modifier = Modifier
-                .size(80.dp)
+                .size(68.dp)
                 .scale(shutterScale)
                 .clip(CircleShape)
                 .clickable(
@@ -686,17 +747,26 @@ fun ShutterDeck(
                 .testTag("shutter_button"),
             contentAlignment = Alignment.Center
         ) {
-            // Outer halo ring
+            // Subtle warm halo + outer crisp ring matching Original screenshot
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val r = size.minDimension / 2f
+                if (!state.isVideoActive) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color(0x55FF7E15), Color(0x18FF7E15), Color.Transparent),
+                            radius = r * 1.18f
+                        ),
+                        radius = r
+                    )
+                }
                 drawCircle(
-                    color = if (state.isVideoActive) Color(0x66404246) else ShutterOuterRing,
+                    color = if (state.isVideoActive) Color(0x66404246) else Color(0xFF313134),
                     radius = r
                 )
                 drawCircle(
-                    color = ShutterOuterStroke,
-                    radius = r - 1.dp.toPx(),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.3.dp.toPx())
+                    color = Color(0x3DFFFFFF),
+                    radius = r - 0.8.dp.toPx(),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.0.dp.toPx())
                 )
             }
 
@@ -715,22 +785,32 @@ fun ShutterDeck(
             )
         }
 
-        // Right: Camera switch button (hidden in PRO mode per Screenshot 2!)
+        // Right: Camera switch button (exact Original 41dp visual inside 48dp touch box)
         if (state.primaryMode == PrimaryMode.PRO && state.activeMoreSubMode == null) {
             Spacer(modifier = Modifier.size(48.dp))
         } else {
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(CircleShape)
-                    .background(if (state.isVideoActive) VideoGlassButtonBg else DarkButtonBg)
-                    .border(0.6.dp, Color(0x22FFFFFF), CircleShape)
-                    .clickable(onClick = onSwitchCamera)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onSwitchCamera
+                    )
                     .semantics { contentDescription = switchCd }
                     .testTag("switch_camera_button"),
                 contentAlignment = Alignment.Center
             ) {
-                CameraSwitchIcon(color = PrimaryWhite, size = 24.dp)
+                Box(
+                    modifier = Modifier
+                        .size(41.dp)
+                        .clip(CircleShape)
+                        .background(if (state.isVideoActive) VideoGlassButtonBg else DarkButtonBg)
+                        .border(0.55.dp, Color(0x20FFFFFF), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CameraSwitchIcon(color = PrimaryWhite, size = 20.dp)
+                }
             }
         }
     }
@@ -768,7 +848,7 @@ fun ModeSelectorRow(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(42.dp)
             .background(PureBlack)
             .pointerInput(swipeUpThresholdPx, swipeDownThresholdPx) {
                 var accumY = 0f
@@ -826,7 +906,7 @@ fun ModeSelectorRow(
                     .wrapContentWidth(unbounded = true, align = Alignment.Start)
                     .graphicsLayer { translationX = animatedTranslationX },
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 modes.forEachIndexed { index, mode ->
                     val isSelected = mode == selectedMode
@@ -841,7 +921,7 @@ fun ModeSelectorRow(
                         targetValue = when {
                             isSelected -> AccentOrange
                             distance == 1 -> PrimaryWhite
-                            else -> Color(0x8AFFFFFF)
+                            else -> Color(0x78FFFFFF)
                         },
                         label = "mode_label_color"
                     )
@@ -854,13 +934,13 @@ fun ModeSelectorRow(
 
                     Box(
                         modifier = Modifier
-                            .height(54.dp)
+                            .height(42.dp)
                             .onGloballyPositioned { coords ->
                                 itemBounds[index] = coords.positionInParent().x to coords.size.width.toFloat()
                                 if (isSelected) {
-                                    // Report the pill's approximate root bounds (centered height 36.dp)
+                                    // Report the pill's approximate root bounds (centered height 32.dp)
                                     val rootPos = coords.positionInRoot()
-                                    val pillH = with(density) { 36.dp.toPx() }
+                                    val pillH = with(density) { 32.dp.toPx() }
                                     val topOffset = (coords.size.height - pillH) / 2f
                                     latestOnPillBounds(
                                         Rect(
@@ -880,18 +960,18 @@ fun ModeSelectorRow(
                     ) {
                         Box(
                             modifier = Modifier
-                                .height(34.dp)
+                                .height(32.dp)
                                 .clip(CircleShape)
                                 .background(bgColor)
-                                .padding(horizontal = if (isSelected) 16.dp else 12.dp),
+                                .padding(horizontal = if (isSelected) 14.dp else 11.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = label,
                                 fontFamily = InterFontFamily,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                fontSize = 13.5.sp,
-                                letterSpacing = 0.7.sp,
+                                fontSize = 12.sp,
+                                letterSpacing = 0.5.sp,
                                 color = textColor,
                                 maxLines = 1,
                                 softWrap = false,
@@ -908,14 +988,14 @@ fun ModeSelectorRow(
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .width(24.dp)
-                .height(54.dp)
+                .height(42.dp)
                 .background(Brush.horizontalGradient(listOf(PureBlack, Color.Transparent)))
         )
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .width(32.dp)
-                .height(54.dp)
+                .height(42.dp)
                 .background(Brush.horizontalGradient(listOf(Color.Transparent, PureBlack)))
         )
 

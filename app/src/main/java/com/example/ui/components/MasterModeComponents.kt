@@ -98,7 +98,7 @@ fun MasterTopBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(48.dp)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -435,12 +435,12 @@ fun MasterShutterDeck(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(92.dp),
+            .height(68.dp),
         contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .size(72.dp)
+                .size(62.dp)
                 .scale(scale)
                 .clip(CircleShape)
                 .background(

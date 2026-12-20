@@ -57,8 +57,8 @@ fun FlashBurstIcon(
         val s = this.size.minDimension
         val cx = this.size.width / 2f
         val cy = this.size.height / 2f
-        val r = s * 0.415f
-        val sw = s * 0.064f
+        val r = s * 0.42f
+        val sw = s * 0.056f
 
         // Crisp outer ring
         drawCircle(
@@ -163,10 +163,10 @@ fun SixDotMenuIcon(
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
-        val dotW = w * 0.22f
-        val dotH = h * 0.195f
-        val gapX = w * 0.095f
-        val gapY = h * 0.165f
+        val dotW = w * 0.205f
+        val dotH = h * 0.18f
+        val gapX = w * 0.105f
+        val gapY = h * 0.175f
         val startX = (w - (dotW * 3 + gapX * 2)) / 2f
         val startY = (h - (dotH * 2 + gapY)) / 2f
         val corner = CornerRadius(dotH / 2f, dotH / 2f)
@@ -196,9 +196,9 @@ fun LensScanIcon(
 ) {
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension
-        val sw = s * 0.088f
-        val pad = s * 0.12f
-        val r = s * 0.23f
+        val sw = s * 0.072f
+        val pad = s * 0.11f
+        val r = s * 0.24f
         val right = s - pad
         val bottom = s - pad
         val mid = s * 0.50f
@@ -206,21 +206,21 @@ fun LensScanIcon(
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
         // Continuous U-shaped frame curving cleanly around top-left, top-right, and bottom-left
         val framePath = Path().apply {
-            moveTo(right, mid + s * 0.04f)
+            moveTo(right, mid + s * 0.05f)
             lineTo(right, pad + r)
             quadraticTo(right, pad, right - r, pad)
             lineTo(pad + r, pad)
             quadraticTo(pad, pad, pad, pad + r)
             lineTo(pad, bottom - r)
             quadraticTo(pad, bottom, pad + r, bottom)
-            lineTo(mid + s * 0.04f, bottom)
+            lineTo(mid + s * 0.05f, bottom)
         }
         drawPath(framePath, color, style = stroke)
 
         // Centered optical lens dot
-        drawCircle(color = color, radius = s * 0.145f, center = Offset(mid, mid))
+        drawCircle(color = color, radius = s * 0.15f, center = Offset(mid, mid))
         // Small bottom-right anchor dot
-        drawCircle(color = color, radius = s * 0.072f, center = Offset(s * 0.775f, s * 0.775f))
+        drawCircle(color = color, radius = s * 0.068f, center = Offset(s * 0.78f, s * 0.78f))
     }
 }
 
@@ -235,7 +235,7 @@ fun CameraSwitchIcon(
 ) {
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension
-        val sw = s * 0.078f
+        val sw = s * 0.068f
         val rect = Rect(s * 0.16f, s * 0.20f, s * 0.84f, s * 0.80f)
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
 

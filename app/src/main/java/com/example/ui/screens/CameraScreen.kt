@@ -43,11 +43,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -511,6 +512,9 @@ private fun CameraMainViewport(
     var videoQualityPillBounds by remember { mutableStateOf(Rect.Zero) }
     var activeModePillBounds by remember { mutableStateOf(Rect.Zero) }
 
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val isStandardFramed = !isVideo && state.effectiveAspectRatio != AspectRatioOption.FULL
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -520,15 +524,45 @@ private fun CameraMainViewport(
             }
             .testTag("camera_main_screen")
     ) {
-    Column(
+    // Capture exact root-level bottom offset so floating MorphingGlassOverlay panels stay right above ModeSelectorRow
+    val desiredBottom = maxOf(navBottom, 45.dp)
+    var resolvedBottomPad by remember { mutableStateOf(desiredBottom) }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.statusBars)
-            .navigationBarsPadding()
     ) {
+        val baselineTopBarH = 48.dp
+        val baselineShutterH = 68.dp
+        val baselineModeH = 42.dp
+        val baselineOverhead = baselineTopBarH + baselineShutterH + baselineModeH
+        val maxPreviewH = (maxHeight - baselineOverhead - desiredBottom).coerceAtLeast(0.dp)
+        val rawPreviewH = if (isStandardFramed) maxWidth / state.effectiveAspectRatio.ratio else maxHeight
+        val previewTargetHeight = if (isStandardFramed) minOf(rawPreviewH, maxPreviewH) else maxHeight
+        val baseNonBottomGaps = 11.dp + 17.dp + 18.dp + 35.dp // 81dp -> matches 1080x2400 daytime reference exactly
+        val remainingSpace = (maxHeight - previewTargetHeight - baselineOverhead).coerceAtLeast(0.dp)
+        val nonBottomPool = (remainingSpace - desiredBottom).coerceAtLeast(0.dp)
+        val shrinkScale = if (isStandardFramed && nonBottomPool < baseNonBottomGaps) {
+            (nonBottomPool / baseNonBottomGaps).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        val extraSpace = if (isStandardFramed) (nonBottomPool - baseNonBottomGaps).coerceAtLeast(0.dp) else 0.dp
+
+        val topBarTopSpacer = if (isStandardFramed) 11.dp * shrinkScale else 6.dp
+        val topBarBottomSpacer = if (isStandardFramed) 17.dp * shrinkScale else 6.dp
+        val previewToShutterSpacer = if (isStandardFramed) 18.dp * shrinkScale + extraSpace * 0.28f else 14.dp
+        val shutterToModeSpacer = if (isStandardFramed) 35.dp * shrinkScale + extraSpace * 0.38f else 14.dp
+        val bottomSpacer = desiredBottom + extraSpace * 0.34f
+        LaunchedEffect(bottomSpacer) {
+            resolvedBottomPad = bottomSpacer
+        }
+
+        Column(modifier = Modifier.fillMaxSize()) {
         if (!isVideo) {
-            // Pure black Top Bar above 4:3 preview
-            Spacer(modifier = Modifier.height(6.dp))
+            // Pure black Top Bar above 4:3 preview (exact daytime reference vertical rhythm)
+            Spacer(modifier = Modifier.height(topBarTopSpacer))
             when {
                 state.isMasterMode && state.activePanel != ActivePanel.FLASH -> {
                     MasterTopBar(
@@ -567,26 +601,24 @@ private fun CameraMainViewport(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(topBarBottomSpacer))
         }
 
         // Main preview + floating frosted glass overlays region
-        BoxWithConstraints(
-            modifier = Modifier
+        val previewContainerModifier = if (isStandardFramed) {
+            Modifier
+                .fillMaxWidth()
+                .height(previewTargetHeight)
+                .background(PureBlack)
+        } else {
+            Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .background(PureBlack)
-        ) {
-            // Preview geometry: Video uses full available height (16:9 feel per Screenshots 3 & 10),
-            // Photo/Pro/Portrait uses crisp 4:3 centered frame matching Screenshots 2, 4, 5, 7, 8, 9.
-            val previewModifier = when {
-                isVideo -> Modifier.fillMaxSize()
-                state.effectiveAspectRatio == AspectRatioOption.FULL -> Modifier.fillMaxSize()
-                else -> Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(state.effectiveAspectRatio.ratio)
-                    .align(Alignment.Center)
-            }
+        }
+        BoxWithConstraints(modifier = previewContainerModifier) {
+            // Preview geometry: previewContainerModifier already enforces exact aspect height for framed modes.
+            val previewModifier = Modifier.fillMaxSize()
 
             Box(
                 modifier = previewModifier
@@ -1143,7 +1175,8 @@ private fun CameraMainViewport(
                                                     rearLensOptions = state.hardwareCaps.rearLensOptions,
                                                     selectedRearLensIndex = state.selectedRearLensIndex,
                                                     onSelectRearLens = viewModel::selectRearLens,
-                                                    modifier = Modifier.padding(bottom = if (isPro) 2.dp else 8.dp)
+                                                    bottomAligned = !isPro,
+                                                    modifier = Modifier.padding(bottom = if (isPro) 2.dp else 0.dp)
                                                 )
                                             }
                                         }
@@ -1334,7 +1367,7 @@ private fun CameraMainViewport(
             Column(
                 modifier = Modifier.graphicsLayer { alpha = shutterAlpha }
             ) {
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(previewToShutterSpacer))
                 when {
                     state.isMasterMode -> {
                         MasterShutterDeck(
@@ -1360,7 +1393,7 @@ private fun CameraMainViewport(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(shutterToModeSpacer))
             }
         }
 
@@ -1381,6 +1414,8 @@ private fun CameraMainViewport(
                 }
             }
         )
+        Spacer(modifier = Modifier.height(bottomSpacer))
+        }
     }
 
     // Transparent tap-outside scrim when Quick Settings or Video Quality morph overlay is open
@@ -1405,8 +1440,7 @@ private fun CameraMainViewport(
         targetAlignment = Alignment.BottomCenter,
         targetModifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(start = 10.dp, end = 10.dp, bottom = 62.dp),
+            .padding(start = 10.dp, end = 10.dp, bottom = resolvedBottomPad + 48.dp),
         sourceCornerRadius = 18.dp,
         targetCornerRadius = 32.dp,
         topTint = Color(0x5E62656A),
@@ -1433,8 +1467,7 @@ private fun CameraMainViewport(
         targetAlignment = Alignment.BottomCenter,
         targetModifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(start = 12.dp, end = 12.dp, bottom = 66.dp),
+            .padding(start = 12.dp, end = 12.dp, bottom = resolvedBottomPad + 50.dp),
         sourceCornerRadius = 20.dp,
         targetCornerRadius = 32.dp,
         topTint = Color(0x585E6166),
