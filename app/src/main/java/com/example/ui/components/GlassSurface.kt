@@ -149,6 +149,9 @@ fun FrostedGlassPanel(
     borderWidth: Dp = 0.85.dp,
     shadowElevation: Dp = 14.dp,
     darkOpacityBoost: Float = 1.0f,
+    baseColor: Color = Color(0xB826282C),
+    backdropAlpha: Float = 0.92f,
+    sheenAlpha: Float = 1.0f,
     content: @Composable BoxScope.() -> Unit
 ) {
     var panelBounds by remember { mutableStateOf(Rect.Zero) }
@@ -171,12 +174,12 @@ fun FrostedGlassPanel(
         )
     }
 
-    val specularSheen = remember {
+    val specularSheen = remember(sheenAlpha) {
         Brush.verticalGradient(
-            0.0f to Color(0x28FFFFFF),
-            0.18f to Color(0x0AFFFFFF),
+            0.0f to Color(0x28FFFFFF).copy(alpha = 0.16f * sheenAlpha),
+            0.18f to Color(0x0AFFFFFF).copy(alpha = 0.04f * sheenAlpha),
             0.65f to Color.Transparent,
-            1.0f to Color(0x14000000)
+            1.0f to Color(0x14000000).copy(alpha = 0.08f * sheenAlpha)
         )
     }
 
@@ -199,8 +202,8 @@ fun FrostedGlassPanel(
     ) {
         // Layer 1: Real-time live camera blurred backdrop aligned accurately to screen coordinates
         Canvas(modifier = Modifier.matchParentSize()) {
-            // Solid dark optical base so panels look authentic even before first camera frame arrives
-            drawRect(color = Color(0xB826282C))
+            // Optical base matching requested panel translucency
+            drawRect(color = baseColor)
 
             if (frame != null && previewBounds.width > 1f && previewBounds.height > 1f && panelBounds.width > 1f) {
                 val img = frame.asImageBitmap()
@@ -215,7 +218,7 @@ fun FrostedGlassPanel(
                                 previewBounds.width.roundToInt(),
                                 previewBounds.height.roundToInt()
                             ),
-                            alpha = 0.92f
+                            alpha = backdropAlpha
                         )
                     }
                 }
@@ -230,11 +233,13 @@ fun FrostedGlassPanel(
         )
 
         // Layer 3: Subtle optical sheen on top curved surface
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .background(specularSheen)
-        )
+        if (sheenAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(specularSheen)
+            )
+        }
 
         // Layer 4: Panel content
         content()

@@ -1,10 +1,17 @@
 package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -14,9 +21,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,14 +45,18 @@ import androidx.compose.material.icons.rounded.VideoStable
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -57,6 +70,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -80,6 +95,7 @@ import com.example.data.CompositionGrid
 import com.example.data.MoreSubMode
 import com.example.data.PrimaryMode
 import com.example.data.ProParam
+import com.example.data.RearLensUiOption
 import com.example.data.ShootingMethod
 import com.example.data.TimerOption
 import com.example.data.VideoFrameRate
@@ -93,6 +109,8 @@ import com.example.ui.theme.PrimaryWhite
 import com.example.ui.theme.ProDividerColor
 import com.example.ui.theme.PureBlack
 import com.example.ui.theme.SubtleWhite
+import kotlinx.coroutines.launch
+import kotlin.math.atan2
 import com.example.ui.theme.TickMajorColor
 import com.example.ui.theme.TickMinorColor
 import java.util.Locale
@@ -262,12 +280,84 @@ private data class ZoomArcGeometry(
     val halfSweepDeg: Float
 )
 
+/**
+ * Pure, testable math for the rotating logarithmic circular camera lens dial.
+ * - Matches the reference screenshot curvature (width : height ≈ 3.2 : 1, rise == height so
+ *   arc corners meet the bottom edge of the camera preview cleanly).
+ * - Uses DEG_PER_LOG = 32° (~22.2° per 2× doubling) so when centered on 2.5×:
+ *   0.6 ≈ -45.7°, 1 ≈ -29.3°, 2 ≈ -7.1°, 2.5× = 0°, 5 ≈ +22.2°, 10 ≈ +44.4°.
+ */
+object RotatingZoomDialMath {
+    const val DEG_PER_LOG: Float = 32f
+    const val SNAP_THRESHOLD_LOG: Float = 0.036f // ~1.15° magnetic detent at major stops
+
+    fun angleDegForZoom(zoom: Float, centerLogZoom: Float): Float {
+        return (ln(zoom.coerceAtLeast(0.1f)) - centerLogZoom) * DEG_PER_LOG
+    }
+
+    fun zoomForAngleDeg(angleDeg: Float, centerLogZoom: Float, minZoom: Float, maxZoom: Float): Float {
+        val rawLog = centerLogZoom + (angleDeg / DEG_PER_LOG)
+        return exp(rawLog.coerceIn(ln(minZoom), ln(maxZoom)))
+    }
+
+    fun logZoomDeltaFromArcDrag(dragDxPx: Float, tickRadiusPx: Float): Float {
+        if (tickRadiusPx <= 1f) return 0f
+        val deltaAngleDeg = (dragDxPx / tickRadiusPx) * (180.0 / PI).toFloat()
+        return -deltaAngleDeg / DEG_PER_LOG
+    }
+
+    fun computeSnapTargetLog(
+        currentLogZoom: Float,
+        majorZoomStops: List<Float>,
+        minZoom: Float,
+        maxZoom: Float
+    ): Float {
+        val logMin = ln(minZoom)
+        val logMax = ln(maxZoom)
+        val clamped = currentLogZoom.coerceIn(logMin, logMax)
+        val nearest = majorZoomStops.minByOrNull { abs(ln(it) - clamped) }
+        return if (nearest != null && abs(ln(nearest) - clamped) <= SNAP_THRESHOLD_LOG) {
+            ln(nearest).coerceIn(logMin, logMax)
+        } else {
+            clamped
+        }
+    }
+
+    fun formatActiveZoom(zoom: Float): String {
+        val rounded = (zoom * 10f).roundToInt() / 10f
+        return if (abs(rounded - rounded.roundToInt()) < 0.04f) {
+            "${rounded.roundToInt()}×"
+        } else {
+            String.format(Locale.US, "%.1f×", rounded)
+        }
+    }
+
+    fun formatStopLabel(zoom: Float): String {
+        return if (abs(zoom - zoom.roundToInt()) < 0.06f) {
+            "${zoom.roundToInt()}"
+        } else {
+            String.format(Locale.US, "%.1f", zoom)
+        }
+    }
+}
+
+private data class ZoomDialTick(
+    val zoom: Float,
+    val isMajor: Boolean
+)
+
+private data class ZoomDialStop(
+    val zoom: Float,
+    val label: String,
+    val mmLabel: String?
+)
+
 private fun computeZoomArcGeometry(width: Float, height: Float): ZoomArcGeometry {
-    // Wide, flatter circular dome emerging cleanly from bottom corners (0, h) and (w, h)
-    val rise = (height * 0.80f).coerceAtLeast(1f)
-    val chordHalf = width / 2f
+    // Arc rises from bottom-left (0, h) and bottom-right (w, h) flush against the shutter deck
+    val rise = height.coerceAtLeast(1f)
+    val chordHalf = (width / 2f).coerceAtLeast(1f)
     val radius = (chordHalf * chordHalf + rise * rise) / (2f * rise)
-    val pivotY = (height - rise) + radius
+    val pivotY = radius
     val sinHalf = (chordHalf / radius).coerceIn(0f, 1f)
     val halfSweepDeg = (asin(sinHalf) * 180.0 / PI).toFloat()
     return ZoomArcGeometry(
@@ -303,9 +393,12 @@ private val ZoomArcDomeShape = object : Shape {
 }
 
 /**
- * Expanded circular-arc frosted glass Zoom Arc Dial whose ticks, dots, and focal labels span
- * 100% of the arc cleanly from start edge (minZoom) to end edge (maxZoom) — zero empty ends!
- * A glowing orange needle glides smoothly along the arc; supports both horizontal drag and tap.
+ * Pixel-accurate rotating circular frosted-glass Zoom Dial matching the reference screenshot:
+ * - Stationary vertical orange indicator fixed at dead center (NEVER moves or rotates).
+ * - Entire circular scale (major/minor ticks, upright zoom labels, white dots, focal lengths)
+ *   rotates smoothly underneath the fixed orange indicator.
+ * - Selected zoom value always remains upright and centered directly beneath the orange indicator.
+ * - Subtle translucent smoky glass finish letting the real camera preview show clearly underneath.
  */
 @Composable
 fun ZoomArcDialPanel(
@@ -315,29 +408,43 @@ fun ZoomArcDialPanel(
     backdropState: LiveBackdropState,
     onZoomChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    mainFocalMm: Int = 24,
+    ultraWideFocalMm: Int? = null,
     onSwipeDownDismiss: () -> Unit = {}
 ) {
     FrostedGlassPanel(
         shape = ZoomArcDomeShape,
         backdropState = backdropState,
-        topTint = Color(0x5252555A),
-        midTint = Color(0x8824272B),
-        bottomTint = Color(0xC2121316),
-        shadowElevation = 18.dp,
+        // Subtle neutral dark translucent glass matching the reference screenshot
+        baseColor = Color(0x521C1E21),
+        backdropAlpha = 0.52f,
+        topTint = Color(0x28404448),
+        midTint = Color(0x38222528),
+        bottomTint = Color(0x4E141618),
+        borderTopColor = Color(0x36FFFFFF),
+        borderBottomColor = Color(0x14FFFFFF),
+        borderWidth = 0.75.dp,
+        sheenAlpha = 0.14f,
+        shadowElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
-            .height(136.dp)
+            .aspectRatio(1f / 0.312f)
+            .heightIn(min = 112.dp, max = 160.dp)
             .testTag("zoom_arc_dial_panel")
     ) {
         ZoomArcDialContent(
             zoomRatio = zoomRatio,
             minZoom = minZoom,
             maxZoom = maxZoom,
+            mainFocalMm = mainFocalMm,
+            ultraWideFocalMm = ultraWideFocalMm,
             onZoomChange = onZoomChange,
             onSwipeDownDismiss = onSwipeDownDismiss
         )
     }
 }
+
+private enum class DialDragAxis { UNDECIDED, HORIZONTAL, VERTICAL }
 
 @Composable
 fun ZoomArcDialContent(
@@ -346,112 +453,301 @@ fun ZoomArcDialContent(
     maxZoom: Float,
     onZoomChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    mainFocalMm: Int = 24,
+    ultraWideFocalMm: Int? = null,
     onSwipeDownDismiss: () -> Unit = {}
 ) {
     val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
-    val safeMin = minZoom.coerceAtLeast(0.5f)
-    val safeMax = maxZoom.coerceAtLeast(safeMin + 1.0f).coerceAtMost(20.0f)
-    var lastMajor by remember { mutableFloatStateOf(zoomRatio) }
+    val scope = rememberCoroutineScope()
+
+    val safeMin = minZoom.coerceAtLeast(0.4f)
+    val safeMax = maxZoom.coerceAtLeast(safeMin + 0.5f).coerceAtMost(30.0f)
+    val logMin = remember(safeMin) { ln(safeMin) }
+    val logMax = remember(safeMax) { ln(safeMax) }
+
     val latestOnZoomChange by rememberUpdatedState(onZoomChange)
     val latestOnDismiss by rememberUpdatedState(onSwipeDownDismiss)
 
-    // Always populate start (safeMin), balanced intermediates, and end (safeMax) so ZERO ends are empty
-    val stops = remember(safeMin, safeMax) {
-        val candidates = buildList {
-            add(safeMin)
-            val standard = if (safeMax <= 3.2f) {
-                listOf(1.0f, 1.5f, 2.0f, 2.5f)
-            } else {
-                listOf(1.0f, 2.0f, 3.0f, 5.0f, 10.0f, 15.0f)
-            }
-            standard.forEach { z ->
-                if (z > safeMin * 1.18f && z < safeMax * 0.84f) add(z)
-            }
-            add(safeMax)
+    // Smooth Animatable driving the rotating circular scale in log-zoom space
+    val dialLogZoom = remember { Animatable(ln(zoomRatio.coerceIn(safeMin, safeMax))) }
+    var isUserDragging by remember { mutableStateOf(false) }
+    var lastEmittedZoom by remember { mutableFloatStateOf(zoomRatio) }
+    var lastHapticStop by remember { mutableFloatStateOf(-1f) }
+
+    // Keep Animatable strictly clamped to hardware zoom bounds so flings never overshoot
+    LaunchedEffect(logMin, logMax) {
+        dialLogZoom.updateBounds(lowerBound = logMin, upperBound = logMax)
+    }
+
+    // Keep dial in sync with external zoom updates (e.g., pinch-to-zoom) when user isn't dragging
+    LaunchedEffect(zoomRatio, safeMin, safeMax) {
+        val targetLog = ln(zoomRatio.coerceIn(safeMin, safeMax))
+        if (!isUserDragging && abs(zoomRatio - lastEmittedZoom) > 0.025f && !dialLogZoom.isRunning) {
+            lastEmittedZoom = zoomRatio
+            dialLogZoom.snapTo(targetLog)
         }
-        val logMin = ln(safeMin)
-        val logMax = ln(safeMax)
-        val logRange = (logMax - logMin).coerceAtLeast(0.01f)
-        // Filter out stops that would overlap too closely in log-space while preserving start & end
+    }
+
+    // Build real hardware-backed major stops matching reference screenshot density (0.6, 1, 2, 5, 10, ...)
+    val stops = remember(safeMin, safeMax, mainFocalMm, ultraWideFocalMm) {
+        val list = mutableListOf<ZoomDialStop>()
+        val candidates = mutableListOf<Float>()
+        candidates.add(safeMin)
+        val canonical = listOf(1.0f, 2.0f, 5.0f, 10.0f, 15.0f, 20.0f)
+        for (c in canonical) {
+            if (c > safeMin * 1.18f && c < safeMax * 0.88f) {
+                candidates.add(c)
+            }
+        }
+        if (safeMax > safeMin * 1.15f) candidates.add(safeMax)
+
+        // Filter out stops that would sit too close in angular space (< ~12°)
         val filtered = mutableListOf<Float>()
         candidates.forEachIndexed { idx, z ->
             val isEdge = idx == 0 || idx == candidates.lastIndex
-            if (isEdge || filtered.all { abs(ln(z) - ln(it)) / logRange >= 0.16f }) {
+            if (isEdge || filtered.all { abs(ln(z) - ln(it)) * RotatingZoomDialMath.DEG_PER_LOG >= 12f }) {
                 if (idx == candidates.lastIndex && filtered.size >= 2) {
-                    val lastNonEdge = filtered.last()
-                    if (abs(ln(z) - ln(lastNonEdge)) / logRange < 0.14f) {
+                    val prev = filtered.last()
+                    if (abs(ln(z) - ln(prev)) * RotatingZoomDialMath.DEG_PER_LOG < 11f) {
                         filtered.removeAt(filtered.lastIndex)
                     }
                 }
                 filtered.add(z)
             }
         }
-        filtered.map { z ->
-            val rounded = if (abs(z - z.roundToInt()) < 0.08f) {
-                "${z.roundToInt()}"
-            } else {
-                String.format(Locale.US, "%.1f", z)
-            }
+
+        filtered.forEach { z ->
             val mm = when {
-                abs(z - 0.6f) < 0.08f -> "16mm"
-                abs(z - 1.0f) < 0.08f -> "24mm"
-                abs(z - 2.0f) < 0.08f -> "48mm"
-                abs(z - 5.0f) < 0.15f -> "120mm"
-                else -> null
+                z < 0.85f -> "${ultraWideFocalMm ?: (mainFocalMm * z).roundToInt().coerceAtLeast(12)} mm"
+                abs(z - 1.0f) < 0.08f -> "$mainFocalMm mm"
+                abs(z - 2.0f) < 0.08f -> "${mainFocalMm * 2} mm"
+                else -> null // Keep 5, 10, etc. crisp & uncluttered just like the reference screenshot
             }
-            ZoomStop(z, rounded, mm)
+            list.add(ZoomDialStop(z, RotatingZoomDialMath.formatStopLabel(z), mm))
+        }
+        list
+    }
+
+    val majorZoomValues = remember(stops) { stops.map { it.zoom } }
+
+    // Subtle white indicator dots between major stops on the same circular label band (1 • • 2 • 5)
+    val dotZooms = remember(safeMin, safeMax, stops) {
+        buildList {
+            // Two evenly spaced log dots between 1× and 2× (exact match to screenshot)
+            if (safeMin <= 1.05f && safeMax >= 1.95f) {
+                add(exp(ln(1.0f) + (ln(2.0f) - ln(1.0f)) / 3f))
+                add(exp(ln(1.0f) + 2f * (ln(2.0f) - ln(1.0f)) / 3f))
+            }
+            // Single dot midway in log space between 2× and 5× (exact match to screenshot)
+            if (safeMax >= 4.7f && safeMin <= 2.1f) {
+                add(exp((ln(2.0f) + ln(5.0f)) / 2f))
+            }
+        }
+    }
+
+    // Complete tick ring: tall major ticks at labeled stops + integer ticks above 5 (6,7,8,9) + crisp dense minor ticks
+    val ticks = remember(safeMin, safeMax, stops) {
+        val majorSet = sortedSetOf<Float>()
+        stops.forEach { majorSet.add(it.zoom) }
+        // Add tall ticks at 3 and integers 6..9 when supported (matches the bright right-side ruler in reference)
+        listOf(3f, 6f, 7f, 8f, 9f).forEach { z ->
+            if (z > safeMin * 1.08f && z < safeMax * 0.94f) {
+                majorSet.add(z)
+            }
+        }
+        val majors = majorSet.toList().sorted()
+        val result = mutableListOf<ZoomDialTick>()
+        for (i in majors.indices) {
+            val a = majors[i]
+            result.add(ZoomDialTick(a, isMajor = true))
+            if (i < majors.lastIndex) {
+                val b = majors[i + 1]
+                val gapDeg = (ln(b) - ln(a)) * RotatingZoomDialMath.DEG_PER_LOG
+                val subdivisions = (gapDeg / 1.35f).roundToInt().coerceIn(2, 22)
+                val logA = ln(a)
+                val logB = ln(b)
+                for (s in 1 until subdivisions) {
+                    val z = exp(logA + (s.toFloat() / subdivisions) * (logB - logA))
+                    result.add(ZoomDialTick(z, isMajor = false))
+                }
+            }
+        }
+        result
+    }
+
+    // Pre-cache static label styles once (avoid allocations on every drag frame)
+    val whiteLabelStyle = remember {
+        TextStyle(
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 14.5.sp,
+            color = PrimaryWhite
+        )
+    }
+    val activeOrangeStyle = remember {
+        TextStyle(
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 16.5.sp,
+            color = AccentOrange
+        )
+    }
+    val mmLabelStyle = remember {
+        TextStyle(
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Normal,
+            fontSize = 9.5.sp,
+            color = Color(0xFFD2D5DA)
+        )
+    }
+
+    val touchSlopPx = with(density) { 6.dp.toPx() }
+    val dismissThresholdPx = with(density) { 30.dp.toPx() }
+    val decaySpec = remember { exponentialDecay<Float>(frictionMultiplier = 2.6f) }
+
+    fun emitZoomFromLog(logVal: Float) {
+        val z = exp(logVal.coerceIn(logMin, logMax))
+        if (abs(z - lastEmittedZoom) >= 0.003f) {
+            lastEmittedZoom = z
+            latestOnZoomChange(z)
+        }
+        val crossedMajor = majorZoomValues.firstOrNull { abs(ln(it) - logVal) < 0.022f }
+        if (crossedMajor != null && crossedMajor != lastHapticStop) {
+            lastHapticStop = crossedMajor
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        } else if (crossedMajor == null) {
+            lastHapticStop = -1f
         }
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(safeMin, safeMax) {
-                val logMin = ln(safeMin)
-                val logMax = ln(safeMax)
-                detectTapGestures { offset ->
-                    val frac = ((offset.x - size.width * 0.06f) / (size.width * 0.88f)).coerceIn(0f, 1f)
-                    val next = exp(logMin + frac * (logMax - logMin))
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    lastMajor = next
-                    latestOnZoomChange(next)
-                }
-            }
-            .pointerInput(safeMin, safeMax) {
-                val logMin = ln(safeMin)
-                val logMax = ln(safeMax)
-                detectHorizontalDragGestures(
-                    onDragStart = { startOffset ->
-                        val frac = ((startOffset.x - size.width * 0.06f) / (size.width * 0.88f)).coerceIn(0f, 1f)
-                        val next = exp(logMin + frac * (logMax - logMin))
-                        lastMajor = next
-                        latestOnZoomChange(next)
-                    },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        val frac = ((change.position.x - size.width * 0.06f) / (size.width * 0.88f)).coerceIn(0f, 1f)
-                        val next = exp(logMin + frac * (logMax - logMin))
-                        if (abs(next - lastMajor) >= 0.08f) {
+            .pointerInput(logMin, logMax, majorZoomValues) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    scope.launch { dialLogZoom.stop() }
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                    var prevPos = down.position
+                    val startPos = down.position
+                    var axis = DialDragAxis.UNDECIDED
+                    var dismissed = false
+                    var movedTotal = 0f
+
+                    val geom = computeZoomArcGeometry(size.width.toFloat(), size.height.toFloat())
+                    val tickRadiusPx = geom.radius - 9.dp.toPx()
+                    var localLogZoom = dialLogZoom.value
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                break
+                            }
+
+                            val dx = change.position.x - prevPos.x
+                            val dy = change.position.y - prevPos.y
+                            val totalDx = change.position.x - startPos.x
+                            val totalDy = change.position.y - startPos.y
+                            movedTotal += kotlin.math.hypot(dx, dy)
+                            prevPos = change.position
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                            if (axis == DialDragAxis.UNDECIDED) {
+                                if (abs(totalDy) > touchSlopPx && totalDy > abs(totalDx) * 1.35f) {
+                                    axis = DialDragAxis.VERTICAL
+                                } else if (abs(totalDx) > touchSlopPx) {
+                                    axis = DialDragAxis.HORIZONTAL
+                                    isUserDragging = true
+                                    localLogZoom = dialLogZoom.value
+                                }
+                            }
+
+                            if (axis == DialDragAxis.VERTICAL) {
+                                change.consume()
+                                if (!dismissed && totalDy > dismissThresholdPx) {
+                                    dismissed = true
+                                    latestOnDismiss()
+                                }
+                            } else if (axis == DialDragAxis.HORIZONTAL) {
+                                change.consume()
+                                val deltaLog = RotatingZoomDialMath.logZoomDeltaFromArcDrag(dx, tickRadiusPx)
+                                localLogZoom = (localLogZoom + deltaLog).coerceIn(logMin, logMax)
+                                val targetSnap = localLogZoom
+                                scope.launch {
+                                    dialLogZoom.snapTo(targetSnap)
+                                }
+                                emitZoomFromLog(targetSnap)
+                            }
+                        }
+
+                        if (!dismissed && axis == DialDragAxis.UNDECIDED && movedTotal < touchSlopPx * 1.4f) {
+                            // Tap anywhere along the circular dial rotates that exact point under the fixed orange bar
+                            val tapAngleDeg = (atan2(
+                                startPos.x - geom.cx,
+                                geom.pivotY - startPos.y
+                            ) * 180.0 / PI).toFloat()
+                            val targetZoom = RotatingZoomDialMath.zoomForAngleDeg(
+                                angleDeg = tapAngleDeg,
+                                centerLogZoom = dialLogZoom.value,
+                                minZoom = safeMin,
+                                maxZoom = safeMax
+                            )
+                            val snappedLog = RotatingZoomDialMath.computeSnapTargetLog(
+                                currentLogZoom = ln(targetZoom),
+                                majorZoomStops = majorZoomValues,
+                                minZoom = safeMin,
+                                maxZoom = safeMax
+                            )
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            lastMajor = next
+                            scope.launch {
+                                dialLogZoom.animateTo(
+                                    targetValue = snappedLog,
+                                    animationSpec = tween(durationMillis = 240)
+                                ) {
+                                    emitZoomFromLog(value)
+                                }
+                            }
+                        } else if (axis == DialDragAxis.HORIZONTAL) {
+                            val velPxPerSec = velocityTracker.calculateVelocity().x
+                            val velLogPerSec = RotatingZoomDialMath.logZoomDeltaFromArcDrag(velPxPerSec, tickRadiusPx)
+                            scope.launch {
+                                if (abs(velLogPerSec) > 0.18f) {
+                                    dialLogZoom.animateDecay(velLogPerSec, decaySpec) {
+                                        emitZoomFromLog(value)
+                                    }
+                                }
+                                val snapLog = RotatingZoomDialMath.computeSnapTargetLog(
+                                    currentLogZoom = dialLogZoom.value,
+                                    majorZoomStops = majorZoomValues,
+                                    minZoom = safeMin,
+                                    maxZoom = safeMax
+                                )
+                                if (abs(snapLog - dialLogZoom.value) > 0.001f) {
+                                    dialLogZoom.animateTo(
+                                        targetValue = snapLog,
+                                        animationSpec = spring(
+                                            dampingRatio = 0.88f,
+                                            stiffness = Spring.StiffnessMedium
+                                        )
+                                    ) {
+                                        emitZoomFromLog(value)
+                                    }
+                                } else {
+                                    emitZoomFromLog(dialLogZoom.value)
+                                }
+                            }
                         }
-                        latestOnZoomChange(next)
+                    } finally {
+                        isUserDragging = false
                     }
-                )
-            }
-            .pointerInput(Unit) {
-                var accumY = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { accumY = 0f },
-                    onVerticalDrag = { _, dragAmount ->
-                        accumY += dragAmount
-                        if (accumY > 72f) {
-                            accumY = 0f
-                            latestOnDismiss()
-                        }
-                    }
-                )
+                }
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -461,157 +757,147 @@ fun ZoomArcDialContent(
             val cx = geom.cx
             val pivotY = geom.pivotY
             val arcRadius = geom.radius
-            val edgePadDeg = 4.2f
-            val usableHalfDeg = (geom.halfSweepDeg - edgePadDeg).coerceAtLeast(18f)
-            val logMin = ln(safeMin)
-            val logMax = ln(safeMax)
-            val logRange = (logMax - logMin).coerceAtLeast(0.01f)
+            val halfSweep = geom.halfSweepDeg
 
-            fun zoomToAngle(z: Float): Float {
-                val frac = ((ln(z.coerceIn(safeMin, safeMax)) - logMin) / logRange).coerceIn(0f, 1f)
-                return -usableHalfDeg + frac * (usableHalfDeg * 2f)
-            }
+            val currentLogZoom = dialLogZoom.value.coerceIn(logMin, logMax)
+            val activeZoom = exp(currentLogZoom)
 
-            // Crisp concentric inner glass rim highlight along top circular edge
-            val rimRadius = arcRadius - 0.8.dp.toPx()
-            val innerArcRect = Rect(
-                left = cx - rimRadius,
-                top = pivotY - rimRadius,
-                right = cx + rimRadius,
-                bottom = pivotY + rimRadius
-            )
+            val tickOuterR = arcRadius - 8.5.dp.toPx()
+            val majorTickLen = 13.5.dp.toPx()
+            val minorTickLen = 8.5.dp.toPx()
+            val labelBandR = arcRadius - 42.dp.toPx()
+            val mmBandR = arcRadius - 61.5.dp.toPx()
+            val majorStrokePx = 1.5.dp.toPx()
+            val minorStrokePx = 0.85.dp.toPx()
+
+            // Subtle crisp concentric arc hairline near top rim
+            val rimRadius = arcRadius - 0.5.dp.toPx()
             drawArc(
-                color = Color(0x42FFFFFF),
-                startAngle = -90f - geom.halfSweepDeg,
-                sweepAngle = geom.halfSweepDeg * 2f,
+                color = Color(0x28FFFFFF),
+                startAngle = -90f - halfSweep,
+                sweepAngle = halfSweep * 2f,
                 useCenter = false,
-                topLeft = innerArcRect.topLeft,
-                size = innerArcRect.size,
-                style = Stroke(width = 1.dp.toPx())
+                topLeft = Offset(cx - rimRadius, pivotY - rimRadius),
+                size = Size(rimRadius * 2f, rimRadius * 2f),
+                style = Stroke(width = 0.8.dp.toPx())
             )
 
-            // Full edge-to-edge tick ruler spanning 100% of the arc (start to end!)
-            val totalTicks = 56
-            val outerR = arcRadius - 8.dp.toPx()
-            for (i in 0..totalTicks) {
-                val frac = i.toFloat() / totalTicks
-                val angleDeg = -usableHalfDeg + frac * (usableHalfDeg * 2f)
-                val zVal = exp(logMin + frac * logRange)
-                val isStopTick = i == 0 || i == totalTicks || stops.any { abs(ln(it.zoom) - ln(zVal)) / logRange < 0.022f }
-                val isMidTick = !isStopTick && i % 4 == 0
-                val innerR = when {
-                    isStopTick -> outerR - 17.dp.toPx()
-                    isMidTick -> outerR - 12.dp.toPx()
-                    else -> outerR - 8.dp.toPx()
-                }
-                val nearNeedle = abs(angleDeg - zoomToAngle(zoomRatio)) < 2.2f
-                val alpha = if (nearNeedle) 0.25f else if (isStopTick) 0.95f else if (isMidTick) 0.72f else 0.45f
+            // 1. Rotating circular tick ruler (rotates underneath the stationary orange indicator!)
+            for (tick in ticks) {
+                val angleDeg = RotatingZoomDialMath.angleDegForZoom(tick.zoom, currentLogZoom)
+                if (abs(angleDeg) > halfSweep - 1.0f) continue
 
+                val edgeFade = ((halfSweep - abs(angleDeg)) / 6.5f).coerceIn(0f, 1f)
+                // Fade ticks softly directly behind the fixed orange bar (0°) so bar stays razor clean
+                val centerFade = ((abs(angleDeg) - 1.25f) / 0.9f).coerceIn(0f, 1f)
+                val baseAlpha = if (tick.isMajor) 0.92f else 0.54f
+                val alpha = baseAlpha * edgeFade * centerFade
+                if (alpha <= 0.02f) continue
+
+                val len = if (tick.isMajor) majorTickLen else minorTickLen
                 rotate(angleDeg, pivot = Offset(cx, pivotY)) {
                     drawLine(
-                        color = (if (isStopTick) TickMajorColor else TickMinorColor).copy(alpha = alpha),
-                        start = Offset(cx, pivotY - outerR),
-                        end = Offset(cx, pivotY - innerR),
-                        strokeWidth = if (isStopTick) 2.dp.toPx() else if (isMidTick) 1.3.dp.toPx() else 1.dp.toPx(),
-                        cap = StrokeCap.Round
+                        color = PrimaryWhite.copy(alpha = alpha),
+                        start = Offset(cx, pivotY - tickOuterR),
+                        end = Offset(cx, pivotY - (tickOuterR - len)),
+                        strokeWidth = if (tick.isMajor) majorStrokePx else minorStrokePx,
+                        cap = StrokeCap.Butt
                     )
                 }
             }
 
-            // Focal stop labels distributed evenly from VERY START (left edge) to VERY END (right edge)
-            val labelBandRadius = arcRadius - 42.dp.toPx()
-            val mmBandRadius = arcRadius - 56.dp.toPx()
-            stops.forEachIndexed { idx, stop ->
-                val angleDeg = zoomToAngle(stop.zoom)
-                val rad = (angleDeg - 90f) * PI / 180.0
-                val lx = cx + cos(rad).toFloat() * labelBandRadius
-                val ly = pivotY + sin(rad).toFloat() * labelBandRadius
-                val isActiveStop = abs(ln(stop.zoom) - ln(zoomRatio.coerceIn(safeMin, safeMax))) / logRange < 0.055f
+            // Measure the stationary centered orange zoom readout FIRST for exact collision avoidance
+            val activeText = RotatingZoomDialMath.formatActiveZoom(activeZoom)
+            val activeLayout = measurer.measure(text = activeText, style = activeOrangeStyle)
+            val activeCenterY = pivotY - labelBandR
+            val activeHalfW = activeLayout.size.width / 2f
+            val activeHalfH = activeLayout.size.height / 2f
+            val collisionPadPx = 3.5.dp.toPx()
 
-                val mainLayout = measurer.measure(
-                    text = stop.label,
-                    style = TextStyle(
-                        fontFamily = InterFontFamily,
-                        fontWeight = if (isActiveStop) FontWeight.Bold else FontWeight.SemiBold,
-                        fontSize = if (isActiveStop) 14.5.sp else 13.5.sp,
-                        color = if (isActiveStop) AccentOrange else PrimaryWhite.copy(alpha = 0.92f)
-                    )
+            // 2. Rotating white dots along the circular label band (1 • • 2 • 5)
+            val dotRadius = 2.0.dp.toPx()
+            for (dz in dotZooms) {
+                val angleDeg = RotatingZoomDialMath.angleDegForZoom(dz, currentLogZoom)
+                if (abs(angleDeg) > halfSweep - 4f) continue
+                val rad = (angleDeg - 90f) * PI / 180.0
+                val dx = cx + cos(rad).toFloat() * labelBandR
+                val dy = pivotY + sin(rad).toFloat() * labelBandR
+                val edgeFade = ((halfSweep - abs(angleDeg)) / 8f).coerceIn(0f, 1f)
+                val clearDist = abs(dx - cx) - (activeHalfW + dotRadius + collisionPadPx)
+                val centerFade = (clearDist / 6.dp.toPx()).coerceIn(0f, 1f)
+                val alpha = 0.90f * edgeFade * centerFade
+                if (alpha <= 0.02f) continue
+
+                drawCircle(
+                    color = PrimaryWhite.copy(alpha = alpha),
+                    radius = dotRadius,
+                    center = Offset(dx, dy)
                 )
-                rotate(angleDeg * 0.55f, pivot = Offset(lx, ly)) {
+            }
+
+            // 3. Rotating major zoom labels & focal-length mm labels (STRICTLY UPRIGHT 0°!)
+            for (stop in stops) {
+                val angleDeg = RotatingZoomDialMath.angleDegForZoom(stop.zoom, currentLogZoom)
+                if (abs(angleDeg) > halfSweep - 3f) continue
+                val rad = (angleDeg - 90f) * PI / 180.0
+                val cosA = cos(rad).toFloat()
+                val sinA = sin(rad).toFloat()
+                val lx = cx + cosA * labelBandR
+                val ly = pivotY + sinA * labelBandR
+                val edgeFade = ((halfSweep - abs(angleDeg)) / 8f).coerceIn(0f, 1f)
+
+                val labelLayout = measurer.measure(text = stop.label, style = whiteLabelStyle)
+                val labelHalfW = labelLayout.size.width / 2f
+                val clearDist = abs(lx - cx) - (activeHalfW + labelHalfW + collisionPadPx)
+                val labelAlpha = edgeFade * (clearDist / 5.dp.toPx()).coerceIn(0f, 1f)
+
+                if (labelAlpha > 0.03f) {
                     drawText(
-                        textLayoutResult = mainLayout,
-                        topLeft = Offset(lx - mainLayout.size.width / 2f, ly - mainLayout.size.height / 2f)
+                        textLayoutResult = labelLayout,
+                        color = PrimaryWhite.copy(alpha = 0.94f * labelAlpha),
+                        topLeft = Offset(lx - labelHalfW, ly - labelLayout.size.height / 2f)
                     )
                 }
 
-                if (stop.mmLabel != null && idx > 0 && idx < stops.lastIndex) {
-                    val mx = cx + cos(rad).toFloat() * mmBandRadius
-                    val my = pivotY + sin(rad).toFloat() * mmBandRadius
-                    val mmLayout = measurer.measure(
-                        text = stop.mmLabel,
-                        style = TextStyle(
-                            fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 9.5.sp,
-                            color = if (isActiveStop) AccentOrange.copy(alpha = 0.85f) else Color(0xFFC2C6CC).copy(alpha = 0.78f)
-                        )
-                    )
-                    rotate(angleDeg * 0.55f, pivot = Offset(mx, my)) {
+                // Focal length rides smoothly beneath its zoom stop (strictly upright 0°)
+                if (stop.mmLabel != null) {
+                    val mx = cx + cosA * mmBandR
+                    val my = pivotY + sinA * mmBandR
+                    if (my < h - 2.dp.toPx()) {
+                        val mmLayout = measurer.measure(text = stop.mmLabel, style = mmLabelStyle)
+                        val isAlignedUnderActive = abs(angleDeg) < 2.2f
+                        val mmColor = if (isAlignedUnderActive) {
+                            AccentOrange.copy(alpha = 0.85f * edgeFade)
+                        } else {
+                            Color(0xFFD2D5DA).copy(alpha = 0.72f * edgeFade)
+                        }
                         drawText(
                             textLayoutResult = mmLayout,
+                            color = mmColor,
                             topLeft = Offset(mx - mmLayout.size.width / 2f, my - mmLayout.size.height / 2f)
                         )
                     }
                 }
             }
 
-            // Sliding glowing orange indicator needle along the exact arc
-            val needleAngle = zoomToAngle(zoomRatio)
-            rotate(needleAngle, pivot = Offset(cx, pivotY)) {
-                drawLine(
-                    color = AccentOrange.copy(alpha = 0.42f),
-                    start = Offset(cx, pivotY - (arcRadius - 3.dp.toPx())),
-                    end = Offset(cx, pivotY - (arcRadius - 31.dp.toPx())),
-                    strokeWidth = 6.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawLine(
-                    color = AccentOrange,
-                    start = Offset(cx, pivotY - (arcRadius - 4.dp.toPx())),
-                    end = Offset(cx, pivotY - (arcRadius - 30.dp.toPx())),
-                    strokeWidth = 2.8.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawCircle(
-                    color = AccentOrange,
-                    radius = 3.2.dp.toPx(),
-                    center = Offset(cx, pivotY - (arcRadius - 30.dp.toPx()))
-                )
-            }
-
-            // Bold active live orange zoom readout cleanly centered in the lower dome (never overlaps labels!)
-            val activeText = formatZoomPill(zoomRatio)
-            val activeLayout = measurer.measure(
-                text = activeText,
-                style = TextStyle(
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 19.sp,
-                    color = AccentOrange
-                )
-            )
+            // 4. STATIONARY centered orange zoom readout (ALWAYS fixed at horizontal center!)
             drawText(
                 textLayoutResult = activeLayout,
-                topLeft = Offset(
-                    cx - activeLayout.size.width / 2f,
-                    h - activeLayout.size.height - 14.dp.toPx()
-                )
+                topLeft = Offset(cx - activeHalfW, activeCenterY - activeHalfH)
+            )
+
+            // 5. STATIONARY fixed orange vertical indicator bar (ALWAYS fixed at exact center x = cx!)
+            val barWidth = 3.0.dp.toPx()
+            val barHeight = 14.5.dp.toPx()
+            drawRoundRect(
+                color = AccentOrange,
+                topLeft = Offset(cx - barWidth / 2f, pivotY - tickOuterR),
+                size = Size(barWidth, barHeight),
+                cornerRadius = CornerRadius(0.6.dp.toPx(), 0.6.dp.toPx())
             )
         }
     }
 }
-
-private data class ZoomStop(val zoom: Float, val label: String, val mmLabel: String?)
 
 /**
  * Screenshot 3: Video Resolution & Frame Rate frosted glass popover at top of preview.

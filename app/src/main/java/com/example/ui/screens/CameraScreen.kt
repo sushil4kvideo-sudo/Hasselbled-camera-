@@ -738,12 +738,25 @@ private fun CameraMainViewport(
                                 label = "video_zoom_transition"
                             ) { dialOpen ->
                                 if (dialOpen) {
+                                    val mainFocalMm = remember(state.hardwareCaps.focalLengthMm, state.selectedRearLensIndex, state.hardwareCaps.rearLensOptions) {
+                                        val activeMm = state.hardwareCaps.focalLengthMm.filter { it.isDigit() }.toIntOrNull() ?: 24
+                                        val activeOpt = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+                                        if (activeOpt != null && (activeOpt.isUltraWide || activeOpt.isTelephoto) && activeOpt.zoomEquivalent > 0.1f) {
+                                            (activeMm / activeOpt.zoomEquivalent).toInt().coerceIn(18, 35)
+                                        } else activeMm
+                                    }
+                                    val uwFocalMm = remember(state.hardwareCaps.rearLensOptions, mainFocalMm) {
+                                        state.hardwareCaps.rearLensOptions.firstOrNull { it.isUltraWide }
+                                            ?.let { (mainFocalMm * it.zoomEquivalent).toInt().coerceAtLeast(12) }
+                                    }
                                     ZoomArcDialPanel(
                                         zoomRatio = state.zoomRatio,
                                         minZoom = state.hardwareCaps.minZoom,
                                         maxZoom = state.hardwareCaps.maxZoom,
                                         backdropState = backdropState,
                                         onZoomChange = viewModel::setZoomRatio,
+                                        mainFocalMm = mainFocalMm,
+                                        ultraWideFocalMm = uwFocalMm,
                                         onSwipeDownDismiss = viewModel::closePanel
                                     )
                                 } else {
@@ -840,12 +853,25 @@ private fun CameraMainViewport(
                                     }
 
                                     ActivePanel.ZOOM_DIAL -> {
+                                        val mainFocalMm = remember(state.hardwareCaps.focalLengthMm, state.selectedRearLensIndex, state.hardwareCaps.rearLensOptions) {
+                                            val activeMm = state.hardwareCaps.focalLengthMm.filter { it.isDigit() }.toIntOrNull() ?: 24
+                                            val activeOpt = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+                                            if (activeOpt != null && (activeOpt.isUltraWide || activeOpt.isTelephoto) && activeOpt.zoomEquivalent > 0.1f) {
+                                                (activeMm / activeOpt.zoomEquivalent).toInt().coerceIn(18, 35)
+                                            } else activeMm
+                                        }
+                                        val uwFocalMm = remember(state.hardwareCaps.rearLensOptions, mainFocalMm) {
+                                            state.hardwareCaps.rearLensOptions.firstOrNull { it.isUltraWide }
+                                                ?.let { (mainFocalMm * it.zoomEquivalent).toInt().coerceAtLeast(12) }
+                                        }
                                         ZoomArcDialPanel(
                                             zoomRatio = state.zoomRatio,
                                             minZoom = state.hardwareCaps.minZoom,
                                             maxZoom = state.hardwareCaps.maxZoom,
                                             backdropState = backdropState,
                                             onZoomChange = viewModel::setZoomRatio,
+                                            mainFocalMm = mainFocalMm,
+                                            ultraWideFocalMm = uwFocalMm,
                                             onSwipeDownDismiss = viewModel::closePanel
                                         )
                                     }
