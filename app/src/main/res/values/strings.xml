@@ -2,7 +2,7 @@
     <string name="app_name">Pro Camera</string>
 
     <!-- Modes -->
-    <string name="mode_pro">PRO</string>
+    <string name="mode_pro">MASTER</string>
     <string name="mode_video">VIDEO</string>
     <string name="mode_photo">PHOTO</string>
     <string name="mode_portrait">PORTRAIT</string>
@@ -12,6 +12,7 @@
     <string name="mode_pano">PANO</string>
     <string name="mode_macro">MACRO</string>
     <string name="mode_pro_video">PRO VIDEO</string>
+    <string name="mode_portrait_video">PORTRAIT VIDEO</string>
     <string name="mode_slo_mo">SLO-MO</string>
     <string name="mode_time_lapse">TIME-LAPSE</string>
     <string name="mode_text">TEXT</string>
@@ -109,5 +110,22 @@
     <string name="cd_info">Camera info</string>
     <string name="cd_edit_modes">Edit modes</string>
     <string name="cd_back">Navigate back</string>
+    <string name="cd_face_beauty">Face beauty</string>
+    <string name="cd_portrait_style">Portrait bokeh and video</string>
+    <string name="cd_master_style">Master rendering styles</string>
+    <string name="cd_master_format">Image format JPG or RAW</string>
+    <string name="cd_master_auto_night">Master low-light mode</string>
+    <string name="master_auto">Auto</string>
+    <string name="master_manual">Manual</string>
+    <string name="master_styles_title">Master Styles</string>
+    <string name="master_format_title">Capture Format</string>
+    <string name="face_beauty_title">Face Beauty</string>
+    <string name="face_beauty_off">Off</string>
+    <string name="portrait_aperture_title">Portrait Bokeh</string>
+    <string name="portrait_mode_photo">Photo</string>
+    <string name="portrait_mode_video">Video</string>
+    <string name="quick_beauty">Beauty</string>
+    <string name="quick_switch_cam">Switch</string>
+    <string name="pro_aperture">Aperture</string>
 </resources>
 

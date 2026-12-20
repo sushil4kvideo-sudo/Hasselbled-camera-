@@ -75,6 +75,21 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     private var uLutIntensityLoc = -1
     private var uLutSizeLoc = -1
     private var uUseBt2020Loc = -1
+    private var uTexelSizeLoc = -1
+    // Master style uniforms
+    private var uStyleEnabledLoc = -1
+    private var uStyleMonoLoc = -1
+    private var uStyleToneLoc = -1       // x=contrast, y=shadowLift, z=highlightRollOff, w=vignette
+    private var uStyleColorLoc = -1      // x=saturation, y=vibrance, z=warmth, w=tint
+    private var uStyleMonoWLoc = -1      // xyz=monoR,G,B
+    private var uStyleShadowTintLoc = -1 // xyz=shadowTintRGB
+    private var uStyleHiTintLoc = -1     // xyz=hiTintRGB
+    // Face Beauty & Portrait Video uniforms
+    private var uBeautyLevelLoc = -1
+    private var uFace0Loc = -1           // xy=center, zw=halfSize
+    private var uFace1Loc = -1           // xy=center, zw=halfSize
+    private var uFaceCountLoc = -1
+    private var uBokehLevelLoc = -1
     private var aPosLoc = -1
     private var aTexLoc = -1
 
@@ -92,7 +107,11 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         val lutKey: String? = null,
         val lutData: Lut3DData? = null,
         val lutIntensity: Float = 1.0f,
-        val useBt2020: Boolean = false
+        val useBt2020: Boolean = false,
+        val masterStyle: MasterStylePreset? = null,
+        val faceBeautyLevel: Float = 0.0f,
+        val bokehLevel: Float = 0.0f,
+        val trackedFaces: List<NormalizedFaceRect> = emptyList()
     )
 
     private val paramsRef = AtomicReference(RenderParams())
@@ -117,15 +136,56 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         lutIntensity: Float,
         useBt2020: Boolean
     ) {
-        val next = RenderParams(
+        val prev = paramsRef.get()
+        val next = prev.copy(
             logProfile = logProfile,
             applyLut = applyLutToPreview && lutData != null,
             lutKey = lutKey,
             lutData = lutData,
             lutIntensity = lutIntensity.coerceIn(0f, 1f),
-            useBt2020 = useBt2020
+            useBt2020 = useBt2020,
+            masterStyle = null
         )
         paramsRef.set(next)
+        renderHandler?.post { drawFrameIfReady() }
+    }
+
+    /**
+     * Updates live MASTER rendering style preview (matches [MasterImageProcessor] output).
+     */
+    fun updateMasterStyle(style: MasterStylePreset?) {
+        val prev = paramsRef.get()
+        paramsRef.set(
+            prev.copy(
+                logProfile = LogProfile.OFF,
+                applyLut = false,
+                masterStyle = if (style != null && !style.isIdentityNeutral) style else null,
+                faceBeautyLevel = 0f,
+                bokehLevel = 0f
+            )
+        )
+        renderHandler?.post { drawFrameIfReady() }
+    }
+
+    /**
+     * Updates live Face Beauty smoothing & optional Portrait Video bokeh on the preview shader.
+     */
+    fun updatePortraitEffects(
+        beautyLevel: Float,
+        bokehLevel: Float,
+        trackedFaces: List<NormalizedFaceRect>
+    ) {
+        val prev = paramsRef.get()
+        paramsRef.set(
+            prev.copy(
+                logProfile = LogProfile.OFF,
+                applyLut = false,
+                masterStyle = null,
+                faceBeautyLevel = beautyLevel.coerceIn(0f, 1f),
+                bokehLevel = bokehLevel.coerceIn(0f, 1f),
+                trackedFaces = trackedFaces
+            )
+        )
         renderHandler?.post { drawFrameIfReady() }
     }
 
@@ -284,6 +344,19 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         uLutIntensityLoc = GLES20.glGetUniformLocation(program, "uLutIntensity")
         uLutSizeLoc = GLES20.glGetUniformLocation(program, "uLutSize")
         uUseBt2020Loc = GLES20.glGetUniformLocation(program, "uUseBt2020")
+        uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
+        uStyleEnabledLoc = GLES20.glGetUniformLocation(program, "uStyleEnabled")
+        uStyleMonoLoc = GLES20.glGetUniformLocation(program, "uStyleMono")
+        uStyleToneLoc = GLES20.glGetUniformLocation(program, "uStyleTone")
+        uStyleColorLoc = GLES20.glGetUniformLocation(program, "uStyleColor")
+        uStyleMonoWLoc = GLES20.glGetUniformLocation(program, "uStyleMonoW")
+        uStyleShadowTintLoc = GLES20.glGetUniformLocation(program, "uStyleShadowTint")
+        uStyleHiTintLoc = GLES20.glGetUniformLocation(program, "uStyleHiTint")
+        uBeautyLevelLoc = GLES20.glGetUniformLocation(program, "uBeautyLevel")
+        uFace0Loc = GLES20.glGetUniformLocation(program, "uFace0")
+        uFace1Loc = GLES20.glGetUniformLocation(program, "uFace1")
+        uFaceCountLoc = GLES20.glGetUniformLocation(program, "uFaceCount")
+        uBokehLevelLoc = GLES20.glGetUniformLocation(program, "uBokehLevel")
 
         val ids = IntArray(2)
         GLES20.glGenTextures(2, ids, 0)
@@ -382,6 +455,41 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             GLES20.glUniform1f(uLutIntensityLoc, p.lutIntensity)
             GLES20.glUniform1f(uLutSizeLoc, lutTexSize.toFloat())
             GLES20.glUniform1f(uUseBt2020Loc, if (p.useBt2020) 1f else 0f)
+            GLES20.glUniform2f(
+                uTexelSizeLoc,
+                1f / bufferW.coerceAtLeast(320).toFloat(),
+                1f / bufferH.coerceAtLeast(240).toFloat()
+            )
+
+            val st = p.masterStyle
+            if (st != null && !st.isIdentityNeutral) {
+                GLES20.glUniform1f(uStyleEnabledLoc, 1f)
+                GLES20.glUniform1f(uStyleMonoLoc, if (st.isMonochrome) 1f else 0f)
+                GLES20.glUniform4f(uStyleToneLoc, st.contrast, st.shadowLift, st.highlightRollOff, st.vignette)
+                GLES20.glUniform4f(uStyleColorLoc, st.saturation, st.vibrance, st.warmth, st.tint)
+                GLES20.glUniform3f(uStyleMonoWLoc, st.monoR, st.monoG, st.monoB)
+                GLES20.glUniform3f(uStyleShadowTintLoc, st.shadowTintR, st.shadowTintG, st.shadowTintB)
+                GLES20.glUniform3f(uStyleHiTintLoc, st.highlightTintR, st.highlightTintG, st.highlightTintB)
+            } else {
+                GLES20.glUniform1f(uStyleEnabledLoc, 0f)
+            }
+
+            GLES20.glUniform1f(uBeautyLevelLoc, p.faceBeautyLevel)
+            GLES20.glUniform1f(uBokehLevelLoc, p.bokehLevel)
+            val fCount = p.trackedFaces.size.coerceAtMost(2)
+            GLES20.glUniform1i(uFaceCountLoc, fCount)
+            if (fCount >= 1) {
+                val f0 = p.trackedFaces[0]
+                GLES20.glUniform4f(uFace0Loc, f0.centerX, f0.centerY, f0.width * 0.56f, f0.height * 0.60f)
+            } else {
+                GLES20.glUniform4f(uFace0Loc, 0.5f, 0.45f, 0.24f, 0.30f)
+            }
+            if (fCount >= 2) {
+                val f1 = p.trackedFaces[1]
+                GLES20.glUniform4f(uFace1Loc, f1.centerX, f1.centerY, f1.width * 0.56f, f1.height * 0.60f)
+            } else {
+                GLES20.glUniform4f(uFace1Loc, -2f, -2f, 0.01f, 0.01f)
+            }
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
@@ -453,9 +561,11 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             uniform mat4 uTexMatrix;
             uniform mat4 uMvpMatrix;
             varying vec2 vTexCoord;
+            varying vec2 vScreenUv;
             void main() {
                 gl_Position = uMvpMatrix * aPosition;
                 vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+                vScreenUv = vec2(aTexCoord.x, 1.0 - aTexCoord.y);
             }
         """
 
@@ -527,6 +637,83 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 vec3 col1 = texture2D(lutTex, uv1).rgb;
                 return mix(col0, col1, bFrac);
             }
+            vec3 sCurveMaster(vec3 x, float strength) {
+                vec3 v = clamp(x, 0.0, 1.0);
+                vec3 s = v * v * (3.0 - 2.0 * v);
+                return mix(v, s, strength);
+            }
+
+            vec3 rollOffMasterHighlight(vec3 v, float strength) {
+                vec3 t = max(v - vec3(0.70), vec3(0.0)) / 0.30;
+                vec3 comp = t / (vec3(1.0) + t * strength * 1.15);
+                vec3 outHi = clamp(vec3(0.70) + comp * 0.30 * (1.0 + strength * 0.35), 0.0, 1.0);
+                return mix(v, outHi, step(vec3(0.70), v));
+            }
+
+            vec3 applyMasterStyle(
+                vec3 rgb,
+                vec2 screenUv,
+                float isMono,
+                vec4 tone,
+                vec4 color,
+                vec3 monoW,
+                vec3 shTint,
+                vec3 hiTint
+            ) {
+                vec3 c = clamp(rgb, 0.0, 1.0);
+                // Warmth & tint bias
+                float warmth = color.z;
+                float tint = color.w;
+                c.r = clamp(c.r * (1.0 + warmth * 0.09 + tint * 0.04), 0.0, 1.0);
+                c.g = clamp(c.g * (1.0 - tint * 0.05), 0.0, 1.0);
+                c.b = clamp(c.b * (1.0 - warmth * 0.09 + tint * 0.04), 0.0, 1.0);
+
+                if (tone.z > 0.001) c = rollOffMasterHighlight(c, tone.z);
+                if (tone.x > 0.001) c = sCurveMaster(c, tone.x);
+                if (tone.y > 0.001) c = vec3(tone.y) + c * (1.0 - tone.y);
+
+                float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                if (isMono > 0.5) {
+                    float y = clamp(dot(c, monoW), 0.0, 1.0);
+                    c = vec3(y);
+                } else {
+                    float maxC = max(c.r, max(c.g, c.b));
+                    float minC = min(c.r, min(c.g, c.b));
+                    float satTotal = color.x * (1.0 + color.y * (1.0 - (maxC - minC)));
+                    c = clamp(vec3(luma) + (c - vec3(luma)) * satTotal, 0.0, 1.0);
+                }
+
+                float shW = pow(clamp(1.0 - luma, 0.0, 1.0), 1.8);
+                float hiW = pow(clamp(luma, 0.0, 1.0), 1.5);
+                c = clamp(c + shW * shTint + hiW * hiTint, 0.0, 1.0);
+
+                if (tone.w > 0.001) {
+                    vec2 d = (screenUv - vec2(0.5)) * 2.0;
+                    float d2 = clamp(dot(d, d), 0.0, 2.0);
+                    float vig = clamp(1.0 - tone.w * (d2 * 0.48), 0.65, 1.0);
+                    c *= vig;
+                }
+                return c;
+            }
+
+            float skinMaskYCbCr(vec3 rgb) {
+                float y = dot(rgb, vec3(0.299, 0.587, 0.114));
+                float cb = 0.5 - 0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;
+                float cr = 0.5 + 0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;
+                if (y < 0.10 || y > 0.97) return 0.0;
+                float cbD = max(0.0, max(0.30 - cb, cb - 0.505));
+                float crD = max(0.0, max(0.515 - cr, cr - 0.69));
+                float d = length(vec2(cbD, crD));
+                float cw = clamp(1.0 - d / 0.065, 0.0, 1.0);
+                float warmSep = clamp((cr - cb - 0.039) / 0.055, 0.0, 1.0);
+                return cw * cw * warmSep;
+            }
+
+            float faceEllipseWeight(vec2 uv, vec4 rect) {
+                vec2 d = (uv - rect.xy) / max(rect.zw, vec2(0.01));
+                float d2 = dot(d, d);
+                return 1.0 - smoothstep(0.52, 1.25, d2);
+            }
         """
 
         private const val FRAGMENT_SHADER = """
@@ -539,11 +726,87 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             uniform float uLutIntensity;
             uniform float uLutSize;
             uniform float uUseBt2020;
+            uniform vec2 uTexelSize;
+            uniform float uStyleEnabled;
+            uniform float uStyleMono;
+            uniform vec4 uStyleTone;
+            uniform vec4 uStyleColor;
+            uniform vec3 uStyleMonoW;
+            uniform vec3 uStyleShadowTint;
+            uniform vec3 uStyleHiTint;
+            uniform float uBeautyLevel;
+            uniform float uBokehLevel;
+            uniform int uFaceCount;
+            uniform vec4 uFace0;
+            uniform vec4 uFace1;
             varying vec2 vTexCoord;
+            varying vec2 vScreenUv;
         """ + GLSL_LOG_AND_LUT_FUNCTIONS + """
             void main() {
                 vec3 baseRgb = texture2D(uCameraTex, vTexCoord).rgb;
-                vec3 logRgb = applyLogCurve(baseRgb, uLogMode, uUseBt2020);
+                vec3 workRgb = baseRgb;
+
+                // Live natural Face Beauty (edge-preserving YCbCr skin smoothing inside detected faces)
+                if (uBeautyLevel > 0.01) {
+                    float fW = faceEllipseWeight(vScreenUv, uFace0);
+                    if (uFaceCount > 1) {
+                        fW = max(fW, faceEllipseWeight(vScreenUv, uFace1));
+                    }
+                    // When detector has not yet fired, restrict softly to central portrait region
+                    if (uFaceCount == 0) {
+                        fW = (1.0 - smoothstep(0.28, 0.72, length((vScreenUv - vec2(0.5, 0.44)) * vec2(1.2, 1.0)))) * 0.45;
+                    }
+                    float skinW = skinMaskYCbCr(baseRgb);
+                    if (fW > 0.01 && skinW > 0.02) {
+                        vec2 r = uTexelSize * (2.5 + uBeautyLevel * 3.0);
+                        vec3 n1 = texture2D(uCameraTex, vTexCoord + vec2(r.x, 0.0)).rgb;
+                        vec3 n2 = texture2D(uCameraTex, vTexCoord - vec2(r.x, 0.0)).rgb;
+                        vec3 n3 = texture2D(uCameraTex, vTexCoord + vec2(0.0, r.y)).rgb;
+                        vec3 n4 = texture2D(uCameraTex, vTexCoord - vec2(0.0, r.y)).rgb;
+                        float cL = dot(baseRgb, vec3(0.299, 0.587, 0.114));
+                        float edge = abs(dot(n1 - n2, vec3(0.299, 0.587, 0.114))) +
+                                     abs(dot(n3 - n4, vec3(0.299, 0.587, 0.114)));
+                        // Keep eyes, brows, lashes, lips sharp
+                        float detailKeep = 1.0 - smoothstep(0.05, 0.19, edge);
+                        float sig = 0.055 + uBeautyLevel * 0.06;
+                        float den = 2.0 * sig * sig;
+                        float w1 = exp(-pow(dot(n1, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        float w2 = exp(-pow(dot(n2, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        float w3 = exp(-pow(dot(n3, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        float w4 = exp(-pow(dot(n4, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        vec3 smoothCol = (baseRgb + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / (1.0 + w1 + w2 + w3 + w4);
+                        float blend = fW * skinW * detailKeep * (uBeautyLevel * 0.68);
+                        workRgb = mix(baseRgb, smoothCol, clamp(blend, 0.0, 0.72));
+                    }
+                }
+
+                // Optional subtle live optical bokeh for Portrait Video
+                if (uBokehLevel > 0.05) {
+                    float fFocus = (uFaceCount > 0)
+                        ? faceEllipseWeight(vScreenUv, uFace0)
+                        : (1.0 - smoothstep(0.22, 0.62, length((vScreenUv - vec2(0.5, 0.45)) * vec2(1.15, 0.95))));
+                    float bg = clamp(1.0 - fFocus, 0.0, 1.0);
+                    if (bg > 0.04) {
+                        vec2 br = uTexelSize * (bg * uBokehLevel * 8.0);
+                        vec3 blur = (
+                            texture2D(uCameraTex, vTexCoord + vec2(br.x, br.y)).rgb +
+                            texture2D(uCameraTex, vTexCoord + vec2(-br.x, br.y)).rgb +
+                            texture2D(uCameraTex, vTexCoord + vec2(br.x, -br.y)).rgb +
+                            texture2D(uCameraTex, vTexCoord + vec2(-br.x, -br.y)).rgb
+                        ) * 0.25;
+                        workRgb = mix(workRgb, blur, bg * uBokehLevel * 0.85);
+                    }
+                }
+
+                // MASTER style rendering mode
+                if (uStyleEnabled > 0.5) {
+                    workRgb = applyMasterStyle(
+                        workRgb, vScreenUv, uStyleMono, uStyleTone, uStyleColor,
+                        uStyleMonoW, uStyleShadowTint, uStyleHiTint
+                    );
+                }
+
+                vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
                 vec3 finalRgb = logRgb;
                 if (uLutEnabled > 0.5) {
                     vec3 lutRgb = sampleLut3D(uLutTex, logRgb, uLutSize);

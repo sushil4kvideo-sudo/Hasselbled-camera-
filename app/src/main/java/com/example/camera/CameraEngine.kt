@@ -95,6 +95,7 @@ class CameraEngine(private val context: Context) {
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val specialCapture = Camera2SpecialCapture(context)
+    private val masterRawCapture = MasterRawCapture(context)
     private val lutRepository = LutRepository(context)
     private val gyroTracker = GyroMotionTracker(context)
     private val yuvAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
@@ -122,6 +123,10 @@ class CameraEngine(private val context: Context) {
     private var latestPreviewView: PreviewView? = null
     private var latestGlLutPreviewView: GlLutPreviewView? = null
     private var onCapsCallback: ((CameraHardwareCaps) -> Unit)? = null
+    private var onFacesDetectedCallback: ((List<NormalizedFaceRect>) -> Unit)? = null
+    private var lastFaceDispatchMs: Long = 0L
+    private var activeSensorArrayRect: android.graphics.Rect? = null
+    private var activeSensorOrientation: Int = 90
 
     private val panoFrames = mutableListOf<Bitmap>()
 
@@ -140,6 +145,7 @@ class CameraEngine(private val context: Context) {
     private var boundVideoFps: VideoFrameRate? = null
     private var boundHiRes: Boolean? = null
     private var boundUseGlLut: Boolean? = null
+    private var boundPortraitActive: Boolean? = null
 
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
@@ -159,12 +165,14 @@ class CameraEngine(private val context: Context) {
         state: CameraUiState,
         onCapsDiscovered: (CameraHardwareCaps) -> Unit,
         onError: (String) -> Unit,
-        glLutPreviewView: GlLutPreviewView? = null
+        glLutPreviewView: GlLutPreviewView? = null,
+        onFacesDetected: ((List<NormalizedFaceRect>) -> Unit)? = null
     ) {
         latestLifecycleOwner = lifecycleOwner
         latestPreviewView = previewView
         latestGlLutPreviewView = glLutPreviewView
         onCapsCallback = onCapsDiscovered
+        onFacesDetectedCallback = onFacesDetected
 
         if (usingYuvVideoRecording || isCapturingHiRes) return
 
@@ -182,6 +190,7 @@ class CameraEngine(private val context: Context) {
         val videoFps = state.videoFrameRate
         val isHiRes = state.activeMoreSubMode == MoreSubMode.HI_RES
         val useGlLut = state.useGlLutPreview && glLutPreviewView != null
+        val isPortraitActive = state.isPortraitActive
 
         if (camera != null &&
             boundLensKey == targetLensKey &&
@@ -190,7 +199,8 @@ class CameraEngine(private val context: Context) {
             boundVideoRes == videoRes &&
             boundVideoFps == videoFps &&
             boundHiRes == isHiRes &&
-            boundUseGlLut == useGlLut
+            boundUseGlLut == useGlLut &&
+            boundPortraitActive == isPortraitActive
         ) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
@@ -211,8 +221,25 @@ class CameraEngine(private val context: Context) {
         val previewBuilder = Preview.Builder()
             .setResolutionSelector(previewResSelector)
 
-        // Monitor real CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID from the live HAL
-        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
+        // Refresh sensor active array & orientation for real-time normalized face rect projection
+        val targetLensForMeta = if (state.isFrontCamera) discoveryReport.frontLens else activeRearLens
+        runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val charId = targetLensForMeta?.physicalId ?: targetLensForMeta?.cameraId ?: (if (state.isFrontCamera) "1" else "0")
+            val chars = cm.getCameraCharacteristics(charId)
+            activeSensorArrayRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            activeSensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (state.isFrontCamera) 270 else 90
+        }
+
+        // Monitor real CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID and live Portrait face tracking
+        val previewExtender = Camera2Interop.Extender(previewBuilder)
+        if (isPortraitActive) {
+            previewExtender.setCaptureRequestOption(
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
+            )
+        }
+        previewExtender.setSessionCaptureCallback(
             object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
@@ -229,6 +256,51 @@ class CameraEngine(private val context: Context) {
                                     onCapsCallback?.invoke(queryHardwareCaps(cam, state.isFrontCamera, activeRearLens))
                                 }
                             }
+                        }
+                    }
+
+                    if (isPortraitActive && onFacesDetectedCallback != null) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastFaceDispatchMs >= 120L) {
+                            lastFaceDispatchMs = now
+                            val faces = result.get(CaptureResult.STATISTICS_FACES)
+                            val activeRect = activeSensorArrayRect
+                            val normalized = if (faces != null && activeRect != null && activeRect.width() > 0 && activeRect.height() > 0) {
+                                val sw = activeRect.width().toFloat()
+                                val sh = activeRect.height().toFloat()
+                                val isFront = state.isFrontCamera
+                                val rot = activeSensorOrientation
+                                faces.map { f ->
+                                    val b = f.bounds
+                                    val cxRaw = (b.centerX() - activeRect.left) / sw
+                                    val cyRaw = (b.centerY() - activeRect.top) / sh
+                                    val wRaw = b.width() / sw
+                                    val hRaw = b.height() / sh
+                                    val (nx, ny, nw, nh) = when (rot) {
+                                        90 -> floatArrayOf(1f - cyRaw, cxRaw, hRaw, wRaw)
+                                        270 -> floatArrayOf(
+                                            if (isFront) 1f - cyRaw else cyRaw,
+                                            1f - cxRaw,
+                                            hRaw,
+                                            wRaw
+                                        )
+                                        180 -> floatArrayOf(1f - cxRaw, 1f - cyRaw, wRaw, hRaw)
+                                        else -> floatArrayOf(
+                                            if (isFront) 1f - cxRaw else cxRaw,
+                                            cyRaw,
+                                            wRaw,
+                                            hRaw
+                                        )
+                                    }.let { arr -> arrayOf(arr[0], arr[1], arr[2], arr[3]) }
+                                    NormalizedFaceRect(
+                                        left = (nx - nw * 0.5f).coerceIn(0f, 1f),
+                                        top = (ny - nh * 0.5f).coerceIn(0f, 1f),
+                                        right = (nx + nw * 0.5f).coerceIn(0f, 1f),
+                                        bottom = (ny + nh * 0.5f).coerceIn(0f, 1f)
+                                    )
+                                }
+                            } else emptyList()
+                            scope.launch { onFacesDetectedCallback?.invoke(normalized) }
                         }
                     }
                 }
@@ -316,6 +388,7 @@ class CameraEngine(private val context: Context) {
             boundVideoFps = videoFps
             boundHiRes = isHiRes
             boundUseGlLut = useGlLut
+            boundPortraitActive = isPortraitActive
 
             val caps = queryHardwareCaps(bound, state.isFrontCamera, activeRearLens)
             onCapsDiscovered(caps)
@@ -334,6 +407,19 @@ class CameraEngine(private val context: Context) {
      */
     fun updateGlLutPreview(glLutPreviewView: GlLutPreviewView?, state: CameraUiState) {
         if (glLutPreviewView == null) return
+        if (state.isMasterMode) {
+            glLutPreviewView.updateMasterStyle(state.activeMasterStyle)
+            return
+        }
+        if (state.isPortraitActive) {
+            val isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+            glLutPreviewView.updatePortraitEffects(
+                beautyLevel = state.settings.portraitFaceBeautyLevel,
+                bokehLevel = if (isPortraitVideo) state.portraitBlurLevel else 0f,
+                trackedFaces = state.trackedFaces
+            )
+            return
+        }
         val logProfile = state.activeLogProfile
         val preset = state.activeLutPreset
         val (applyToPreview, _) = BuiltInLuts.resolveLutRouting(
@@ -523,6 +609,7 @@ class CameraEngine(private val context: Context) {
             publicCameraIds = discoveryReport.allPublicCameraIds,
             logicalPhysicalMap = discoveryReport.logicalMultiCamPhysicalIds,
             apertureLabel = String.format(Locale.US, "f/%.1f", targetLens?.aperture ?: 1.8f),
+            availableApertures = targetLens?.availableApertures.orEmpty(),
             focalLengthMm = "${targetLens?.focalLength35mmEquiv ?: 24} mm",
             lastVideoPipelineStatus = lastVideoPipelineStatus,
             lastPhotoCaptureInfo = lastPhotoCaptureInfo,
@@ -572,6 +659,73 @@ class CameraEngine(private val context: Context) {
             state.activeMoreSubMode == MoreSubMode.MACRO && caps.supportsManualFocus -> {
                 builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, caps.minFocusDistance * 0.85f)
+            }
+            state.isMasterMode -> {
+                // Separate natural MASTER pipeline: minimal sharpening/NR, zero aggressive computational HDR
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_SCENE_MODE,
+                    CaptureRequest.CONTROL_SCENE_MODE_DISABLED
+                )
+                builder.setCaptureRequestOption(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                )
+                builder.setCaptureRequestOption(
+                    CaptureRequest.EDGE_MODE,
+                    CaptureRequest.EDGE_MODE_OFF
+                )
+
+                val isManualMode = state.activeMasterControlMode == MasterControlMode.MANUAL
+                if (isManualMode && (!state.isoAuto || !state.shutterAuto) && caps.supportsManualSensor) {
+                    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    if (!state.isoAuto) {
+                        builder.setCaptureRequestOption(
+                            CaptureRequest.SENSOR_SENSITIVITY,
+                            state.isoValue.coerceIn(caps.isoMin, caps.isoMax)
+                        )
+                    }
+                    if (!state.shutterAuto) {
+                        val expNs = (1_000_000_000L / state.shutterSpeedDenom.coerceAtLeast(1))
+                            .coerceIn(caps.minExposureTimeNs, caps.maxExposureTimeNs)
+                        builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                    }
+                } else {
+                    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                }
+
+                if (isManualMode && caps.availableApertures.size > 1 && !state.apertureAuto && state.apertureValue != null) {
+                    val nearestAperture = caps.availableApertures.minByOrNull { kotlin.math.abs(it - state.apertureValue) }
+                    if (nearestAperture != null) {
+                        builder.setCaptureRequestOption(CaptureRequest.LENS_APERTURE, nearestAperture)
+                    }
+                }
+
+                if (isManualMode && !state.focusAuto && caps.supportsManualFocus) {
+                    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.LENS_FOCUS_DISTANCE,
+                        (state.focusValue * caps.minFocusDistance).coerceIn(0f, caps.minFocusDistance)
+                    )
+                } else {
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    )
+                }
+
+                if (isManualMode && !state.wbAuto) {
+                    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
+                    )
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_GAINS,
+                        kelvinToRggbGains(state.wbKelvin)
+                    )
+                } else {
+                    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                }
             }
             state.isProActive -> {
                 if ((!state.isoAuto || !state.shutterAuto) && caps.supportsManualSensor) {
@@ -680,6 +834,11 @@ class CameraEngine(private val context: Context) {
         onError: (String) -> Unit,
         onProcessingStatus: ((Boolean, String?) -> Unit)? = null
     ) {
+        if (state.isMasterMode) {
+            captureMasterPhoto(state, onProcessingChanged, onSaved, onError)
+            return
+        }
+
         if (state.activeMoreSubMode == MoreSubMode.HI_RES) {
             if (state.settings.hiResMultiFrameEnabled) {
                 captureMultiFrame50Mp(state, onProcessingChanged, onProcessingStatus, onSaved, onError)
@@ -698,13 +857,37 @@ class CameraEngine(private val context: Context) {
             state.activeMoreSubMode == MoreSubMode.NIGHT -> {
                 captureNightBurst(cap, state, onProcessingChanged, onSaved, onError)
             }
-            state.primaryMode == PrimaryMode.PORTRAIT && state.portraitBlurLevel > 0.05f -> {
+            state.primaryMode == PrimaryMode.PORTRAIT && (state.portraitBlurLevel > 0.05f || state.settings.portraitFaceBeautyLevel > 0.01f) -> {
+                val beauty = state.settings.portraitFaceBeautyLevel
+                val blur = state.portraitBlurLevel
+                val facesSnapshot = state.trackedFaces
+                val toastLabel = buildString {
+                    append("Portrait saved")
+                    if (beauty > 0.01f) append(" · Beauty ${(beauty * 100f).roundToInt()}%")
+                }
                 captureAndTransform(
                     cap = cap,
                     state = state,
-                    label = "Portrait saved",
+                    label = toastLabel,
                     onProcessingChanged = onProcessingChanged,
-                    transform = { bmp -> NightModeProcessor.processPortraitBokeh(bmp, state.portraitBlurLevel) },
+                    transform = { bmp ->
+                        var current = bmp
+                        if (beauty > 0.01f) {
+                            val beautyBmp = FaceBeautyProcessor.applyFaceBeauty(
+                                source = current,
+                                level = beauty,
+                                trackedFaces = facesSnapshot
+                            )
+                            if (beautyBmp !== current && current !== bmp) current.recycle()
+                            current = beautyBmp
+                        }
+                        if (blur > 0.05f) {
+                            val bokehBmp = NightModeProcessor.processPortraitBokeh(current, blur)
+                            if (bokehBmp !== current && current !== bmp) current.recycle()
+                            current = bokehBmp
+                        }
+                        current
+                    },
                     onSaved = onSaved,
                     onError = onError
                 )
@@ -736,6 +919,92 @@ class CameraEngine(private val context: Context) {
             }
             else -> {
                 takeStandardPhoto(cap, state, onSaved, onError)
+            }
+        }
+    }
+
+    /**
+     * Dedicated MASTER capture path completely separate from standard Photo mode.
+     * Supports genuine `RAW_SENSOR` -> Adobe DNG via [DngCreator] and minimally processed natural JPEG
+     * with the selected [MasterStylePreset].
+     */
+    private fun captureMasterPhoto(
+        state: CameraUiState,
+        onProcessingChanged: (Boolean) -> Unit,
+        onSaved: (Uri, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isCapturingHiRes) return
+        val lens = if (state.isFrontCamera) discoveryReport.frontLens else resolveActiveRearLens(state.selectedRearLensIndex)
+        if (lens == null) {
+            onError("No active camera available for MASTER capture")
+            return
+        }
+
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val evIndex = (state.evValue / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+        val isManual = state.activeMasterControlMode == MasterControlMode.MANUAL
+
+        val params = MasterCaptureParams(
+            controlMode = state.activeMasterControlMode,
+            format = state.activeMasterFormat,
+            style = state.activeMasterStyle,
+            flashMode = state.flashMode,
+            evIndex = evIndex,
+            zoomRatio = state.zoomRatio,
+            isoAuto = !isManual || state.isoAuto,
+            isoValue = state.isoValue.coerceIn(state.hardwareCaps.isoMin, state.hardwareCaps.isoMax),
+            shutterAuto = !isManual || state.shutterAuto,
+            shutterSpeedDenom = state.shutterSpeedDenom.coerceAtLeast(1),
+            focusAuto = !isManual || state.focusAuto,
+            focusValue = state.focusValue.coerceIn(0f, 1f),
+            wbAuto = !isManual || state.wbAuto,
+            wbKelvin = state.wbKelvin,
+            manualWbGains = if (isManual && !state.wbAuto) kelvinToRggbGains(state.wbKelvin) else null,
+            apertureAuto = !isManual || state.apertureAuto,
+            apertureValue = if (isManual && !state.apertureAuto) state.apertureValue else null,
+            mirrorFront = state.isFrontCamera && state.settings.mirrorSelfie,
+            displayRotationDegrees = displayRotDeg
+        )
+
+        isCapturingHiRes = true
+        onProcessingChanged(true)
+
+        scope.launch {
+            try {
+                cameraProvider?.unbindAll()
+                camera = null
+                boundLensKey = ""
+
+                val result = masterRawCapture.capture(lens = lens, params = params)
+                result.onSuccess { mr ->
+                    val mp = (mr.savedWidth.toLong() * mr.savedHeight.toLong()) / 1_000_000.0
+                    lastPhotoCaptureInfo = "MASTER ${mr.format.shortLabel} · ${mr.savedWidth}×${mr.savedHeight} (${String.format(Locale.US, "%.1f", mp)} MP · ${mr.styleName})"
+                    playShutterSuccessSound(state.settings.shutterSound)
+                    onSaved(mr.uri, mr.toastMessage)
+                }.onFailure { err ->
+                    Log.e("[MASTER_PIPE]", "MASTER capture failed", err)
+                    onError(err.localizedMessage ?: "MASTER capture failed")
+                }
+            } finally {
+                isCapturingHiRes = false
+                onProcessingChanged(false)
+                val owner = latestLifecycleOwner
+                val pv = latestPreviewView
+                val cb = onCapsCallback
+                if (owner != null && pv != null && cb != null) {
+                    bindCamera(
+                        lifecycleOwner = owner,
+                        previewView = pv,
+                        state = state,
+                        onCapsDiscovered = cb,
+                        onError = { err -> Log.e("[MASTER_PIPE]", "Failed rebinding CameraX after MASTER capture: $err") },
+                        glLutPreviewView = latestGlLutPreviewView,
+                        onFacesDetected = onFacesDetectedCallback
+                    )
+                }
             }
         }
     }
@@ -1241,6 +1510,10 @@ class CameraEngine(private val context: Context) {
                 "encoder=${matchedConfig.encoderName}"
         )
 
+        val isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+        val beautyForVideo = if (isPortraitVideo) state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f) else 0f
+        val bokehForVideo = if (isPortraitVideo) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
+
         yuvVideoPipeline.prepareAndStart(
             width = targetW,
             height = targetH,
@@ -1254,6 +1527,8 @@ class CameraEngine(private val context: Context) {
             bakedLutData = bakedLutData,
             bakedLutName = bakedLutName,
             bakedLutIntensity = state.settings.proVideoLutIntensity,
+            beautyLevel = beautyForVideo,
+            bokehLevel = bokehForVideo,
             onReady = {
                 scope.launch {
                     if (needNativePhysicalSession && targetLens != null) {

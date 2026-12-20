@@ -104,6 +104,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
+import com.example.camera.MasterControlMode
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraUiState
@@ -114,6 +115,7 @@ import com.example.ui.CameraViewModel
 import com.example.ui.components.CameraInfoOverlay
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
+import com.example.ui.components.FaceBeautyPanel
 import com.example.ui.components.FrostedGlassPanel
 import com.example.ui.components.HiResModeTogglePill
 import com.example.ui.components.InfoCircleIcon
@@ -121,9 +123,19 @@ import com.example.ui.components.LiveBackdropState
 import com.example.ui.components.LiveBackdropUpdater
 import com.example.ui.components.LogProfilePanel
 import com.example.ui.components.LutPickerPanel
+import com.example.ui.components.MasterBottomPreviewRow
+import com.example.ui.components.MasterFormatPickerPanel
+import com.example.ui.components.MasterManualStrip
+import com.example.ui.components.MasterShutterDeck
+import com.example.ui.components.MasterStylePickerPanel
+import com.example.ui.components.MasterTopBar
 import com.example.ui.components.ModeSelectorRow
 import com.example.ui.components.MoreModesPanelContent
 import com.example.ui.components.MorphingGlassOverlay
+import com.example.ui.components.PortraitAperturePanel
+import com.example.ui.components.PortraitBottomPreviewRow
+import com.example.ui.components.PortraitShutterDeck
+import com.example.ui.components.PortraitTopBar
 import com.example.ui.components.ProControlStrip
 import com.example.ui.components.ProValueSliderPanel
 import com.example.ui.components.ProVideoModeControlStrip
@@ -238,6 +250,7 @@ fun CameraScreen(
         state.videoResolution,
         state.videoFrameRate,
         state.activeMoreSubMode == MoreSubMode.HI_RES,
+        state.isPortraitActive,
         state.useGlLutPreview,
         state.isRecording
     ) {
@@ -248,14 +261,21 @@ fun CameraScreen(
                 state = state,
                 onCapsDiscovered = viewModel::updateHardwareCaps,
                 onError = viewModel::showToast,
-                glLutPreviewView = glLutPreviewView
+                glLutPreviewView = glLutPreviewView,
+                onFacesDetected = viewModel::updateTrackedFaces
             )
         }
     }
 
-    // Push live LOG / LUT / intensity / monitoring-vs-baked updates to GPU preview shader with zero camera rebind
+    // Push live LOG / LUT / Master Style / Portrait Face Beauty & Bokeh updates to GPU preview shader with zero rebind
     LaunchedEffect(
         hasCameraPermission,
+        state.isMasterMode,
+        state.settings.masterStyleId,
+        state.isPortraitActive,
+        state.settings.portraitFaceBeautyLevel,
+        state.portraitBlurLevel,
+        state.trackedFaces,
         state.activeLogProfile,
         state.settings.proVideo10BitHevc,
         state.settings.proVideoLutEnabled,
@@ -284,6 +304,10 @@ fun CameraScreen(
         state.focusValue,
         state.wbAuto,
         state.wbKelvin,
+        state.apertureAuto,
+        state.apertureValue,
+        state.settings.masterControlMode,
+        state.settings.masterAutoNight,
         state.videoFrameRate,
         state.settings.videoStabilization,
         state.settings.hdrEnabled,
@@ -352,7 +376,11 @@ fun CameraScreen(
         ActivePanel.INFO_OVERLAY,
         ActivePanel.MODE_EDITOR,
         ActivePanel.LOG_PANEL,
-        ActivePanel.LUT_PANEL
+        ActivePanel.LUT_PANEL,
+        ActivePanel.MASTER_STYLE_PICKER,
+        ActivePanel.MASTER_FORMAT_PICKER,
+        ActivePanel.FACE_BEAUTY_PANEL,
+        ActivePanel.PORTRAIT_STYLE_PICKER
     ) || (state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null)
 
     LiveBackdropUpdater(
@@ -501,19 +529,44 @@ private fun CameraMainViewport(
         if (!isVideo) {
             // Pure black Top Bar above 4:3 preview
             Spacer(modifier = Modifier.height(6.dp))
-            TopControlBar(
-                state = state,
-                onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
-                onFlashSelected = viewModel::setFlashMode,
-                onEvTogglePanel = { viewModel.togglePanel(ActivePanel.EV) },
-                onLensScanClick = {
-                    viewModel.showToast("Point at text or QR code to scan")
-                },
-                onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
-                onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) },
-                onQuickButtonBounds = { quickButtonBounds = it },
-                onVideoQualityPillBounds = { videoQualityPillBounds = it }
-            )
+            when {
+                state.isMasterMode && state.activePanel != ActivePanel.FLASH -> {
+                    MasterTopBar(
+                        state = state,
+                        onFlashClick = { viewModel.togglePanel(ActivePanel.FLASH) },
+                        onAutoNightToggle = viewModel::toggleMasterAutoNight,
+                        onEvClick = { viewModel.togglePanel(ActivePanel.EV) },
+                        onFormatClick = { viewModel.togglePanel(ActivePanel.MASTER_FORMAT_PICKER) },
+                        onQuickSettingsClick = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
+                        onQuickButtonBounds = { quickButtonBounds = it }
+                    )
+                }
+                state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null && state.activePanel != ActivePanel.FLASH -> {
+                    PortraitTopBar(
+                        state = state,
+                        onFlashClick = { viewModel.togglePanel(ActivePanel.FLASH) },
+                        onApertureClick = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
+                        onEvClick = { viewModel.togglePanel(ActivePanel.EV) },
+                        onQuickSettingsClick = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
+                        onQuickButtonBounds = { quickButtonBounds = it }
+                    )
+                }
+                else -> {
+                    TopControlBar(
+                        state = state,
+                        onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
+                        onFlashSelected = viewModel::setFlashMode,
+                        onEvTogglePanel = { viewModel.togglePanel(ActivePanel.EV) },
+                        onLensScanClick = {
+                            viewModel.showToast("Point at text or QR code to scan")
+                        },
+                        onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
+                        onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) },
+                        onQuickButtonBounds = { quickButtonBounds = it },
+                        onVideoQualityPillBounds = { videoQualityPillBounds = it }
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(6.dp))
         }
 
@@ -646,8 +699,8 @@ private fun CameraMainViewport(
                     }
                 }
 
-                // PRO info icon (top-right inside preview, Screenshot 2 — hidden in PRO_VIDEO to avoid colliding with 1080·30 pill)
-                if (isPro && !isVideo && !isMoreSheet) {
+                // PRO info icon (hidden in MASTER mode so top-right matches Reference Screenshot 1)
+                if (isPro && !state.isMasterMode && !isVideo && !isMoreSheet) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -673,22 +726,38 @@ private fun CameraMainViewport(
                         animationSpec = tween(160),
                         label = "video_topbar_alpha"
                     )
-                    TopControlBar(
-                        state = state,
-                        onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
-                        onFlashSelected = viewModel::setFlashMode,
-                        onEvTogglePanel = { viewModel.togglePanel(ActivePanel.EV) },
-                        onLensScanClick = { viewModel.showToast("Point at text or QR code") },
-                        onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
-                        onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) },
-                        onQuickButtonBounds = { quickButtonBounds = it },
-                        onVideoQualityPillBounds = { videoQualityPillBounds = it },
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                            .graphicsLayer { alpha = topBarAlpha }
-                    )
+                    if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO && state.activePanel != ActivePanel.FLASH) {
+                        PortraitTopBar(
+                            state = state,
+                            onFlashClick = { viewModel.togglePanel(ActivePanel.FLASH) },
+                            onApertureClick = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
+                            onEvClick = { viewModel.togglePanel(ActivePanel.EV) },
+                            onQuickSettingsClick = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
+                            onQuickButtonBounds = { quickButtonBounds = it },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .graphicsLayer { alpha = topBarAlpha }
+                        )
+                    } else {
+                        TopControlBar(
+                            state = state,
+                            onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
+                            onFlashSelected = viewModel::setFlashMode,
+                            onEvTogglePanel = { viewModel.togglePanel(ActivePanel.EV) },
+                            onLensScanClick = { viewModel.showToast("Point at text or QR code") },
+                            onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
+                            onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) },
+                            onQuickButtonBounds = { quickButtonBounds = it },
+                            onVideoQualityPillBounds = { videoQualityPillBounds = it },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .graphicsLayer { alpha = topBarAlpha }
+                        )
+                    }
 
                     if (state.activeMoreSubMode == MoreSubMode.PRO_VIDEO && !isVideoQualityOpen && !state.isRecording) {
                         ProVideoModeControlStrip(
@@ -762,6 +831,34 @@ private fun CameraMainViewport(
                                 fontFamily = InterFontFamily,
                                 fontWeight = FontWeight.Medium,
                                 fontSize = 12.5.sp,
+                                color = PrimaryWhite
+                            )
+                        }
+                    }
+                }
+
+                // Optional top-center subject guidance hint pill (matches "Move further away" in Reference Screenshots)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.subjectHint != null && state.statusToast == null && !isMoreSheet,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(180)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = if (isVideo) 72.dp else 18.dp)
+                ) {
+                    state.subjectHint?.let { hint ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x991E1E24))
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("subject_hint_pill")
+                        ) {
+                            Text(
+                                text = hint,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
                                 color = PrimaryWhite
                             )
                         }
@@ -861,6 +958,15 @@ private fun CameraMainViewport(
                                         ultraWideFocalMm = uwFocalMm,
                                         onSwipeDownDismiss = viewModel::closePanel
                                     )
+                                } else if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
+                                    PortraitBottomPreviewRow(
+                                        state = state,
+                                        onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
+                                        onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
+                                        onSelectZoom = viewModel::setZoomRatio,
+                                        onSelectRearLens = viewModel::selectRearLens,
+                                        onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
+                                    )
                                 } else {
                                     ZoomSelectorRow(
                                         zoomRatio = state.zoomRatio,
@@ -908,12 +1014,23 @@ private fun CameraMainViewport(
                             }
 
                             Spacer(modifier = Modifier.height(6.dp))
-                            ShutterDeck(
-                                state = state,
-                                onGalleryClick = onGalleryClick,
-                                onShutterClick = onShutterClick,
-                                onSwitchCamera = viewModel::switchCamera
-                            )
+                            if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
+                                PortraitShutterDeck(
+                                    isVideoMode = true,
+                                    isRecording = state.isRecording,
+                                    lastCapturedUri = state.lastCapturedUri,
+                                    onGalleryClick = onGalleryClick,
+                                    onShutterClick = onShutterClick,
+                                    onSwitchCamera = viewModel::switchCamera
+                                )
+                            } else {
+                                ShutterDeck(
+                                    state = state,
+                                    onGalleryClick = onGalleryClick,
+                                    onShutterClick = onShutterClick,
+                                    onSwitchCamera = viewModel::switchCamera
+                                )
+                            }
                             Spacer(modifier = Modifier.height(14.dp))
                         } else if (!isVideo) {
                             // PHOTO / PRO / PORTRAIT bottom overlays inside 4:3 preview with bouncy expand transitions
@@ -988,29 +1105,63 @@ private fun CameraMainViewport(
                                             onChangeEv = viewModel::setEvValue,
                                             onChangeFocus = viewModel::setProFocus,
                                             onChangeWb = viewModel::setProWb,
+                                            onChangeAperture = viewModel::setProAperture,
                                             modifier = Modifier.padding(bottom = 6.dp)
                                         )
                                     }
 
                                     ActivePanel.NONE, ActivePanel.FLASH -> {
-                                        ZoomSelectorRow(
-                                            zoomRatio = state.zoomRatio,
-                                            minZoom = state.hardwareCaps.minZoom,
-                                            maxZoom = state.hardwareCaps.maxZoom,
-                                            onSelectZoom = viewModel::setZoomRatio,
-                                            onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
-                                            rearLensOptions = state.hardwareCaps.rearLensOptions,
-                                            selectedRearLensIndex = state.selectedRearLensIndex,
-                                            onSelectRearLens = viewModel::selectRearLens,
-                                            modifier = Modifier.padding(bottom = if (isPro) 2.dp else 8.dp)
-                                        )
+                                        when {
+                                            state.isMasterMode -> {
+                                                MasterBottomPreviewRow(
+                                                    state = state,
+                                                    onSelectControlMode = viewModel::setMasterControlMode,
+                                                    onToggleAutoNight = viewModel::toggleMasterAutoNight,
+                                                    onSelectZoom = viewModel::setZoomRatio,
+                                                    onSelectRearLens = viewModel::selectRearLens,
+                                                    onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                                    onOpenStylePicker = { viewModel.togglePanel(ActivePanel.MASTER_STYLE_PICKER) }
+                                                )
+                                            }
+                                            state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null -> {
+                                                PortraitBottomPreviewRow(
+                                                    state = state,
+                                                    onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
+                                                    onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
+                                                    onSelectZoom = viewModel::setZoomRatio,
+                                                    onSelectRearLens = viewModel::selectRearLens,
+                                                    onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
+                                                )
+                                            }
+                                            else -> {
+                                                ZoomSelectorRow(
+                                                    zoomRatio = state.zoomRatio,
+                                                    minZoom = state.hardwareCaps.minZoom,
+                                                    maxZoom = state.hardwareCaps.maxZoom,
+                                                    onSelectZoom = viewModel::setZoomRatio,
+                                                    onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                                    rearLensOptions = state.hardwareCaps.rearLensOptions,
+                                                    selectedRearLensIndex = state.selectedRearLensIndex,
+                                                    onSelectRearLens = viewModel::selectRearLens,
+                                                    modifier = Modifier.padding(bottom = if (isPro) 2.dp else 8.dp)
+                                                )
+                                            }
+                                        }
                                     }
 
                                     else -> Spacer(modifier = Modifier.height(1.dp))
                                 }
                             }
 
-                            if (isPro) {
+                            if (state.isMasterMode && state.activeMasterControlMode == MasterControlMode.MANUAL) {
+                                MasterManualStrip(
+                                    state = state,
+                                    sliderOpen = state.activePanel == ActivePanel.PRO_SLIDER,
+                                    onSelectParam = viewModel::selectProParam,
+                                    onResetAll = viewModel::resetAllProParams,
+                                    modifier = Modifier.padding(bottom = 6.dp)
+                                )
+                            } else if (isPro && !state.isMasterMode) {
                                 ProControlStrip(
                                     state = state,
                                     sliderOpen = state.activePanel == ActivePanel.PRO_SLIDER,
@@ -1097,6 +1248,80 @@ private fun CameraMainViewport(
                     onDismiss = viewModel::closePanel
                 )
             }
+
+            // MASTER JPG / RAW (DNG) format picker
+            androidx.compose.animation.AnimatedVisibility(
+                visible = state.activePanel == ActivePanel.MASTER_FORMAT_PICKER && state.isMasterMode,
+                enter = bouncyEnter,
+                exit = snappyExit,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+            ) {
+                MasterFormatPickerPanel(
+                    selectedFormat = state.activeMasterFormat,
+                    supportsRaw = state.hardwareCaps.supportsRawSensor,
+                    backdropState = backdropState,
+                    onSelectFormat = viewModel::setMasterFormat,
+                    onDismiss = viewModel::closePanel
+                )
+            }
+
+            // MASTER Rendering Style picker
+            androidx.compose.animation.AnimatedVisibility(
+                visible = state.activePanel == ActivePanel.MASTER_STYLE_PICKER && state.isMasterMode,
+                enter = bouncyEnter,
+                exit = snappyExit,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 74.dp)
+            ) {
+                MasterStylePickerPanel(
+                    selectedStyleId = state.settings.masterStyleId,
+                    backdropState = backdropState,
+                    onSelectStyle = viewModel::selectMasterStyle,
+                    onDismiss = viewModel::closePanel
+                )
+            }
+
+            // PORTRAIT / PORTRAIT VIDEO Face Beauty panel
+            androidx.compose.animation.AnimatedVisibility(
+                visible = state.activePanel == ActivePanel.FACE_BEAUTY_PANEL && state.isPortraitActive,
+                enter = bouncyEnter,
+                exit = snappyExit,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (isVideo) 174.dp else 72.dp)
+            ) {
+                FaceBeautyPanel(
+                    level = state.settings.portraitFaceBeautyLevel,
+                    detectedFaceCount = state.trackedFaces.size,
+                    backdropState = backdropState,
+                    onLevelChange = viewModel::setPortraitFaceBeauty,
+                    onDismiss = viewModel::closePanel
+                )
+            }
+
+            // PORTRAIT / PORTRAIT VIDEO Aperture / Bokeh & Photo-Video switch panel
+            androidx.compose.animation.AnimatedVisibility(
+                visible = (state.activePanel == ActivePanel.PORTRAIT_STYLE_PICKER ||
+                    state.activePanel == ActivePanel.PORTRAIT_BLUR_PICKER) && state.isPortraitActive,
+                enter = bouncyEnter,
+                exit = snappyExit,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (isVideo) 174.dp else 72.dp)
+            ) {
+                PortraitAperturePanel(
+                    blurLevel = state.portraitBlurLevel,
+                    isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO,
+                    backdropState = backdropState,
+                    onBlurChange = viewModel::setPortraitBlurLevel,
+                    onSwitchToPhoto = viewModel::switchPortraitToPhoto,
+                    onSwitchToVideo = viewModel::switchPortraitToVideo,
+                    onDismiss = viewModel::closePanel
+                )
+            }
         }
 
         // Keep ShutterDeck mounted so the 4:3 viewfinder NEVER jumps vertically when menus expand/collapse!
@@ -1110,12 +1335,31 @@ private fun CameraMainViewport(
                 modifier = Modifier.graphicsLayer { alpha = shutterAlpha }
             ) {
                 Spacer(modifier = Modifier.height(14.dp))
-                ShutterDeck(
-                    state = state,
-                    onGalleryClick = onGalleryClick,
-                    onShutterClick = onShutterClick,
-                    onSwitchCamera = viewModel::switchCamera
-                )
+                when {
+                    state.isMasterMode -> {
+                        MasterShutterDeck(
+                            onShutterClick = onShutterClick
+                        )
+                    }
+                    state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null -> {
+                        PortraitShutterDeck(
+                            isVideoMode = false,
+                            isRecording = false,
+                            lastCapturedUri = state.lastCapturedUri,
+                            onGalleryClick = onGalleryClick,
+                            onShutterClick = onShutterClick,
+                            onSwitchCamera = viewModel::switchCamera
+                        )
+                    }
+                    else -> {
+                        ShutterDeck(
+                            state = state,
+                            onGalleryClick = onGalleryClick,
+                            onShutterClick = onShutterClick,
+                            onSwitchCamera = viewModel::switchCamera
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(14.dp))
             }
         }
@@ -1232,7 +1476,9 @@ private fun CameraMainViewport(
                 onSwipeDownDismiss = viewModel::closePanel,
                 onLogClick = { viewModel.togglePanel(ActivePanel.LOG_PANEL) },
                 onLutClick = { viewModel.togglePanel(ActivePanel.LUT_PANEL) },
-                onHiResSrToggle = viewModel::toggleHiResMultiFrame
+                onHiResSrToggle = viewModel::toggleHiResMultiFrame,
+                onFaceBeautyClick = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
+                onSwitchCamera = viewModel::switchCamera
             )
         }
     )

@@ -6,6 +6,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.camera.LogProfile
 import com.example.camera.LutRepository
+import com.example.camera.MasterControlMode
+import com.example.camera.MasterFormat
+import com.example.camera.MasterStyleRegistry
+import com.example.camera.NormalizedFaceRect
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraHardwareCaps
@@ -106,6 +110,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val log = LogProfile.fromStorage(_uiState.value.settings.proVideoLogProfile)
                 if (log.isLog) "PRO Video · ${log.displayName}" else "PRO Video manual + GPU low-light pipeline active"
             }
+            MoreSubMode.PORTRAIT_VIDEO -> "Portrait Video — live bokeh & Face Beauty ready"
         }
         showToast(notice)
     }
@@ -508,6 +513,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ProParam.SHUTTER -> it.copy(shutterAuto = !it.shutterAuto)
                 ProParam.FOCUS -> it.copy(focusAuto = !it.focusAuto)
                 ProParam.WB -> it.copy(wbAuto = !it.wbAuto)
+                ProParam.APERTURE -> it.copy(apertureAuto = !it.apertureAuto)
                 ProParam.EV -> it
             }
         }
@@ -529,6 +535,108 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(wbAuto = false, wbKelvin = kelvin.coerceIn(2000, 8000)) }
     }
 
+    fun setProAperture(value: Float) {
+        val supported = _uiState.value.hardwareCaps.availableApertures
+        if (supported.size <= 1) {
+            showToast("Fixed physical aperture on this camera")
+            return
+        }
+        val snapped = supported.minByOrNull { kotlin.math.abs(it - value) } ?: value
+        _uiState.update { it.copy(apertureAuto = false, apertureValue = snapped) }
+    }
+
+    // --- MASTER Mode Controls ---
+
+    fun setMasterControlMode(mode: MasterControlMode) {
+        if (_uiState.value.isRecording) return
+        updateSettings { it.copy(masterControlMode = mode.name) }
+        if (mode == MasterControlMode.AUTO) {
+            _uiState.update {
+                it.copy(
+                    isoAuto = true,
+                    shutterAuto = true,
+                    focusAuto = true,
+                    wbAuto = true,
+                    apertureAuto = true,
+                    activePanel = if (it.activePanel == ActivePanel.PRO_SLIDER) ActivePanel.NONE else it.activePanel
+                )
+            }
+            showToast("MASTER Auto — natural sensor metering")
+        } else {
+            showToast("MASTER Manual — direct ISO, shutter, focus & WB")
+        }
+    }
+
+    fun setMasterFormat(format: MasterFormat) {
+        if (_uiState.value.isRecording) return
+        if (format == MasterFormat.RAW_DNG && !_uiState.value.hardwareCaps.supportsRawSensor) {
+            showToast("RAW (DNG) is not supported by this camera sensor")
+            _uiState.update { it.copy(activePanel = ActivePanel.NONE) }
+            return
+        }
+        updateSettings { it.copy(masterFormat = format.name) }
+        _uiState.update { it.copy(activePanel = ActivePanel.NONE) }
+        showToast(
+            if (format == MasterFormat.RAW_DNG) "RAW DNG capture active (unprocessed sensor data)"
+            else "JPEG active (dedicated Master pipeline)"
+        )
+    }
+
+    fun selectMasterStyle(styleId: String) {
+        val style = MasterStyleRegistry.getById(styleId)
+        updateSettings { it.copy(masterStyleId = style.id) }
+        showToast("Style: ${style.name}")
+    }
+
+    fun toggleMasterAutoNight() {
+        val next = !_uiState.value.settings.masterAutoNight
+        updateSettings { it.copy(masterAutoNight = next) }
+        showToast(if (next) "Master low-light boost on" else "Master low-light boost off (pure natural)")
+    }
+
+    // --- Portrait Face Beauty & Portrait Video Controls ---
+
+    fun setPortraitFaceBeauty(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        _uiState.update { it.copy(settings = it.settings.copy(portraitFaceBeautyLevel = clamped)) }
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(portraitFaceBeautyLevel = clamped) }
+        }
+    }
+
+    fun updateTrackedFaces(faces: List<NormalizedFaceRect>) {
+        val tooClose = faces.any { it.height > 0.62f }
+        _uiState.update {
+            it.copy(
+                trackedFaces = faces,
+                subjectHint = if (it.isPortraitActive && tooClose) "Move further away" else null
+            )
+        }
+    }
+
+    fun switchPortraitToPhoto() {
+        if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
+        _uiState.update {
+            it.copy(
+                primaryMode = PrimaryMode.PORTRAIT,
+                activeMoreSubMode = null,
+                activePanel = ActivePanel.NONE
+            )
+        }
+    }
+
+    fun switchPortraitToVideo() {
+        if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
+        _uiState.update {
+            it.copy(
+                primaryMode = PrimaryMode.MORE,
+                activeMoreSubMode = MoreSubMode.PORTRAIT_VIDEO,
+                activePanel = ActivePanel.NONE
+            )
+        }
+        showToast("Portrait Video — live bokeh & Face Beauty")
+    }
+
     fun resetAllProParams() {
         _uiState.update {
             it.copy(
@@ -541,6 +649,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 focusValue = 0.0f,
                 wbAuto = true,
                 wbKelvin = 2000,
+                apertureAuto = true,
+                apertureValue = null,
                 activePanel = ActivePanel.NONE
             )
         }

@@ -1137,7 +1137,9 @@ fun QuickSettingsPanelContent(
     onSwipeDownDismiss: () -> Unit = {},
     onLogClick: () -> Unit = {},
     onLutClick: () -> Unit = {},
-    onHiResSrToggle: () -> Unit = {}
+    onHiResSrToggle: () -> Unit = {},
+    onFaceBeautyClick: () -> Unit = {},
+    onSwitchCamera: () -> Unit = {}
 ) {
     val aspectItem = QuickSettingEntry(
         label = stringResource(R.string.quick_aspect_ratio),
@@ -1408,9 +1410,26 @@ fun QuickSettingsPanelContent(
         onClick = onSettingsClick
     ) { tint -> SettingsGearIcon(color = tint, size = 24.dp) }
 
+    val beautyItem = QuickSettingEntry(
+        label = stringResource(R.string.face_beauty_title),
+        active = state.settings.portraitFaceBeautyLevel > 0.01f,
+        testTag = "quick_face_beauty",
+        onClick = onFaceBeautyClick
+    ) { tint -> PortraitBeautyFaceIcon(color = tint, size = 23.dp) }
+
+    val switchCamItem = QuickSettingEntry(
+        label = stringResource(R.string.cd_switch_camera),
+        active = false,
+        testTag = "quick_switch_camera",
+        onClick = onSwitchCamera
+    ) { tint -> CameraSwitchIcon(color = tint, size = 22.dp) }
+
     val items: List<QuickSettingEntry> = when {
         state.activeMoreSubMode == MoreSubMode.NIGHT -> listOf(
             nightFramesItem, tripodItem, aspectItem, timerItem, gridItem, settingsItem
+        )
+        state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO -> listOf(
+            beautyItem, blurItem, stabItem, gridItem, audioItem, timerItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.PRO_VIDEO -> listOf(
             logItem, lutItem, stabItem, lowLightItem, gridItem, audioItem, timerItem, settingsItem
@@ -1431,10 +1450,10 @@ fun QuickSettingsPanelContent(
             stabItem, lowLightItem, gridItem, audioItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.PORTRAIT -> listOf(
-            blurItem, aspectItem, hdrItem, timerItem, gridItem, settingsItem
+            beautyItem, blurItem, aspectItem, hdrItem, timerItem, gridItem, settingsItem
         )
         state.primaryMode == PrimaryMode.PRO -> listOf(
-            rawItem, gridItem, aspectItem, timerItem, settingsItem
+            rawItem, switchCamItem, gridItem, aspectItem, timerItem, settingsItem
         )
         else -> listOf(
             aspectItem, actionItem, hdrItem, timerItem, shootingItem, settingsItem
@@ -1690,7 +1709,7 @@ fun MoreModesPanelContent(
         listOf(
             listOf(MoreSubMode.NIGHT, MoreSubMode.HI_RES, MoreSubMode.PANO, MoreSubMode.MACRO),
             listOf(MoreSubMode.PRO_VIDEO, MoreSubMode.SLO_MO, MoreSubMode.TIME_LAPSE, MoreSubMode.TEXT),
-            listOf(MoreSubMode.TILT_SHIFT, null, null, null)
+            listOf(MoreSubMode.TILT_SHIFT, MoreSubMode.PORTRAIT_VIDEO, null, null)
         )
     }
 
@@ -1888,7 +1907,8 @@ fun ProValueSliderPanel(
     onChangeEv: (Float) -> Unit,
     onChangeFocus: (Float) -> Unit,
     onChangeWb: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onChangeAperture: (Float) -> Unit = {}
 ) {
     val haptics = LocalHapticFeedback.current
     val param = state.selectedProParam
@@ -1921,6 +1941,16 @@ fun ProValueSliderPanel(
             ((state.wbKelvin - 2000f) / 6000f).coerceIn(0f, 1f),
             state.wbAuto
         )
+        ProParam.APERTURE -> {
+            val list = caps.availableApertures
+            if (list.size > 1) {
+                val cur = state.apertureValue ?: list.first()
+                val idx = list.indexOfFirst { abs(it - cur) < 0.05f }.takeIf { it >= 0 } ?: 0
+                Triple(String.format(Locale.US, "ƒ/%.1f", list[idx]), idx.toFloat() / (list.size - 1), state.apertureAuto)
+            } else {
+                Triple(caps.apertureLabel, 0f, true)
+            }
+        }
     }
 
     FrostedGlassPanel(
@@ -1974,6 +2004,7 @@ fun ProValueSliderPanel(
             val latestOnEv by rememberUpdatedState(onChangeEv)
             val latestOnFocus by rememberUpdatedState(onChangeFocus)
             val latestOnWb by rememberUpdatedState(onChangeWb)
+            val latestOnAperture by rememberUpdatedState(onChangeAperture)
 
             Column(
                 modifier = Modifier
@@ -2005,6 +2036,13 @@ fun ProValueSliderPanel(
                                 ProParam.WB -> {
                                     val k = (2000 + next * 6000).roundToInt()
                                     latestOnWb((k / 100) * 100)
+                                }
+                                ProParam.APERTURE -> {
+                                    val list = curCaps.availableApertures
+                                    if (list.size > 1) {
+                                        val idx = (next * (list.size - 1)).roundToInt().coerceIn(0, list.lastIndex)
+                                        latestOnAperture(list[idx])
+                                    }
                                 }
                             }
                         }

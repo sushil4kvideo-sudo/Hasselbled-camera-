@@ -846,8 +846,9 @@ fun ModeSelectorRow(
                         label = "mode_label_color"
                     )
 
+                    val cleanBg = selectedMode == PrimaryMode.PRO || selectedMode == PrimaryMode.PORTRAIT
                     val bgColor by animateColorAsState(
-                        targetValue = if (isSelected) ModePillActiveBg else Color.Transparent,
+                        targetValue = if (isSelected && !cleanBg) ModePillActiveBg else Color.Transparent,
                         label = "mode_pill_bg"
                     )
 
@@ -889,8 +890,8 @@ fun ModeSelectorRow(
                                 text = label,
                                 fontFamily = InterFontFamily,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                fontSize = 13.sp,
-                                letterSpacing = 0.4.sp,
+                                fontSize = 13.5.sp,
+                                letterSpacing = 0.7.sp,
                                 color = textColor,
                                 maxLines = 1,
                                 softWrap = false,

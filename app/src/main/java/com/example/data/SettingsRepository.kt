@@ -11,6 +11,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.camera.LogProfile
 import com.example.camera.LutRepository
+import com.example.camera.MasterControlMode
+import com.example.camera.MasterFormat
+import com.example.camera.MasterStyleRegistry
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -48,6 +51,11 @@ class SettingsRepository(private val context: Context) {
         val PRO_VIDEO_MONITORING_LUT = booleanPreferencesKey("pro_video_monitoring_lut")
         val PRO_VIDEO_BAKED_LUT = booleanPreferencesKey("pro_video_baked_lut")
         val HIRES_MULTI_FRAME = booleanPreferencesKey("hires_multi_frame_enabled")
+        val MASTER_CONTROL_MODE = stringPreferencesKey("master_control_mode")
+        val MASTER_FORMAT = stringPreferencesKey("master_format")
+        val MASTER_STYLE_ID = stringPreferencesKey("master_style_id")
+        val MASTER_AUTO_NIGHT = booleanPreferencesKey("master_auto_night")
+        val PORTRAIT_FACE_BEAUTY = floatPreferencesKey("portrait_face_beauty_level")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map { prefs ->
@@ -86,7 +94,12 @@ class SettingsRepository(private val context: Context) {
             proVideoLutIntensity = (prefs[Keys.PRO_VIDEO_LUT_INTENSITY] ?: 1.0f).coerceIn(0f, 1f),
             proVideoMonitoringLut = prefs[Keys.PRO_VIDEO_MONITORING_LUT] ?: true,
             proVideoBakedLut = prefs[Keys.PRO_VIDEO_BAKED_LUT] ?: false,
-            hiResMultiFrameEnabled = prefs[Keys.HIRES_MULTI_FRAME] ?: true
+            hiResMultiFrameEnabled = prefs[Keys.HIRES_MULTI_FRAME] ?: true,
+            masterControlMode = prefs[Keys.MASTER_CONTROL_MODE] ?: MasterControlMode.AUTO.name,
+            masterFormat = prefs[Keys.MASTER_FORMAT] ?: MasterFormat.JPEG.name,
+            masterStyleId = prefs[Keys.MASTER_STYLE_ID] ?: MasterStyleRegistry.ID_NATURAL,
+            masterAutoNight = prefs[Keys.MASTER_AUTO_NIGHT] ?: false,
+            portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f)
         )
     }
 
@@ -127,7 +140,12 @@ class SettingsRepository(private val context: Context) {
                 proVideoLutIntensity = (prefs[Keys.PRO_VIDEO_LUT_INTENSITY] ?: 1.0f).coerceIn(0f, 1f),
                 proVideoMonitoringLut = prefs[Keys.PRO_VIDEO_MONITORING_LUT] ?: true,
                 proVideoBakedLut = prefs[Keys.PRO_VIDEO_BAKED_LUT] ?: false,
-                hiResMultiFrameEnabled = prefs[Keys.HIRES_MULTI_FRAME] ?: true
+                hiResMultiFrameEnabled = prefs[Keys.HIRES_MULTI_FRAME] ?: true,
+                masterControlMode = prefs[Keys.MASTER_CONTROL_MODE] ?: MasterControlMode.AUTO.name,
+                masterFormat = prefs[Keys.MASTER_FORMAT] ?: MasterFormat.JPEG.name,
+                masterStyleId = prefs[Keys.MASTER_STYLE_ID] ?: MasterStyleRegistry.ID_NATURAL,
+                masterAutoNight = prefs[Keys.MASTER_AUTO_NIGHT] ?: false,
+                portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f)
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -157,6 +175,11 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PRO_VIDEO_MONITORING_LUT] = next.proVideoMonitoringLut
             prefs[Keys.PRO_VIDEO_BAKED_LUT] = next.proVideoBakedLut
             prefs[Keys.HIRES_MULTI_FRAME] = next.hiResMultiFrameEnabled
+            prefs[Keys.MASTER_CONTROL_MODE] = next.masterControlMode
+            prefs[Keys.MASTER_FORMAT] = next.masterFormat
+            prefs[Keys.MASTER_STYLE_ID] = next.masterStyleId
+            prefs[Keys.MASTER_AUTO_NIGHT] = next.masterAutoNight
+            prefs[Keys.PORTRAIT_FACE_BEAUTY] = next.portraitFaceBeautyLevel.coerceIn(0f, 1f)
         }
     }
 

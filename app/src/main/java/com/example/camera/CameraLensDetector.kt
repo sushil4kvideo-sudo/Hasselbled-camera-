@@ -52,7 +52,8 @@ data class DetectedLensInfo(
     val supportedVideoConfigs: List<SupportedVideoConfig>,
     val switchMethod: LensSwitchMethod,
     val accessNote: String? = null,
-    val videoColorCaps: VideoColorCaps = VideoColorCaps()
+    val videoColorCaps: VideoColorCaps = VideoColorCaps(),
+    val availableApertures: List<Float> = emptyList()
 ) {
     /** Unique identity key preserving logical parent + physical sub-camera distinction. */
     val identityKey: String
@@ -487,7 +488,8 @@ class CameraLensDetector(private val context: Context) {
             supportedYuvSizes = yuvSizes,
             supportedVideoConfigs = videoConfigs,
             switchMethod = LensSwitchMethod.STANDALONE_CAMERA_ID,
-            videoColorCaps = VideoColorCapabilityProbe.probe(chars)
+            videoColorCaps = VideoColorCapabilityProbe.probe(chars),
+            availableApertures = apertures?.toList()?.distinct()?.sorted().orEmpty()
         )
     }
 

@@ -854,6 +854,234 @@ fun MoreModeIcon(
                 drawArc(color, startAngle = -35f, sweepAngle = 62f, useCenter = false, topLeft = Offset(cx - r, cy - r), size = Size(r * 2, r * 2), style = stroke)
                 drawArc(color, startAngle = 145f, sweepAngle = 62f, useCenter = false, topLeft = Offset(cx - r, cy - r), size = Size(r * 2, r * 2), style = stroke)
             }
+
+            MoreSubMode.PORTRAIT_VIDEO -> {
+                // Rounded camcorder body with crisp portrait silhouette inside
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(s * 0.11f, s * 0.25f),
+                    size = Size(s * 0.58f, s * 0.50f),
+                    cornerRadius = CornerRadius(s * 0.09f, s * 0.09f),
+                    style = stroke
+                )
+                val lens = Path().apply {
+                    moveTo(s * 0.69f, s * 0.40f)
+                    lineTo(s * 0.89f, s * 0.28f)
+                    lineTo(s * 0.89f, s * 0.72f)
+                    lineTo(s * 0.69f, s * 0.60f)
+                    close()
+                }
+                drawPath(lens, color, style = stroke)
+                // Head
+                drawCircle(color = color, radius = s * 0.09f, center = Offset(s * 0.40f, s * 0.42f))
+                // Shoulders arc
+                drawArc(
+                    color = color,
+                    startAngle = 195f,
+                    sweepAngle = 150f,
+                    useCenter = true,
+                    topLeft = Offset(s * 0.24f, s * 0.53f),
+                    size = Size(s * 0.32f, s * 0.24f)
+                )
+            }
         }
+    }
+}
+
+/**
+ * Stacked slanted cards icon on the lower-right of MASTER mode (Reference Screenshot 1).
+ */
+@Composable
+fun MasterStyleStackIcon(
+    color: Color = Color.White,
+    size: Dp = 22.dp,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val sw = s * 0.072f
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // Back card
+        val back = Path().apply {
+            moveTo(s * 0.44f, s * 0.16f)
+            lineTo(s * 0.80f, s * 0.28f)
+            lineTo(s * 0.68f, s * 0.78f)
+            lineTo(s * 0.56f, s * 0.74f)
+        }
+        drawPath(back, color.copy(alpha = 0.72f), style = stroke)
+        // Middle card
+        val mid = Path().apply {
+            moveTo(s * 0.32f, s * 0.20f)
+            lineTo(s * 0.65f, s * 0.30f)
+            lineTo(s * 0.55f, s * 0.80f)
+            lineTo(s * 0.43f, s * 0.76f)
+        }
+        drawPath(mid, color.copy(alpha = 0.86f), style = stroke)
+        // Front card
+        val front = Path().apply {
+            moveTo(s * 0.20f, s * 0.24f)
+            lineTo(s * 0.50f, s * 0.33f)
+            lineTo(s * 0.41f, s * 0.84f)
+            lineTo(s * 0.12f, s * 0.74f)
+            close()
+        }
+        drawPath(front, color, style = stroke)
+    }
+}
+
+/**
+ * Circular slashed shutter/night icon matching top-left #2 icon in Reference Screenshot 1.
+ */
+@Composable
+fun SlashedNightCircleIcon(
+    enabled: Boolean,
+    color: Color = Color.White,
+    size: Dp = 22.dp,
+    modifier: Modifier = Modifier
+) {
+    Canvas(
+        modifier = modifier
+            .size(size)
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    ) {
+        val s = this.size.minDimension
+        val cx = s / 2f
+        val cy = s / 2f
+        val r = s * 0.38f
+        val sw = s * 0.068f
+        drawCircle(color, radius = r, center = Offset(cx, cy), style = Stroke(width = sw))
+        // Subtle iris/aperture blade arcs inside
+        for (i in 0..5) {
+            val ang = (i * 60.0) * PI / 180.0
+            val p1 = Offset(cx + cos(ang).toFloat() * (r * 0.32f), cy + sin(ang).toFloat() * (r * 0.32f))
+            val p2 = Offset(cx + cos(ang + 0.55).toFloat() * (r * 0.90f), cy + sin(ang + 0.55).toFloat() * (r * 0.90f))
+            drawLine(color, p1, p2, strokeWidth = sw * 0.78f, cap = StrokeCap.Round)
+        }
+        if (!enabled) {
+            val a = Offset(cx - r * 0.95f, cy - r * 0.95f)
+            val b = Offset(cx + r * 0.95f, cy + r * 0.95f)
+            drawLine(Color.Transparent, a, b, strokeWidth = sw * 2.4f, cap = StrokeCap.Round, blendMode = BlendMode.Clear)
+            drawLine(color, a, b, strokeWidth = sw * 1.1f, cap = StrokeCap.Round)
+        }
+    }
+}
+
+/**
+ * Smiling face with sparkle star icon matching lower-left button in Reference Screenshot 2.
+ */
+@Composable
+fun PortraitBeautyFaceIcon(
+    color: Color = Color.White,
+    size: Dp = 23.dp,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val sw = s * 0.072f
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val cx = s * 0.48f
+        val cy = s * 0.54f
+        val r = s * 0.34f
+        // Open smiling face contour (gap at top-right for sparkle)
+        drawArc(
+            color = color,
+            startAngle = -10f,
+            sweepAngle = 290f,
+            useCenter = false,
+            topLeft = Offset(cx - r, cy - r),
+            size = Size(r * 2f, r * 2f),
+            style = stroke
+        )
+        // Left curved eye & right dot eye
+        drawLine(color, Offset(cx - r * 0.34f, cy - r * 0.14f), Offset(cx - r * 0.34f, cy - r * 0.02f), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(color, Offset(cx + r * 0.30f, cy - r * 0.14f), Offset(cx + r * 0.30f, cy - r * 0.02f), strokeWidth = sw, cap = StrokeCap.Round)
+        // Gentle smile arc
+        drawArc(
+            color = color,
+            startAngle = 22f,
+            sweepAngle = 136f,
+            useCenter = false,
+            topLeft = Offset(cx - r * 0.44f, cy - r * 0.10f),
+            size = Size(r * 0.88f, r * 0.62f),
+            style = stroke
+        )
+        // Sparkle star at top-right
+        val sx = s * 0.78f
+        val sy = s * 0.24f
+        val sr = s * 0.13f
+        val star = Path().apply {
+            moveTo(sx, sy - sr)
+            quadraticTo(sx, sy, sx + sr, sy)
+            quadraticTo(sx, sy, sx, sy + sr)
+            quadraticTo(sx, sy, sx - sr, sy)
+            quadraticTo(sx, sy, sx, sy - sr)
+            close()
+        }
+        drawPath(star, color)
+    }
+}
+
+/**
+ * Rounded square with soft vertical blur fill & center focus dot matching lower-right button in Reference Screenshot 2.
+ */
+@Composable
+fun PortraitBokehSquareIcon(
+    color: Color = Color.White,
+    size: Dp = 22.dp,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val pad = s * 0.14f
+        val box = s - pad * 2f
+        val sw = s * 0.072f
+        drawRoundRect(
+            color = color.copy(alpha = 0.28f),
+            topLeft = Offset(pad, pad),
+            size = Size(box, box),
+            cornerRadius = CornerRadius(s * 0.12f, s * 0.12f)
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(pad, pad),
+            size = Size(box, box),
+            cornerRadius = CornerRadius(s * 0.12f, s * 0.12f),
+            style = Stroke(width = sw)
+        )
+        // Soft vertical center divider & focus pinpoint
+        drawLine(
+            color = color.copy(alpha = 0.8f),
+            start = Offset(s * 0.5f, pad + sw),
+            end = Offset(s * 0.5f, s - pad - sw),
+            strokeWidth = sw * 0.65f,
+            cap = StrokeCap.Round
+        )
+        drawCircle(color = color, radius = s * 0.068f, center = Offset(s * 0.5f, s * 0.5f))
+    }
+}
+
+/**
+ * Crisp crescent night badge icon for MASTER low-light pill (Reference Screenshot 1: "(🌙 1s)").
+ */
+@Composable
+fun NightMoonBadgeIcon(
+    color: Color = Color.Black,
+    size: Dp = 14.dp,
+    modifier: Modifier = Modifier
+) {
+    Canvas(
+        modifier = modifier
+            .size(size)
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    ) {
+        val s = this.size.minDimension
+        val cx = s * 0.5f
+        val cy = s * 0.5f
+        val r = s * 0.42f
+        drawCircle(color, radius = r, center = Offset(cx, cy), style = Stroke(width = s * 0.10f))
+        val moon = Path().apply { addOval(Rect(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f)) }
+        val cut = Path().apply { addOval(Rect(cx - r * 0.30f, cy - r * 0.82f, cx + r * 0.90f, cy + r * 0.38f)) }
+        val cres = Path().apply { op(moon, cut, PathOperation.Difference) }
+        drawPath(cres, color)
     }
 }

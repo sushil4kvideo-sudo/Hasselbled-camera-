@@ -267,6 +267,9 @@ class CustomVideoPipeline(private val context: Context) {
     private var bLutEnabledUniform = -1
     private var bLutIntensityUniform = -1
     private var bLutSizeUniform = -1
+    private var bBeautyLevelUniform = -1
+    private var bBokehLevelUniform = -1
+    private var bTexelSizeUniform = -1
 
     private var lutTexId = 0
     private var lutTexSize = 2
@@ -277,6 +280,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var activeBakedLutName: String? = null
     private var activeBakedLutData: Lut3DData? = null
     private var activeBakedLutIntensity: Float = 1.0f
+    @Volatile private var activeBeautyLevel: Float = 0.0f
+    @Volatile private var activeBokehLevel: Float = 0.0f
 
     private var encoderWidth = 1280
     private var encoderHeight = 720
@@ -319,6 +324,8 @@ class CustomVideoPipeline(private val context: Context) {
         bakedLutData: Lut3DData? = null,
         bakedLutName: String? = null,
         bakedLutIntensity: Float = 1.0f,
+        beautyLevel: Float = 0.0f,
+        bokehLevel: Float = 0.0f,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
         onError: (String) -> Unit
@@ -344,6 +351,8 @@ class CustomVideoPipeline(private val context: Context) {
         activeBakedLutData = bakedLutData
         activeBakedLutName = if (bakedLutData != null) bakedLutName else null
         activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
+        activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
+        activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         onSavedCallback = onSaved
         onErrorCallback = onError
 
@@ -720,6 +729,9 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glUniform1f(bLutEnabledUniform, if (activeBakedLutData != null) 1f else 0f)
             GLES20.glUniform1f(bLutIntensityUniform, activeBakedLutIntensity)
             GLES20.glUniform1f(bLutSizeUniform, lutTexSize.toFloat())
+            GLES20.glUniform1f(bBeautyLevelUniform, activeBeautyLevel)
+            GLES20.glUniform1f(bBokehLevelUniform, activeBokehLevel)
+            GLES20.glUniform2f(bTexelSizeUniform, 1f / encoderWidth.coerceAtLeast(1).toFloat(), 1f / encoderHeight.coerceAtLeast(1).toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
             // Stamp monotonic GPU presentation time & submit processed frame to MediaCodec
@@ -989,6 +1001,9 @@ class CustomVideoPipeline(private val context: Context) {
         bLutEnabledUniform = GLES20.glGetUniformLocation(blitProgram, "uLutEnabled")
         bLutIntensityUniform = GLES20.glGetUniformLocation(blitProgram, "uLutIntensity")
         bLutSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uLutSize")
+        bBeautyLevelUniform = GLES20.glGetUniformLocation(blitProgram, "uBeautyLevel")
+        bBokehLevelUniform = GLES20.glGetUniformLocation(blitProgram, "uBokehLevel")
+        bTexelSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uTexelSize")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val lutIds = IntArray(1)
@@ -1267,11 +1282,55 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uLutEnabled;
             uniform float uLutIntensity;
             uniform float uLutSize;
+            uniform float uBeautyLevel;
+            uniform float uBokehLevel;
+            uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
         """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + """
             void main() {
                 vec3 cleanRgb = texture2D(uTex, vTexCoord).rgb;
-                vec3 logRgb = applyLogCurve(cleanRgb, uLogMode, uUseBt2020);
+                vec3 workRgb = cleanRgb;
+
+                // Portrait Video Face Beauty (edge-preserving YCbCr skin smoothing)
+                if (uBeautyLevel > 0.01) {
+                    float skinW = skinMaskYCbCr(cleanRgb);
+                    if (skinW > 0.02) {
+                        vec2 r = uTexelSize * (2.5 + uBeautyLevel * 3.0);
+                        vec3 n1 = texture2D(uTex, vTexCoord + vec2(r.x, 0.0)).rgb;
+                        vec3 n2 = texture2D(uTex, vTexCoord - vec2(r.x, 0.0)).rgb;
+                        vec3 n3 = texture2D(uTex, vTexCoord + vec2(0.0, r.y)).rgb;
+                        vec3 n4 = texture2D(uTex, vTexCoord - vec2(0.0, r.y)).rgb;
+                        float cL = dot(cleanRgb, vec3(0.299, 0.587, 0.114));
+                        float edge = abs(dot(n1 - n2, vec3(0.299, 0.587, 0.114))) +
+                                     abs(dot(n3 - n4, vec3(0.299, 0.587, 0.114)));
+                        float detailKeep = 1.0 - smoothstep(0.05, 0.19, edge);
+                        float sig = 0.055 + uBeautyLevel * 0.06;
+                        float den = 2.0 * sig * sig;
+                        float w1 = exp(-pow(dot(n1, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        float w2 = exp(-pow(dot(n2, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        float w3 = exp(-pow(dot(n3, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        float w4 = exp(-pow(dot(n4, vec3(0.299, 0.587, 0.114)) - cL, 2.0) / den);
+                        vec3 sm = (cleanRgb + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / (1.0 + w1 + w2 + w3 + w4);
+                        workRgb = mix(cleanRgb, sm, clamp(skinW * detailKeep * uBeautyLevel * 0.65, 0.0, 0.68));
+                    }
+                }
+
+                // Portrait Video natural radial bokeh falloff
+                if (uBokehLevel > 0.05) {
+                    float bg = smoothstep(0.24, 0.68, length((vTexCoord - vec2(0.5, 0.46)) * vec2(1.15, 0.95)));
+                    if (bg > 0.04) {
+                        vec2 br = uTexelSize * (bg * uBokehLevel * 8.5);
+                        vec3 blur = (
+                            texture2D(uTex, vTexCoord + vec2(br.x, br.y)).rgb +
+                            texture2D(uTex, vTexCoord + vec2(-br.x, br.y)).rgb +
+                            texture2D(uTex, vTexCoord + vec2(br.x, -br.y)).rgb +
+                            texture2D(uTex, vTexCoord + vec2(-br.x, -br.y)).rgb
+                        ) * 0.25;
+                        workRgb = mix(workRgb, blur, bg * uBokehLevel * 0.85);
+                    }
+                }
+
+                vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
                 vec3 finalRgb = logRgb;
                 if (uLutEnabled > 0.5) {
                     vec3 lutRgb = sampleLut3D(uLutTex, logRgb, uLutSize);

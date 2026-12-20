@@ -6,6 +6,11 @@ import com.example.R
 import com.example.camera.LogProfile
 import com.example.camera.LutPreset
 import com.example.camera.LutRepository
+import com.example.camera.MasterControlMode
+import com.example.camera.MasterFormat
+import com.example.camera.MasterStylePreset
+import com.example.camera.MasterStyleRegistry
+import com.example.camera.NormalizedFaceRect
 import com.example.camera.VideoColorCaps
 
 enum class PrimaryMode(@StringRes val labelRes: Int) {
@@ -22,6 +27,7 @@ enum class MoreSubMode(@StringRes val labelRes: Int, val isVideoMode: Boolean = 
     PANO(R.string.mode_pano),
     MACRO(R.string.mode_macro),
     PRO_VIDEO(R.string.mode_pro_video, isVideoMode = true),
+    PORTRAIT_VIDEO(R.string.mode_portrait_video, isVideoMode = true),
     SLO_MO(R.string.mode_slo_mo, isVideoMode = true),
     TIME_LAPSE(R.string.mode_time_lapse, isVideoMode = true),
     TEXT(R.string.mode_text),
@@ -67,10 +73,11 @@ enum class ShootingMethod(val label: String) {
 
 enum class ProParam(val label: String, val hasAuto: Boolean) {
     ISO("ISO", true),
-    SHUTTER("Shutter", true),
+    SHUTTER("S", true),
     EV("EV", false),
-    FOCUS("Focus", true),
-    WB("WB", true)
+    FOCUS("MF", true),
+    WB("WB", true),
+    APERTURE("F", true)
 }
 
 enum class ActivePanel {
@@ -89,7 +96,11 @@ enum class ActivePanel {
     INFO_OVERLAY,
     MODE_EDITOR,
     LOG_PANEL,
-    LUT_PANEL
+    LUT_PANEL,
+    MASTER_STYLE_PICKER,
+    MASTER_FORMAT_PICKER,
+    FACE_BEAUTY_PANEL,
+    PORTRAIT_STYLE_PICKER
 }
 
 enum class CompositionGrid(val label: String) {
@@ -156,7 +167,14 @@ data class CameraSettings(
     val proVideoMonitoringLut: Boolean = true,
     val proVideoBakedLut: Boolean = false,
     // High Resolution 50MP multi-frame super-resolution setting
-    val hiResMultiFrameEnabled: Boolean = true
+    val hiResMultiFrameEnabled: Boolean = true,
+    // MASTER mode dedicated settings
+    val masterControlMode: String = MasterControlMode.AUTO.name,
+    val masterFormat: String = MasterFormat.JPEG.name,
+    val masterStyleId: String = MasterStyleRegistry.ID_NATURAL,
+    val masterAutoNight: Boolean = false,
+    // Portrait & Portrait Video Face Beauty (0.0 = OFF, 0.01..1.0 = adjustable natural smoothing)
+    val portraitFaceBeautyLevel: Float = 0.0f
 )
 
 data class RearLensUiOption(
@@ -213,7 +231,8 @@ data class CameraHardwareCaps(
     val focalLengthMm: String = "24 mm",
     val lastVideoPipelineStatus: String? = null,
     val lastPhotoCaptureInfo: String? = null,
-    val videoColorCaps: VideoColorCaps = VideoColorCaps()
+    val videoColorCaps: VideoColorCaps = VideoColorCaps(),
+    val availableApertures: List<Float> = emptyList()
 )
 
 data class FocusPointUi(
@@ -262,6 +281,11 @@ data class CameraUiState(
     val focusValue: Float = 0.0f,
     val wbAuto: Boolean = true,
     val wbKelvin: Int = 2000,
+    val apertureAuto: Boolean = true,
+    val apertureValue: Float? = null,
+    // Live tracked faces for Portrait / Portrait Video Face Beauty + proximity hint
+    val trackedFaces: List<NormalizedFaceRect> = emptyList(),
+    val subjectHint: String? = null,
     // Extra mode visual state
     val tiltShiftPos: Float = 0.5f,
     val scanOverlayText: String? = null,
@@ -285,6 +309,21 @@ data class CameraUiState(
     val isProActive: Boolean
         get() = primaryMode == PrimaryMode.PRO || activeMoreSubMode == MoreSubMode.PRO_VIDEO
 
+    val isPortraitActive: Boolean
+        get() = primaryMode == PrimaryMode.PORTRAIT || activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+
+    val isMasterMode: Boolean
+        get() = primaryMode == PrimaryMode.PRO && activeMoreSubMode == null
+
+    val activeMasterControlMode: MasterControlMode
+        get() = MasterControlMode.fromStorage(settings.masterControlMode)
+
+    val activeMasterFormat: MasterFormat
+        get() = MasterFormat.fromStorage(settings.masterFormat)
+
+    val activeMasterStyle: MasterStylePreset
+        get() = MasterStyleRegistry.getById(settings.masterStyleId)
+
     val effectiveAspectRatio: AspectRatioOption
         get() = when {
             isVideoActive -> AspectRatioOption.RATIO_16_9
@@ -303,6 +342,8 @@ data class CameraUiState(
             ?: lutPresets.firstOrNull()
 
     val useGlLutPreview: Boolean
-        get() = activeMoreSubMode == MoreSubMode.PRO_VIDEO &&
-            (activeLogProfile.isLog || (settings.proVideoLutEnabled && (settings.proVideoMonitoringLut || settings.proVideoBakedLut)))
+        get() = (activeMoreSubMode == MoreSubMode.PRO_VIDEO &&
+            (activeLogProfile.isLog || (settings.proVideoLutEnabled && (settings.proVideoMonitoringLut || settings.proVideoBakedLut)))) ||
+            (isMasterMode && !activeMasterStyle.isIdentityNeutral) ||
+            (isPortraitActive && settings.portraitFaceBeautyLevel > 0.01f)
 }
