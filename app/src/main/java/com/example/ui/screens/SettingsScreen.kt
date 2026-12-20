@@ -37,12 +37,17 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,6 +102,7 @@ fun SettingsScreen(
     activeTab: SettingsTab,
     onTabSelected: (SettingsTab) -> Unit,
     onUpdateSettings: ((CameraSettings) -> CameraSettings) -> Unit,
+    onCommitUiScale: (Int) -> Unit = { percent -> onUpdateSettings { it.copy(uiScalePercent = percent) } },
     onResetDefaults: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
@@ -181,6 +187,11 @@ fun SettingsScreen(
                 if (activeTab == SettingsTab.GENERAL) {
                     SettingsSectionHeader(stringResource(R.string.settings_section_general))
                     SettingsGroupCard {
+                        SettingsUiSizeRow(
+                            uiScalePercent = settings.uiScalePercent,
+                            onCommitScale = onCommitUiScale
+                        )
+                        SettingsDivider()
                         SettingsRowValue(
                             title = stringResource(R.string.settings_watermark),
                             value = if (settings.watermarkEnabled) "On" else "Off",
@@ -607,6 +618,116 @@ private fun SettingsRowToggle(
             }
         }
         ReferenceOrangeSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingsUiSizeRow(
+    uiScalePercent: Int,
+    onCommitScale: (Int) -> Unit
+) {
+    var draftValue by remember { mutableFloatStateOf(uiScalePercent.toFloat()) }
+    LaunchedEffect(uiScalePercent) {
+        draftValue = uiScalePercent.toFloat()
+    }
+    val displayPercent = draftValue.roundToInt().coerceIn(50, 150)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+            .testTag("setting_ui_size")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_ui_size),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 16.sp,
+                    color = PrimaryWhite
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = stringResource(R.string.settings_ui_size_desc),
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.sp,
+                    color = MutedGrey
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (displayPercent != 100) {
+                    Text(
+                        text = "Reset",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp,
+                        color = MutedGrey,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0xFF242428))
+                            .clickable {
+                                draftValue = 100f
+                                onCommitScale(100)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .testTag("setting_ui_size_reset")
+                    )
+                }
+                Text(
+                    text = "$displayPercent%",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    color = if (displayPercent != 100) AccentOrange else PrimaryWhite,
+                    modifier = Modifier.testTag("setting_ui_size_value")
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Slider(
+            value = draftValue,
+            onValueChange = { draftValue = it.coerceIn(50f, 150f) },
+            onValueChangeFinished = {
+                val finalPercent = draftValue.roundToInt().coerceIn(50, 150)
+                draftValue = finalPercent.toFloat()
+                onCommitScale(finalPercent)
+            },
+            valueRange = 50f..150f,
+            colors = SliderDefaults.colors(
+                thumbColor = PrimaryWhite,
+                activeTrackColor = AccentOrange,
+                inactiveTrackColor = ToggleOffTrack
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("setting_ui_size_slider")
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("50%", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+            Text(
+                text = "100% (Default)",
+                fontFamily = InterFontFamily,
+                fontSize = 11.sp,
+                color = if (displayPercent == 100) AccentOrange else MutedGrey,
+                modifier = Modifier.clickable {
+                    draftValue = 100f
+                    onCommitScale(100)
+                }
+            )
+            Text("150%", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+        }
     }
 }
 

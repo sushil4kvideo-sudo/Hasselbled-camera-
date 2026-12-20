@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -302,9 +303,9 @@ private val ZoomArcDomeShape = object : Shape {
 }
 
 /**
- * Screenshot 7: Expanded circular-arc frosted glass Zoom Arc Dial with concentric outer-rim ticks,
- * fixed orange center needle, curved focal labels (0.6 / 16 mm, 1 / 24 mm, • •, 2 / 48 mm, •, 5, 10),
- * bold active orange zoom readout (e.g. "2.5×"), and smooth logarithmic drag scaling.
+ * Expanded circular-arc frosted glass Zoom Arc Dial whose ticks, dots, and focal labels span
+ * 100% of the arc cleanly from start edge (minZoom) to end edge (maxZoom) — zero empty ends!
+ * A glowing orange needle glides smoothly along the arc; supports both horizontal drag and tap.
  */
 @Composable
 fun ZoomArcDialPanel(
@@ -313,26 +314,9 @@ fun ZoomArcDialPanel(
     maxZoom: Float,
     backdropState: LiveBackdropState,
     onZoomChange: (Float) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSwipeDownDismiss: () -> Unit = {}
 ) {
-    val haptics = LocalHapticFeedback.current
-    val measurer = rememberTextMeasurer()
-    val safeMin = minZoom.coerceAtLeast(0.5f)
-    val safeMax = maxZoom.coerceAtLeast(2.0f).coerceAtMost(20.0f)
-    var lastMajor by remember { mutableFloatStateOf(zoomRatio) }
-    val latestZoom by rememberUpdatedState(zoomRatio)
-    val latestOnZoomChange by rememberUpdatedState(onZoomChange)
-
-    val stops = remember(safeMin, safeMax) {
-        buildList {
-            if (safeMin <= 0.72f) add(ZoomStop(0.6f, "0.6", "16 mm"))
-            add(ZoomStop(1.0f, "1", "24 mm"))
-            if (safeMax >= 1.9f) add(ZoomStop(2.0f, "2", "48 mm"))
-            if (safeMax >= 4.8f) add(ZoomStop(5.0f, "5", null))
-            if (safeMax >= 9.5f) add(ZoomStop(10.0f, "10", null))
-        }
-    }
-
     FrostedGlassPanel(
         shape = ZoomArcDomeShape,
         backdropState = backdropState,
@@ -342,22 +326,133 @@ fun ZoomArcDialPanel(
         shadowElevation = 18.dp,
         modifier = modifier
             .fillMaxWidth()
-            .height(132.dp)
-            .pointerInput(safeMin, safeMax) {
-                detectHorizontalDragGestures { _, dragAmount ->
-                    val logMin = ln(safeMin)
-                    val logMax = ln(safeMax)
-                    val currentLog = ln(latestZoom.coerceIn(safeMin, safeMax))
-                    val deltaLog = -(dragAmount / (size.width * 0.88f)) * (logMax - logMin)
-                    val next = exp((currentLog + deltaLog).coerceIn(logMin, logMax))
-                    if (abs(next - lastMajor) >= 0.08f) {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        lastMajor = next
+            .height(136.dp)
+            .testTag("zoom_arc_dial_panel")
+    ) {
+        ZoomArcDialContent(
+            zoomRatio = zoomRatio,
+            minZoom = minZoom,
+            maxZoom = maxZoom,
+            onZoomChange = onZoomChange,
+            onSwipeDownDismiss = onSwipeDownDismiss
+        )
+    }
+}
+
+@Composable
+fun ZoomArcDialContent(
+    zoomRatio: Float,
+    minZoom: Float,
+    maxZoom: Float,
+    onZoomChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    onSwipeDownDismiss: () -> Unit = {}
+) {
+    val haptics = LocalHapticFeedback.current
+    val measurer = rememberTextMeasurer()
+    val safeMin = minZoom.coerceAtLeast(0.5f)
+    val safeMax = maxZoom.coerceAtLeast(safeMin + 1.0f).coerceAtMost(20.0f)
+    var lastMajor by remember { mutableFloatStateOf(zoomRatio) }
+    val latestOnZoomChange by rememberUpdatedState(onZoomChange)
+    val latestOnDismiss by rememberUpdatedState(onSwipeDownDismiss)
+
+    // Always populate start (safeMin), balanced intermediates, and end (safeMax) so ZERO ends are empty
+    val stops = remember(safeMin, safeMax) {
+        val candidates = buildList {
+            add(safeMin)
+            val standard = if (safeMax <= 3.2f) {
+                listOf(1.0f, 1.5f, 2.0f, 2.5f)
+            } else {
+                listOf(1.0f, 2.0f, 3.0f, 5.0f, 10.0f, 15.0f)
+            }
+            standard.forEach { z ->
+                if (z > safeMin * 1.18f && z < safeMax * 0.84f) add(z)
+            }
+            add(safeMax)
+        }
+        val logMin = ln(safeMin)
+        val logMax = ln(safeMax)
+        val logRange = (logMax - logMin).coerceAtLeast(0.01f)
+        // Filter out stops that would overlap too closely in log-space while preserving start & end
+        val filtered = mutableListOf<Float>()
+        candidates.forEachIndexed { idx, z ->
+            val isEdge = idx == 0 || idx == candidates.lastIndex
+            if (isEdge || filtered.all { abs(ln(z) - ln(it)) / logRange >= 0.16f }) {
+                if (idx == candidates.lastIndex && filtered.size >= 2) {
+                    val lastNonEdge = filtered.last()
+                    if (abs(ln(z) - ln(lastNonEdge)) / logRange < 0.14f) {
+                        filtered.removeAt(filtered.lastIndex)
                     }
+                }
+                filtered.add(z)
+            }
+        }
+        filtered.map { z ->
+            val rounded = if (abs(z - z.roundToInt()) < 0.08f) {
+                "${z.roundToInt()}"
+            } else {
+                String.format(Locale.US, "%.1f", z)
+            }
+            val mm = when {
+                abs(z - 0.6f) < 0.08f -> "16mm"
+                abs(z - 1.0f) < 0.08f -> "24mm"
+                abs(z - 2.0f) < 0.08f -> "48mm"
+                abs(z - 5.0f) < 0.15f -> "120mm"
+                else -> null
+            }
+            ZoomStop(z, rounded, mm)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(safeMin, safeMax) {
+                val logMin = ln(safeMin)
+                val logMax = ln(safeMax)
+                detectTapGestures { offset ->
+                    val frac = ((offset.x - size.width * 0.06f) / (size.width * 0.88f)).coerceIn(0f, 1f)
+                    val next = exp(logMin + frac * (logMax - logMin))
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    lastMajor = next
                     latestOnZoomChange(next)
                 }
             }
-            .testTag("zoom_arc_dial_panel")
+            .pointerInput(safeMin, safeMax) {
+                val logMin = ln(safeMin)
+                val logMax = ln(safeMax)
+                detectHorizontalDragGestures(
+                    onDragStart = { startOffset ->
+                        val frac = ((startOffset.x - size.width * 0.06f) / (size.width * 0.88f)).coerceIn(0f, 1f)
+                        val next = exp(logMin + frac * (logMax - logMin))
+                        lastMajor = next
+                        latestOnZoomChange(next)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val frac = ((change.position.x - size.width * 0.06f) / (size.width * 0.88f)).coerceIn(0f, 1f)
+                        val next = exp(logMin + frac * (logMax - logMin))
+                        if (abs(next - lastMajor) >= 0.08f) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            lastMajor = next
+                        }
+                        latestOnZoomChange(next)
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                var accumY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { accumY = 0f },
+                    onVerticalDrag = { _, dragAmount ->
+                        accumY += dragAmount
+                        if (accumY > 72f) {
+                            accumY = 0f
+                            latestOnDismiss()
+                        }
+                    }
+                )
+            }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -366,12 +461,16 @@ fun ZoomArcDialPanel(
             val cx = geom.cx
             val pivotY = geom.pivotY
             val arcRadius = geom.radius
-            val maxVisibleAngle = (geom.halfSweepDeg - 1.5f).coerceAtLeast(18f)
-            val currentLog = ln(zoomRatio.coerceIn(safeMin, safeMax))
+            val edgePadDeg = 4.2f
+            val usableHalfDeg = (geom.halfSweepDeg - edgePadDeg).coerceAtLeast(18f)
             val logMin = ln(safeMin)
             val logMax = ln(safeMax)
-            // Keep optical spacing identical to Screenshot 7 (~0.6..1..2..5 spans the arc comfortably)
-            val degPerLogUnit = 21.5f
+            val logRange = (logMax - logMin).coerceAtLeast(0.01f)
+
+            fun zoomToAngle(z: Float): Float {
+                val frac = ((ln(z.coerceIn(safeMin, safeMax)) - logMin) / logRange).coerceIn(0f, 1f)
+                return -usableHalfDeg + frac * (usableHalfDeg * 2f)
+            }
 
             // Crisp concentric inner glass rim highlight along top circular edge
             val rimRadius = arcRadius - 0.8.dp.toPx()
@@ -382,7 +481,7 @@ fun ZoomArcDialPanel(
                 bottom = pivotY + rimRadius
             )
             drawArc(
-                color = Color(0x40FFFFFF),
+                color = Color(0x42FFFFFF),
                 startAngle = -90f - geom.halfSweepDeg,
                 sweepAngle = geom.halfSweepDeg * 2f,
                 useCenter = false,
@@ -391,111 +490,113 @@ fun ZoomArcDialPanel(
                 style = Stroke(width = 1.dp.toPx())
             )
 
-            // Outer-rim tick ruler hugging the exact circular arc
-            val totalSteps = 84
-            val outerR = arcRadius - 9.dp.toPx()
-            for (i in 0..totalSteps) {
-                val frac = i.toFloat() / totalSteps
-                val zVal = exp(logMin + frac * (logMax - logMin))
-                val angleDeg = (ln(zVal) - currentLog) * degPerLogUnit
-                if (abs(angleDeg) > maxVisibleAngle) continue
-
-                val isMajor = stops.any { abs(ln(it.zoom) - ln(zVal)) < 0.045f } || i % 10 == 0
-                val fade = (1f - (abs(angleDeg) / (maxVisibleAngle + 3f))).coerceIn(0.08f, 1f)
-                val innerR = if (isMajor) outerR - 16.dp.toPx() else outerR - 10.dp.toPx()
+            // Full edge-to-edge tick ruler spanning 100% of the arc (start to end!)
+            val totalTicks = 56
+            val outerR = arcRadius - 8.dp.toPx()
+            for (i in 0..totalTicks) {
+                val frac = i.toFloat() / totalTicks
+                val angleDeg = -usableHalfDeg + frac * (usableHalfDeg * 2f)
+                val zVal = exp(logMin + frac * logRange)
+                val isStopTick = i == 0 || i == totalTicks || stops.any { abs(ln(it.zoom) - ln(zVal)) / logRange < 0.022f }
+                val isMidTick = !isStopTick && i % 4 == 0
+                val innerR = when {
+                    isStopTick -> outerR - 17.dp.toPx()
+                    isMidTick -> outerR - 12.dp.toPx()
+                    else -> outerR - 8.dp.toPx()
+                }
+                val nearNeedle = abs(angleDeg - zoomToAngle(zoomRatio)) < 2.2f
+                val alpha = if (nearNeedle) 0.25f else if (isStopTick) 0.95f else if (isMidTick) 0.72f else 0.45f
 
                 rotate(angleDeg, pivot = Offset(cx, pivotY)) {
                     drawLine(
-                        color = (if (isMajor) TickMajorColor else TickMinorColor).copy(alpha = fade),
+                        color = (if (isStopTick) TickMajorColor else TickMinorColor).copy(alpha = alpha),
                         start = Offset(cx, pivotY - outerR),
                         end = Offset(cx, pivotY - innerR),
-                        strokeWidth = if (isMajor) 1.8.dp.toPx() else 1.05.dp.toPx(),
+                        strokeWidth = if (isStopTick) 2.dp.toPx() else if (isMidTick) 1.3.dp.toPx() else 1.dp.toPx(),
                         cap = StrokeCap.Round
                     )
                 }
             }
 
-            // Minor white dots between stops (1..2 and 2..5) matching Screenshot 7
-            val dotZooms = listOf(1.26f, 1.59f, 3.16f).filter { it in safeMin..safeMax }
-            val labelBandRadius = arcRadius - 45.dp.toPx()
-            dotZooms.forEach { dz ->
-                val angleDeg = (ln(dz) - currentLog) * degPerLogUnit
-                if (abs(angleDeg) <= maxVisibleAngle - 3f) {
-                    val fade = (1f - abs(angleDeg) / maxVisibleAngle).coerceIn(0.18f, 1f)
-                    rotate(angleDeg, pivot = Offset(cx, pivotY)) {
-                        drawCircle(
-                            color = PrimaryWhite.copy(alpha = fade * 0.92f),
-                            radius = 2.4.dp.toPx(),
-                            center = Offset(cx, pivotY - labelBandRadius)
-                        )
-                    }
-                }
-            }
-
-            // Curved focal stop labels ("0.6 / 16 mm", "1 / 24 mm", "2 / 48 mm", "5", "10")
-            stops.forEach { stop ->
-                val angleDeg = (ln(stop.zoom) - currentLog) * degPerLogUnit
-                if (abs(angleDeg) > maxVisibleAngle - 1.5f) return@forEach
-                val fade = (1f - abs(angleDeg) / (maxVisibleAngle + 2f)).coerceIn(0.16f, 1f)
+            // Focal stop labels distributed evenly from VERY START (left edge) to VERY END (right edge)
+            val labelBandRadius = arcRadius - 42.dp.toPx()
+            val mmBandRadius = arcRadius - 56.dp.toPx()
+            stops.forEachIndexed { idx, stop ->
+                val angleDeg = zoomToAngle(stop.zoom)
                 val rad = (angleDeg - 90f) * PI / 180.0
                 val lx = cx + cos(rad).toFloat() * labelBandRadius
                 val ly = pivotY + sin(rad).toFloat() * labelBandRadius
+                val isActiveStop = abs(ln(stop.zoom) - ln(zoomRatio.coerceIn(safeMin, safeMax))) / logRange < 0.055f
 
-                val isNearActive = abs(ln(stop.zoom) - currentLog) < 0.085f
-                if (!isNearActive) {
-                    val mainLayout = measurer.measure(
-                        text = stop.label,
+                val mainLayout = measurer.measure(
+                    text = stop.label,
+                    style = TextStyle(
+                        fontFamily = InterFontFamily,
+                        fontWeight = if (isActiveStop) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = if (isActiveStop) 14.5.sp else 13.5.sp,
+                        color = if (isActiveStop) AccentOrange else PrimaryWhite.copy(alpha = 0.92f)
+                    )
+                )
+                rotate(angleDeg * 0.55f, pivot = Offset(lx, ly)) {
+                    drawText(
+                        textLayoutResult = mainLayout,
+                        topLeft = Offset(lx - mainLayout.size.width / 2f, ly - mainLayout.size.height / 2f)
+                    )
+                }
+
+                if (stop.mmLabel != null && idx > 0 && idx < stops.lastIndex) {
+                    val mx = cx + cos(rad).toFloat() * mmBandRadius
+                    val my = pivotY + sin(rad).toFloat() * mmBandRadius
+                    val mmLayout = measurer.measure(
+                        text = stop.mmLabel,
                         style = TextStyle(
                             fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp,
-                            color = PrimaryWhite.copy(alpha = fade)
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 9.5.sp,
+                            color = if (isActiveStop) AccentOrange.copy(alpha = 0.85f) else Color(0xFFC2C6CC).copy(alpha = 0.78f)
                         )
                     )
-                    rotate(angleDeg * 0.65f, pivot = Offset(lx, ly)) {
+                    rotate(angleDeg * 0.55f, pivot = Offset(mx, my)) {
                         drawText(
-                            textLayoutResult = mainLayout,
-                            topLeft = Offset(lx - mainLayout.size.width / 2f, ly - mainLayout.size.height / 2f)
+                            textLayoutResult = mmLayout,
+                            topLeft = Offset(mx - mmLayout.size.width / 2f, my - mmLayout.size.height / 2f)
                         )
-                        if (stop.mmLabel != null) {
-                            val mmLayout = measurer.measure(
-                                text = stop.mmLabel,
-                                style = TextStyle(
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = FontWeight.Medium,
-                                    fontSize = 10.sp,
-                                    color = Color(0xFFC2C6CC).copy(alpha = fade * 0.85f)
-                                )
-                            )
-                            drawText(
-                                textLayoutResult = mmLayout,
-                                topLeft = Offset(
-                                    lx - mmLayout.size.width / 2f,
-                                    ly + mainLayout.size.height * 0.42f
-                                )
-                            )
-                        }
                     }
                 }
             }
 
-            // Fixed vibrant orange center indicator needle
-            drawLine(
-                color = AccentOrange,
-                start = Offset(cx, pivotY - (arcRadius - 6.dp.toPx())),
-                end = Offset(cx, pivotY - (arcRadius - 28.dp.toPx())),
-                strokeWidth = 2.6.dp.toPx(),
-                cap = StrokeCap.Round
-            )
+            // Sliding glowing orange indicator needle along the exact arc
+            val needleAngle = zoomToAngle(zoomRatio)
+            rotate(needleAngle, pivot = Offset(cx, pivotY)) {
+                drawLine(
+                    color = AccentOrange.copy(alpha = 0.42f),
+                    start = Offset(cx, pivotY - (arcRadius - 3.dp.toPx())),
+                    end = Offset(cx, pivotY - (arcRadius - 31.dp.toPx())),
+                    strokeWidth = 6.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = AccentOrange,
+                    start = Offset(cx, pivotY - (arcRadius - 4.dp.toPx())),
+                    end = Offset(cx, pivotY - (arcRadius - 30.dp.toPx())),
+                    strokeWidth = 2.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawCircle(
+                    color = AccentOrange,
+                    radius = 3.2.dp.toPx(),
+                    center = Offset(cx, pivotY - (arcRadius - 30.dp.toPx()))
+                )
+            }
 
-            // Active live orange zoom readout right below needle (Screenshot 7: "2.5×")
+            // Bold active live orange zoom readout cleanly centered in the lower dome (never overlaps labels!)
             val activeText = formatZoomPill(zoomRatio)
             val activeLayout = measurer.measure(
                 text = activeText,
                 style = TextStyle(
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
+                    fontSize = 19.sp,
                     color = AccentOrange
                 )
             )
@@ -503,7 +604,7 @@ fun ZoomArcDialPanel(
                 textLayoutResult = activeLayout,
                 topLeft = Offset(
                     cx - activeLayout.size.width / 2f,
-                    pivotY - (labelBandRadius + activeLayout.size.height / 2f)
+                    h - activeLayout.size.height - 14.dp.toPx()
                 )
             )
         }
@@ -535,6 +636,32 @@ fun VideoQualityPanel(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
+            .testTag("video_quality_panel")
+    ) {
+        VideoQualityPanelContent(
+            resolution = resolution,
+            frameRate = frameRate,
+            caps = caps,
+            onSelectResolution = onSelectResolution,
+            onSelectFrameRate = onSelectFrameRate,
+            onSwipeUpDismiss = onSwipeUpDismiss
+        )
+    }
+}
+
+@Composable
+fun VideoQualityPanelContent(
+    resolution: VideoResolution,
+    frameRate: VideoFrameRate,
+    caps: CameraHardwareCaps,
+    onSelectResolution: (VideoResolution) -> Unit,
+    onSelectFrameRate: (VideoFrameRate) -> Unit,
+    modifier: Modifier = Modifier,
+    onSwipeUpDismiss: () -> Unit = {}
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
             .pointerInput(Unit) {
                 var accumY = 0f
                 detectVerticalDragGestures(
@@ -548,91 +675,86 @@ fun VideoQualityPanel(
                     }
                 )
             }
-            .testTag("video_quality_panel")
+            .padding(horizontal = 24.dp, vertical = 22.dp)
+            .testTag("video_quality_panel_content"),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+        // Row 1: Device-verified Resolution list only (never show unsupported 4K)
+        val availableRes = caps.supportedVideoResolutions.ifEmpty {
+            listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Row 1: Device-verified Resolution list only (never show unsupported 4K)
-            val availableRes = caps.supportedVideoResolutions.ifEmpty {
-                listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
-            }
+            Text(
+                text = stringResource(R.string.label_resolution),
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Normal,
+                fontSize = 14.sp,
+                color = SubtleWhite,
+                modifier = Modifier.width(92.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = if (availableRes.size >= 3) Arrangement.SpaceBetween else Arrangement.spacedBy(28.dp)
             ) {
-                Text(
-                    text = stringResource(R.string.label_resolution),
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 14.sp,
-                    color = SubtleWhite,
-                    modifier = Modifier.width(92.dp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = if (availableRes.size >= 3) Arrangement.SpaceBetween else Arrangement.spacedBy(28.dp)
-                ) {
-                    availableRes.forEach { res ->
-                        val selected = res == resolution
-                        Text(
-                            text = res.label,
-                            fontFamily = InterFontFamily,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            fontSize = 15.sp,
-                            color = if (selected) AccentOrange else PrimaryWhite,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { onSelectResolution(res) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                                .testTag("video_res_${res.name.lowercase(Locale.US)}")
-                        )
-                    }
+                availableRes.forEach { res ->
+                    val selected = res == resolution
+                    Text(
+                        text = res.label,
+                        fontFamily = InterFontFamily,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 15.sp,
+                        color = if (selected) AccentOrange else PrimaryWhite,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { onSelectResolution(res) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("video_res_${res.name.lowercase(Locale.US)}")
+                    )
                 }
             }
+        }
 
-            // Row 2: Device-verified Frame rate list for the active resolution only
-            val availableFps = caps.supportedFpsByRes[resolution].orEmpty().ifEmpty {
-                listOf(VideoFrameRate.FPS_30)
-            }
+        // Row 2: Device-verified Frame rate list for the active resolution only
+        val availableFps = caps.supportedFpsByRes[resolution].orEmpty().ifEmpty {
+            listOf(VideoFrameRate.FPS_30)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = stringResource(R.string.label_frame_rate),
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Normal,
+                fontSize = 14.sp,
+                color = SubtleWhite,
+                modifier = Modifier.width(92.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(28.dp)
             ) {
-                Text(
-                    text = stringResource(R.string.label_frame_rate),
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 14.sp,
-                    color = SubtleWhite,
-                    modifier = Modifier.width(92.dp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(28.dp)
-                ) {
-                    availableFps.forEach { fps ->
-                        val selected = fps == frameRate
-                        Text(
-                            text = fps.label,
-                            fontFamily = InterFontFamily,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            fontSize = 15.sp,
-                            color = if (selected) AccentOrange else PrimaryWhite,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { onSelectFrameRate(fps) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                                .testTag("video_fps_${fps.value}")
-                        )
-                    }
+                availableFps.forEach { fps ->
+                    val selected = fps == frameRate
+                    Text(
+                        text = fps.label,
+                        fontFamily = InterFontFamily,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 15.sp,
+                        color = if (selected) AccentOrange else PrimaryWhite,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { onSelectFrameRate(fps) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("video_fps_${fps.value}")
+                    )
                 }
             }
         }
@@ -643,16 +765,16 @@ private data class QuickSettingEntry(
     val label: String,
     val active: Boolean,
     val enabled: Boolean = true,
-    val badge: String? = null,
     val testTag: String,
     val onClick: () -> Unit,
-    val icon: @Composable (Color) -> Unit
+    val content: @Composable (Color) -> Unit
 )
 
 /**
- * Screenshot 8: Mode-specific Six-dot Quick Settings frosted glass panel.
- * Keeps the exact frosted circular-button visual language while showing ONLY controls
- * relevant to the active camera mode (PHOTO, VIDEO, PORTRAIT, PRO, NIGHT, and MORE sub-modes).
+ * Mode-specific Six-dot Quick Settings frosted glass panel matching the user's screenshot:
+ * - Selected options feature a solid glowing orange orb with soft radial halo + dark crisp icon/text!
+ * - Zero extra little floating black badges or sub-picker popups — current value (e.g. 4:3, 16:9,
+ *   HDR AUTO, 3s, PALM, 3×3) displays directly inside the circle itself.
  */
 @Composable
 fun QuickSettingsPanel(
@@ -675,21 +797,109 @@ fun QuickSettingsPanel(
     modifier: Modifier = Modifier,
     onSwipeDownDismiss: () -> Unit = {}
 ) {
+    FrostedGlassPanel(
+        shape = RoundedCornerShape(32.dp),
+        backdropState = backdropState,
+        topTint = Color(0x585E6166),
+        midTint = Color(0x90282A2E),
+        bottomTint = Color(0xD9101114),
+        shadowElevation = 20.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .testTag("quick_settings_panel")
+    ) {
+        QuickSettingsPanelContent(
+            state = state,
+            onAspectRatioClick = onAspectRatioClick,
+            onHdrToggle = onHdrToggle,
+            onActionModeToggle = onActionModeToggle,
+            onTimerClick = onTimerClick,
+            onShootingMethodsClick = onShootingMethodsClick,
+            onStabilizationToggle = onStabilizationToggle,
+            onLowLightVideoToggle = onLowLightVideoToggle,
+            onGridCycle = onGridCycle,
+            onAudioToggle = onAudioToggle,
+            onRawToggle = onRawToggle,
+            onPortraitBlurClick = onPortraitBlurClick,
+            onNightFramesClick = onNightFramesClick,
+            onNightTripodToggle = onNightTripodToggle,
+            onSettingsClick = onSettingsClick,
+            onSwipeDownDismiss = onSwipeDownDismiss
+        )
+    }
+}
+
+@Composable
+fun QuickSettingsPanelContent(
+    state: CameraUiState,
+    onAspectRatioClick: () -> Unit,
+    onHdrToggle: () -> Unit,
+    onActionModeToggle: () -> Unit,
+    onTimerClick: () -> Unit,
+    onShootingMethodsClick: () -> Unit,
+    onStabilizationToggle: () -> Unit,
+    onLowLightVideoToggle: () -> Unit,
+    onGridCycle: () -> Unit,
+    onAudioToggle: () -> Unit,
+    onRawToggle: () -> Unit,
+    onPortraitBlurClick: () -> Unit,
+    onNightFramesClick: () -> Unit,
+    onNightTripodToggle: () -> Unit,
+    onSettingsClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onSwipeDownDismiss: () -> Unit = {}
+) {
     val aspectItem = QuickSettingEntry(
         label = stringResource(R.string.quick_aspect_ratio),
         active = state.aspectRatio != AspectRatioOption.RATIO_4_3,
-        badge = state.aspectRatio.label,
         testTag = "quick_aspect_ratio",
         onClick = onAspectRatioClick
-    ) { tint -> AspectRatioFrameIcon(color = tint, size = 24.dp) }
+    ) { tint ->
+        Text(
+            text = if (state.aspectRatio == AspectRatioOption.FULL) "FULL" else state.aspectRatio.label,
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = if (state.aspectRatio == AspectRatioOption.FULL) 11.5.sp else 14.sp,
+            letterSpacing = 0.2.sp,
+            color = tint,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
 
     val hdrItem = QuickSettingEntry(
         label = stringResource(R.string.quick_hdr),
         active = state.settings.hdrEnabled,
-        badge = if (state.settings.hdrEnabled) "ON" else "OFF",
         testTag = "quick_hdr",
         onClick = onHdrToggle
-    ) { tint -> Icon(Icons.Rounded.HdrOn, contentDescription = null, tint = tint, modifier = Modifier.size(25.dp)) }
+    ) { tint ->
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = "HDR",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 12.sp,
+                lineHeight = 12.sp,
+                letterSpacing = 0.3.sp,
+                color = tint,
+                maxLines = 1
+            )
+            Text(
+                text = if (state.settings.hdrEnabled) "AUTO" else "OFF",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 8.sp,
+                lineHeight = 9.sp,
+                letterSpacing = 0.3.sp,
+                color = tint.copy(alpha = 0.9f),
+                maxLines = 1
+            )
+        }
+    }
 
     val actionItem = QuickSettingEntry(
         label = stringResource(R.string.quick_action_mode),
@@ -701,24 +911,48 @@ fun QuickSettingsPanel(
     val timerItem = QuickSettingEntry(
         label = stringResource(R.string.quick_timer),
         active = state.timerOption != TimerOption.OFF,
-        badge = if (state.timerOption != TimerOption.OFF) state.timerOption.label else null,
         testTag = "quick_timer",
         onClick = onTimerClick
-    ) { tint -> StopwatchTimerIcon(color = tint, size = 24.dp) }
+    ) { tint ->
+        if (state.timerOption == TimerOption.OFF) {
+            StopwatchTimerIcon(color = tint, size = 24.dp)
+        } else {
+            Text(
+                text = state.timerOption.label,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = tint,
+                maxLines = 1
+            )
+        }
+    }
 
     val shootingItem = QuickSettingEntry(
         label = stringResource(R.string.quick_shooting_methods),
         active = state.shootingMethod != ShootingMethod.TAP,
-        badge = if (state.shootingMethod != ShootingMethod.TAP) state.shootingMethod.label else null,
         testTag = "quick_shooting_methods",
         onClick = onShootingMethodsClick
-    ) { tint -> ShootingMethodsIcon(color = tint, size = 24.dp) }
+    ) { tint ->
+        if (state.shootingMethod == ShootingMethod.TAP) {
+            ShootingMethodsIcon(color = tint, size = 24.dp)
+        } else {
+            Text(
+                text = state.shootingMethod.label.uppercase(Locale.US),
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.5.sp,
+                letterSpacing = 0.3.sp,
+                color = tint,
+                maxLines = 1
+            )
+        }
+    }
 
     val stabItem = QuickSettingEntry(
         label = stringResource(R.string.quick_stabilization),
         active = state.settings.videoStabilization && state.hardwareCaps.supportsVideoStabilization,
         enabled = state.hardwareCaps.supportsVideoStabilization,
-        badge = if (!state.hardwareCaps.supportsVideoStabilization) "N/A" else if (state.settings.videoStabilization) "ON" else "OFF",
         testTag = "quick_stabilization",
         onClick = onStabilizationToggle
     ) { tint -> Icon(Icons.Rounded.VideoStable, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp)) }
@@ -726,7 +960,6 @@ fun QuickSettingsPanel(
     val lowLightItem = QuickSettingEntry(
         label = stringResource(R.string.quick_low_light),
         active = state.lowLightVideoBoost,
-        badge = if (state.lowLightVideoBoost) "GPU" else "OFF",
         testTag = "quick_low_light_video",
         onClick = onLowLightVideoToggle
     ) { tint -> Icon(Icons.Rounded.NightlightRound, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp)) }
@@ -734,20 +967,20 @@ fun QuickSettingsPanel(
     val gridItem = QuickSettingEntry(
         label = stringResource(R.string.quick_grid),
         active = state.settings.compositionGrid != CompositionGrid.OFF,
-        badge = when (state.settings.compositionGrid) {
-            CompositionGrid.OFF -> null
-            CompositionGrid.GRID_3X3 -> "3×3"
-            CompositionGrid.GOLDEN_RATIO -> "Phi"
-            CompositionGrid.DIAGONAL -> "Diag"
-        },
         testTag = "quick_grid",
         onClick = onGridCycle
-    ) { tint -> Icon(Icons.Rounded.GridOn, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp)) }
+    ) { tint ->
+        when (state.settings.compositionGrid) {
+            CompositionGrid.OFF -> Icon(Icons.Rounded.GridOn, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp))
+            CompositionGrid.GRID_3X3 -> Text("3×3", fontFamily = InterFontFamily, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = tint, maxLines = 1)
+            CompositionGrid.GOLDEN_RATIO -> Text("PHI", fontFamily = InterFontFamily, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = tint, maxLines = 1)
+            CompositionGrid.DIAGONAL -> Text("DIAG", fontFamily = InterFontFamily, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = tint, maxLines = 1)
+        }
+    }
 
     val audioItem = QuickSettingEntry(
         label = stringResource(R.string.quick_audio),
         active = state.settings.recordAudio,
-        badge = if (state.settings.recordAudio) "ON" else "OFF",
         testTag = "quick_audio",
         onClick = onAudioToggle
     ) { tint ->
@@ -763,37 +996,60 @@ fun QuickSettingsPanel(
         label = stringResource(R.string.quick_raw),
         active = state.settings.saveRawInPro && state.hardwareCaps.supportsRawSensor,
         enabled = state.hardwareCaps.supportsRawSensor,
-        badge = if (!state.hardwareCaps.supportsRawSensor) "N/A" else if (state.settings.saveRawInPro) "DNG" else "JPG",
         testTag = "quick_raw",
         onClick = onRawToggle
-    ) { tint -> Icon(Icons.Rounded.RawOn, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp)) }
-
-    val blurBadge = when {
-        state.portraitBlurLevel < 0.05f -> "Off"
-        state.portraitBlurLevel < 0.45f -> "Low"
-        state.portraitBlurLevel < 0.8f -> "Med"
-        else -> "High"
+    ) { tint ->
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("RAW", fontFamily = InterFontFamily, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp, lineHeight = 12.sp, color = tint)
+            Text(
+                if (!state.hardwareCaps.supportsRawSensor) "N/A" else if (state.settings.saveRawInPro) "DNG" else "JPG",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 8.sp,
+                lineHeight = 9.sp,
+                color = tint.copy(alpha = 0.88f)
+            )
+        }
     }
+
     val blurItem = QuickSettingEntry(
         label = stringResource(R.string.quick_blur_level),
         active = state.portraitBlurLevel > 0.05f,
-        badge = blurBadge,
         testTag = "quick_blur_level",
         onClick = onPortraitBlurClick
-    ) { tint -> Icon(Icons.Rounded.BlurOn, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp)) }
+    ) { tint ->
+        val label = when {
+            state.portraitBlurLevel < 0.05f -> null
+            state.portraitBlurLevel < 0.45f -> "LOW"
+            state.portraitBlurLevel < 0.8f -> "MED"
+            else -> "HIGH"
+        }
+        if (label == null) {
+            Icon(Icons.Rounded.BlurOn, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
+        } else {
+            Text(label, fontFamily = InterFontFamily, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = tint, maxLines = 1)
+        }
+    }
 
     val nightFramesItem = QuickSettingEntry(
         label = stringResource(R.string.quick_night_frames),
         active = true,
-        badge = "${state.nightBurstFrames}f",
         testTag = "quick_night_frames",
         onClick = onNightFramesClick
-    ) { tint -> Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp)) }
+    ) { tint ->
+        Text(
+            text = "${state.nightBurstFrames}f",
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp,
+            color = tint,
+            maxLines = 1
+        )
+    }
 
     val tripodItem = QuickSettingEntry(
         label = stringResource(R.string.quick_tripod),
         active = state.nightTripodMode,
-        badge = if (state.nightTripodMode) "ON" else "OFF",
         testTag = "quick_tripod",
         onClick = onNightTripodToggle
     ) { tint -> Icon(Icons.Rounded.TripOrigin, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp)) }
@@ -832,20 +1088,13 @@ fun QuickSettingsPanel(
             rawItem, gridItem, aspectItem, timerItem, settingsItem
         )
         else -> listOf(
-            aspectItem, hdrItem, actionItem, timerItem, shootingItem, settingsItem
+            aspectItem, actionItem, hdrItem, timerItem, shootingItem, settingsItem
         )
     }
 
-    FrostedGlassPanel(
-        shape = RoundedCornerShape(32.dp),
-        backdropState = backdropState,
-        topTint = Color(0x585E6166),
-        midTint = Color(0x90282A2E),
-        bottomTint = Color(0xD9101114),
-        shadowElevation = 20.dp,
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp)
             .pointerInput(Unit) {
                 var accumY = 0f
                 detectVerticalDragGestures(
@@ -859,40 +1108,39 @@ fun QuickSettingsPanel(
                     }
                 )
             }
-            .testTag("quick_settings_panel")
+            .padding(horizontal = 16.dp, vertical = 22.dp)
+            .testTag("quick_settings_panel_content"),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            items.chunked(4).forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start
-                ) {
-                    rowItems.forEach { entry ->
-                        QuickSettingCircleItem(
-                            label = entry.label,
-                            active = entry.active,
-                            enabled = entry.enabled,
-                            badge = entry.badge,
-                            onClick = entry.onClick,
-                            testTag = entry.testTag,
-                            modifier = Modifier.weight(1f),
-                            icon = entry.icon
-                        )
-                    }
-                    repeat(4 - rowItems.size) {
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
+        items.chunked(4).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start
+            ) {
+                rowItems.forEach { entry ->
+                    QuickSettingCircleItem(
+                        label = entry.label,
+                        active = entry.active,
+                        enabled = entry.enabled,
+                        onClick = entry.onClick,
+                        testTag = entry.testTag,
+                        modifier = Modifier.weight(1f),
+                        content = entry.content
+                    )
+                }
+                repeat(4 - rowItems.size) {
+                    Spacer(modifier = Modifier.weight(1f))
                 }
             }
         }
     }
 }
 
+/**
+ * Matches the user's screenshot 1:1:
+ * When selected/active, renders a vibrant glowing orange orb with soft radial halo glow
+ * and crisp dark icon/text inside. No extra little badge pills underneath or on top.
+ */
 @Composable
 private fun QuickSettingCircleItem(
     label: String,
@@ -901,21 +1149,12 @@ private fun QuickSettingCircleItem(
     testTag: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    badge: String? = null,
-    icon: @Composable (Color) -> Unit
+    content: @Composable (Color) -> Unit
 ) {
-    val bgColor by animateColorAsState(
+    val contentTint by animateColorAsState(
         targetValue = when {
-            !enabled -> GlassCircleFill.copy(alpha = 0.35f)
-            active -> AccentOrange.copy(alpha = 0.24f)
-            else -> GlassCircleFill
-        },
-        label = "quick_circle_bg"
-    )
-    val tint by animateColorAsState(
-        targetValue = when {
-            !enabled -> PrimaryWhite.copy(alpha = 0.38f)
-            active -> AccentOrange
+            !enabled -> PrimaryWhite.copy(alpha = 0.36f)
+            active -> Color(0xFF1A0D02)
             else -> PrimaryWhite
         },
         label = "quick_circle_tint"
@@ -930,45 +1169,67 @@ private fun QuickSettingCircleItem(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            modifier = Modifier
-                .size(58.dp)
-                .clip(CircleShape)
-                .background(bgColor)
-                .border(
-                    width = 0.75.dp,
-                    color = if (active) AccentOrange.copy(alpha = 0.65f) else GlassCircleStroke,
-                    shape = CircleShape
-                ),
+            modifier = Modifier.size(64.dp),
             contentAlignment = Alignment.Center
         ) {
-            icon(tint)
-            if (badge != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 5.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x99000000))
-                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                ) {
-                    Text(
-                        text = badge,
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 8.sp,
-                        color = if (active) AccentOrange else PrimaryWhite
+            if (active && enabled) {
+                // Soft orange radial halo matching screenshot glow
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0x99FF7E15),
+                                Color(0x38FF7E15),
+                                Color.Transparent
+                            ),
+                            radius = size.minDimension * 0.56f
+                        )
                     )
                 }
             }
+
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(
+                        brush = if (active && enabled) {
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0xFFFFA542),
+                                    Color(0xFFFF7E15),
+                                    Color(0xFFE65C00)
+                                )
+                            )
+                        } else {
+                            Brush.verticalGradient(
+                                colors = if (!enabled) {
+                                    listOf(GlassCircleFill.copy(alpha = 0.25f), GlassCircleFill.copy(alpha = 0.20f))
+                                } else {
+                                    listOf(Color(0x40FFFFFF), Color(0x2AFFFFFF))
+                                }
+                            )
+                        }
+                    )
+                    .border(
+                        width = if (active && enabled) 1.dp else 0.75.dp,
+                        color = if (active && enabled) Color(0x88FFC98A) else GlassCircleStroke,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                content(contentTint)
+            }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
             fontFamily = InterFontFamily,
-            fontWeight = FontWeight.Medium,
-            fontSize = 11.5.sp,
-            color = if (active) AccentOrange else PrimaryWhite,
-            maxLines = 1,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            color = PrimaryWhite,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
             modifier = Modifier.padding(horizontal = 2.dp)
@@ -1055,14 +1316,6 @@ fun MoreModesPanel(
     onSelectSubMode: (MoreSubMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val rows = remember {
-        listOf(
-            listOf(MoreSubMode.NIGHT, MoreSubMode.HI_RES, MoreSubMode.PANO, MoreSubMode.MACRO),
-            listOf(MoreSubMode.PRO_VIDEO, MoreSubMode.SLO_MO, MoreSubMode.TIME_LAPSE, MoreSubMode.TEXT),
-            listOf(MoreSubMode.TILT_SHIFT, null, null, null)
-        )
-    }
-
     FrostedGlassPanel(
         shape = RoundedCornerShape(32.dp),
         backdropState = backdropState,
@@ -1075,50 +1328,68 @@ fun MoreModesPanel(
             .padding(horizontal = 10.dp)
             .testTag("more_modes_panel")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(34.dp)
-        ) {
-            rows.forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    rowItems.forEach { mode ->
-                        if (mode == null) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable { onSelectSubMode(mode) }
-                                    .padding(vertical = 6.dp)
-                                    .testTag("more_mode_${mode.name.lowercase(Locale.US)}"),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                MoreModeIcon(mode = mode, color = PrimaryWhite, size = 34.dp)
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(
-                                    text = stringResource(mode.labelRes),
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = FontWeight.Medium,
-                                    fontSize = 11.5.sp,
-                                    letterSpacing = 0.25.sp,
-                                    color = PrimaryWhite,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
+        MoreModesPanelContent(onSelectSubMode = onSelectSubMode)
+    }
+}
+
+@Composable
+fun MoreModesPanelContent(
+    onSelectSubMode: (MoreSubMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val rows = remember {
+        listOf(
+            listOf(MoreSubMode.NIGHT, MoreSubMode.HI_RES, MoreSubMode.PANO, MoreSubMode.MACRO),
+            listOf(MoreSubMode.PRO_VIDEO, MoreSubMode.SLO_MO, MoreSubMode.TIME_LAPSE, MoreSubMode.TEXT),
+            listOf(MoreSubMode.TILT_SHIFT, null, null, null)
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 28.dp)
+            .testTag("more_modes_panel_content"),
+        verticalArrangement = Arrangement.spacedBy(34.dp)
+    ) {
+        rows.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                rowItems.forEach { mode ->
+                    if (mode == null) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { onSelectSubMode(mode) }
+                                .padding(vertical = 6.dp)
+                                .testTag("more_mode_${mode.name.lowercase(Locale.US)}"),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            MoreModeIcon(mode = mode, color = PrimaryWhite, size = 34.dp)
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = stringResource(mode.labelRes),
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.5.sp,
+                                letterSpacing = 0.2.sp,
+                                color = PrimaryWhite,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Visible,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(44.dp))
         }
+        Spacer(modifier = Modifier.height(36.dp))
     }
 }
 
@@ -1469,6 +1740,9 @@ fun CameraInfoOverlay(
             )
             InfoRow("Optics", "${caps.focalLengthMm} · ${caps.apertureLabel}")
             InfoRow("Camera ID", caps.activeCameraId + (caps.activePhysicalId?.let { " (phys $it)" } ?: ""))
+            if (!caps.activePhysicalIdVerified.isNullOrBlank()) {
+                InfoRow("Verified phys ID", caps.activePhysicalIdVerified)
+            }
             if (caps.publicCameraIds.isNotEmpty()) {
                 InfoRow("Public IDs", caps.publicCameraIds.joinToString(", "))
             }
@@ -1485,11 +1759,21 @@ fun CameraInfoOverlay(
             InfoRow("RAW sensor", if (caps.supportsRawSensor) "Supported (DNG)" else "Not exposed")
             InfoRow("RAW video", if (caps.supportsSustainedRawVideo) "Supported (30fps)" else "Not sustained")
             InfoRow("Video stab", if (caps.supportsVideoStabilization) "Supported" else "Unavailable")
+            InfoRow("Ultra-Hi-Res", if (caps.ultraHighResSupported) "SENSOR_PIXEL_MODE MAX" else "Normal max JPEG")
+            if (!caps.maxJpegLabel.isNullOrBlank()) {
+                InfoRow("Max JPEG", caps.maxJpegLabel)
+            }
             val videoSummary = caps.supportedVideoResolutions.maxByOrNull { it.ordinal }?.let { maxRes ->
                 val maxFps = caps.supportedFpsByRes[maxRes]?.maxOfOrNull { it.value } ?: 30
-                "${maxRes.label} · ${maxFps}fps"
-            } ?: "1080p · 30fps"
+                "${maxRes.label} · ${maxFps}fps (YUV)"
+            } ?: "Unverified"
             InfoRow("Video max", videoSummary)
+            if (!caps.lastVideoPipelineStatus.isNullOrBlank()) {
+                InfoRow("Last YUV clip", caps.lastVideoPipelineStatus)
+            }
+            if (!caps.lastPhotoCaptureInfo.isNullOrBlank()) {
+                InfoRow("Last photo", caps.lastPhotoCaptureInfo)
+            }
             if (!caps.auxiliaryNote.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(

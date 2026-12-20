@@ -18,7 +18,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -34,29 +35,43 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -98,7 +113,9 @@ fun TopControlBar(
     onLensScanClick: () -> Unit,
     onQuickSettingsToggle: () -> Unit,
     onVideoQualityToggle: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onQuickButtonBounds: (Rect) -> Unit = {},
+    onVideoQualityPillBounds: (Rect) -> Unit = {}
 ) {
     val flashCd = stringResource(R.string.cd_flash)
     val quickCd = stringResource(R.string.cd_quick_settings)
@@ -319,6 +336,14 @@ fun TopControlBar(
                             Box(
                                 modifier = Modifier
                                     .height(39.dp)
+                                    .onGloballyPositioned { coords ->
+                                        onVideoQualityPillBounds(
+                                            Rect(
+                                                offset = coords.positionInRoot(),
+                                                size = Size(coords.size.width.toFloat(), coords.size.height.toFloat())
+                                            )
+                                        )
+                                    }
                                     .clip(CircleShape)
                                     .background(
                                         if (state.activePanel == ActivePanel.VIDEO_QUALITY) PrimaryWhite
@@ -372,6 +397,14 @@ fun TopControlBar(
                         Box(
                             modifier = Modifier
                                 .size(39.dp)
+                                .onGloballyPositioned { coords ->
+                                    onQuickButtonBounds(
+                                        Rect(
+                                            offset = coords.positionInRoot(),
+                                            size = Size(coords.size.width.toFloat(), coords.size.height.toFloat())
+                                        )
+                                    )
+                                }
                                 .clip(CircleShape)
                                 .background(dotsBg)
                                 .border(0.6.dp, Color(0x26FFFFFF), CircleShape)
@@ -422,51 +455,105 @@ fun ZoomSelectorRow(
     maxZoom: Float,
     onSelectZoom: (Float) -> Unit,
     onOpenDial: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    rearLensOptions: List<com.example.data.RearLensUiOption> = emptyList(),
+    selectedRearLensIndex: Int = 0,
+    onSelectRearLens: (Int, Float) -> Unit = { _, z -> onSelectZoom(z) },
+    onBoundsChanged: (Rect) -> Unit = {}
 ) {
-    val presets = remember(minZoom, maxZoom) {
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val latestOnOpenDial by rememberUpdatedState(onOpenDial)
+    val dragOpenThresholdPx = with(density) { 12.dp.toPx() }
+
+    data class ZoomBarItem(
+        val zoomValue: Float,
+        val idleLabel: String,
+        val lensIndex: Int?, // non-null switches actual Camera2 lens/physical ID
+        val isUltraWide: Boolean
+    )
+
+    val ultraWideOpt = rearLensOptions.firstOrNull { it.isUltraWide }
+    val wideMainOpt = rearLensOptions.firstOrNull { !it.isUltraWide && !it.isTelephoto }
+    val teleOpt = rearLensOptions.firstOrNull { it.isTelephoto }
+
+    val items = remember(ultraWideOpt, wideMainOpt, teleOpt, maxZoom) {
         buildList {
-            if (minZoom <= 0.72f) add(0.6f)
-            add(1.0f)
-            if (maxZoom >= 1.9f) add(2.0f)
+            // ONLY show 0.6 ultra-wide option when a genuinely discovered ultra-wide lens exists!
+            if (ultraWideOpt != null) {
+                val uwZoom = ultraWideOpt.zoomEquivalent.coerceIn(0.5f, 0.8f)
+                add(ZoomBarItem(uwZoom, ultraWideOpt.label, ultraWideOpt.index, isUltraWide = true))
+            }
+            add(ZoomBarItem(1.0f, "1", wideMainOpt?.index, isUltraWide = false))
+            if (teleOpt != null) {
+                val tZoom = teleOpt.zoomEquivalent.coerceAtLeast(2.0f)
+                add(ZoomBarItem(tZoom, teleOpt.label, teleOpt.index, isUltraWide = false))
+            } else if (maxZoom >= 1.9f) {
+                add(ZoomBarItem(2.0f, "2", wideMainOpt?.index, isUltraWide = false))
+            }
         }
     }
 
-    val activePreset = when {
-        zoomRatio < 0.85f -> 0.6f
-        zoomRatio < 1.65f -> 1.0f
-        else -> 2.0f
-    }
+    val selectedOpt = rearLensOptions.getOrNull(selectedRearLensIndex)
+    val activeItem = when {
+        selectedOpt?.isUltraWide == true -> items.firstOrNull { it.isUltraWide }
+        zoomRatio < 0.85f && items.any { it.isUltraWide } -> items.firstOrNull { it.isUltraWide }
+        selectedOpt?.isTelephoto == true && teleOpt != null -> items.firstOrNull { it.lensIndex == teleOpt.index }
+        zoomRatio >= 1.65f -> items.lastOrNull()
+        else -> items.firstOrNull { abs(it.zoomValue - 1.0f) < 0.05f }
+    } ?: items.first()
 
     Row(
         modifier = modifier
-            .pointerInput(Unit) {
-                var accum = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { accum = 0f },
-                    onHorizontalDrag = { _, dragAmount ->
-                        accum += abs(dragAmount)
-                        if (accum > 24f) {
-                            onOpenDial()
+            .onGloballyPositioned { coords ->
+                onBoundsChanged(
+                    Rect(
+                        offset = coords.positionInRoot(),
+                        size = Size(coords.size.width.toFloat(), coords.size.height.toFloat())
+                    )
+                )
+            }
+            // Capture horizontal OR upward swipe immediately on Initial pass before child clickables consume it
+            .pointerInput(dragOpenThresholdPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val startPos = down.position
+                    var opened = false
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val dx = abs(change.position.x - startPos.x)
+                        val dy = change.position.y - startPos.y
+                        if (!opened && (dx > dragOpenThresholdPx || dy < -dragOpenThresholdPx)) {
+                            opened = true
+                            change.consume()
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnOpenDial()
+                        } else if (opened) {
+                            change.consume()
                         }
                     }
-                )
+                }
             }
             .testTag("zoom_selector_row"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        presets.forEach { preset ->
-            val isSelected = abs(preset - activePreset) < 0.05f
-            val label = when {
-                isSelected -> formatZoomPill(zoomRatio)
-                preset == 0.6f -> "0.6"
-                preset == 1.0f -> "1"
-                else -> "2"
+        items.forEach { item ->
+            val isSelected = item == activeItem
+            val label = if (isSelected) {
+                if (item.isUltraWide && selectedOpt?.isUltraWide == true && zoomRatio >= 0.9f) {
+                    "${item.idleLabel}×"
+                } else {
+                    formatZoomPill(zoomRatio)
+                }
+            } else {
+                item.idleLabel
             }
 
             val sizeDp by animateDpAsState(
-                targetValue = if (isSelected) 36.dp else 32.dp,
+                targetValue = if (isSelected) 38.dp else 32.dp,
                 animationSpec = spring(stiffness = Spring.StiffnessMedium),
                 label = "zoom_pill_size"
             )
@@ -478,23 +565,36 @@ fun ZoomSelectorRow(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
-                        if (isSelected) onOpenDial() else onSelectZoom(preset)
+                        if (isSelected) {
+                            onOpenDial()
+                        } else if (item.lensIndex != null) {
+                            onSelectRearLens(item.lensIndex, item.zoomValue)
+                        } else {
+                            onSelectZoom(item.zoomValue)
+                        }
                     }
-                    .testTag("zoom_preset_$preset"),
+                    .testTag("zoom_preset_${item.idleLabel}"),
                 contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
                         .size(sizeDp)
                         .clip(CircleShape)
-                        .background(if (isSelected) ZoomSelectedBg else Color.Transparent),
+                        .background(if (isSelected) ZoomSelectedBg else Color(0x28000000))
+                        .border(
+                            width = if (isSelected) 0.7.dp else 0.dp,
+                            color = if (isSelected) Color(0x33FFFFFF) else Color.Transparent,
+                            shape = CircleShape
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = label,
                         fontFamily = InterFontFamily,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = if (isSelected) 13.sp else 13.sp,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false,
                         color = if (isSelected) AccentOrange else PrimaryWhite
                     )
                 }
@@ -650,17 +750,27 @@ fun ModeSelectorRow(
     onEditModesClick: () -> Unit,
     modifier: Modifier = Modifier,
     onSwipeUpOpenMenu: () -> Unit = {},
-    onSwipeDownCloseMenu: () -> Unit = {}
+    onSwipeDownCloseMenu: () -> Unit = {},
+    onActiveModePillBounds: (Rect) -> Unit = {}
 ) {
     val editCd = stringResource(R.string.cd_edit_modes)
     val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val swipeUpThresholdPx = with(density) { 24.dp.toPx() }
+    val swipeDownThresholdPx = with(density) { 28.dp.toPx() }
+    val latestOnSwipeUp by rememberUpdatedState(onSwipeUpOpenMenu)
+    val latestOnSwipeDown by rememberUpdatedState(onSwipeDownCloseMenu)
+    val latestOnPillBounds by rememberUpdatedState(onActiveModePillBounds)
+
+    val itemBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    var rowContainerWidthPx by remember { mutableFloatStateOf(0f) }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(54.dp)
             .background(PureBlack)
-            .pointerInput(Unit) {
+            .pointerInput(swipeUpThresholdPx, swipeDownThresholdPx) {
                 var accumY = 0f
                 var triggered = false
                 detectVerticalDragGestures(
@@ -671,13 +781,13 @@ fun ModeSelectorRow(
                     onVerticalDrag = { _, dragAmount ->
                         if (triggered) return@detectVerticalDragGestures
                         accumY += dragAmount
-                        if (accumY < -34f) {
+                        if (accumY < -swipeUpThresholdPx) {
                             triggered = true
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSwipeUpOpenMenu()
-                        } else if (accumY > 38f) {
+                            latestOnSwipeUp()
+                        } else if (accumY > swipeDownThresholdPx) {
                             triggered = true
-                            onSwipeDownCloseMenu()
+                            latestOnSwipeDown()
                         }
                     }
                 )
@@ -686,27 +796,37 @@ fun ModeSelectorRow(
         contentAlignment = Alignment.Center
     ) {
         val selectedIndex = modes.indexOf(selectedMode).coerceAtLeast(0)
-        // Fixed item slot width guarantees the active mode pill ALWAYS sits dead-center directly beneath the shutter!
-        val slotWidth = 90.dp
-        val offsetIndex by animateFloatAsState(
-            targetValue = selectedIndex.toFloat(),
+        val targetMetrics = itemBounds[selectedIndex]
+        val targetTranslationX = if (rowContainerWidthPx > 1f && targetMetrics != null) {
+            val itemCenter = targetMetrics.first + targetMetrics.second / 2f
+            (rowContainerWidthPx / 2f) - itemCenter
+        } else {
+            0f
+        }
+
+        val animatedTranslationX by animateFloatAsState(
+            targetValue = targetTranslationX,
             animationSpec = spring(
-                dampingRatio = Spring.DampingRatioLowBouncy,
+                dampingRatio = 0.86f,
                 stiffness = Spring.StiffnessMediumLow
             ),
-            label = "mode_carousel_center_offset"
+            label = "mode_carousel_center_translation"
         )
 
-        BoxWithConstraints(
-            modifier = Modifier.fillMaxSize(),
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    rowContainerWidthPx = coords.size.width.toFloat()
+                },
             contentAlignment = Alignment.CenterStart
         ) {
-            val centerX = maxWidth / 2f
-            val rowStartOffset = centerX - (slotWidth / 2f) - (slotWidth * offsetIndex)
-
             Row(
-                modifier = Modifier.offset(x = rowStartOffset),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .wrapContentWidth(unbounded = true, align = Alignment.Start)
+                    .graphicsLayer { translationX = animatedTranslationX },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 modes.forEachIndexed { index, mode ->
                     val isSelected = mode == selectedMode
@@ -721,7 +841,7 @@ fun ModeSelectorRow(
                         targetValue = when {
                             isSelected -> AccentOrange
                             distance == 1 -> PrimaryWhite
-                            else -> Color(0x6BFFFFFF)
+                            else -> Color(0x8AFFFFFF)
                         },
                         label = "mode_label_color"
                     )
@@ -733,8 +853,22 @@ fun ModeSelectorRow(
 
                     Box(
                         modifier = Modifier
-                            .width(slotWidth)
                             .height(54.dp)
+                            .onGloballyPositioned { coords ->
+                                itemBounds[index] = coords.positionInParent().x to coords.size.width.toFloat()
+                                if (isSelected) {
+                                    // Report the pill's approximate root bounds (centered height 36.dp)
+                                    val rootPos = coords.positionInRoot()
+                                    val pillH = with(density) { 36.dp.toPx() }
+                                    val topOffset = (coords.size.height - pillH) / 2f
+                                    latestOnPillBounds(
+                                        Rect(
+                                            offset = Offset(rootPos.x, rootPos.y + topOffset),
+                                            size = Size(coords.size.width.toFloat(), pillH)
+                                        )
+                                    )
+                                }
+                            }
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -748,7 +882,7 @@ fun ModeSelectorRow(
                                 .height(34.dp)
                                 .clip(CircleShape)
                                 .background(bgColor)
-                                .padding(horizontal = if (isSelected) 16.dp else 8.dp),
+                                .padding(horizontal = if (isSelected) 16.dp else 12.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -756,10 +890,11 @@ fun ModeSelectorRow(
                                 fontFamily = InterFontFamily,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 fontSize = 13.sp,
-                                letterSpacing = 0.45.sp,
+                                letterSpacing = 0.4.sp,
                                 color = textColor,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Visible
                             )
                         }
                     }
@@ -767,18 +902,18 @@ fun ModeSelectorRow(
             }
         }
 
-        // Edge subtle dark fade gradients to match the reference viewport carousel fade
+        // Slim subtle edge fades that never clip or hide visible mode labels like MORE
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .width(44.dp)
+                .width(24.dp)
                 .height(54.dp)
                 .background(Brush.horizontalGradient(listOf(PureBlack, Color.Transparent)))
         )
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .width(56.dp)
+                .width(32.dp)
                 .height(54.dp)
                 .background(Brush.horizontalGradient(listOf(Color.Transparent, PureBlack)))
         )
@@ -790,7 +925,7 @@ fun ModeSelectorRow(
             exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.85f),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 18.dp)
+                .padding(end = 10.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -804,7 +939,7 @@ fun ModeSelectorRow(
                     .testTag("edit_modes_button"),
                 contentAlignment = Alignment.Center
             ) {
-                EditPencilIcon(color = PrimaryWhite, size = 22.dp)
+                EditPencilIcon(color = PrimaryWhite, size = 21.dp)
             }
         }
     }

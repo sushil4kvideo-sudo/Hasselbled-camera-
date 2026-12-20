@@ -115,6 +115,11 @@ enum class SettingsTab {
     PHOTO
 }
 
+enum class QuickMenuSource {
+    SIX_DOT,
+    MODE_SELECTOR
+}
+
 data class CameraSettings(
     val watermarkEnabled: Boolean = false,
     val watermarkText: String = "Shot on Pro Camera",
@@ -133,13 +138,27 @@ data class CameraSettings(
     val saveRawInPro: Boolean = false,
     val videoStabilization: Boolean = true,
     val recordAudio: Boolean = true,
-    val hapticFeedback: Boolean = true
+    val hapticFeedback: Boolean = true,
+    val uiScalePercent: Int = 100
+)
+
+data class RearLensUiOption(
+    val index: Int,
+    val cameraId: String,
+    val physicalId: String?,
+    val label: String,
+    val zoomEquivalent: Float,
+    val isUltraWide: Boolean,
+    val isTelephoto: Boolean,
+    val switchMethodLabel: String,
+    val accessNote: String? = null
 )
 
 data class CameraHardwareCaps(
     val sensorName: String = "Primary Camera",
     val activeCameraId: String = "0",
     val activePhysicalId: String? = null,
+    val activePhysicalIdVerified: String? = null,
     val minZoom: Float = 1.0f,
     val maxZoom: Float = 10f,
     val hasUltraWide: Boolean = false,
@@ -158,6 +177,8 @@ data class CameraHardwareCaps(
     val supportsRawSensor: Boolean = false,
     val supportsSustainedRawVideo: Boolean = false,
     val supportsVideoStabilization: Boolean = false,
+    val ultraHighResSupported: Boolean = false,
+    val maxJpegLabel: String? = null,
     val supports4kVideo: Boolean = false,
     val supports60fps: Boolean = false,
     val supportedVideoResolutions: List<VideoResolution> = listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P),
@@ -167,11 +188,14 @@ data class CameraHardwareCaps(
     ),
     val availableLensCount: Int = 2,
     val rearLensLabels: List<String> = listOf("1×"),
+    val rearLensOptions: List<RearLensUiOption> = emptyList(),
     val auxiliaryNote: String? = null,
     val publicCameraIds: List<String> = emptyList(),
     val logicalPhysicalMap: Map<String, Set<String>> = emptyMap(),
     val apertureLabel: String = "f/1.8",
-    val focalLengthMm: String = "24 mm"
+    val focalLengthMm: String = "24 mm",
+    val lastVideoPipelineStatus: String? = null,
+    val lastPhotoCaptureInfo: String? = null
 )
 
 data class FocusPointUi(
@@ -201,6 +225,7 @@ data class CameraUiState(
     val isProcessingCapture: Boolean = false,
     val panoCapturedCount: Int = 0,
     val activePanel: ActivePanel = ActivePanel.NONE,
+    val quickMenuSource: QuickMenuSource = QuickMenuSource.SIX_DOT,
     val isSettingsOpen: Boolean = false,
     val activeSettingsTab: SettingsTab = SettingsTab.GENERAL,
     val isRecording: Boolean = false,

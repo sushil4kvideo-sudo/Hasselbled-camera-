@@ -7,8 +7,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.AudioManager
 import android.media.MediaActionSound
@@ -17,9 +21,13 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -27,20 +35,15 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraFilter
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.MediaStoreOutputOptions
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
@@ -50,6 +53,7 @@ import com.example.data.CameraUiState
 import com.example.data.FlashMode
 import com.example.data.MoreSubMode
 import com.example.data.PrimaryMode
+import com.example.data.RearLensUiOption
 import com.example.data.VideoFrameRate
 import com.example.data.VideoResolution
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +66,7 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.ln
@@ -69,20 +74,30 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Enhanced CameraX + Camera2 interop + GPU Low-Light Video + Computational Photography engine.
- * - Real auxiliary/hidden physical lens discovery via CameraLensDetector
- * - Encoder-verified device-specific Video Resolution & FPS configs
- * - Capture-synchronized shutter sound (plays ONLY on successful save!)
- * - Multi-frame Night Mode burst capture + alignment + temporal NR
- * - Real Portrait depth bokeh, Tilt-Shift selective blur, Text clarity, and Panorama stitching
- * - Custom GPU EGL/GLSL low-light video recording pipeline (with CameraX fallback)
+ * Rebuilt Camera Engine:
+ * - REAL YUV_420_888 video pipeline via CameraX ImageAnalysis (or native Camera2 ImageReader for
+ *   hidden physical cameras) -> OpenGL ES Y/U/V shaders -> MediaCodec AVC -> MediaMuxer MP4.
+ *   NO SurfaceTexture / GL_TEXTURE_EXTERNAL_OES input and NO silent fallback to unprocessed Recorder!
+ * - TRUE HI_RES capture via native Camera2 ImageReader(JPEG) with API 31+
+ *   SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION + SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION
+ *   and on-disk JPEG dimension verification.
+ * - Real auxiliary & hidden physical lens discovery and optical switching verified against
+ *   CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID.
  */
 class CameraEngine(private val context: Context) {
 
     private val tag = "CameraEngine"
+    private val lensTag = "[LENS]"
+    private val yuvTag = "[YUV_PIPELINE]"
+    private val hiResTag = "[HI_RES]"
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val lensDetector = CameraLensDetector(context)
-    private val gpuVideoPipeline = CustomVideoPipeline(context)
+    private val yuvVideoPipeline = CustomVideoPipeline(context)
+    private val specialCapture = Camera2SpecialCapture(context)
+    private val yuvAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ProCamYuvAnalyzer").apply { priority = Thread.NORM_PRIORITY + 1 }
+    }
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     var discoveryReport: AuxiliaryDiscoveryReport = lensDetector.discoverAll()
@@ -92,10 +107,19 @@ class CameraEngine(private val context: Context) {
     private var camera: Camera? = null
     private var preview: Preview? = null
     private var imageCapture: ImageCapture? = null
-    private var videoCapture: VideoCapture<Recorder>? = null
-    private var gpuPreviewUseCase: Preview? = null
-    private var activeRecording: Recording? = null
-    private var usingGpuVideoRecording = false
+    private var yuvImageAnalysis: ImageAnalysis? = null
+
+    private var usingYuvVideoRecording = false
+    private var usingNativeCam2YuvSession = false
+    private var isCapturingHiRes = false
+    private var activePhysicalIdVerified: String? = null
+    private var lastVideoPipelineStatus: String? = null
+    private var lastPhotoCaptureInfo: String? = null
+    private var tempNativePreviewSurface: Surface? = null
+    private var latestLifecycleOwner: LifecycleOwner? = null
+    private var latestPreviewView: PreviewView? = null
+    private var onCapsCallback: ((CameraHardwareCaps) -> Unit)? = null
+
     private val panoFrames = mutableListOf<Bitmap>()
 
     private val mediaActionSound: MediaActionSound? = runCatching {
@@ -110,10 +134,18 @@ class CameraEngine(private val context: Context) {
     private var boundIsVideo: Boolean? = null
     private var boundAspectRatio: AspectRatioOption? = null
     private var boundVideoRes: VideoResolution? = null
+    private var boundVideoFps: VideoFrameRate? = null
     private var boundHiRes: Boolean? = null
 
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
+    }
+
+    private fun resolveActiveRearLens(selectedIndex: Int): DetectedLensInfo? {
+        val list = discoveryReport.rearLenses
+        return list.getOrNull(selectedIndex)
+            ?: list.firstOrNull { it.lensType == LensType.WIDE_MAIN }
+            ?: list.firstOrNull()
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -124,20 +156,24 @@ class CameraEngine(private val context: Context) {
         onCapsDiscovered: (CameraHardwareCaps) -> Unit,
         onError: (String) -> Unit
     ) {
-        if (usingGpuVideoRecording) return
+        latestLifecycleOwner = lifecycleOwner
+        latestPreviewView = previewView
+        onCapsCallback = onCapsDiscovered
+
+        if (usingYuvVideoRecording || isCapturingHiRes) return
+
         val provider = cameraProvider ?: getCameraProvider(context).also { cameraProvider = it }
-        val activeRearLens = discoveryReport.rearLenses.getOrNull(state.selectedRearLensIndex)
-            ?: discoveryReport.rearLenses.firstOrNull { it.lensType == LensType.WIDE_MAIN }
-            ?: discoveryReport.rearLenses.firstOrNull()
+        val activeRearLens = resolveActiveRearLens(state.selectedRearLensIndex)
         val targetLensKey = if (state.isFrontCamera) {
-            "front_${discoveryReport.frontLens?.cameraId ?: "1"}"
+            "front_${discoveryReport.frontLens?.identityKey ?: "1"}"
         } else {
-            "rear_${activeRearLens?.cameraId ?: "0"}_${activeRearLens?.physicalId ?: "pub"}"
+            "rear_${activeRearLens?.identityKey ?: "0"}"
         }
 
         val isVideo = state.isVideoActive
         val ratio = state.effectiveAspectRatio
         val videoRes = state.videoResolution
+        val videoFps = state.videoFrameRate
         val isHiRes = state.activeMoreSubMode == MoreSubMode.HI_RES
 
         if (camera != null &&
@@ -145,6 +181,7 @@ class CameraEngine(private val context: Context) {
             boundIsVideo == isVideo &&
             boundAspectRatio == ratio &&
             boundVideoRes == videoRes &&
+            boundVideoFps == videoFps &&
             boundHiRes == isHiRes
         ) {
             applyLiveControls(state)
@@ -156,82 +193,171 @@ class CameraEngine(private val context: Context) {
             AspectRatioOption.RATIO_16_9, AspectRatioOption.FULL -> AspectRatio.RATIO_16_9
             else -> AspectRatio.RATIO_4_3
         }
-        val resolutionSelector = ResolutionSelector.Builder()
+        val previewResSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(
                 AspectRatioStrategy(aspectInt, AspectRatioStrategy.FALLBACK_RULE_AUTO)
             )
             .build()
 
-        val previewUseCase = Preview.Builder()
-            .setResolutionSelector(resolutionSelector)
-            .build()
+        val previewBuilder = Preview.Builder()
+            .setResolutionSelector(previewResSelector)
+
+        // Monitor real CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID from the live HAL
+        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
+            object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                        if (phys != null && phys != activePhysicalIdVerified) {
+                            activePhysicalIdVerified = phys
+                            Log.i(lensTag, "Verified live active physical ID: '$phys' (bound=$targetLensKey)")
+                            camera?.let { cam ->
+                                scope.launch {
+                                    onCapsCallback?.invoke(queryHardwareCaps(cam, state.isFrontCamera, activeRearLens))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        val previewUseCase = previewBuilder.build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
+        val targetLens = if (state.isFrontCamera) discoveryReport.frontLens else activeRearLens
+
+        // Photo ImageCapture (note: HI_RES capture itself executes through native Camera2 for SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+        val photoResSelector = if (isHiRes && targetLens?.maxJpegSize != null) {
+            ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(targetLens.maxJpegSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                )
+                .build()
+        } else previewResSelector
+
         val imageCap = ImageCapture.Builder()
-            .setResolutionSelector(resolutionSelector)
+            .setResolutionSelector(photoResSelector)
             .setCaptureMode(
                 when {
                     state.actionModeEnabled -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    isHiRes || state.activeMoreSubMode == MoreSubMode.NIGHT -> ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                     else -> ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                 }
             )
             .setFlashMode(mapImageFlashMode(state.flashMode))
             .build()
 
-        val quality = when (videoRes) {
-            VideoResolution.RES_720P -> Quality.HD
-            VideoResolution.RES_1080P -> Quality.FHD
-            VideoResolution.RES_4K -> Quality.UHD
-        }
-        val recorder = Recorder.Builder()
-            .setQualitySelector(
-                QualitySelector.fromOrderedList(
-                    listOf(quality, Quality.FHD, Quality.HD, Quality.SD)
-                )
+        // REAL YUV_420_888 ImageAnalysis configured with exact verified YUV output size (NO competing Preview!)
+        val matchedVideoCfg = resolveVerifiedVideoConfig(targetLens, videoRes)
+        val targetYuvSize = matchedVideoCfg?.let { Size(it.width, it.height) } ?: Size(1920, 1080)
+        val yuvResSelector = ResolutionSelector.Builder()
+            .setResolutionStrategy(
+                ResolutionStrategy(targetYuvSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
             )
             .build()
-        val videoCap = VideoCapture.withOutput(recorder)
+
+        val analysisBuilder = ImageAnalysis.Builder()
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setResolutionSelector(yuvResSelector)
+            .setImageQueueDepth(2)
+
+        Camera2Interop.Extender(analysisBuilder).apply {
+            val fps = videoFps.value
+            val minFps = if (state.lowLightVideoBoost) fps.coerceAtMost(24) else fps.coerceAtMost(30)
+            setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(minFps, fps))
+            setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            )
+        }
+        val analysisUseCase = analysisBuilder.build()
 
         try {
             provider.unbindAll()
             val bound = if (isVideo) {
-                provider.bindToLifecycle(lifecycleOwner, selector, previewUseCase, videoCap)
+                Log.i(
+                    yuvTag,
+                    "Binding CameraX Preview + YUV_420_888 ImageAnalysis (no competing Preview/Recorder): " +
+                        "lens=$targetLensKey targetYuv=${targetYuvSize.width}x${targetYuvSize.height} " +
+                        "verified=${matchedVideoCfg?.verifiedYuvStream == true} fps=${videoFps.value}"
+                )
+                provider.bindToLifecycle(lifecycleOwner, selector, previewUseCase, analysisUseCase)
             } else {
                 provider.bindToLifecycle(lifecycleOwner, selector, previewUseCase, imageCap)
             }
             camera = bound
             preview = previewUseCase
             imageCapture = imageCap
-            videoCapture = videoCap
+            yuvImageAnalysis = analysisUseCase
+            activePhysicalIdVerified = null
             boundLensKey = targetLensKey
             boundIsVideo = isVideo
             boundAspectRatio = ratio
             boundVideoRes = videoRes
+            boundVideoFps = videoFps
             boundHiRes = isHiRes
 
             val caps = queryHardwareCaps(bound, state.isFrontCamera, activeRearLens)
             onCapsDiscovered(caps)
             applyLiveControls(state)
         } catch (t: Throwable) {
-            Log.e(tag, "Failed to bind camera use cases for $targetLensKey", t)
+            Log.e(tag, "Failed to bind camera use cases for $targetLensKey (isVideo=$isVideo)", t)
             onError(t.localizedMessage ?: "Unable to start camera")
         }
+    }
+
+    private fun resolveVerifiedVideoConfig(
+        lens: DetectedLensInfo?,
+        requestedRes: VideoResolution
+    ): SupportedVideoConfig? {
+        val configs = lens?.supportedVideoConfigs.orEmpty()
+        return configs.firstOrNull { it.resolution == requestedRes }
+            ?: configs.maxByOrNull { it.width.toLong() * it.height.toLong() }
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
     private fun buildCameraSelector(isFront: Boolean, rearLens: DetectedLensInfo?): CameraSelector {
         if (isFront) {
-            return CameraSelector.DEFAULT_FRONT_CAMERA
+            val frontId = discoveryReport.frontLens?.cameraId
+            return if (frontId != null) {
+                CameraSelector.Builder()
+                    .addCameraFilter(CameraFilter { infos ->
+                        infos.filter { info ->
+                            runCatching { Camera2CameraInfo.from(info).cameraId == frontId }.getOrDefault(false)
+                        }.ifEmpty { infos }
+                    })
+                    .requireLensFacing(CameraSelector.LENS_FACING_FRONT)
+                    .build()
+            } else CameraSelector.DEFAULT_FRONT_CAMERA
         }
-        val targetId = rearLens?.cameraId
+
+        // If a physical sub-camera is ALSO exposed as a standalone public ID, bind that exact sensor directly!
+        val targetId = when {
+            rearLens?.physicalId != null && rearLens.isStandalonePublic -> rearLens.physicalId
+            rearLens != null -> rearLens.cameraId
+            else -> null
+        }
+
+        Log.i(
+            lensTag,
+            "buildCameraSelector: targetPublicId='$targetId' lens=${rearLens?.identityKey} switch=${rearLens?.switchMethod}"
+        )
+
         return if (targetId != null) {
             CameraSelector.Builder()
                 .addCameraFilter(CameraFilter { infos ->
                     val matched = infos.filter { info ->
                         runCatching { Camera2CameraInfo.from(info).cameraId == targetId }.getOrDefault(false)
                     }
-                    matched.ifEmpty { infos }
+                    if (matched.isEmpty()) {
+                        Log.w(lensTag, "CameraX did not expose ID '$targetId' in available camera list; keeping default")
+                        infos
+                    } else matched
                 })
                 .requireLensFacing(CameraSelector.LENS_FACING_BACK)
                 .build()
@@ -260,20 +386,40 @@ class CameraEngine(private val context: Context) {
             listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
         }
         val fpsMap = supportedConfigs.associate { it.resolution to it.supportedFps }
-        val supports4k = resList.contains(VideoResolution.RES_4K)
-        val supports60 = supportedConfigs.any { it.supportedFps.contains(VideoFrameRate.FPS_60) }
-
-        val hasUltra = discoveryReport.rearLenses.any { it.lensType == LensType.ULTRA_WIDE } ||
-            (zoomState?.minZoomRatio ?: 1.0f) <= 0.7f
-        val hasTele = discoveryReport.rearLenses.any { it.lensType == LensType.TELEPHOTO }
+        val supports4k = supportedConfigs.any { it.resolution == VideoResolution.RES_4K && it.verifiedYuvStream }
+        val supports60 = supportedConfigs.any { it.supportedFps.contains(VideoFrameRate.FPS_60) && it.verifiedYuvStream }
 
         val realZoomMin = (zoomState?.minZoomRatio ?: 1.0f)
         val realZoomMax = (zoomState?.maxZoomRatio ?: 10.0f)
 
+        // Strict hardware-based ultra-wide / tele detection from real discovered lenses (NO fake zoom-ratio guess alone)
+        val hasUltra = discoveryReport.rearLenses.any { it.lensType == LensType.ULTRA_WIDE }
+        val hasTele = discoveryReport.rearLenses.any { it.lensType == LensType.TELEPHOTO }
+
+        val rearOptions = discoveryReport.rearLenses.mapIndexed { idx, lens ->
+            RearLensUiOption(
+                index = idx,
+                cameraId = lens.cameraId,
+                physicalId = lens.physicalId,
+                label = lens.label,
+                zoomEquivalent = lens.zoomEquivalent,
+                isUltraWide = lens.lensType == LensType.ULTRA_WIDE,
+                isTelephoto = lens.lensType == LensType.TELEPHOTO,
+                switchMethodLabel = lens.switchMethod.name,
+                accessNote = lens.accessNote
+            )
+        }
+
         val rearLabels = buildList {
-            if (hasUltra) add("0.6")
-            add("1×")
-            if (realZoomMax >= 2.0f) add("2")
+            rearOptions.forEach { opt -> add(opt.label) }
+            if (none { it == "1×" }) add("1×")
+            if (realZoomMax >= 2.0f && none { it == "2" }) add("2")
+        }
+
+        val bestMaxJpeg = targetLens?.maxResJpegSize ?: targetLens?.maxJpegSize
+        val maxJpegLabel = bestMaxJpeg?.let {
+            val mp = (it.width.toLong() * it.height.toLong()) / 1_000_000.0
+            String.format(Locale.US, "%d×%d (%.1f MP)", it.width, it.height, mp)
         }
 
         return CameraHardwareCaps(
@@ -284,6 +430,7 @@ class CameraEngine(private val context: Context) {
             },
             activeCameraId = camId,
             activePhysicalId = targetLens?.physicalId,
+            activePhysicalIdVerified = activePhysicalIdVerified,
             minZoom = realZoomMin,
             maxZoom = realZoomMax,
             hasUltraWide = hasUltra,
@@ -302,17 +449,22 @@ class CameraEngine(private val context: Context) {
             supportsRawSensor = targetLens?.supportsRawSensor == true,
             supportsSustainedRawVideo = targetLens?.supportsSustainedRawVideo == true,
             supportsVideoStabilization = targetLens?.supportsVideoStabilization == true,
+            ultraHighResSupported = targetLens?.supportsUltraHighResSensor == true,
+            maxJpegLabel = maxJpegLabel,
             supports4kVideo = supports4k,
             supports60fps = supports60,
             supportedVideoResolutions = resList,
             supportedFpsByRes = fpsMap,
             availableLensCount = discoveryReport.rearLenses.size + if (discoveryReport.frontLens != null) 1 else 0,
             rearLensLabels = rearLabels,
+            rearLensOptions = rearOptions,
             auxiliaryNote = discoveryReport.inaccessibleNote,
             publicCameraIds = discoveryReport.allPublicCameraIds,
             logicalPhysicalMap = discoveryReport.logicalMultiCamPhysicalIds,
             apertureLabel = String.format(Locale.US, "f/%.1f", targetLens?.aperture ?: 1.8f),
-            focalLengthMm = "${targetLens?.focalLength35mmEquiv ?: 24} mm"
+            focalLengthMm = "${targetLens?.focalLength35mmEquiv ?: 24} mm",
+            lastVideoPipelineStatus = lastVideoPipelineStatus,
+            lastPhotoCaptureInfo = lastPhotoCaptureInfo
         )
     }
 
@@ -342,7 +494,6 @@ class CameraEngine(private val context: Context) {
         val c2Control = runCatching { Camera2CameraControl.from(cam.cameraControl) }.getOrNull() ?: return
         val builder = CaptureRequestOptions.Builder()
 
-        // Video stabilization wired directly to Camera2
         if (state.isVideoActive && state.settings.videoStabilization && caps.supportsVideoStabilization) {
             builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
@@ -355,7 +506,6 @@ class CameraEngine(private val context: Context) {
             )
         }
 
-        // Mode-specific Camera2 tuning
         when {
             state.activeMoreSubMode == MoreSubMode.MACRO && caps.supportsManualFocus -> {
                 builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -417,7 +567,6 @@ class CameraEngine(private val context: Context) {
             }
         }
 
-        // Video target frame rate & low-light flicker reduction
         if (state.isVideoActive) {
             val fps = state.videoFrameRate.value
             val minFps = if (state.lowLightVideoBoost) fps.coerceAtMost(24) else fps.coerceAtMost(30)
@@ -448,32 +597,23 @@ class CameraEngine(private val context: Context) {
         runCatching { cam.cameraControl.startFocusAndMetering(action) }
     }
 
-    /**
-     * Plays shutter click strictly on successful capture completion (never on tap or failure),
-     * respecting user shutter sound toggle and device ringer policy.
-     */
     private fun playShutterSuccessSound(soundEnabled: Boolean) {
         if (!soundEnabled) return
-        val isSilent = audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT
-        if (isSilent) return
+        if (audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) return
         runCatching { mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK) }
     }
 
-    /**
-     * Unified capture entry point routing each mode to its REAL processing implementation:
-     * - NIGHT: Multi-frame burst capture -> alignment -> temporal NR -> tone mapping
-     * - PORTRAIT: Real background depth-blur bokeh according to portraitBlurLevel
-     * - TILT-SHIFT: Real selective focus blur rendered directly into the saved JPEG
-     * - TEXT: Document clarity enhancement
-     * - PANO: Keyframe accumulation + horizontal stitching
-     * - PHOTO / PRO / HI-RES / MACRO: Full-quality MediaStore capture
-     */
     fun captureForActiveMode(
         state: CameraUiState,
         onProcessingChanged: (Boolean) -> Unit,
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
+        if (state.activeMoreSubMode == MoreSubMode.HI_RES) {
+            captureTrueHiRes(state, onProcessingChanged, onSaved, onError)
+            return
+        }
+
         val cap = imageCapture ?: run {
             onError("Camera not ready")
             return
@@ -521,6 +661,72 @@ class CameraEngine(private val context: Context) {
             }
             else -> {
                 takeStandardPhoto(cap, state, onSaved, onError)
+            }
+        }
+    }
+
+    /**
+     * TRUE HI_RES capture path: unbinds CameraX, executes native Camera2 still capture using
+     * API 31+ SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION + MAXIMUM_RESOLUTION JPEG (or largest normal
+     * JPEG size if ultra-high-res capability is absent), verifies saved JPEG dimensions on disk,
+     * and cleanly rebinds CameraX.
+     */
+    private fun captureTrueHiRes(
+        state: CameraUiState,
+        onProcessingChanged: (Boolean) -> Unit,
+        onSaved: (Uri, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isCapturingHiRes) return
+        val lens = if (state.isFrontCamera) discoveryReport.frontLens else resolveActiveRearLens(state.selectedRearLensIndex)
+        if (lens == null) {
+            onError("No active camera available for Hi-Res capture")
+            return
+        }
+
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val evIndex = (state.evValue / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+
+        isCapturingHiRes = true
+        onProcessingChanged(true)
+
+        scope.launch {
+            try {
+                // Release CameraX lock before opening native Camera2 device
+                cameraProvider?.unbindAll()
+                camera = null
+                boundLensKey = ""
+
+                val result = specialCapture.captureHiResPhoto(
+                    lens = lens,
+                    flashMode = state.flashMode,
+                    evIndex = evIndex,
+                    zoomRatio = state.zoomRatio,
+                    displayRotationDegrees = displayRotDeg
+                )
+
+                result.onSuccess { hr ->
+                    lastPhotoCaptureInfo = "${hr.savedWidth}×${hr.savedHeight} (${String.format(Locale.US, "%.1f", hr.megapixels)} MP · ${hr.pixelModeLabel})"
+                    playShutterSuccessSound(state.settings.shutterSound)
+                    onSaved(hr.uri, hr.toastMessage)
+                }.onFailure { err ->
+                    Log.e(hiResTag, "True HI_RES capture failed", err)
+                    onError(err.localizedMessage ?: "Hi-Res capture failed")
+                }
+            } finally {
+                isCapturingHiRes = false
+                onProcessingChanged(false)
+                // Cleanly restore CameraX preview session
+                val owner = latestLifecycleOwner
+                val pv = latestPreviewView
+                val cb = onCapsCallback
+                if (owner != null && pv != null && cb != null) {
+                    bindCamera(owner, pv, state, cb) { err ->
+                        Log.e(hiResTag, "Failed rebinding CameraX after HI_RES capture: $err")
+                    }
+                }
             }
         }
     }
@@ -672,10 +878,15 @@ class CameraEngine(private val context: Context) {
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    // Shutter click synchronized strictly with successful capture!
                     playShutterSuccessSound(state.settings.shutterSound)
-                    val msg = if (state.activeMoreSubMode == MoreSubMode.HI_RES) "Hi-Res photo saved" else "Photo saved"
-                    outputFileResults.savedUri?.let { onSaved(it, msg) }
+                    val uri = outputFileResults.savedUri ?: return
+                    val dims = readSavedJpegBounds(uri)
+                    if (dims != null) {
+                        val mp = (dims.first.toLong() * dims.second.toLong()) / 1_000_000.0
+                        lastPhotoCaptureInfo = "${dims.first}×${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                        Log.i(hiResTag, "Standard photo saved: ${dims.first}x${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)")
+                    }
+                    onSaved(uri, "Photo saved")
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -684,6 +895,14 @@ class CameraEngine(private val context: Context) {
                 }
             }
         )
+    }
+
+    private fun readSavedJpegBounds(uri: Uri): Pair<Int, Int>? {
+        return runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+        }.getOrNull()
     }
 
     private suspend fun captureSingleBitmap(cap: ImageCapture, mirror: Boolean): Bitmap? =
@@ -735,7 +954,8 @@ class CameraEngine(private val context: Context) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/ProCamera")
                 }
             }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return@withContext null
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                ?: return@withContext null
             val ok = runCatching {
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
@@ -748,8 +968,12 @@ class CameraEngine(private val context: Context) {
         }
 
     /**
-     * Starts video recording using our custom GPU Low-Light Processing Pipeline (EGL/GLSL -> MediaCodec -> MediaMuxer)
-     * whenever API 26+ is available; gracefully falls back to CameraX Recorder if hardware EGL rejects config.
+     * Starts video recording through the REAL YUV_420_888 -> GPU GLSL -> MediaCodec AVC -> MediaMuxer pipeline.
+     * - For standalone or logical-zoom-ratio cameras: attaches analyzer directly to CameraX YUV_420_888 ImageAnalysis
+     *   (zero competing Preview use cases, live PreviewView stays uninterrupted).
+     * - For hidden physical cameras requiring OutputConfiguration.setPhysicalCameraId(): opens native Camera2
+     *   ImageReader(YUV_420_888) session feeding the exact same GPU pipeline.
+     * - NEVER silently falls back to unprocessed CameraX Recorder!
      */
     @SuppressLint("MissingPermission")
     fun startVideoRecording(
@@ -760,144 +984,176 @@ class CameraEngine(private val context: Context) {
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
-        if (activeRecording != null || usingGpuVideoRecording) return
-        val activeRear = discoveryReport.rearLenses.getOrNull(state.selectedRearLensIndex)
-        val matchedConfig = (if (state.isFrontCamera) discoveryReport.frontLens else activeRear)
-            ?.supportedVideoConfigs
-            ?.firstOrNull { it.resolution == state.videoResolution }
-
-        val targetW = matchedConfig?.width ?: when (state.videoResolution) {
-            VideoResolution.RES_720P -> 1280
-            VideoResolution.RES_1080P -> 1920
-            VideoResolution.RES_4K -> 3840
-        }
-        val targetH = matchedConfig?.height ?: when (state.videoResolution) {
-            VideoResolution.RES_720P -> 720
-            VideoResolution.RES_1080P -> 1080
-            VideoResolution.RES_4K -> 2160
-        }
-        val bitrate = matchedConfig?.maxBitrateBps ?: 16_000_000
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && cameraProvider != null && preview != null) {
-            usingGpuVideoRecording = true
-            if (state.settings.shutterSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
-                runCatching { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) }
-            }
-            gpuVideoPipeline.prepareAndStart(
-                width = targetW,
-                height = targetH,
-                fps = state.videoFrameRate.value,
-                bitrateBps = bitrate,
-                recordAudio = hasAudioPermission && state.settings.recordAudio,
-                lowLightBoost = state.lowLightVideoBoost,
-                onReadySurface = { gpuSurface ->
-                    scope.launch {
-                        runCatching {
-                            val gpuUseCase = Preview.Builder()
-                                .build()
-                                .apply {
-                                    setSurfaceProvider { req ->
-                                        req.provideSurface(gpuSurface, ContextCompat.getMainExecutor(context)) {}
-                                    }
-                                }
-                            gpuPreviewUseCase = gpuUseCase
-                            val selector = buildCameraSelector(state.isFrontCamera, activeRear)
-                            cameraProvider?.unbindAll()
-                            camera = cameraProvider?.bindToLifecycle(lifecycleOwner, selector, preview, gpuUseCase)
-                            onStarted()
-                        }.onFailure { err ->
-                            Log.e(tag, "GPU surface bind failed, falling back to CameraX Recorder", err)
-                            usingGpuVideoRecording = false
-                            gpuVideoPipeline.stop()
-                            startFallbackCameraXVideo(state, hasAudioPermission, onStarted, onSaved, onError)
-                        }
-                    }
-                },
-                onSaved = { uri ->
-                    usingGpuVideoRecording = false
-                    onSaved(uri, "Low-light GPU video saved (${state.videoResolution.label}·${state.videoFrameRate.value})")
-                },
-                onError = { err ->
-                    usingGpuVideoRecording = false
-                    onError(err)
-                }
-            )
+        if (usingYuvVideoRecording || isCapturingHiRes) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            onError("YUV GPU video pipeline requires Android 8.0+ (API 26)")
             return
         }
 
-        startFallbackCameraXVideo(state, hasAudioPermission, onStarted, onSaved, onError)
-    }
+        val activeRear = resolveActiveRearLens(state.selectedRearLensIndex)
+        val targetLens = if (state.isFrontCamera) discoveryReport.frontLens else activeRear
+        val matchedConfig = resolveVerifiedVideoConfig(targetLens, state.videoResolution)
 
-    @SuppressLint("MissingPermission")
-    private fun startFallbackCameraXVideo(
-        state: CameraUiState,
-        hasAudioPermission: Boolean,
-        onStarted: () -> Unit,
-        onSaved: (Uri, String) -> Unit,
-        onError: (String) -> Unit
-    ) {
-        val cap = videoCapture ?: run {
-            onError("Video engine not ready")
+        if (matchedConfig == null || !matchedConfig.verifiedYuvStream) {
+            val msg = "No verified YUV_420_888 stream available for ${state.videoResolution.label} on this lens"
+            Log.e(yuvTag, msg)
+            onError(msg)
             return
         }
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "VID_$timestamp")
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/ProCamera")
-            }
-        }
-        val mediaStoreOutput = MediaStoreOutputOptions.Builder(
-            context.contentResolver,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        ).setContentValues(contentValues).build()
 
-        val pending = cap.output.prepareRecording(context, mediaStoreOutput).apply {
-            if (hasAudioPermission && state.settings.recordAudio) withAudioEnabled()
+        val targetW = matchedConfig.width
+        val targetH = matchedConfig.height
+        val targetFps = if (matchedConfig.supportedFps.contains(state.videoFrameRate)) {
+            state.videoFrameRate.value
+        } else {
+            matchedConfig.supportedFps.firstOrNull()?.value ?: 30
         }
-        activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> {
-                    if (state.settings.shutterSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
-                        runCatching { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) }
-                    }
-                    onStarted()
-                }
-                is VideoRecordEvent.Finalize -> {
-                    activeRecording = null
-                    if (event.hasError()) {
-                        onError("Recording error (${event.error})")
+        val bitrate = matchedConfig.maxBitrateBps
+        val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+        val orientationHint = computeOrientationHint(
+            cameraId = targetLens?.physicalId ?: targetLens?.cameraId,
+            isFront = state.isFrontCamera,
+            displayRotDeg = displayRotDeg
+        )
+
+        val needNativePhysicalSession = !state.isFrontCamera &&
+            targetLens != null &&
+            targetLens.physicalId != null &&
+            !targetLens.isStandalonePublic &&
+            targetLens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG
+
+        usingYuvVideoRecording = true
+        lastVideoPipelineStatus = "Starting YUV_420_888 ${targetW}x${targetH} @ ${targetFps}fps"
+
+        if (state.settings.shutterSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
+            runCatching { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) }
+        }
+
+        Log.i(
+            yuvTag,
+            "Requesting YUV recording: lens=${targetLens?.identityKey} nativePhys=$needNativePhysicalSession " +
+                "input=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
+                "encoder=${matchedConfig.encoderName}"
+        )
+
+        yuvVideoPipeline.prepareAndStart(
+            width = targetW,
+            height = targetH,
+            fps = targetFps,
+            bitrateBps = bitrate,
+            orientationHint = orientationHint,
+            recordAudio = hasAudioPermission && state.settings.recordAudio,
+            lowLightBoost = state.lowLightVideoBoost,
+            onReady = {
+                scope.launch {
+                    if (needNativePhysicalSession && targetLens != null) {
+                        usingNativeCam2YuvSession = true
+                        cameraProvider?.unbindAll()
+                        camera = null
+                        boundLensKey = ""
+
+                        // Re-use PreviewView's TextureView surfaceTexture if available (without taking ownership of it)
+                        val tv = latestPreviewView?.getChildAt(0) as? TextureView
+                        val previewSurface = tv?.takeIf { it.isAvailable && it.surfaceTexture != null }
+                            ?.let { Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s } }
+
+                        specialCapture.startNativeYuvVideoSession(
+                            lens = targetLens,
+                            previewSurface = previewSurface,
+                            yuvWidth = targetW,
+                            yuvHeight = targetH,
+                            targetFps = targetFps,
+                            displayRotationDegrees = displayRotDeg,
+                            pipeline = yuvVideoPipeline,
+                            onActivePhysicalId = { physId ->
+                                activePhysicalIdVerified = physId
+                            },
+                            onStarted = onStarted,
+                            onError = { err ->
+                                Log.e(yuvTag, "Native physical YUV session failed: $err")
+                                usingYuvVideoRecording = false
+                                usingNativeCam2YuvSession = false
+                                lastVideoPipelineStatus = "ERROR: $err"
+                                yuvVideoPipeline.stop()
+                                releaseTempNativeSurface()
+                                onError(err)
+                            }
+                        )
                     } else {
-                        event.outputResults.outputUri.takeIf { it != Uri.EMPTY }?.let {
-                            onSaved(it, "Video saved (${state.videoResolution.label})")
+                        val analysis = yuvImageAnalysis
+                        if (analysis == null) {
+                            usingYuvVideoRecording = false
+                            lastVideoPipelineStatus = "ERROR: YUV ImageAnalysis not bound"
+                            yuvVideoPipeline.stop()
+                            onError("YUV ImageAnalysis not ready — please retry")
+                            return@launch
                         }
+                        analysis.setAnalyzer(yuvAnalyzerExecutor) { imageProxy ->
+                            // Guarantees imageProxy.close() inside finally
+                            yuvVideoPipeline.submitYuvFrame(imageProxy)
+                        }
+                        onStarted()
                     }
                 }
+            },
+            onSaved = { uri, stats ->
+                usingYuvVideoRecording = false
+                if (stats != null) {
+                    lastVideoPipelineStatus = stats.toSummaryLine()
+                    Log.i(yuvTag, "Saved clip summary: ${stats.toSummaryLine()}")
+                }
+                val toast = if (stats != null && stats.nativeResolutionMatch) {
+                    "YUV video saved (${stats.actualInputWidth}×${stats.actualInputHeight}·${stats.targetFps})"
+                } else if (stats != null) {
+                    "YUV video saved (input ${stats.actualInputWidth}×${stats.actualInputHeight})"
+                } else {
+                    "YUV video saved"
+                }
+                onSaved(uri, toast)
+            },
+            onError = { err ->
+                usingYuvVideoRecording = false
+                lastVideoPipelineStatus = "ERROR: $err"
+                Log.e(yuvTag, "YUV video recording failed: $err")
+                onError(err)
             }
-        }
+        )
     }
 
     fun stopVideoRecording(playSound: Boolean) {
-        if (usingGpuVideoRecording) {
-            gpuVideoPipeline.stop()
-            usingGpuVideoRecording = false
-            boundIsVideo = null // force clean rebind back to preview+recorder
-        } else {
-            activeRecording?.stop()
-            activeRecording = null
+        if (usingYuvVideoRecording) {
+            yuvImageAnalysis?.clearAnalyzer()
+            if (usingNativeCam2YuvSession) {
+                specialCapture.stopNativeYuvVideoSession()
+                releaseTempNativeSurface()
+                usingNativeCam2YuvSession = false
+                boundIsVideo = null // force clean CameraX rebind when exiting native physical session
+            }
+            yuvVideoPipeline.stop()
+            usingYuvVideoRecording = false
         }
         if (playSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
             runCatching { mediaActionSound?.play(MediaActionSound.STOP_VIDEO_RECORDING) }
         }
     }
 
+    private fun releaseTempNativeSurface() {
+        runCatching { tempNativePreviewSurface?.release() }
+        tempNativePreviewSurface = null
+    }
+
     fun release() {
-        runCatching { if (usingGpuVideoRecording) gpuVideoPipeline.stop() }
-        runCatching { activeRecording?.stop() }
-        activeRecording = null
+        runCatching {
+            yuvImageAnalysis?.clearAnalyzer()
+            if (usingNativeCam2YuvSession) specialCapture.stopNativeYuvVideoSession()
+            releaseTempNativeSurface()
+            if (usingYuvVideoRecording) yuvVideoPipeline.stop()
+        }
+        usingYuvVideoRecording = false
+        usingNativeCam2YuvSession = false
         panoFrames.forEach { runCatching { it.recycle() } }
         panoFrames.clear()
+        runCatching { yuvAnalyzerExecutor.shutdown() }
         runCatching { mediaActionSound?.release() }
         runCatching { cameraProvider?.unbindAll() }
     }
@@ -907,6 +1163,27 @@ class CameraEngine(private val context: Context) {
         FlashMode.ON -> ImageCapture.FLASH_MODE_ON
         FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
         FlashMode.ALWAYS_ON -> ImageCapture.FLASH_MODE_OFF
+    }
+
+    private fun rotationEnumToDegrees(rotation: Int): Int = when (rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    private fun computeOrientationHint(cameraId: String?, isFront: Boolean, displayRotDeg: Int): Int {
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val sensorOrient = (if (cameraId != null) {
+            runCatching {
+                cm.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION)
+            }.getOrNull()
+        } else null) ?: if (isFront) 270 else 90
+        return if (isFront) {
+            (sensorOrient + displayRotDeg) % 360
+        } else {
+            (sensorOrient - displayRotDeg + 360) % 360
+        }
     }
 
     private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {

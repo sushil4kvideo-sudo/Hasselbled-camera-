@@ -6,11 +6,15 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -18,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -30,13 +35,20 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.util.lerp
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.requiredSize
 import com.example.ui.theme.GlassBorderBottom
 import com.example.ui.theme.GlassBorderHighlight
 import com.example.ui.theme.GlassBorderMid
@@ -139,7 +151,7 @@ fun FrostedGlassPanel(
     darkOpacityBoost: Float = 1.0f,
     content: @Composable BoxScope.() -> Unit
 ) {
-    var panelBounds by mutableStateOf(Rect.Zero)
+    var panelBounds by remember { mutableStateOf(Rect.Zero) }
     val frame = backdropState.blurredFrame
     val previewBounds = backdropState.previewBoundsInRoot
 
@@ -331,3 +343,140 @@ private fun verticalBlur(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
  * Convenience helper for checking if API 31+ RenderEffect is available on the device.
  */
 fun isHardwareRenderEffectSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+/**
+ * Single continuous liquid-glass morph surface that expands seamlessly from any pill's exact
+ * screen Rect into the full expanded menu Rect (and shrinks right back into the pill on close)
+ * with zero pop, flicker, or break in between.
+ */
+@Composable
+fun MorphingGlassOverlay(
+    expanded: Boolean,
+    sourceRectInRoot: Rect,
+    backdropState: LiveBackdropState,
+    containerOriginInRoot: Offset,
+    targetAlignment: Alignment,
+    targetModifier: Modifier = Modifier,
+    sourceCornerRadius: Dp = 24.dp,
+    targetCornerRadius: Dp = 32.dp,
+    topTint: Color = GlassTintTopLight,
+    midTint: Color = GlassTintMidDark,
+    bottomTint: Color = GlassTintBottomDeep,
+    sourceTint: Color? = null,
+    shadowElevation: Dp = 20.dp,
+    modifier: Modifier = Modifier,
+    collapsedContent: @Composable (BoxScope.() -> Unit)? = null,
+    expandedContent: @Composable BoxScope.() -> Unit
+) {
+    val progress by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.86f,
+            stiffness = 380f
+        ),
+        label = "glass_morph_progress"
+    )
+
+    if (!expanded && progress < 0.005f) return
+
+    val density = LocalDensity.current
+    var targetRectInRoot by remember { mutableStateOf(Rect.Zero) }
+
+    Box(modifier = modifier) {
+        // Hidden measurement ghost keeps target layout size exact & non-reflowing during morph
+        Box(
+            modifier = Modifier
+                .align(targetAlignment)
+                .then(targetModifier)
+                .onGloballyPositioned { coords ->
+                    val pos = coords.positionInRoot()
+                    val size = Size(coords.size.width.toFloat(), coords.size.height.toFloat())
+                    if (size.width > 1f && size.height > 1f) {
+                        targetRectInRoot = Rect(pos, size)
+                    }
+                }
+                .graphicsLayer { alpha = 0f }
+        ) {
+            expandedContent()
+        }
+
+        if (targetRectInRoot.width > 1f && targetRectInRoot.height > 1f) {
+            val effectiveSource = if (sourceRectInRoot.width > 1f && sourceRectInRoot.height > 1f) {
+                sourceRectInRoot
+            } else {
+                // Graceful fallback: centered collapsed pill along the bottom/top edge of target
+                val fallbackW = (targetRectInRoot.width * 0.28f).coerceAtLeast(80f)
+                val fallbackH = (targetRectInRoot.height * 0.22f).coerceAtLeast(48f)
+                val fx = targetRectInRoot.center.x - fallbackW / 2f
+                val fy = targetRectInRoot.bottom - fallbackH
+                Rect(Offset(fx, fy), Size(fallbackW, fallbackH))
+            }
+
+            val p = progress.coerceIn(0f, 1f)
+            val rawLeft = lerp(effectiveSource.left, targetRectInRoot.left, p) - containerOriginInRoot.x
+            val rawTop = lerp(effectiveSource.top, targetRectInRoot.top, p) - containerOriginInRoot.y
+            val rawW = lerp(effectiveSource.width, targetRectInRoot.width, p).coerceAtLeast(1f)
+            val rawH = lerp(effectiveSource.height, targetRectInRoot.height, p).coerceAtLeast(1f)
+
+            val cornerDp = lerp(sourceCornerRadius, targetCornerRadius, p)
+            val shape = RoundedCornerShape(cornerDp)
+
+            val widthDp = with(density) { rawW.toDp() }
+            val heightDp = with(density) { rawH.toDp() }
+            val targetWidthDp = with(density) { targetRectInRoot.width.toDp() }
+            val targetHeightDp = with(density) { targetRectInRoot.height.toDp() }
+
+            val contentAlpha = ((p - 0.16f) / 0.50f).coerceIn(0f, 1f)
+            val contentScale = lerp(0.92f, 1f, p)
+            val pillAlpha = (1f - p * 3.4f).coerceIn(0f, 1f)
+            val sourceBlend = (1f - p * 2.1f).coerceIn(0f, 1f)
+
+            val morphedTopTint = if (sourceTint != null) androidx.compose.ui.graphics.lerp(topTint, sourceTint, sourceBlend) else topTint
+            val morphedMidTint = if (sourceTint != null) androidx.compose.ui.graphics.lerp(midTint, sourceTint, sourceBlend) else midTint
+            val morphedBottomTint = if (sourceTint != null) androidx.compose.ui.graphics.lerp(bottomTint, sourceTint, sourceBlend) else bottomTint
+
+            FrostedGlassPanel(
+                shape = shape,
+                backdropState = backdropState,
+                topTint = morphedTopTint,
+                midTint = morphedMidTint,
+                bottomTint = morphedBottomTint,
+                shadowElevation = shadowElevation * p,
+                modifier = Modifier
+                    .offset { IntOffset(rawLeft.roundToInt(), rawTop.roundToInt()) }
+                    .size(widthDp, heightDp)
+                    .graphicsLayer {
+                        // Subtle opacity ramp only at the very tail of collapse so pill swaps seamlessly
+                        alpha = if (expanded) 1f else (p * 5f).coerceIn(0f, 1f)
+                    }
+            ) {
+                // Expanded content stays pinned at its full measured dimensions and clips cleanly inside morphing glass
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .requiredSize(targetWidthDp, targetHeightDp)
+                        .graphicsLayer {
+                            alpha = contentAlpha
+                            scaleX = contentScale
+                            scaleY = contentScale
+                        }
+                ) {
+                    expandedContent()
+                }
+
+                // Optional collapsed pill label/icon smoothly dissolves out at start of morph
+                if (collapsedContent != null && pillAlpha > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .graphicsLayer { alpha = pillAlpha },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        collapsedContent()
+                    }
+                }
+            }
+        }
+    }
+}
+

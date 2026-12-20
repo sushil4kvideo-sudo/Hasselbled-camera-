@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -35,6 +36,7 @@ class SettingsRepository(private val context: Context) {
         val VIDEO_STABILIZATION = booleanPreferencesKey("video_stabilization")
         val RECORD_AUDIO = booleanPreferencesKey("record_audio")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
+        val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map { prefs ->
@@ -64,7 +66,8 @@ class SettingsRepository(private val context: Context) {
             saveRawInPro = prefs[Keys.SAVE_RAW_PRO] ?: false,
             videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
             recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
-            hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true
+            hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+            uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150)
         )
     }
 
@@ -96,7 +99,8 @@ class SettingsRepository(private val context: Context) {
                 saveRawInPro = prefs[Keys.SAVE_RAW_PRO] ?: false,
                 videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
                 recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
-                hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true
+                hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+                uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150)
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -117,6 +121,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.VIDEO_STABILIZATION] = next.videoStabilization
             prefs[Keys.RECORD_AUDIO] = next.recordAudio
             prefs[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
+            prefs[Keys.UI_SCALE_PERCENT] = next.uiScalePercent.coerceIn(50, 150)
         }
     }
 

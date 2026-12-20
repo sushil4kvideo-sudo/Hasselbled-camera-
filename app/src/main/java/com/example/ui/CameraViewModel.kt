@@ -15,6 +15,7 @@ import com.example.data.FocusPointUi
 import com.example.data.MoreSubMode
 import com.example.data.PrimaryMode
 import com.example.data.ProParam
+import com.example.data.QuickMenuSource
 import com.example.data.SettingsRepository
 import com.example.data.SettingsTab
 import com.example.data.ShootingMethod
@@ -85,7 +86,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePanel(panel: ActivePanel) {
         _uiState.update {
-            it.copy(activePanel = if (it.activePanel == panel) ActivePanel.NONE else panel)
+            val opening = it.activePanel != panel
+            it.copy(
+                activePanel = if (opening) panel else ActivePanel.NONE,
+                quickMenuSource = if (panel == ActivePanel.QUICK_SETTINGS && opening) QuickMenuSource.SIX_DOT else it.quickMenuSource
+            )
+        }
+    }
+
+    fun openQuickSettingsFrom(source: QuickMenuSource) {
+        _uiState.update {
+            it.copy(
+                activePanel = ActivePanel.QUICK_SETTINGS,
+                quickMenuSource = source
+            )
         }
     }
 
@@ -116,8 +130,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setZoomRatio(zoom: Float) {
         val caps = _uiState.value.hardwareCaps
-        val clamped = zoom.coerceIn(caps.minZoom.coerceAtLeast(0.5f), caps.maxZoom.coerceAtLeast(2.0f))
+        val minZ = caps.minZoom.coerceAtLeast(0.4f)
+        val maxZ = caps.maxZoom.coerceAtLeast(minZ.coerceAtLeast(1.0f))
+        val clamped = zoom.coerceIn(minZ, maxZ)
         _uiState.update { it.copy(zoomRatio = clamped) }
+    }
+
+    fun selectRearLens(index: Int, targetZoom: Float) {
+        if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
+        val caps = _uiState.value.hardwareCaps
+        val targetOpt = caps.rearLensOptions.getOrNull(index)
+        _uiState.update { state ->
+            val clampedZoom = targetZoom.coerceIn(
+                caps.minZoom.coerceAtLeast(0.4f),
+                caps.maxZoom.coerceAtLeast(1.0f)
+            )
+            state.copy(
+                isFrontCamera = false,
+                selectedRearLensIndex = index,
+                zoomRatio = clampedZoom
+            )
+        }
+        if (targetOpt != null && targetOpt.isUltraWide && !targetOpt.accessNote.isNullOrBlank()) {
+            showToast("Ultra-wide (${targetOpt.physicalId ?: targetOpt.cameraId})")
+        }
     }
 
     fun switchCamera() {
@@ -136,6 +172,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(aspectRatio = option, activePanel = ActivePanel.NONE) }
     }
 
+    fun cycleAspectRatio() {
+        val entries = AspectRatioOption.entries
+        _uiState.update { state ->
+            val next = entries[(entries.indexOf(state.aspectRatio) + 1) % entries.size]
+            state.copy(aspectRatio = next)
+        }
+    }
+
     fun toggleActionMode() {
         _uiState.update {
             val next = !it.actionModeEnabled
@@ -148,10 +192,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(timerOption = option, activePanel = ActivePanel.NONE) }
     }
 
+    fun cycleTimerOption() {
+        val entries = TimerOption.entries
+        _uiState.update { state ->
+            val next = entries[(entries.indexOf(state.timerOption) + 1) % entries.size]
+            state.copy(timerOption = next)
+        }
+    }
+
     fun setShootingMethod(method: ShootingMethod) {
         _uiState.update { it.copy(shootingMethod = method, activePanel = ActivePanel.NONE) }
         if (method != ShootingMethod.TAP) {
             showToast("${method.label} capture indicator enabled")
+        }
+    }
+
+    fun cycleShootingMethod() {
+        val entries = ShootingMethod.entries
+        _uiState.update { state ->
+            val next = entries[(entries.indexOf(state.shootingMethod) + 1) % entries.size]
+            state.copy(shootingMethod = next)
         }
     }
 
@@ -220,9 +280,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(portraitBlurLevel = level.coerceIn(0f, 1f), activePanel = ActivePanel.NONE) }
     }
 
+    fun cyclePortraitBlurLevel() {
+        val steps = listOf(0.0f, 0.35f, 0.65f, 1.0f)
+        _uiState.update { state ->
+            val idx = steps.indexOfFirst { kotlin.math.abs(it - state.portraitBlurLevel) < 0.16f }
+            val next = steps[((if (idx >= 0) idx else 0) + 1) % steps.size]
+            state.copy(portraitBlurLevel = next)
+        }
+    }
+
     fun setNightBurstFrames(frames: Int) {
         _uiState.update { it.copy(nightBurstFrames = frames.coerceIn(3, 7), activePanel = ActivePanel.NONE) }
         showToast("Night capture: $frames frames")
+    }
+
+    fun cycleNightBurstFrames() {
+        val counts = listOf(3, 5, 7)
+        _uiState.update { state ->
+            val idx = counts.indexOf(state.nightBurstFrames)
+            val next = counts[((if (idx >= 0) idx else 1) + 1) % counts.size]
+            state.copy(nightBurstFrames = next)
+        }
     }
 
     fun toggleNightTripodMode() {
@@ -308,6 +386,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun updateSettings(transform: (CameraSettings) -> CameraSettings) {
         viewModelScope.launch {
             settingsRepo.update(transform)
+        }
+    }
+
+    fun setUiScalePercentPreview(percent: Int) {
+        val clamped = percent.coerceIn(50, 150)
+        _uiState.update { it.copy(settings = it.settings.copy(uiScalePercent = clamped)) }
+    }
+
+    fun commitUiScalePercent(percent: Int) {
+        val clamped = percent.coerceIn(50, 150)
+        _uiState.update { it.copy(settings = it.settings.copy(uiScalePercent = clamped)) }
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(uiScalePercent = clamped) }
         }
     }
 

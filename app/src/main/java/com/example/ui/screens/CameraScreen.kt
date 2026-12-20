@@ -65,6 +65,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -80,16 +81,19 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -103,26 +107,26 @@ import com.example.data.AspectRatioOption
 import com.example.data.CameraUiState
 import com.example.data.MoreSubMode
 import com.example.data.PrimaryMode
-import com.example.data.ShootingMethod
-import com.example.data.TimerOption
+import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
 import com.example.ui.components.CameraInfoOverlay
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
 import com.example.ui.components.FrostedGlassPanel
-import com.example.ui.components.GlassChipPickerPanel
 import com.example.ui.components.InfoCircleIcon
 import com.example.ui.components.LiveBackdropState
 import com.example.ui.components.LiveBackdropUpdater
 import com.example.ui.components.ModeSelectorRow
-import com.example.ui.components.MoreModesPanel
+import com.example.ui.components.MoreModesPanelContent
+import com.example.ui.components.MorphingGlassOverlay
 import com.example.ui.components.ProControlStrip
 import com.example.ui.components.ProValueSliderPanel
-import com.example.ui.components.QuickSettingsPanel
+import com.example.ui.components.QuickSettingsPanelContent
 import com.example.ui.components.ShutterDeck
+import com.example.ui.components.SixDotMenuIcon
 import com.example.ui.components.TiltShiftOverlay
 import com.example.ui.components.TopControlBar
-import com.example.ui.components.VideoQualityPanel
+import com.example.ui.components.VideoQualityPanelContent
 import com.example.ui.components.ZoomArcDialPanel
 import com.example.ui.components.ZoomSelectorRow
 import com.example.ui.theme.AccentOrange
@@ -133,6 +137,7 @@ import com.example.ui.theme.PrimaryWhite
 import com.example.ui.theme.PureBlack
 import com.example.ui.theme.SettingsCardBg
 import com.example.ui.theme.SubtleWhite
+import com.example.ui.theme.VideoGlassButtonBg
 
 @Composable
 fun CameraScreen(
@@ -208,6 +213,7 @@ fun CameraScreen(
         state.isVideoActive,
         state.effectiveAspectRatio,
         state.videoResolution,
+        state.videoFrameRate,
         state.activeMoreSubMode == MoreSubMode.HI_RES,
         state.isRecording
     ) {
@@ -315,70 +321,82 @@ fun CameraScreen(
         viewModel.closePanel()
     }
 
-    // Full-screen Settings transition (Screenshot 1)
-    AnimatedContent(
-        targetState = state.isSettingsOpen,
-        transitionSpec = {
-            fadeIn(tween(200)) togetherWith fadeOut(tween(180))
-        },
-        label = "camera_settings_switch"
-    ) { settingsOpen ->
-        if (settingsOpen) {
-            SettingsScreen(
-                settings = state.settings,
-                activeTab = state.activeSettingsTab,
-                onTabSelected = viewModel::setSettingsTab,
-                onUpdateSettings = viewModel::updateSettings,
-                onResetDefaults = viewModel::resetSettingsDefaults,
-                onBack = viewModel::closeSettings
-            )
-        } else {
-            CameraMainViewport(
-                state = state,
-                hasCameraPermission = hasCameraPermission,
-                previewView = previewView,
-                backdropState = backdropState,
-                viewModel = viewModel,
-                onGrantPermission = {
-                    permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
-                },
-                onOpenAppSettings = {
-                    runCatching {
-                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.fromParts("package", context.packageName, null)
+    // Full-screen UI scaling (50% to 150%, default 100%) applied across the entire app
+    val baseDensity = LocalDensity.current
+    val uiScale = (state.settings.uiScalePercent / 100f).coerceIn(0.5f, 1.5f)
+    val scaledDensity = remember(baseDensity, uiScale) {
+        Density(
+            density = baseDensity.density * uiScale,
+            fontScale = baseDensity.fontScale * uiScale
+        )
+    }
+
+    CompositionLocalProvider(LocalDensity provides scaledDensity) {
+        AnimatedContent(
+            targetState = state.isSettingsOpen,
+            transitionSpec = {
+                fadeIn(tween(200)) togetherWith fadeOut(tween(180))
+            },
+            label = "camera_settings_switch"
+        ) { settingsOpen ->
+            if (settingsOpen) {
+                SettingsScreen(
+                    settings = state.settings,
+                    activeTab = state.activeSettingsTab,
+                    onTabSelected = viewModel::setSettingsTab,
+                    onUpdateSettings = viewModel::updateSettings,
+                    onCommitUiScale = viewModel::commitUiScalePercent,
+                    onResetDefaults = viewModel::resetSettingsDefaults,
+                    onBack = viewModel::closeSettings
+                )
+            } else {
+                CameraMainViewport(
+                    state = state,
+                    hasCameraPermission = hasCameraPermission,
+                    previewView = previewView,
+                    backdropState = backdropState,
+                    viewModel = viewModel,
+                    onGrantPermission = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+                    },
+                    onOpenAppSettings = {
+                        runCatching {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            context.startActivity(intent)
                         }
-                        context.startActivity(intent)
-                    }
-                },
-                onFocusTap = { x, y ->
-                    if (hasCameraPermission) {
-                        cameraEngine.focusAt(previewView, x, y)
-                        viewModel.showFocusPoint(x, y)
-                        if (state.settings.touchToCapture && !state.isVideoActive && state.activePanel == ActivePanel.NONE) {
-                            triggerCapture()
+                    },
+                    onFocusTap = { x, y ->
+                        if (hasCameraPermission) {
+                            cameraEngine.focusAt(previewView, x, y)
+                            viewModel.showFocusPoint(x, y)
+                            if (state.settings.touchToCapture && !state.isVideoActive && state.activePanel == ActivePanel.NONE) {
+                                triggerCapture()
+                            }
                         }
-                    }
-                },
-                onShutterClick = triggerCapture,
-                onGalleryClick = {
-                    val uri = state.lastCapturedUri
-                    if (uri != null) {
-                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, if (uri.toString().contains("video")) "video/*" else "image/*")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        runCatching { context.startActivity(viewIntent) }.onFailure {
+                    },
+                    onShutterClick = triggerCapture,
+                    onGalleryClick = {
+                        val uri = state.lastCapturedUri
+                        if (uri != null) {
+                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, if (uri.toString().contains("video")) "video/*" else "image/*")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            runCatching { context.startActivity(viewIntent) }.onFailure {
+                                galleryPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                )
+                            }
+                        } else {
                             galleryPickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         }
-                    } else {
-                        galleryPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                        )
                     }
-                }
-            )
+                )
+            }
         }
     }
 }
@@ -399,18 +417,33 @@ private fun CameraMainViewport(
     val isVideo = state.isVideoActive
     val isPro = state.isProActive
     val isMoreSheet = state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null
+    val isQuickOpen = state.activePanel == ActivePanel.QUICK_SETTINGS
+    val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
 
-    Column(
+    // Measured root bounds for continuous liquid-glass pill-to-menu morph animations
+    var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var quickButtonBounds by remember { mutableStateOf(Rect.Zero) }
+    var videoQualityPillBounds by remember { mutableStateOf(Rect.Zero) }
+    var activeModePillBounds by remember { mutableStateOf(Rect.Zero) }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(PureBlack)
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .navigationBarsPadding()
+            .onGloballyPositioned { coords ->
+                containerOriginInRoot = coords.positionInRoot()
+            }
             .testTag("camera_main_screen")
     ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .navigationBarsPadding()
+    ) {
         if (!isVideo) {
-            // Pure black Top Bar above 4:3 preview (Screenshots 2, 4, 5, 6, 7, 8, 9)
+            // Pure black Top Bar above 4:3 preview
             Spacer(modifier = Modifier.height(6.dp))
             TopControlBar(
                 state = state,
@@ -421,7 +454,9 @@ private fun CameraMainViewport(
                     viewModel.showToast("Point at text or QR code to scan")
                 },
                 onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
-                onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) }
+                onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) },
+                onQuickButtonBounds = { quickButtonBounds = it },
+                onVideoQualityPillBounds = { videoQualityPillBounds = it }
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
@@ -562,56 +597,29 @@ private fun CameraMainViewport(
                     }
                 }
 
-                // Video Top Bar / VideoQualityPanel overlays directly on the live 16:9 preview (Screenshots 3 & 10)
+                // Video Top Bar stays mounted underneath while the resolution pill smoothly morphs into VideoQualityPanel!
                 if (isVideo) {
-                    AnimatedContent(
-                        targetState = state.activePanel == ActivePanel.VIDEO_QUALITY,
-                        transitionSpec = {
-                            (fadeIn(tween(180)) + scaleIn(
-                                initialScale = 0.84f,
-                                transformOrigin = TransformOrigin(0.5f, 0f),
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessMediumLow
-                                )
-                            ) + slideInVertically(
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessMediumLow
-                                )
-                            ) { -it / 4 }) togetherWith (fadeOut(tween(130)) + scaleOut(
-                                targetScale = 0.88f,
-                                transformOrigin = TransformOrigin(0.5f, 0f)
-                            ))
-                        },
+                    val topBarAlpha by animateFloatAsState(
+                        targetValue = if (isVideoQualityOpen) 0f else 1f,
+                        animationSpec = tween(160),
+                        label = "video_topbar_alpha"
+                    )
+                    TopControlBar(
+                        state = state,
+                        onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
+                        onFlashSelected = viewModel::setFlashMode,
+                        onEvTogglePanel = { viewModel.togglePanel(ActivePanel.EV) },
+                        onLensScanClick = { viewModel.showToast("Point at text or QR code") },
+                        onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
+                        onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) },
+                        onQuickButtonBounds = { quickButtonBounds = it },
+                        onVideoQualityPillBounds = { videoQualityPillBounds = it },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .padding(top = 8.dp),
-                        label = "video_top_overlay"
-                    ) { qualityOpen ->
-                        if (qualityOpen) {
-                            VideoQualityPanel(
-                                resolution = state.videoResolution,
-                                frameRate = state.videoFrameRate,
-                                caps = state.hardwareCaps,
-                                backdropState = backdropState,
-                                onSelectResolution = viewModel::setVideoResolution,
-                                onSelectFrameRate = viewModel::setVideoFrameRate,
-                                onSwipeUpDismiss = viewModel::closePanel
-                            )
-                        } else {
-                            TopControlBar(
-                                state = state,
-                                onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
-                                onFlashSelected = viewModel::setFlashMode,
-                                onEvTogglePanel = { viewModel.togglePanel(ActivePanel.EV) },
-                                onLensScanClick = { viewModel.showToast("Point at text or QR code") },
-                                onQuickSettingsToggle = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
-                                onVideoQualityToggle = { viewModel.togglePanel(ActivePanel.VIDEO_QUALITY) }
-                            )
-                        }
-                    }
+                            .padding(top = 8.dp)
+                            .graphicsLayer { alpha = topBarAlpha }
+                    )
                 }
 
                 // Hardware info popover (PRO mode) with bouncy pop-in
@@ -735,7 +743,8 @@ private fun CameraMainViewport(
                                         minZoom = state.hardwareCaps.minZoom,
                                         maxZoom = state.hardwareCaps.maxZoom,
                                         backdropState = backdropState,
-                                        onZoomChange = viewModel::setZoomRatio
+                                        onZoomChange = viewModel::setZoomRatio,
+                                        onSwipeDownDismiss = viewModel::closePanel
                                     )
                                 } else {
                                     ZoomSelectorRow(
@@ -743,7 +752,10 @@ private fun CameraMainViewport(
                                         minZoom = state.hardwareCaps.minZoom,
                                         maxZoom = state.hardwareCaps.maxZoom,
                                         onSelectZoom = viewModel::setZoomRatio,
-                                        onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
+                                        onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                        rearLensOptions = state.hardwareCaps.rearLensOptions,
+                                        selectedRearLensIndex = state.selectedRearLensIndex,
+                                        onSelectRearLens = viewModel::selectRearLens
                                     )
                                 }
                             }
@@ -833,7 +845,8 @@ private fun CameraMainViewport(
                                             minZoom = state.hardwareCaps.minZoom,
                                             maxZoom = state.hardwareCaps.maxZoom,
                                             backdropState = backdropState,
-                                            onZoomChange = viewModel::setZoomRatio
+                                            onZoomChange = viewModel::setZoomRatio,
+                                            onSwipeDownDismiss = viewModel::closePanel
                                         )
                                     }
 
@@ -858,6 +871,9 @@ private fun CameraMainViewport(
                                             maxZoom = state.hardwareCaps.maxZoom,
                                             onSelectZoom = viewModel::setZoomRatio,
                                             onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                            rearLensOptions = state.hardwareCaps.rearLensOptions,
+                                            selectedRearLensIndex = state.selectedRearLensIndex,
+                                            onSelectRearLens = viewModel::selectRearLens,
                                             modifier = Modifier.padding(bottom = if (isPro) 2.dp else 8.dp)
                                         )
                                     }
@@ -879,145 +895,26 @@ private fun CameraMainViewport(
                 }
             }
 
-            // Floating Frosted Glass Overlays with bouncy expand animations anchored to bottom edge!
+            // Mode Editor sheet opened by pencil icon on MORE
             val bouncyEnter = fadeIn(tween(180)) +
                 scaleIn(
-                    initialScale = 0.78f,
+                    initialScale = 0.82f,
                     transformOrigin = TransformOrigin(0.5f, 1f),
                     animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow
+                        dampingRatio = 0.84f,
+                        stiffness = 380f
                     )
                 ) +
                 slideInVertically(
                     animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow
+                        dampingRatio = 0.84f,
+                        stiffness = 380f
                     )
-                ) { it / 3 }
+                ) { it / 4 }
             val snappyExit = fadeOut(tween(130)) +
-                scaleOut(targetScale = 0.84f, transformOrigin = TransformOrigin(0.5f, 1f)) +
-                slideOutVertically { it / 4 }
+                scaleOut(targetScale = 0.86f, transformOrigin = TransformOrigin(0.5f, 1f)) +
+                slideOutVertically { it / 5 }
 
-            androidx.compose.animation.AnimatedVisibility(
-                visible = isMoreSheet,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 4.dp)
-            ) {
-                MoreModesPanel(
-                    backdropState = backdropState,
-                    onSelectSubMode = viewModel::selectMoreSubMode
-                )
-            }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.QUICK_SETTINGS,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp)
-            ) {
-                QuickSettingsPanel(
-                    state = state,
-                    backdropState = backdropState,
-                    onAspectRatioClick = { viewModel.togglePanel(ActivePanel.ASPECT_PICKER) },
-                    onHdrToggle = viewModel::toggleHdrEnabled,
-                    onActionModeToggle = viewModel::toggleActionMode,
-                    onTimerClick = { viewModel.togglePanel(ActivePanel.TIMER_PICKER) },
-                    onShootingMethodsClick = { viewModel.togglePanel(ActivePanel.SHOOTING_PICKER) },
-                    onStabilizationToggle = viewModel::toggleVideoStabilization,
-                    onLowLightVideoToggle = viewModel::toggleLowLightVideoBoost,
-                    onGridCycle = viewModel::cycleCompositionGrid,
-                    onAudioToggle = viewModel::toggleRecordAudio,
-                    onRawToggle = viewModel::toggleSaveRawInPro,
-                    onPortraitBlurClick = { viewModel.togglePanel(ActivePanel.PORTRAIT_BLUR_PICKER) },
-                    onNightFramesClick = { viewModel.togglePanel(ActivePanel.NIGHT_FRAMES_PICKER) },
-                    onNightTripodToggle = viewModel::toggleNightTripodMode,
-                    onSettingsClick = viewModel::openSettings,
-                    onSwipeDownDismiss = viewModel::closePanel
-                )
-            }
-
-            // Inline sub-pickers for Quick Settings options with bouncy pop-up
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.ASPECT_PICKER,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
-            ) {
-                GlassChipPickerPanel(
-                    title = stringResource(R.string.quick_aspect_ratio),
-                    options = AspectRatioOption.entries.map { it.label to (it == state.aspectRatio) },
-                    backdropState = backdropState,
-                    onSelect = { idx -> viewModel.setAspectRatio(AspectRatioOption.entries[idx]) }
-                )
-            }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.TIMER_PICKER,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
-            ) {
-                GlassChipPickerPanel(
-                    title = stringResource(R.string.quick_timer),
-                    options = TimerOption.entries.map { it.label to (it == state.timerOption) },
-                    backdropState = backdropState,
-                    onSelect = { idx -> viewModel.setTimerOption(TimerOption.entries[idx]) }
-                )
-            }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.SHOOTING_PICKER,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
-            ) {
-                GlassChipPickerPanel(
-                    title = stringResource(R.string.quick_shooting_methods),
-                    options = ShootingMethod.entries.map { it.label to (it == state.shootingMethod) },
-                    backdropState = backdropState,
-                    onSelect = { idx -> viewModel.setShootingMethod(ShootingMethod.entries[idx]) }
-                )
-            }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.PORTRAIT_BLUR_PICKER,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
-            ) {
-                val levels = listOf("Off" to 0.0f, "Light" to 0.35f, "Medium" to 0.65f, "Strong" to 1.0f)
-                GlassChipPickerPanel(
-                    title = stringResource(R.string.quick_blur_level),
-                    options = levels.map { (lbl, value) ->
-                        lbl to (kotlin.math.abs(state.portraitBlurLevel - value) < 0.16f)
-                    },
-                    backdropState = backdropState,
-                    onSelect = { idx -> viewModel.setPortraitBlurLevel(levels[idx].second) }
-                )
-            }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.NIGHT_FRAMES_PICKER,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
-            ) {
-                val counts = listOf(3, 5, 7)
-                GlassChipPickerPanel(
-                    title = stringResource(R.string.quick_night_frames),
-                    options = counts.map { c -> "$c frames" to (state.nightBurstFrames == c) },
-                    backdropState = backdropState,
-                    onSelect = { idx -> viewModel.setNightBurstFrames(counts[idx]) }
-                )
-            }
-
-            // Mode Editor sheet opened by pencil icon on MORE (Screenshot 6)
             androidx.compose.animation.AnimatedVisibility(
                 visible = state.activePanel == ActivePanel.MODE_EDITOR,
                 enter = bouncyEnter,
@@ -1033,26 +930,16 @@ private fun CameraMainViewport(
             }
         }
 
-        // Bottom black Shutter Deck with smooth animated hide behind Quick Settings / sub-pickers
-        val showBottomDeck = !isVideo && !isMoreSheet && state.activePanel !in setOf(
-            ActivePanel.QUICK_SETTINGS,
-            ActivePanel.ASPECT_PICKER,
-            ActivePanel.TIMER_PICKER,
-            ActivePanel.SHOOTING_PICKER,
-            ActivePanel.PORTRAIT_BLUR_PICKER,
-            ActivePanel.NIGHT_FRAMES_PICKER
-        )
-        AnimatedVisibility(
-            visible = showBottomDeck,
-            enter = fadeIn(tween(170)) + expandVertically(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioLowBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
-            ),
-            exit = fadeOut(tween(120)) + shrinkVertically()
-        ) {
-            Column {
+        // Keep ShutterDeck mounted so the 4:3 viewfinder NEVER jumps vertically when menus expand/collapse!
+        if (!isVideo) {
+            val shutterAlpha by animateFloatAsState(
+                targetValue = if (isMoreSheet || isQuickOpen) 0f else 1f,
+                animationSpec = tween(160),
+                label = "shutter_deck_alpha"
+            )
+            Column(
+                modifier = Modifier.graphicsLayer { alpha = shutterAlpha }
+            ) {
                 Spacer(modifier = Modifier.height(14.dp))
                 ShutterDeck(
                     state = state,
@@ -1064,17 +951,16 @@ private fun CameraMainViewport(
             }
         }
 
-        // Bottom Mode Navigation Bar — swipe UP opens the 6-dot Quick Settings menu with bouncy expand!
+        // Bottom Mode Navigation Bar — swipe UP morphs the active mode pill into the Quick Settings menu!
         ModeSelectorRow(
             modes = state.primaryModeOrder,
             selectedMode = state.primaryMode,
             activeMoreSubMode = state.activeMoreSubMode,
             onSelectMode = viewModel::selectPrimaryMode,
             onEditModesClick = { viewModel.togglePanel(ActivePanel.MODE_EDITOR) },
+            onActiveModePillBounds = { activeModePillBounds = it },
             onSwipeUpOpenMenu = {
-                if (state.activePanel != ActivePanel.QUICK_SETTINGS) {
-                    viewModel.togglePanel(ActivePanel.QUICK_SETTINGS)
-                }
+                viewModel.openQuickSettingsFrom(QuickMenuSource.MODE_SELECTOR)
             },
             onSwipeDownCloseMenu = {
                 if (state.activePanel != ActivePanel.NONE) {
@@ -1082,6 +968,143 @@ private fun CameraMainViewport(
                 }
             }
         )
+    }
+
+    // Transparent tap-outside scrim when Quick Settings or Video Quality morph overlay is open
+    if (isQuickOpen || isVideoQualityOpen) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = viewModel::closePanel
+                )
+        )
+    }
+
+    // 1. Continuous pill-to-menu morph: MORE tab pill -> MoreModesPanel
+    MorphingGlassOverlay(
+        expanded = isMoreSheet,
+        sourceRectInRoot = activeModePillBounds,
+        backdropState = backdropState,
+        containerOriginInRoot = containerOriginInRoot,
+        targetAlignment = Alignment.BottomCenter,
+        targetModifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(start = 10.dp, end = 10.dp, bottom = 62.dp),
+        sourceCornerRadius = 18.dp,
+        targetCornerRadius = 32.dp,
+        topTint = Color(0x5E62656A),
+        midTint = Color(0x9C2B2D32),
+        bottomTint = Color(0xE80A0A0C),
+        shadowElevation = 22.dp,
+        modifier = Modifier.fillMaxSize(),
+        expandedContent = {
+            MoreModesPanelContent(onSelectSubMode = viewModel::selectMoreSubMode)
+        }
+    )
+
+    // 2. Continuous pill-to-menu morph: 6-dot button OR Mode Selector pill -> QuickSettingsPanel
+    val quickSourceRect = if (state.quickMenuSource == QuickMenuSource.MODE_SELECTOR) {
+        activeModePillBounds
+    } else {
+        quickButtonBounds
+    }
+    MorphingGlassOverlay(
+        expanded = isQuickOpen,
+        sourceRectInRoot = quickSourceRect,
+        backdropState = backdropState,
+        containerOriginInRoot = containerOriginInRoot,
+        targetAlignment = Alignment.BottomCenter,
+        targetModifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(start = 12.dp, end = 12.dp, bottom = 66.dp),
+        sourceCornerRadius = 20.dp,
+        targetCornerRadius = 32.dp,
+        topTint = Color(0x585E6166),
+        midTint = Color(0x90282A2E),
+        bottomTint = Color(0xD9101114),
+        shadowElevation = 20.dp,
+        modifier = Modifier.fillMaxSize(),
+        collapsedContent = {
+            if (state.quickMenuSource == QuickMenuSource.SIX_DOT) {
+                SixDotMenuIcon(color = PureBlack, size = 19.dp)
+            } else {
+                Text(
+                    text = stringResource(state.primaryMode.labelRes),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    color = AccentOrange,
+                    maxLines = 1
+                )
+            }
+        },
+        expandedContent = {
+            QuickSettingsPanelContent(
+                state = state,
+                onAspectRatioClick = viewModel::cycleAspectRatio,
+                onHdrToggle = viewModel::toggleHdrEnabled,
+                onActionModeToggle = viewModel::toggleActionMode,
+                onTimerClick = viewModel::cycleTimerOption,
+                onShootingMethodsClick = viewModel::cycleShootingMethod,
+                onStabilizationToggle = viewModel::toggleVideoStabilization,
+                onLowLightVideoToggle = viewModel::toggleLowLightVideoBoost,
+                onGridCycle = viewModel::cycleCompositionGrid,
+                onAudioToggle = viewModel::toggleRecordAudio,
+                onRawToggle = viewModel::toggleSaveRawInPro,
+                onPortraitBlurClick = viewModel::cyclePortraitBlurLevel,
+                onNightFramesClick = viewModel::cycleNightBurstFrames,
+                onNightTripodToggle = viewModel::toggleNightTripodMode,
+                onSettingsClick = viewModel::openSettings,
+                onSwipeDownDismiss = viewModel::closePanel
+            )
+        }
+    )
+
+    // 3. Continuous pill-to-menu morph: Video resolution pill ("1080·30") -> VideoQualityPanel
+    MorphingGlassOverlay(
+        expanded = isVideoQualityOpen,
+        sourceRectInRoot = videoQualityPillBounds,
+        backdropState = backdropState,
+        containerOriginInRoot = containerOriginInRoot,
+        targetAlignment = Alignment.TopCenter,
+        targetModifier = Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .padding(start = 14.dp, end = 14.dp, top = 12.dp),
+        sourceCornerRadius = 20.dp,
+        targetCornerRadius = 26.dp,
+        topTint = Color(0x5252565E),
+        midTint = Color(0x8830343B),
+        bottomTint = Color(0xAA26292E),
+        sourceTint = VideoGlassButtonBg,
+        shadowElevation = 18.dp,
+        modifier = Modifier.fillMaxSize(),
+        collapsedContent = {
+            Text(
+                text = "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                color = PrimaryWhite,
+                maxLines = 1
+            )
+        },
+        expandedContent = {
+            VideoQualityPanelContent(
+                resolution = state.videoResolution,
+                frameRate = state.videoFrameRate,
+                caps = state.hardwareCaps,
+                onSelectResolution = viewModel::setVideoResolution,
+                onSelectFrameRate = viewModel::setVideoFrameRate,
+                onSwipeUpDismiss = viewModel::closePanel
+            )
+        }
+    )
     }
 }
 
