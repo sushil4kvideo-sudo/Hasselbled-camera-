@@ -62,461 +62,37 @@ class Camera2SpecialCapture(private val context: Context) {
     private val yuvTag = "[YUV_PIPELINE]"
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
-    // Active native Camera2 YUV session (used when recording directly from a hidden physical lens)
+    // Active native Camera2 physical session (shared by preview + YUV video + still JPEG)
+    private val sessionLock = Any()
+    @Volatile private var activeYuvPipeline: CustomVideoPipeline? = null
+    @Volatile private var activeYuvRotHint: Int = 0
+    @Volatile private var activeJpegCallback: ((Result<Uri>) -> Unit)? = null
     private var yuvThread: HandlerThread? = null
+    private var yuvHandler: Handler? = null
     private var yuvDevice: CameraDevice? = null
+    private var yuvActiveDevice: CameraDevice? = null
     private var yuvSession: CameraCaptureSession? = null
     private var yuvReader: ImageReader? = null
+    private var yuvJpegReader: ImageReader? = null
+    private var yuvPreviewSurface: Surface? = null
+    private var yuvTargetFps: Int = 30
+    private var yuvLens: DetectedLensInfo? = null
+    private var yuvFirstFrameNotified: Boolean = false
 
-    @SuppressLint("MissingPermission")
-    suspend fun captureHiResPhoto(
-        lens: DetectedLensInfo,
-        flashMode: FlashMode,
-        evIndex: Int,
-        zoomRatio: Float,
-        displayRotationDegrees: Int
-    ): Result<HiResCaptureResult> {
-        val useMaxResPixelMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            lens.supportsUltraHighResSensor &&
-            lens.maxResJpegSize != null
+    fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
+        yuvDevice != null && yuvSession != null
+    }
 
-        val targetSize: Size = when {
-            useMaxResPixelMode -> lens.maxResJpegSize!!
-            lens.maxJpegSize != null -> lens.maxJpegSize
-            else -> return Result.failure(IllegalStateException("No JPEG output size reported for camera ${lens.cameraId}"))
-        }
-
-        val pixelModeLabel = if (useMaxResPixelMode) "MAXIMUM_RESOLUTION" else "DEFAULT_MAX_JPEG"
-        val usePhysicalRouting = lens.physicalId != null && !lens.isStandalonePublic &&
-            lens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-
-        // If standalone public ID exists, open that exact sensor directly
-        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
-            lens.physicalId
-        } else {
-            lens.cameraId
-        }
-
-        Log.i(
-            hiResTag,
-            "Starting HI_RES capture: openCameraId=$openCameraId physicalId=${lens.physicalId} " +
-                "pixelMode=$pixelModeLabel target=${targetSize.width}x${targetSize.height} " +
-                "ultraHighResCap=${lens.supportsUltraHighResSensor} physicalRouting=$usePhysicalRouting"
-        )
-
-        val thread = HandlerThread("ProCamHiResCapture")
-        thread.start()
-        val handler = Handler(thread.looper)
-        val executor = Executor { cmd -> handler.post(cmd) }
-
-        var device: CameraDevice? = null
-        var session: CameraCaptureSession? = null
-        var reader: ImageReader? = null
-
-        return try {
-            val chars = cameraManager.getCameraCharacteristics(
-                if (usePhysicalRouting) lens.physicalId!! else openCameraId
-            )
-            val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            val jpegOrientation = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
-
-            device = openCameraSuspend(openCameraId, handler)
-                ?: return Result.failure(IllegalStateException("Failed to open camera $openCameraId for HI_RES capture"))
-
-            val imageReader = ImageReader.newInstance(
-                targetSize.width,
-                targetSize.height,
-                ImageFormat.JPEG,
-                2
-            )
-            reader = imageReader
-
-            // Capture JPEG + verified CaptureResult metadata
-            var capturedPhysicalId: String? = null
-            val done = AtomicBoolean(false)
-
-            val jpegResult = suspendCancellableCoroutine<Pair<ByteArray?, String?>> { cont ->
-                imageReader.setOnImageAvailableListener({ rdr ->
-                    val img = rdr.acquireLatestImage()
-                    try {
-                        if (img != null && done.compareAndSet(false, true)) {
-                            val buf = img.planes[0].buffer
-                            val bytes = ByteArray(buf.remaining())
-                            buf.get(bytes)
-                            if (cont.isActive) cont.resume(bytes to null)
-                        }
-                    } catch (t: Throwable) {
-                        if (cont.isActive) cont.resume(null to (t.localizedMessage ?: "Failed reading JPEG buffer"))
-                    } finally {
-                        img?.close()
-                    }
-                }, handler)
-
-                val createCallback = object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(cfgSession: CameraCaptureSession) {
-                        session = cfgSession
-                        try {
-                            val req = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                                addTarget(imageReader.surface)
-                                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-                                set(CaptureRequest.JPEG_QUALITY, 100.toByte())
-                                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                                set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                                set(
-                                    CaptureRequest.CONTROL_AE_MODE,
-                                    when (flashMode) {
-                                        FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-                                        FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-                                        else -> CaptureRequest.CONTROL_AE_MODE_ON
-                                    }
-                                )
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && useMaxResPixelMode) {
-                                    set(
-                                        CaptureRequest.SENSOR_PIXEL_MODE,
-                                        CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
-                                    )
-                                }
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !usePhysicalRouting && lens.zoomRatioRange != null) {
-                                    val clamped = zoomRatio.coerceIn(lens.zoomRatioRange.lower, lens.zoomRatioRange.upper)
-                                    set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped)
-                                }
-                            }
-                            cfgSession.capture(
-                                req.build(),
-                                object : CameraCaptureSession.CaptureCallback() {
-                                    override fun onCaptureCompleted(
-                                        s: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        result: TotalCaptureResult
-                                    ) {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                            capturedPhysicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-                                        }
-                                        Log.i(
-                                            hiResTag,
-                                            "Capture completed: openId=$openCameraId activePhysicalId=${capturedPhysicalId ?: "none"} " +
-                                                "pixelMode=$pixelModeLabel jpegOrient=$jpegOrientation"
-                                        )
-                                    }
-
-                                    override fun onCaptureFailed(
-                                        s: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        failure: android.hardware.camera2.CaptureFailure
-                                    ) {
-                                        if (done.compareAndSet(false, true) && cont.isActive) {
-                                            cont.resume(null to "HI_RES capture failed (reason=${failure.reason})")
-                                        }
-                                    }
-                                },
-                                handler
-                            )
-                        } catch (t: Throwable) {
-                            Log.e(hiResTag, "Failed building/submitting HI_RES request", t)
-                            if (done.compareAndSet(false, true) && cont.isActive) {
-                                cont.resume(null to (t.localizedMessage ?: "HI_RES request failed"))
-                            }
-                        }
-                    }
-
-                    override fun onConfigureFailed(cfgSession: CameraCaptureSession) {
-                        Log.e(hiResTag, "HI_RES session configure failed for ${targetSize.width}x${targetSize.height} mode=$pixelModeLabel")
-                        if (done.compareAndSet(false, true) && cont.isActive) {
-                            cont.resume(null to "Camera2 rejected HI_RES ${targetSize.width}x${targetSize.height} ($pixelModeLabel)")
-                        }
-                    }
-                }
-
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        val outCfg = OutputConfiguration(imageReader.surface)
-                        if (usePhysicalRouting && lens.physicalId != null) {
-                            outCfg.setPhysicalCameraId(lens.physicalId)
-                            Log.i(lensTag, "HI_RES OutputConfiguration.setPhysicalCameraId('${lens.physicalId}')")
-                        }
-                        val sessCfg = SessionConfiguration(
-                            SessionConfiguration.SESSION_REGULAR,
-                            listOf(outCfg),
-                            executor,
-                            createCallback
-                        )
-                        device!!.createCaptureSession(sessCfg)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        device!!.createCaptureSession(listOf(imageReader.surface), createCallback, handler)
-                    }
-                } catch (t: Throwable) {
-                    Log.e(hiResTag, "createCaptureSession failed for HI_RES", t)
-                    if (done.compareAndSet(false, true) && cont.isActive) {
-                        cont.resume(null to (t.localizedMessage ?: "Failed creating HI_RES session"))
-                    }
-                }
-            }
-
-            val bytes = jpegResult.first
-                ?: return Result.failure(IllegalStateException(jpegResult.second ?: "HI_RES JPEG empty"))
-
-            // Save raw full-resolution JPEG bytes directly (NO Bitmap decode/re-encode downscaling!)
-            val uri = saveRawJpegBytes(bytes, prefix = "HIRES_")
-                ?: return Result.failure(IllegalStateException("Failed writing HI_RES JPEG to MediaStore"))
-
-            // Verify actual saved JPEG dimensions on disk via bounds-only decode
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            }
-            val savedW = bounds.outWidth.takeIf { it > 0 } ?: 0
-            val savedH = bounds.outHeight.takeIf { it > 0 } ?: 0
-            val mp = (savedW.toLong() * savedH.toLong()) / 1_000_000.0
-            val mpStr = String.format(Locale.US, "%.1f", mp)
-
-            val toastMsg = if (savedW > 0 && savedH > 0) {
-                "Hi-Res saved: ${savedW}×${savedH} (${mpStr} MP)"
-            } else {
-                "Hi-Res saved (${bytes.size / 1024} KB)"
-            }
-
-            Log.i(
-                hiResTag,
-                "VERIFIED SAVED: cameraId=$openCameraId activePhysicalId=${capturedPhysicalId ?: lens.physicalId ?: "none"} " +
-                    "pixelMode=$pixelModeLabel requested=${targetSize.width}x${targetSize.height} " +
-                    "saved=${savedW}x${savedH} mp=$mpStr bytes=${bytes.size} uri=$uri"
-            )
-
-            Result.success(
-                HiResCaptureResult(
-                    uri = uri,
-                    requestedWidth = targetSize.width,
-                    requestedHeight = targetSize.height,
-                    savedWidth = savedW,
-                    savedHeight = savedH,
-                    megapixels = mp,
-                    fileBytes = bytes.size,
-                    pixelModeLabel = pixelModeLabel,
-                    cameraId = openCameraId,
-                    activePhysicalId = capturedPhysicalId ?: lens.physicalId,
-                    toastMessage = toastMsg
-                )
-            )
-        } catch (t: Throwable) {
-            Log.e(hiResTag, "HI_RES capture exception", t)
-            Result.failure(t)
-        } finally {
-            runCatching { session?.close() }
-            runCatching { device?.close() }
-            runCatching { reader?.close() }
-            thread.quitSafely()
-        }
+    fun attachYuvPipelineToActiveSession(pipeline: CustomVideoPipeline?, rotationDegrees: Int) {
+        activeYuvRotHint = rotationDegrees
+        activeYuvPipeline = pipeline
     }
 
     /**
-     * Captures [frameCount] separate un-recompressed YUV_420_888 sensor frames targeting ~12MP
-     * (4000x3000 / 4032x3024 or the largest available full-FOV 4:3 YUV output size) for genuine
-     * multi-frame ~50MP super-resolution fusion. Records exposure time & ISO metadata per frame.
-     */
-    @SuppressLint("MissingPermission")
-    suspend fun captureBurstYuvFrames(
-        lens: DetectedLensInfo,
-        frameCount: Int = 4,
-        flashMode: FlashMode,
-        evIndex: Int,
-        zoomRatio: Float,
-        displayRotationDegrees: Int,
-        onFrameCaptured: (Int, Int) -> Unit
-    ): Result<List<YuvFrameBuffer>> {
-        val targetSize = lens.supportedYuvSizes
-            .filter { it.width.toLong() * it.height.toLong() in 8_000_000L..16_000_000L }
-            .maxByOrNull { it.width.toLong() * it.height.toLong() }
-            ?: lens.supportedYuvSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
-            ?: return Result.failure(IllegalStateException("No YUV_420_888 output size available for Super-Resolution burst"))
-
-        val usePhysicalRouting = lens.physicalId != null && !lens.isStandalonePublic &&
-            lens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
-            lens.physicalId
-        } else {
-            lens.cameraId
-        }
-
-        Log.i(
-            "[SR_50MP]",
-            "Starting ${frameCount}-frame YUV burst: openId=$openCameraId phys=${lens.physicalId} " +
-                "size=${targetSize.width}x${targetSize.height}"
-        )
-
-        val thread = HandlerThread("ProCamSrBurstCapture")
-        thread.start()
-        val handler = Handler(thread.looper)
-        val executor = Executor { cmd -> handler.post(cmd) }
-
-        var device: CameraDevice? = null
-        var session: CameraCaptureSession? = null
-        var reader: ImageReader? = null
-
-        return try {
-            val chars = cameraManager.getCameraCharacteristics(
-                if (usePhysicalRouting) lens.physicalId!! else openCameraId
-            )
-            val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            val rotDeg = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
-
-            device = openCameraSuspend(openCameraId, handler)
-                ?: return Result.failure(IllegalStateException("Failed to open camera $openCameraId for SR burst"))
-
-            val imageReader = ImageReader.newInstance(
-                targetSize.width,
-                targetSize.height,
-                ImageFormat.YUV_420_888,
-                (frameCount + 2).coerceAtLeast(4)
-            )
-            reader = imageReader
-
-            val captured = mutableListOf<YuvFrameBuffer>()
-            val exposureMap = mutableMapOf<Long, Pair<Long, Int>>()
-            val lock = Any()
-
-            val burstResult = suspendCancellableCoroutine<String?> { cont ->
-                imageReader.setOnImageAvailableListener({ rdr ->
-                    val img = runCatching { rdr.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                    try {
-                        val meta = synchronized(lock) { exposureMap[img.timestamp] }
-                        val frame = YuvFrameBuffer.fromCamera2Image(
-                            image = img,
-                            rotationDegrees = rotDeg,
-                            exposureTimeNs = meta?.first ?: 0L,
-                            iso = meta?.second ?: 0
-                        )
-                        val countNow: Int
-                        synchronized(lock) {
-                            if (frame != null && captured.size < frameCount) {
-                                captured.add(frame)
-                            }
-                            countNow = captured.size
-                        }
-                        onFrameCaptured(countNow, frameCount)
-                        if (countNow >= frameCount && cont.isActive) {
-                            cont.resume(null)
-                        }
-                    } catch (t: Throwable) {
-                        Log.e("[SR_50MP]", "Error reading SR burst YUV image", t)
-                    } finally {
-                        img.close()
-                    }
-                }, handler)
-
-                val createCallback = object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(cfgSession: CameraCaptureSession) {
-                        session = cfgSession
-                        try {
-                            val requests = (0 until frameCount).map {
-                                device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                                    addTarget(imageReader.surface)
-                                    set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                                    // Preserve natural sensor texture; avoid HAL double-sharpening before SR fusion
-                                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
-                                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                                    set(
-                                        CaptureRequest.CONTROL_AE_MODE,
-                                        when (flashMode) {
-                                            FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-                                            FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-                                            else -> CaptureRequest.CONTROL_AE_MODE_ON
-                                        }
-                                    )
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !usePhysicalRouting && lens.zoomRatioRange != null) {
-                                        val clamped = zoomRatio.coerceIn(lens.zoomRatioRange.lower, lens.zoomRatioRange.upper)
-                                        set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped)
-                                    }
-                                }.build()
-                            }
-                            cfgSession.captureBurst(
-                                requests,
-                                object : CameraCaptureSession.CaptureCallback() {
-                                    override fun onCaptureCompleted(
-                                        s: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        result: TotalCaptureResult
-                                    ) {
-                                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                                        val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-                                        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-                                        synchronized(lock) { exposureMap[ts] = exp to iso }
-                                    }
-
-                                    override fun onCaptureFailed(
-                                        s: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        failure: android.hardware.camera2.CaptureFailure
-                                    ) {
-                                        Log.w("[SR_50MP]", "Burst frame failed reason=${failure.reason}")
-                                    }
-                                },
-                                handler
-                            )
-                        } catch (t: Throwable) {
-                            if (cont.isActive) cont.resume(t.localizedMessage ?: "Failed submitting SR burst")
-                        }
-                    }
-
-                    override fun onConfigureFailed(cfgSession: CameraCaptureSession) {
-                        if (cont.isActive) cont.resume("Camera2 rejected YUV SR burst configuration (${targetSize.width}x${targetSize.height})")
-                    }
-                }
-
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        val outCfg = OutputConfiguration(imageReader.surface)
-                        if (usePhysicalRouting && lens.physicalId != null) {
-                            outCfg.setPhysicalCameraId(lens.physicalId)
-                        }
-                        val sessCfg = SessionConfiguration(
-                            SessionConfiguration.SESSION_REGULAR,
-                            listOf(outCfg),
-                            executor,
-                            createCallback
-                        )
-                        device!!.createCaptureSession(sessCfg)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        device!!.createCaptureSession(listOf(imageReader.surface), createCallback, handler)
-                    }
-                } catch (t: Throwable) {
-                    if (cont.isActive) cont.resume(t.localizedMessage ?: "Failed creating SR burst session")
-                }
-            }
-
-            if (burstResult != null && captured.size < 2) {
-                Result.failure(IllegalStateException(burstResult))
-            } else if (captured.size < 2) {
-                Result.failure(IllegalStateException("Only ${captured.size} frame(s) captured for SR burst"))
-            } else {
-                Log.i("[SR_50MP]", "Captured ${captured.size}/${frameCount} un-recompressed YUV frames (${targetSize.width}x${targetSize.height})")
-                Result.success(captured)
-            }
-        } catch (t: Throwable) {
-            Log.e("[SR_50MP]", "SR burst capture failed", t)
-            Result.failure(t)
-        } finally {
-            runCatching { session?.close() }
-            runCatching { device?.close() }
-            runCatching { reader?.close() }
-            thread.quitSafely()
-        }
-    }
-
-    /**
-     * Opens a native Camera2 session streaming BOTH a live preview Surface AND a real
-     * ImageFormat.YUV_420_888 ImageReader directly into [CustomVideoPipeline].
-     * Supports OutputConfiguration.setPhysicalCameraId() (API 28+) for hidden physical lenses.
+     * Opens a native Camera2 session streaming a live preview Surface AND a real
+     * ImageFormat.YUV_420_888 ImageReader AND an optional JPEG ImageReader ALL routed
+     * to the exact same physical sub-camera via OutputConfiguration.setPhysicalCameraId() (API 28+).
+     * Guarantees preview, video recording, and still capture ALWAYS match the selected physical lens.
      */
     @SuppressLint("MissingPermission")
     fun startNativeYuvVideoSession(
@@ -526,8 +102,10 @@ class Camera2SpecialCapture(private val context: Context) {
         yuvHeight: Int,
         targetFps: Int,
         displayRotationDegrees: Int,
-        pipeline: CustomVideoPipeline,
+        pipeline: CustomVideoPipeline?,
+        includeJpegOutput: Boolean = true,
         onActivePhysicalId: (String) -> Unit,
+        onFirstFrame: (() -> Unit)? = null,
         onStarted: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -544,7 +122,6 @@ class Camera2SpecialCapture(private val context: Context) {
 
         val thread = HandlerThread("ProCamCam2YuvVideo")
         thread.start()
-        yuvThread = thread
         val handler = Handler(thread.looper)
         val executor = Executor { cmd -> handler.post(cmd) }
 
@@ -554,18 +131,71 @@ class Camera2SpecialCapture(private val context: Context) {
         val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val rotHint = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
 
-        val reader = ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 3)
-        yuvReader = reader
+        val reader = ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
+        val jpegReader = if (includeJpegOutput) {
+            val jSize = lens.maxJpegSize ?: Size(yuvWidth, yuvHeight)
+            ImageReader.newInstance(jSize.width, jSize.height, ImageFormat.JPEG, 2)
+        } else null
+
+        synchronized(sessionLock) {
+            yuvThread = thread
+            yuvHandler = handler
+            yuvReader = reader
+            yuvJpegReader = jpegReader
+            yuvPreviewSurface = previewSurface
+            yuvTargetFps = targetFps
+            yuvLens = lens
+            yuvFirstFrameNotified = false
+            activeYuvRotHint = rotHint
+            activeYuvPipeline = pipeline
+        }
+
         reader.setOnImageAvailableListener({ rdr ->
             val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
-            // submitYuvImage guarantees img.close() in finally
-            pipeline.submitYuvImage(img, rotHint)
+            val pipe = activeYuvPipeline
+            val notifyFirst = synchronized(sessionLock) {
+                if (!yuvFirstFrameNotified) {
+                    yuvFirstFrameNotified = true
+                    true
+                } else false
+            }
+            if (notifyFirst) {
+                onFirstFrame?.invoke()
+            }
+            if (pipe != null) {
+                // submitYuvImage guarantees img.close() in finally
+                pipe.submitYuvImage(img, activeYuvRotHint)
+            } else {
+                img.close()
+            }
+        }, handler)
+
+        jpegReader?.setOnImageAvailableListener({ rdr ->
+            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val cb = activeJpegCallback
+            activeJpegCallback = null
+            try {
+                val buf = img.planes[0].buffer
+                val bytes = ByteArray(buf.remaining())
+                buf.get(bytes)
+                val uri = saveRawJpegBytes(bytes, prefix = "IMG_")
+                if (uri != null) {
+                    cb?.invoke(Result.success(uri))
+                } else {
+                    cb?.invoke(Result.failure(IllegalStateException("Failed saving photo to MediaStore")))
+                }
+            } catch (t: Throwable) {
+                cb?.invoke(Result.failure(t))
+            } finally {
+                img.close()
+            }
         }, handler)
 
         Log.i(
             yuvTag,
-            "Opening native Camera2 YUV session: openId=$openCameraId physicalId=${lens.physicalId} " +
-                "physicalRouting=$usePhysicalRouting yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps rotHint=$rotHint"
+            "Opening native Camera2 session: openId=$openCameraId physicalId=${lens.physicalId} " +
+                "physicalRouting=$usePhysicalRouting preview=${previewSurface != null && previewSurface.isValid} " +
+                "yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps jpeg=${jpegReader != null} rotHint=$rotHint"
         )
 
         try {
@@ -573,7 +203,14 @@ class Camera2SpecialCapture(private val context: Context) {
                 openCameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(device: CameraDevice) {
-                        yuvDevice = device
+                        synchronized(sessionLock) {
+                            if (yuvThread !== thread) {
+                                device.close()
+                                return
+                            }
+                            yuvDevice = device
+                            yuvActiveDevice = device
+                        }
                         try {
                             val outputConfigs = mutableListOf<OutputConfiguration>()
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -589,6 +226,13 @@ class Camera2SpecialCapture(private val context: Context) {
                                         setPhysicalCameraId(lens.physicalId)
                                     }
                                 })
+                                if (jpegReader != null) {
+                                    outputConfigs.add(OutputConfiguration(jpegReader.surface).apply {
+                                        if (usePhysicalRouting && lens.physicalId != null) {
+                                            setPhysicalCameraId(lens.physicalId)
+                                        }
+                                    })
+                                }
                                 val sessCfg = SessionConfiguration(
                                     SessionConfiguration.SESSION_REGULAR,
                                     outputConfigs,
@@ -599,6 +243,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         yuvSurface = reader.surface,
                                         targetFps = targetFps,
                                         handler = handler,
+                                        requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
                                         onActivePhysicalId = onActivePhysicalId,
                                         onStarted = onStarted,
                                         onError = onError
@@ -609,6 +254,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                 val surfaces = buildList {
                                     if (previewSurface != null && previewSurface.isValid) add(previewSurface)
                                     add(reader.surface)
+                                    if (jpegReader != null) add(jpegReader.surface)
                                 }
                                 @Suppress("DEPRECATION")
                                 device.createCaptureSession(
@@ -619,6 +265,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         yuvSurface = reader.surface,
                                         targetFps = targetFps,
                                         handler = handler,
+                                        requestedPhysicalId = null,
                                         onActivePhysicalId = onActivePhysicalId,
                                         onStarted = onStarted,
                                         onError = onError
@@ -627,29 +274,116 @@ class Camera2SpecialCapture(private val context: Context) {
                                 )
                             }
                         } catch (t: Throwable) {
-                            Log.e(lensTag, "OEM rejected native Camera2 physical YUV session (${lens.identityKey})", t)
+                            Log.e(lensTag, "OEM rejected native Camera2 physical session (${lens.identityKey}): ${t.message}", t)
                             stopNativeYuvVideoSession()
-                            onError(t.localizedMessage ?: "Camera2 physical YUV session failed")
+                            onError("Physical lens ${lens.physicalId ?: openCameraId} session rejected: ${t.localizedMessage ?: t.javaClass.simpleName}")
                         }
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
-                        Log.w(yuvTag, "Native Camera2 YUV device disconnected")
+                        Log.w(yuvTag, "Native Camera2 device disconnected ($openCameraId)")
                         stopNativeYuvVideoSession()
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
-                        Log.e(yuvTag, "Native Camera2 YUV device error=$error")
+                        Log.e(yuvTag, "Native Camera2 device error=$error ($openCameraId)")
                         stopNativeYuvVideoSession()
-                        onError("Camera2 error ($error) opening lens $openCameraId")
+                        onError("Camera2 error ($error) opening lens ${lens.physicalId ?: openCameraId}")
                     }
                 },
                 handler
             )
         } catch (t: Throwable) {
-            Log.e(yuvTag, "openCamera failed for native YUV session", t)
+            Log.e(yuvTag, "openCamera failed for native Camera2 session ($openCameraId)", t)
             stopNativeYuvVideoSession()
-            onError(t.localizedMessage ?: "Failed opening Camera2 device")
+            onError("Failed opening lens ${lens.physicalId ?: openCameraId}: ${t.localizedMessage ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Captures a still JPEG photo through the currently active native physical Camera2 session
+     * so Photo capture always matches the live physical ultra-wide/telephoto preview.
+     */
+    fun capturePhotoFromActiveNativeSession(
+        flashMode: FlashMode,
+        evIndex: Int,
+        displayRotationDegrees: Int,
+        onResult: (Result<Uri>) -> Unit
+    ) {
+        val device: CameraDevice
+        val session: CameraCaptureSession
+        val jpegReader: ImageReader
+        val handler: Handler
+        val lens: DetectedLensInfo
+        synchronized(sessionLock) {
+            device = yuvActiveDevice ?: return onResult(Result.failure(IllegalStateException("Native session not open")))
+            session = yuvSession ?: return onResult(Result.failure(IllegalStateException("Native session not configured")))
+            jpegReader = yuvJpegReader ?: return onResult(Result.failure(IllegalStateException("JPEG output unavailable on native session")))
+            handler = yuvHandler ?: return onResult(Result.failure(IllegalStateException("Native handler unavailable")))
+            lens = yuvLens ?: return onResult(Result.failure(IllegalStateException("Native lens missing")))
+        }
+
+        val chars = runCatching {
+            cameraManager.getCameraCharacteristics(lens.physicalId ?: lens.cameraId)
+        }.getOrNull()
+        val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val jpegOrient = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
+        activeJpegCallback = onResult
+
+        runCatching {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(jpegReader.surface)
+                set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, jpegOrient)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                set(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    when (flashMode) {
+                        FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                        FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                        else -> CaptureRequest.CONTROL_AE_MODE_ON
+                    }
+                )
+            }
+            session.capture(req.build(), null, handler)
+        }.onFailure { err ->
+            activeJpegCallback = null
+            onResult(Result.failure(err))
+        }
+    }
+
+    fun applyNativeControls(evIndex: Int, torchOn: Boolean) {
+        val device: CameraDevice
+        val session: CameraCaptureSession
+        val yuvSurface: Surface
+        val previewSurface: Surface?
+        val handler: Handler
+        val fps: Int
+        synchronized(sessionLock) {
+            device = yuvActiveDevice ?: return
+            session = yuvSession ?: return
+            yuvSurface = yuvReader?.surface ?: return
+            previewSurface = yuvPreviewSurface
+            handler = yuvHandler ?: return
+            fps = yuvTargetFps
+        }
+        runCatching {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
+                addTarget(yuvSurface)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(
+                    CaptureRequest.FLASH_MODE,
+                    if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                )
+            }
+            session.setRepeatingRequest(req.build(), null, handler)
         }
     }
 
@@ -659,12 +393,19 @@ class Camera2SpecialCapture(private val context: Context) {
         yuvSurface: Surface,
         targetFps: Int,
         handler: Handler,
+        requestedPhysicalId: String?,
         onActivePhysicalId: (String) -> Unit,
         onStarted: () -> Unit,
         onError: (String) -> Unit
     ) = object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
-            yuvSession = session
+            synchronized(sessionLock) {
+                if (yuvActiveDevice !== device) {
+                    runCatching { session.close() }
+                    return
+                }
+                yuvSession = session
+            }
             try {
                 var lastPhysReported: String? = null
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -687,7 +428,10 @@ class Camera2SpecialCapture(private val context: Context) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                                 if (phys != null && phys != lastPhysReported) {
                                     lastPhysReported = phys
-                                    Log.i(lensTag, "Verified active physical ID (Camera2 YUV): $phys")
+                                    Log.i(
+                                        lensTag,
+                                        "Verified active physical ID (Camera2): '$phys' (requested='${requestedPhysicalId ?: "none"}')"
+                                    )
                                     onActivePhysicalId(phys)
                                 }
                             }
@@ -697,24 +441,424 @@ class Camera2SpecialCapture(private val context: Context) {
                 )
                 onStarted()
             } catch (t: Throwable) {
-                Log.e(yuvTag, "setRepeatingRequest failed on native Camera2 YUV session", t)
+                Log.e(yuvTag, "setRepeatingRequest failed on native Camera2 session", t)
                 stopNativeYuvVideoSession()
-                onError(t.localizedMessage ?: "Failed starting Camera2 YUV stream")
+                onError(t.localizedMessage ?: "Failed starting Camera2 physical stream")
             }
         }
 
         override fun onConfigureFailed(session: CameraCaptureSession) {
-            Log.e(yuvTag, "Native Camera2 YUV session configure failed")
+            Log.e(yuvTag, "Native Camera2 session configure failed (requestedPhys=${requestedPhysicalId ?: "none"})")
             stopNativeYuvVideoSession()
-            onError("Camera2 rejected YUV_420_888 physical stream configuration")
+            onError("Camera2 HAL rejected physical stream configuration (${requestedPhysicalId ?: "default"})")
         }
     }
 
     fun stopNativeYuvVideoSession() {
-        runCatching { yuvSession?.close() }; yuvSession = null
-        runCatching { yuvDevice?.close() }; yuvDevice = null
-        runCatching { yuvReader?.close() }; yuvReader = null
-        runCatching { yuvThread?.quitSafely() }; yuvThread = null
+        val oldSession: CameraCaptureSession?
+        val oldDevice: CameraDevice?
+        val oldReader: ImageReader?
+        val oldJpegReader: ImageReader?
+        val oldThread: HandlerThread?
+        synchronized(sessionLock) {
+            activeYuvPipeline = null
+            activeJpegCallback = null
+            oldSession = yuvSession; yuvSession = null
+            oldDevice = yuvDevice; yuvDevice = null; yuvActiveDevice = null
+            oldReader = yuvReader; yuvReader = null
+            oldJpegReader = yuvJpegReader; yuvJpegReader = null
+            oldThread = yuvThread; yuvThread = null
+            yuvHandler = null
+            yuvPreviewSurface = null
+            yuvLens = null
+            yuvFirstFrameNotified = false
+        }
+        runCatching { oldSession?.stopRepeating() }
+        runCatching { oldSession?.close() }
+        runCatching { oldDevice?.close() }
+        runCatching { oldReader?.close() }
+        runCatching { oldJpegReader?.close() }
+        runCatching { oldThread?.quitSafely() }
+    }
+
+    /**
+     * Executes a genuine high-resolution JPEG still capture through native Camera2.
+     * On API 31+ devices exposing [CameraCharacteristics.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION]
+     * and [CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION],
+     * requests the full un-binned sensor output; otherwise falls back honestly to the
+     * largest normal JPEG stream size.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun captureHiResPhoto(
+        lens: DetectedLensInfo,
+        flashMode: FlashMode,
+        evIndex: Int,
+        zoomRatio: Float,
+        displayRotationDegrees: Int
+    ): Result<HiResCaptureResult> {
+        val useMaxRes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            lens.supportsUltraHighResSensor &&
+            lens.maxResJpegSize != null
+        val targetSize = if (useMaxRes) lens.maxResJpegSize!! else lens.maxJpegSize
+            ?: return Result.failure(IllegalStateException("No JPEG output size available on lens ${lens.identityKey}"))
+
+        val usePhysicalRouting = lens.physicalId != null &&
+            !lens.isStandalonePublic &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
+            lens.physicalId
+        } else {
+            lens.cameraId
+        }
+        val metaId = if (usePhysicalRouting) lens.physicalId!! else openCameraId
+
+        val thread = HandlerThread("ProCamCam2HiRes")
+        thread.start()
+        val handler = Handler(thread.looper)
+        val executor = Executor { cmd -> handler.post(cmd) }
+        var device: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var reader: ImageReader? = null
+
+        return try {
+            val chars = runCatching { cameraManager.getCameraCharacteristics(metaId) }.getOrNull()
+            val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val jpegOrient = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
+            val zoomRange = chars?.let {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    it.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                } else null
+            }
+
+            device = openCameraSuspend(openCameraId, handler)
+                ?: return Result.failure(IllegalStateException("Unable to open Camera2 device '$openCameraId' for Hi-Res"))
+
+            val imgReader = ImageReader.newInstance(targetSize.width, targetSize.height, ImageFormat.JPEG, 2)
+            reader = imgReader
+
+            val jpegResult = suspendCancellableCoroutine<Pair<ByteArray?, String?>> { cont ->
+                val done = AtomicBoolean(false)
+                var activePhys: String? = null
+
+                imgReader.setOnImageAvailableListener({ rdr ->
+                    val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        val buf = img.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        if (done.compareAndSet(false, true) && cont.isActive) {
+                            cont.resume(bytes to activePhys)
+                        }
+                    } catch (t: Throwable) {
+                        Log.e(hiResTag, "Failed reading Hi-Res JPEG buffer", t)
+                        if (done.compareAndSet(false, true) && cont.isActive) {
+                            cont.resume(null to activePhys)
+                        }
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+
+                val stateCallback = object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        try {
+                            val req = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                addTarget(imgReader.surface)
+                                set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                                set(CaptureRequest.JPEG_ORIENTATION, jpegOrient)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                                set(
+                                    CaptureRequest.CONTROL_AE_MODE,
+                                    when (flashMode) {
+                                        FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                                        FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                                        else -> CaptureRequest.CONTROL_AE_MODE_ON
+                                    }
+                                )
+                                if (useMaxRes && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    set(CaptureRequest.SENSOR_PIXEL_MODE, CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRange != null && !usePhysicalRouting) {
+                                    set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio.coerceIn(zoomRange.lower, zoomRange.upper))
+                                }
+                            }
+                            s.capture(
+                                req.build(),
+                                object : CameraCaptureSession.CaptureCallback() {
+                                    override fun onCaptureCompleted(
+                                        s2: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        result: TotalCaptureResult
+                                    ) {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                            activePhys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                                        }
+                                    }
+                                },
+                                handler
+                            )
+                        } catch (t: Throwable) {
+                            Log.e(hiResTag, "Hi-Res capture request failed", t)
+                            if (done.compareAndSet(false, true) && cont.isActive) cont.resume(null to null)
+                        }
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        Log.e(hiResTag, "Hi-Res Camera2 session configure failed (${targetSize.width}x${targetSize.height})")
+                        if (done.compareAndSet(false, true) && cont.isActive) cont.resume(null to null)
+                    }
+                }
+
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val outCfg = OutputConfiguration(imgReader.surface).apply {
+                            if (usePhysicalRouting && lens.physicalId != null) {
+                                setPhysicalCameraId(lens.physicalId)
+                            }
+                        }
+                        val sessCfg = SessionConfiguration(
+                            SessionConfiguration.SESSION_REGULAR,
+                            listOf(outCfg),
+                            executor,
+                            stateCallback
+                        )
+                        device!!.createCaptureSession(sessCfg)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        device!!.createCaptureSession(listOf(imgReader.surface), stateCallback, handler)
+                    }
+                } catch (t: Throwable) {
+                    Log.e(hiResTag, "createCaptureSession failed for Hi-Res", t)
+                    if (done.compareAndSet(false, true) && cont.isActive) cont.resume(null to null)
+                }
+            }
+
+            val bytes = jpegResult.first
+                ?: return Result.failure(IllegalStateException("Hi-Res capture returned no JPEG data"))
+            val activePhys = jpegResult.second
+
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            val savedW = opts.outWidth.coerceAtLeast(targetSize.width)
+            val savedH = opts.outHeight.coerceAtLeast(targetSize.height)
+            val mp = (savedW.toLong() * savedH.toLong()) / 1_000_000.0
+            val modeLabel = if (useMaxRes) "SENSOR_PIXEL_MODE MAX" else "Normal Max JPEG"
+
+            val uri = saveRawJpegBytes(bytes, prefix = "HIRES_")
+                ?: return Result.failure(IllegalStateException("Failed saving Hi-Res JPEG to MediaStore"))
+
+            Log.i(
+                hiResTag,
+                "Saved Hi-Res: req=${targetSize.width}x${targetSize.height} saved=${savedW}x${savedH} " +
+                    "(${String.format(Locale.US, "%.1f", mp)} MP) bytes=${bytes.size} mode=$modeLabel " +
+                    "camId=$openCameraId physId=$activePhys"
+            )
+
+            Result.success(
+                HiResCaptureResult(
+                    uri = uri,
+                    requestedWidth = targetSize.width,
+                    requestedHeight = targetSize.height,
+                    savedWidth = savedW,
+                    savedHeight = savedH,
+                    megapixels = mp,
+                    fileBytes = bytes.size,
+                    pixelModeLabel = modeLabel,
+                    cameraId = openCameraId,
+                    activePhysicalId = activePhys,
+                    toastMessage = String.format(Locale.US, "Hi-Res saved: %d×%d (%.1f MP)", savedW, savedH, mp)
+                )
+            )
+        } catch (t: Throwable) {
+            Log.e(hiResTag, "captureHiResPhoto failed", t)
+            Result.failure(t)
+        } finally {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            runCatching { reader?.close() }
+            runCatching { thread.quitSafely() }
+        }
+    }
+
+    /**
+     * Captures a burst of un-recompressed YUV_420_888 frames for Multi-Frame Super-Resolution.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun captureBurstYuvFrames(
+        lens: DetectedLensInfo,
+        frameCount: Int,
+        flashMode: FlashMode,
+        evIndex: Int,
+        zoomRatio: Float,
+        displayRotationDegrees: Int,
+        onFrameCaptured: ((Int, Int) -> Unit)? = null
+    ): Result<List<YuvFrameBuffer>> {
+        val targetCount = frameCount.coerceIn(2, 6)
+        val yuvSize = lens.supportedYuvSizes
+            .filter { it.width.toLong() * it.height.toLong() <= 16_000_000L }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: return Result.failure(IllegalStateException("No suitable YUV burst size available on lens ${lens.identityKey}"))
+
+        val usePhysicalRouting = lens.physicalId != null &&
+            !lens.isStandalonePublic &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
+            lens.physicalId
+        } else {
+            lens.cameraId
+        }
+        val metaId = if (usePhysicalRouting) lens.physicalId!! else openCameraId
+
+        val thread = HandlerThread("ProCamCam2YuvBurst")
+        thread.start()
+        val handler = Handler(thread.looper)
+        val executor = Executor { cmd -> handler.post(cmd) }
+        var device: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var reader: ImageReader? = null
+
+        return try {
+            val chars = runCatching { cameraManager.getCameraCharacteristics(metaId) }.getOrNull()
+            val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val rotDeg = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
+            val zoomRange = chars?.let {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    it.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                } else null
+            }
+
+            device = openCameraSuspend(openCameraId, handler)
+                ?: return Result.failure(IllegalStateException("Unable to open Camera2 device '$openCameraId' for SR burst"))
+
+            val imgReader = ImageReader.newInstance(
+                yuvSize.width,
+                yuvSize.height,
+                ImageFormat.YUV_420_888,
+                (targetCount + 2).coerceAtMost(8)
+            )
+            reader = imgReader
+
+            val frames = suspendCancellableCoroutine<List<YuvFrameBuffer>> { cont ->
+                val collected = mutableListOf<YuvFrameBuffer>()
+                val done = AtomicBoolean(false)
+                var lastExpNs = 0L
+                var lastIso = 0
+
+                imgReader.setOnImageAvailableListener({ rdr ->
+                    val img = rdr.acquireNextImage() ?: return@setOnImageAvailableListener
+                    try {
+                        val fb = YuvFrameBuffer.fromCamera2Image(
+                            image = img,
+                            rotationDegrees = rotDeg,
+                            exposureTimeNs = lastExpNs,
+                            iso = lastIso
+                        )
+                        if (fb != null) {
+                            collected.add(fb)
+                            onFrameCaptured?.invoke(collected.size, targetCount)
+                        }
+                        if (collected.size >= targetCount && done.compareAndSet(false, true) && cont.isActive) {
+                            cont.resume(collected.toList())
+                        }
+                    } catch (t: Throwable) {
+                        Log.e("[SR_50MP]", "Failed reading YUV burst frame", t)
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+
+                val stateCallback = object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        try {
+                            val reqs = List(targetCount) {
+                                device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                    addTarget(imgReader.surface)
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
+                                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                                    set(
+                                        CaptureRequest.CONTROL_AE_MODE,
+                                        when (flashMode) {
+                                            FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                                            FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                                            else -> CaptureRequest.CONTROL_AE_MODE_ON
+                                        }
+                                    )
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRange != null && !usePhysicalRouting) {
+                                        set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio.coerceIn(zoomRange.lower, zoomRange.upper))
+                                    }
+                                }.build()
+                            }
+                            s.captureBurst(
+                                reqs,
+                                object : CameraCaptureSession.CaptureCallback() {
+                                    override fun onCaptureCompleted(
+                                        s2: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        result: TotalCaptureResult
+                                    ) {
+                                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExpNs = it }
+                                        result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+                                    }
+                                },
+                                handler
+                            )
+                        } catch (t: Throwable) {
+                            Log.e("[SR_50MP]", "captureBurst failed", t)
+                            if (done.compareAndSet(false, true) && cont.isActive) cont.resume(collected.toList())
+                        }
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        Log.e("[SR_50MP]", "SR YUV burst session configure failed")
+                        if (done.compareAndSet(false, true) && cont.isActive) cont.resume(emptyList())
+                    }
+                }
+
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val outCfg = OutputConfiguration(imgReader.surface).apply {
+                            if (usePhysicalRouting && lens.physicalId != null) {
+                                setPhysicalCameraId(lens.physicalId)
+                            }
+                        }
+                        val sessCfg = SessionConfiguration(
+                            SessionConfiguration.SESSION_REGULAR,
+                            listOf(outCfg),
+                            executor,
+                            stateCallback
+                        )
+                        device!!.createCaptureSession(sessCfg)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        device!!.createCaptureSession(listOf(imgReader.surface), stateCallback, handler)
+                    }
+                } catch (t: Throwable) {
+                    Log.e("[SR_50MP]", "createCaptureSession failed for SR burst", t)
+                    if (done.compareAndSet(false, true) && cont.isActive) cont.resume(emptyList())
+                }
+            }
+
+            if (frames.size < 2) {
+                Result.failure(IllegalStateException("Insufficient YUV burst frames captured (${frames.size}/$targetCount)"))
+            } else {
+                Result.success(frames)
+            }
+        } catch (t: Throwable) {
+            Log.e("[SR_50MP]", "captureBurstYuvFrames failed", t)
+            Result.failure(t)
+        } finally {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            runCatching { reader?.close() }
+            runCatching { thread.quitSafely() }
+        }
     }
 
     @SuppressLint("MissingPermission")

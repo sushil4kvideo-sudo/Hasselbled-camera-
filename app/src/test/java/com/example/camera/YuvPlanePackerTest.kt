@@ -86,4 +86,125 @@ class YuvPlanePackerTest {
         val out = ByteArray(dst.remaining()).also { dst.get(it) }
         assertArrayEquals(byteArrayOf(101, 102, 104, 105), out)
     }
+
+    @Test
+    fun packTruncatedPlanarY_padsMissingBytesWithZero() {
+        val src = ByteBuffer.wrap(byteArrayOf(10, 20, 30))
+        val dst = ByteBuffer.allocateDirect(6)
+        val scratch = ByteArray(6)
+
+        YuvPlanePacker.packPlane(
+            src = src,
+            planeWidth = 3,
+            planeHeight = 2,
+            rowStride = 3,
+            pixelStride = 1,
+            cropLeft = 0,
+            cropTop = 0,
+            dst = dst,
+            rowScratch = scratch,
+            padByte = 0
+        )
+
+        val out = ByteArray(dst.remaining()).also { dst.get(it) }
+        assertArrayEquals(byteArrayOf(10, 20, 30, 0, 0, 0), out)
+    }
+
+    @Test
+    fun packTruncatedSemiPlanarUv_missingTrailingByte_padsWithNeutral128() {
+        // Row 0 has U0 V0 U1 (missing trailing V1), row 1 completely truncated
+        val src = ByteBuffer.wrap(byteArrayOf(50, 200.toByte(), 60))
+        val dst = ByteBuffer.allocateDirect(4)
+        val scratch = ByteArray(2) // intentionally smaller than span to test resizing
+
+        YuvPlanePacker.packPlane(
+            src = src,
+            planeWidth = 2,
+            planeHeight = 2,
+            rowStride = 4,
+            pixelStride = 2,
+            cropLeft = 0,
+            cropTop = 0,
+            dst = dst,
+            rowScratch = scratch,
+            padByte = 128.toByte()
+        )
+
+        val out = ByteArray(dst.remaining()).also { dst.get(it) }
+        assertArrayEquals(byteArrayOf(50, 60, 128.toByte(), 128.toByte()), out)
+    }
+
+    @Test
+    fun computeEvenCrop_alignsOddRectAndClampsToBuffer() {
+        val odd = YuvCropCalculator.computeEvenCrop(
+            rawWidth = 1921,
+            rawHeight = 1081,
+            cropLeft = 3,
+            cropTop = 5,
+            cropRight = 1919,
+            cropBottom = 1079
+        )
+        org.junit.Assert.assertEquals(2, odd.left)
+        org.junit.Assert.assertEquals(4, odd.top)
+        org.junit.Assert.assertEquals(1916, odd.width)
+        org.junit.Assert.assertEquals(1074, odd.height)
+        org.junit.Assert.assertEquals(0, odd.left % 2)
+        org.junit.Assert.assertEquals(0, odd.top % 2)
+        org.junit.Assert.assertEquals(0, odd.width % 2)
+        org.junit.Assert.assertEquals(0, odd.height % 2)
+
+        val tiny = YuvCropCalculator.computeEvenCrop(1, 1, 0, 0, 1, 1)
+        org.junit.Assert.assertEquals(0, tiny.width)
+        org.junit.Assert.assertEquals(0, tiny.height)
+    }
+
+    @Test
+    fun monotonicPtsTracker_enforcesStrictIncreaseOnZeroAndBackwardTimestamps() {
+        val tracker = MonotonicPtsTracker(minStepNs = 1_000_000L)
+        org.junit.Assert.assertFalse(tracker.hasAnchor())
+        val p1 = tracker.nextPtsNs(rawTimestampNs = 100_000_000L, fallbackNowNs = 0L)
+        org.junit.Assert.assertTrue(tracker.hasAnchor())
+        val p2 = tracker.nextPtsNs(rawTimestampNs = 100_000_000L, fallbackNowNs = 0L) // duplicate
+        val p3 = tracker.nextPtsNs(rawTimestampNs = 90_000_000L, fallbackNowNs = 0L) // backward
+        val p4 = tracker.nextPtsNs(rawTimestampNs = 0L, fallbackNowNs = 150_000_000L) // zero uses fallback
+
+        org.junit.Assert.assertEquals(0L, p1)
+        org.junit.Assert.assertTrue(p2 > p1)
+        org.junit.Assert.assertTrue(p3 > p2)
+        org.junit.Assert.assertTrue(p4 > p3)
+    }
+
+    @Test
+    fun pipelineStatsSummary_reportsMismatchAndMp4MetadataHonestly() {
+        val stats = YuvPipelineStats(
+            formatName = "YUV_420_888",
+            actualInputWidth = 1280,
+            actualInputHeight = 720,
+            encoderWidth = 1920,
+            encoderHeight = 1080,
+            targetFps = 30,
+            yRowStride = 1280,
+            uRowStride = 1280,
+            uPixelStride = 2,
+            vRowStride = 1280,
+            vPixelStride = 2,
+            rotationDegrees = 90,
+            codecName = "c2.qti.avc.encoder",
+            processedFrames = 90L,
+            droppedFrames = 2L,
+            nativeResolutionMatch = false,
+            encodedFrameCount = 88L,
+            actualFps = 29.4f,
+            gpuErrorCount = 1L,
+            finalMp4Width = 1920,
+            finalMp4Height = 1080,
+            finalMp4DurationMs = 3010L
+        )
+        val line = stats.toSummaryLine()
+        org.junit.Assert.assertTrue(line.contains("1280x720 -> 1920x1080"))
+        org.junit.Assert.assertTrue(line.contains("scaled/mismatch"))
+        org.junit.Assert.assertTrue(line.contains("88 enc"))
+        org.junit.Assert.assertTrue(line.contains("glErr=1"))
+        org.junit.Assert.assertTrue(line.contains("MP4:1920x1080(3010ms)"))
+    }
 }

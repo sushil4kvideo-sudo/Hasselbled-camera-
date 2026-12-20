@@ -232,7 +232,12 @@ data class CameraHardwareCaps(
     val lastVideoPipelineStatus: String? = null,
     val lastPhotoCaptureInfo: String? = null,
     val videoColorCaps: VideoColorCaps = VideoColorCaps(),
-    val availableApertures: List<Float> = emptyList()
+    val availableApertures: List<Float> = emptyList(),
+    val activeLensRoute: String = "CameraX",
+    val physicalIdErrors: Map<String, String> = emptyMap(),
+    val lastLensSwitchError: String? = null,
+    val lastYuvStageLabel: String? = null,
+    val requestedVsActualVideoSummary: String? = null
 )
 
 data class FocusPointUi(

@@ -263,7 +263,8 @@ fun CameraScreen(
                 onCapsDiscovered = viewModel::updateHardwareCaps,
                 onError = viewModel::showToast,
                 glLutPreviewView = glLutPreviewView,
-                onFacesDetected = viewModel::updateTrackedFaces
+                onFacesDetected = viewModel::updateTrackedFaces,
+                onLensSwitchFallback = viewModel::onLensSwitchFallback
             )
         }
     }

@@ -28,6 +28,8 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
+import android.hardware.camera2.CameraCharacteristics
+import android.media.MediaMetadataRetriever
 import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -37,6 +39,21 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Verifiable runtime pipeline milestones so diagnostics never claim SUCCESS
+ * merely because the pipeline object was constructed.
+ */
+enum class YuvPipelineStage(val stepNumber: Int, val label: String) {
+    IDLE(0, "Idle"),
+    INITIALIZED(1, "Pipeline initialized"),
+    FIRST_YUV_RECEIVED(2, "First YUV frame received"),
+    FIRST_YUV_PROCESSED_GPU(3, "First YUV frame processed by GPU"),
+    FIRST_ENCODED_FRAME_RECEIVED(4, "First encoded frame received"),
+    MUXER_STARTED(5, "Muxer started"),
+    FINALIZED(6, "Recording successfully finalized"),
+    FAILED(-1, "Pipeline failed")
+}
 
 /**
  * Runtime diagnostics snapshot reported by [CustomVideoPipeline].
@@ -62,20 +79,96 @@ data class YuvPipelineStats(
     val bitDepth: Int = 8,
     val colorSpaceLabel: String = "Rec.709",
     val logProfileLabel: String = "Off",
-    val bakedLutName: String? = null
+    val bakedLutName: String? = null,
+    val stage: YuvPipelineStage = YuvPipelineStage.IDLE,
+    val activeCameraId: String = "",
+    val activePhysicalId: String? = null,
+    val requestedResLabel: String = "",
+    val rawInputWidth: Int = actualInputWidth,
+    val rawInputHeight: Int = actualInputHeight,
+    val encodedFrameCount: Long = 0L,
+    val actualFps: Float = 0f,
+    val gpuErrorCount: Long = 0L,
+    val lastGpuError: String? = null,
+    val finalMp4Width: Int = 0,
+    val finalMp4Height: Int = 0,
+    val finalMp4DurationMs: Long = 0L
 ) {
     fun toSummaryLine(): String {
-        val matchTag = if (nativeResolutionMatch) "native" else "mismatch"
+        val matchTag = if (nativeResolutionMatch) "native" else "scaled/mismatch"
         val logTag = if (logProfileLabel != "Off") " · $logProfileLabel" else ""
         val lutTag = if (!bakedLutName.isNullOrBlank()) " · LUT:$bakedLutName" else ""
-        return "$colorSpaceLabel ${bitDepth}b ${actualInputWidth}x${actualInputHeight} -> ${encoderWidth}x${encoderHeight} ($matchTag)$logTag$lutTag · $processedFrames ok / $droppedFrames drop · $codecName"
+        val mp4Tag = if (finalMp4Width > 0 && finalMp4Height > 0) {
+            " · MP4:${finalMp4Width}x${finalMp4Height}(${finalMp4DurationMs}ms)"
+        } else ""
+        val errTag = if (gpuErrorCount > 0L) " · glErr=$gpuErrorCount" else ""
+        val fpsTag = if (actualFps > 0f) String.format(Locale.US, " %.1ffps", actualFps) else ""
+        return "$colorSpaceLabel ${bitDepth}b ${actualInputWidth}x${actualInputHeight} -> ${encoderWidth}x${encoderHeight} ($matchTag)$fpsTag$logTag$lutTag · $processedFrames gpu / $encodedFrameCount enc / $droppedFrames drop$errTag$mp4Tag · $codecName"
+    }
+}
+
+/**
+ * Pure, testable even-aligned crop boundary calculator that guarantees valid even
+ * dimensions inside `[0, rawW] x [0, rawH]` even when HAL returns odd crop rectangles.
+ */
+object YuvCropCalculator {
+    data class EvenCrop(val left: Int, val top: Int, val width: Int, val height: Int)
+
+    fun computeEvenCrop(
+        rawWidth: Int,
+        rawHeight: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropRight: Int,
+        cropBottom: Int
+    ): EvenCrop {
+        if (rawWidth < 2 || rawHeight < 2) return EvenCrop(0, 0, 0, 0)
+        val safeMaxW = rawWidth and -2
+        val safeMaxH = rawHeight and -2
+        // Round start inward/up to even if odd? Rounding down to even keeps full coverage and aligns 4:2:0 chroma.
+        val l = (cropLeft.coerceIn(0, safeMaxW - 2)) and -2
+        val t = (cropTop.coerceIn(0, safeMaxH - 2)) and -2
+        val r = (cropRight.coerceIn(l + 2, safeMaxW)) and -2
+        val b = (cropBottom.coerceIn(t + 2, safeMaxH)) and -2
+        val w = (r - l).coerceIn(2, safeMaxW - l) and -2
+        val h = (b - t).coerceIn(2, safeMaxH - t) and -2
+        return EvenCrop(l, t, w, h)
+    }
+}
+
+/**
+ * Pure, testable helper enforcing strictly monotonic relative presentation timestamps.
+ */
+class MonotonicPtsTracker(private val minStepNs: Long = 1_000_000L) {
+    private var anchorNs: Long = -1L
+    private var lastPtsNs: Long = -1L
+
+    fun hasAnchor(): Boolean = anchorNs >= 0L
+
+    fun anchorNs(): Long = anchorNs
+
+    fun reset() {
+        anchorNs = -1L
+        lastPtsNs = -1L
+    }
+
+    fun nextPtsNs(rawTimestampNs: Long, fallbackNowNs: Long): Long {
+        val ts = if (rawTimestampNs > 0L) rawTimestampNs else fallbackNowNs
+        if (anchorNs < 0L) anchorNs = ts
+        var rel = (ts - anchorNs).coerceAtLeast(0L)
+        if (rel <= lastPtsNs) {
+            rel = lastPtsNs + minStepNs
+        }
+        lastPtsNs = rel
+        return rel
     }
 }
 
 /**
  * Pure, testable helper for packing arbitrary YUV_420_888 planes (respecting cropRect,
- * rowStride padding, and pixelStride == 1 [I420] or pixelStride == 2 [NV12/NV21]) into
- * tightly packed direct ByteBuffers with ZERO per-frame allocations when scratch is reused.
+ * rowStride padding, and pixelStride == 1 [I420] or pixelStride == 2 [NV12/NV21] or arbitrary stride)
+ * into tightly packed direct ByteBuffers with ZERO per-frame allocations when scratch is reused.
+ * Always produces EXACTLY `planeWidth * planeHeight` bytes, padding truncated rows deterministically.
  */
 object YuvPlanePacker {
 
@@ -88,36 +181,64 @@ object YuvPlanePacker {
         cropLeft: Int,
         cropTop: Int,
         dst: ByteBuffer,
-        rowScratch: ByteArray
+        rowScratch: ByteArray,
+        padByte: Byte = 0
     ) {
         dst.clear()
+        if (planeWidth <= 0 || planeHeight <= 0 || rowStride <= 0 || pixelStride <= 0) {
+            dst.flip()
+            return
+        }
+        val expectedBytes = planeWidth * planeHeight
         val srcBuf = src.duplicate()
         val limit = srcBuf.limit()
 
         if (pixelStride == 1 && rowStride == planeWidth && cropLeft == 0) {
             val start = (cropTop * rowStride).coerceIn(0, limit)
-            val needed = planeWidth * planeHeight
-            val end = (start + needed).coerceAtMost(limit)
+            val end = (start + expectedBytes).coerceAtMost(limit)
             srcBuf.position(start)
             srcBuf.limit(end)
             dst.put(srcBuf)
+            val missing = expectedBytes - dst.position()
+            if (missing > 0) {
+                var rem = missing
+                while (rem > 0) {
+                    val chunk = rem.coerceAtMost(rowScratch.size.coerceAtLeast(1))
+                    if (rowScratch.isEmpty()) {
+                        dst.put(padByte)
+                        rem--
+                    } else {
+                        java.util.Arrays.fill(rowScratch, 0, chunk, padByte)
+                        dst.put(rowScratch, 0, chunk)
+                        rem -= chunk
+                    }
+                }
+            }
             dst.flip()
             return
+        }
+
+        val scratch = if (rowScratch.size >= maxOf(planeWidth, (planeWidth - 1) * pixelStride + 1)) {
+            rowScratch
+        } else {
+            ByteArray(maxOf(planeWidth, (planeWidth - 1) * pixelStride + 1))
         }
 
         if (pixelStride == 1) {
             for (row in 0 until planeHeight) {
                 val offset = (cropTop + row) * rowStride + cropLeft
-                if (offset < 0 || offset >= limit) break
+                if (offset < 0 || offset >= limit) {
+                    java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
+                    dst.put(scratch, 0, planeWidth)
+                    continue
+                }
                 val copyLen = planeWidth.coerceAtMost(limit - offset)
                 srcBuf.position(offset)
-                srcBuf.get(rowScratch, 0, copyLen)
-                dst.put(rowScratch, 0, copyLen)
+                srcBuf.get(scratch, 0, copyLen)
                 if (copyLen < planeWidth) {
-                    // Pad trailing bytes deterministically only if driver returned short row
-                    java.util.Arrays.fill(rowScratch, 0, planeWidth - copyLen, 0)
-                    dst.put(rowScratch, 0, planeWidth - copyLen)
+                    java.util.Arrays.fill(scratch, copyLen, planeWidth, padByte)
                 }
+                dst.put(scratch, 0, planeWidth)
             }
             dst.flip()
             return
@@ -127,15 +248,19 @@ object YuvPlanePacker {
         val span = (planeWidth - 1) * pixelStride + 1
         for (row in 0 until planeHeight) {
             val rowStart = (cropTop + row) * rowStride + cropLeft * pixelStride
-            if (rowStart < 0 || rowStart >= limit) break
+            if (rowStart < 0 || rowStart >= limit) {
+                java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
+                dst.put(scratch, 0, planeWidth)
+                continue
+            }
             val readable = span.coerceAtMost(limit - rowStart)
             srcBuf.position(rowStart)
-            srcBuf.get(rowScratch, 0, readable)
+            srcBuf.get(scratch, 0, readable)
 
             var col = 0
             while (col < planeWidth) {
                 val idx = col * pixelStride
-                dst.put(if (idx < readable) rowScratch[idx] else 128.toByte())
+                dst.put(if (idx < readable) scratch[idx] else padByte)
                 col++
             }
         }
@@ -290,21 +415,59 @@ class CustomVideoPipeline(private val context: Context) {
     private var lowLightBoostStrength = 0.65f
     private var enableAudio = false
 
-    private val startPtsNs = AtomicLong(-1L)
-    private var lastVideoPtsNs = -1L
+    private val ptsTracker = MonotonicPtsTracker()
     private var lastVideoPtsUs = -1L
     private var lastAudioPtsUs = -1L
 
     private val processedFrames = AtomicLong(0L)
     private val droppedFrames = AtomicLong(0L)
-    private var loggedFirstFrame = false
+    private val encodedVideoFrames = AtomicLong(0L)
+    private val gpuErrorCount = AtomicLong(0L)
+    @Volatile private var lastGpuError: String? = null
+    @Volatile private var currentStage: YuvPipelineStage = YuvPipelineStage.IDLE
+    private var firstFrameWallMs: Long = 0L
+    private var activeCameraId: String = ""
+    private var activePhysicalId: String? = null
+    private var requestedResLabel: String = ""
+    private var cameraCharacteristicsForProbe: CameraCharacteristics? = null
+    private var pColorMatrixModeUniform = -1
+    private var activeColorMatrixMode = 0 // 0 = BT.709 full-range, 1 = BT.601 fallback
+    private var loggedFirstReceived = false
+    private var loggedFirstGpuProcessed = false
+    private var loggedFirstEncoded = false
+    private val finalizedCallbackSent = AtomicBoolean(false)
     private var lastStats: YuvPipelineStats? = null
 
     private var onSavedCallback: ((Uri, YuvPipelineStats?) -> Unit)? = null
     private var onErrorCallback: ((String) -> Unit)? = null
+    private var onStageChangedCallback: ((YuvPipelineStage, String) -> Unit)? = null
 
     val isActive: Boolean
         get() = isRecording.get()
+
+    val isBusy: Boolean
+        get() = isRecording.get() || isStopping.get()
+
+    val latestStage: YuvPipelineStage
+        get() = currentStage
+
+    private fun reportStage(stage: YuvPipelineStage, detail: String) {
+        currentStage = stage
+        Log.i(tag, "[STAGE ${stage.stepNumber}/6: ${stage.label}] $detail")
+        onStageChangedCallback?.invoke(stage, detail)
+    }
+
+    private fun checkGlError(op: String) {
+        val err = GLES20.glGetError()
+        if (err != GLES20.GL_NO_ERROR) {
+            val count = gpuErrorCount.incrementAndGet()
+            val msg = "glError 0x${Integer.toHexString(err)} at $op"
+            lastGpuError = msg
+            if (count <= 5L || count % 60L == 0L) {
+                Log.e(tag, "GPU error #$count: $msg")
+            }
+        }
+    }
 
     /**
      * Prepares EGL14, YUV GLSL shaders, ping-pong FBOs, hardware AVC encoder, AAC audio encoder,
@@ -326,18 +489,26 @@ class CustomVideoPipeline(private val context: Context) {
         bakedLutIntensity: Float = 1.0f,
         beautyLevel: Float = 0.0f,
         bokehLevel: Float = 0.0f,
+        cameraId: String = "",
+        physicalId: String? = null,
+        requestedResolutionLabel: String = "",
+        cameraCharacteristics: CameraCharacteristics? = null,
+        onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
         onError: (String) -> Unit
     ) {
-        if (isRecording.get()) return
+        if (isRecording.get() || isStopping.get()) {
+            Log.w(tag, "prepareAndStart rejected: pipeline busy (recording=${isRecording.get()} stopping=${isStopping.get()})")
+            return
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             onError("YUV MediaMuxer pipeline requires Android 8.0+ (API 26)")
             return
         }
 
-        encoderWidth = width and -2
-        encoderHeight = height and -2
+        encoderWidth = (width and -2).coerceAtLeast(16)
+        encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = ((orientationHint % 360) + 360) % 360
         // Preserve un-crushed shadow latitude when encoding genuine LOG footage
@@ -353,26 +524,38 @@ class CustomVideoPipeline(private val context: Context) {
         activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+        activeCameraId = cameraId
+        activePhysicalId = physicalId
+        requestedResLabel = requestedResolutionLabel
+        cameraCharacteristicsForProbe = cameraCharacteristics
+        onStageChangedCallback = onStageChanged
         onSavedCallback = onSaved
         onErrorCallback = onError
 
         isStopping.set(false)
         glReady.set(false)
         processScheduled.set(false)
+        finalizedCallbackSent.set(false)
         hasPrevFrame = false
-        loggedFirstFrame = false
+        loggedFirstReceived = false
+        loggedFirstGpuProcessed = false
+        loggedFirstEncoded = false
+        firstFrameWallMs = 0L
         lastStats = null
+        lastGpuError = null
         yuvTexWidth = 0
         yuvTexHeight = 0
-        startPtsNs.set(-1L)
-        lastVideoPtsNs = -1L
+        ptsTracker.reset()
         lastVideoPtsUs = -1L
         lastAudioPtsUs = -1L
         processedFrames.set(0L)
         droppedFrames.set(0L)
+        encodedVideoFrames.set(0L)
+        gpuErrorCount.set(0L)
         videoTrackIndex = -1
         audioTrackIndex = -1
         muxerStarted = false
+        currentStage = YuvPipelineStage.IDLE
         synchronized(slotLock) {
             hasPendingFrame = false
         }
@@ -399,14 +582,23 @@ class CustomVideoPipeline(private val context: Context) {
                 //    falling back cleanly to verified 8-bit AVC Rec.709 if the device codec rejects Main10.
                 val (vCodec, encSurface) = createConfiguredVideoEncoder(
                     bitrateBps = bitrateBps,
-                    prefer10BitHevc = prefer10BitHevc
+                    prefer10BitHevc = prefer10BitHevc,
+                    cameraChars = cameraCharacteristicsForProbe
                 )
                 videoEncoder = vCodec
                 encoderInputSurface = encSurface
 
                 // 3. Configure optional synchronized AAC audio encoder + AudioRecord
+                //    If AudioRecord fails to initialize, disable audio cleanly so muxer.start() never deadlocks!
                 if (enableAudio) {
-                    setupAudioEncoder()
+                    val audioOk = runCatching { setupAudioEncoder() }.onFailure { err ->
+                        Log.w(tag, "Audio setup failed; continuing with video-only MP4 so muxer does not deadlock", err)
+                    }.isSuccess
+                    if (!audioOk) {
+                        runCatching { audioRecord?.release() }; audioRecord = null
+                        runCatching { audioEncoder?.stop(); audioEncoder?.release() }; audioEncoder = null
+                        enableAudio = false
+                    }
                 }
 
                 // 4. Initialize EGL14 context bound to MediaCodec input Surface
@@ -425,18 +617,24 @@ class CustomVideoPipeline(private val context: Context) {
                 glReady.set(true)
                 if (enableAudio) startAudioPump()
 
-                Log.i(
-                    tag,
-                    "Started REAL YUV_420_888 pipeline: target=${encoderWidth}x${encoderHeight} @ ${targetFps}fps " +
-                        "orientationHint=$orientationHintDegrees bitrate=$bitrateBps audio=$enableAudio " +
-                        "lowLight=$lowLightBoostStrength codec=$encoderCodecName"
+                reportStage(
+                    YuvPipelineStage.INITIALIZED,
+                    "camId=$activeCameraId physId=${activePhysicalId ?: "none"} " +
+                        "requested=${requestedResLabel.ifEmpty { "${encoderWidth}x${encoderHeight}" }} " +
+                        "encoder=${encoderWidth}x${encoderHeight}@${targetFps}fps " +
+                        "orientHint=$orientationHintDegrees bitrate=$bitrateBps audio=$enableAudio " +
+                        "color=$activeColorSpaceLabel/${activeBitDepth}b matrix=${if (activeColorMatrixMode == 0) "BT.709" else "BT.601"} " +
+                        "codec=$encoderCodecName"
                 )
                 onReady()
             } catch (t: Throwable) {
+                reportStage(YuvPipelineStage.FAILED, "Init failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
                 Log.e(tag, "Failed to initialize YUV_420_888 GPU video pipeline", t)
                 cleanupInternal()
                 outputUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-                onError(t.localizedMessage ?: "YUV GPU pipeline initialization failed")
+                if (finalizedCallbackSent.compareAndSet(false, true)) {
+                    onError(t.localizedMessage ?: "YUV GPU pipeline initialization failed")
+                }
             }
         }
     }
@@ -457,10 +655,18 @@ class CustomVideoPipeline(private val context: Context) {
             val crop = image.cropRect
             val rawW = image.width
             val rawH = image.height
-            val cropL = crop.left.coerceIn(0, rawW) and -2
-            val cropT = crop.top.coerceIn(0, rawH) and -2
-            val cropW = crop.width().coerceIn(2, rawW - cropL) and -2
-            val cropH = crop.height().coerceIn(2, rawH - cropT) and -2
+            val evenCrop = YuvCropCalculator.computeEvenCrop(
+                rawWidth = rawW,
+                rawHeight = rawH,
+                cropLeft = crop.left,
+                cropTop = crop.top,
+                cropRight = crop.right,
+                cropBottom = crop.bottom
+            )
+            if (evenCrop.width < 2 || evenCrop.height < 2) {
+                droppedFrames.incrementAndGet()
+                return
+            }
 
             val yPlane = image.planes[0]
             val uPlane = image.planes[1]
@@ -471,7 +677,7 @@ class CustomVideoPipeline(private val context: Context) {
                 uBufSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
                 vBufSrc = vPlane.buffer, vRowStride = vPlane.rowStride, vPixStride = vPlane.pixelStride,
                 rawW = rawW, rawH = rawH,
-                cropL = cropL, cropT = cropT, cropW = cropW, cropH = cropH,
+                cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = image.imageInfo.timestamp,
                 rotationDegrees = image.imageInfo.rotationDegrees
             )
@@ -499,10 +705,18 @@ class CustomVideoPipeline(private val context: Context) {
             val crop: Rect = image.cropRect
             val rawW = image.width
             val rawH = image.height
-            val cropL = crop.left.coerceIn(0, rawW) and -2
-            val cropT = crop.top.coerceIn(0, rawH) and -2
-            val cropW = crop.width().coerceIn(2, rawW - cropL) and -2
-            val cropH = crop.height().coerceIn(2, rawH - cropT) and -2
+            val evenCrop = YuvCropCalculator.computeEvenCrop(
+                rawWidth = rawW,
+                rawHeight = rawH,
+                cropLeft = crop.left,
+                cropTop = crop.top,
+                cropRight = crop.right,
+                cropBottom = crop.bottom
+            )
+            if (evenCrop.width < 2 || evenCrop.height < 2) {
+                droppedFrames.incrementAndGet()
+                return
+            }
 
             val yPlane = image.planes[0]
             val uPlane = image.planes[1]
@@ -513,7 +727,7 @@ class CustomVideoPipeline(private val context: Context) {
                 uBufSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
                 vBufSrc = vPlane.buffer, vRowStride = vPlane.rowStride, vPixStride = vPlane.pixelStride,
                 rawW = rawW, rawH = rawH,
-                cropL = cropL, cropT = cropT, cropW = cropW, cropH = cropH,
+                cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = image.timestamp,
                 rotationDegrees = rotationDegrees
             )
@@ -556,7 +770,8 @@ class CustomVideoPipeline(private val context: Context) {
                 cropLeft = cropL,
                 cropTop = cropT,
                 dst = stagingSlot.yBuf,
-                rowScratch = stagingSlot.rowScratch
+                rowScratch = stagingSlot.rowScratch,
+                padByte = 0
             )
             YuvPlanePacker.packPlane(
                 src = uBufSrc,
@@ -567,7 +782,8 @@ class CustomVideoPipeline(private val context: Context) {
                 cropLeft = cropL / 2,
                 cropTop = cropT / 2,
                 dst = stagingSlot.uBuf,
-                rowScratch = stagingSlot.rowScratch
+                rowScratch = stagingSlot.rowScratch,
+                padByte = 128.toByte()
             )
             YuvPlanePacker.packPlane(
                 src = vBufSrc,
@@ -578,7 +794,8 @@ class CustomVideoPipeline(private val context: Context) {
                 cropLeft = cropL / 2,
                 cropTop = cropT / 2,
                 dst = stagingSlot.vBuf,
-                rowScratch = stagingSlot.rowScratch
+                rowScratch = stagingSlot.rowScratch,
+                padByte = 128.toByte()
             )
 
             stagingSlot.timestampNs = timestampNs
@@ -592,6 +809,17 @@ class CustomVideoPipeline(private val context: Context) {
             stagingSlot.vPixelStride = vPixStride
             hasPendingFrame = true
             needSchedule = processScheduled.compareAndSet(false, true)
+        }
+
+        if (!loggedFirstReceived) {
+            loggedFirstReceived = true
+            reportStage(
+                YuvPipelineStage.FIRST_YUV_RECEIVED,
+                "camId=$activeCameraId physId=${activePhysicalId ?: "none"} format=YUV_420_888 " +
+                    "raw=${rawW}x${rawH} crop=${cropW}x${cropH}@($cropL,$cropT) " +
+                    "yStride=$yRowStride(px=$yPixStride) uStride=$uRowStride(px=$uPixStride) vStride=$vRowStride(px=$vPixStride) " +
+                    "tsNs=$timestampNs rot=$rotationDegrees"
+            )
         }
 
         if (needSchedule) {
@@ -624,33 +852,33 @@ class CustomVideoPipeline(private val context: Context) {
 
     private fun renderAndEncodeFrame(frame: YuvFrameSlot) {
         try {
-            val rawTs = if (frame.timestampNs > 0L) frame.timestampNs else System.nanoTime()
-            if (startPtsNs.get() < 0L) startPtsNs.compareAndSet(-1L, rawTs)
-            var relativePtsNs = (rawTs - startPtsNs.get()).coerceAtLeast(0L)
-            if (relativePtsNs <= lastVideoPtsNs) {
-                relativePtsNs = lastVideoPtsNs + 1_000_000L // enforce strictly monotonic 1ms+ step
-            }
-            lastVideoPtsNs = relativePtsNs
-
+            val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, System.nanoTime())
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
-            if (!loggedFirstFrame) {
-                loggedFirstFrame = true
-                Log.i(
+            if (firstFrameWallMs == 0L) {
+                firstFrameWallMs = android.os.SystemClock.elapsedRealtime()
+            }
+            if (!nativeMatch && !loggedFirstGpuProcessed) {
+                Log.w(
                     tag,
-                    "FIRST FRAME VERIFIED: format=YUV_420_888 raw=${frame.rawWidth}x${frame.rawHeight} " +
-                        "cropped=${frame.width}x${frame.height} encoder=${encoderWidth}x${encoderHeight} " +
-                        "nativeMatch=$nativeMatch yStride=${frame.yRowStride} " +
-                        "uStride=${frame.uRowStride}(px=${frame.uPixelStride}) " +
-                        "vStride=${frame.vRowStride}(px=${frame.vPixelStride}) " +
-                        "frameRot=${frame.rotationDegrees} muxerHint=$orientationHintDegrees codec=$encoderCodecName"
+                    "RESOLUTION MISMATCH: camera supplied ${frame.width}x${frame.height} while encoder is ${encoderWidth}x${encoderHeight}. " +
+                        "Do NOT report this clip as native ${encoderWidth}x${encoderHeight} sensor input!"
                 )
-                if (!nativeMatch) {
-                    Log.w(
-                        tag,
-                        "RESOLUTION MISMATCH: camera supplied ${frame.width}x${frame.height} while encoder is ${encoderWidth}x${encoderHeight}. " +
-                            "Do NOT advertise this clip as native ${encoderWidth}x${encoderHeight} sensor input!"
-                    )
-                }
+            }
+
+            // Guard against short plane buffers before calling glTexSubImage2D
+            val expectedY = frame.width * frame.height
+            val expectedC = (frame.width / 2) * (frame.height / 2)
+            if (frame.yBuf.remaining() < expectedY ||
+                frame.uBuf.remaining() < expectedC ||
+                frame.vBuf.remaining() < expectedC
+            ) {
+                droppedFrames.incrementAndGet()
+                Log.e(
+                    tag,
+                    "Short YUV buffer rejected: y=${frame.yBuf.remaining()}/$expectedY " +
+                        "u=${frame.uBuf.remaining()}/$expectedC v=${frame.vBuf.remaining()}/$expectedC"
+                )
+                return
             }
 
             // Ensure Y/U/V GL textures match actual incoming cropped frame size
@@ -679,11 +907,12 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.GL_TEXTURE_2D, 0, 0, 0, frame.width / 2, frame.height / 2,
                 GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.vBuf
             )
+            checkGlError("yuv_upload")
 
-            // Drain any pending video encoder output packets before pushing next frame
+            // Drain pending encoder packets before submitting new frame
             drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
 
-            // Pass 1: YUV->RGB + Bilateral Spatial NR + Motion-aware Temporal NR + Tone Map + Adaptive Sharpen -> FBO
+            // Pass 1: YUV->RGB (matched matrix) + Bilateral Spatial NR + Motion-aware Temporal NR + Tone Map + Adaptive Sharpen -> FBO
             val writeFbo = fboIds[writeFboIndex]
             val prevTex = fboTexIds[1 - writeFboIndex]
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, writeFbo)
@@ -708,7 +937,11 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glUniform2f(pTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
             GLES20.glUniform1f(pHasPrevUniform, if (hasPrevFrame) 1f else 0f)
             GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
+            if (pColorMatrixModeUniform >= 0) {
+                GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
+            }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            checkGlError("pass1_yuv_process")
 
             // Pass 2: Blit clean FBO through BT.709->BT.2020 + O-Log/ProLog + optional baked 3D LUT -> MediaCodec Surface
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -733,14 +966,39 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glUniform1f(bBokehLevelUniform, activeBokehLevel)
             GLES20.glUniform2f(bTexelSizeUniform, 1f / encoderWidth.coerceAtLeast(1).toFloat(), 1f / encoderHeight.coerceAtLeast(1).toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            checkGlError("pass2_blit_encoder")
 
-            // Stamp monotonic GPU presentation time & submit processed frame to MediaCodec
+            // Stamp monotonic GPU presentation time & submit processed frame to MediaCodec input Surface
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            if (!swapped) {
+                val eglErr = EGL14.eglGetError()
+                gpuErrorCount.incrementAndGet()
+                lastGpuError = "eglSwapBuffers failed: 0x${Integer.toHexString(eglErr)}"
+                Log.e(tag, lastGpuError!!)
+                droppedFrames.incrementAndGet()
+                return
+            }
+
+            // Drain immediately after swap so encoded packets are observed promptly
+            drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
 
             hasPrevFrame = true
             writeFboIndex = 1 - writeFboIndex
             val totalOk = processedFrames.incrementAndGet()
+            if (!loggedFirstGpuProcessed) {
+                loggedFirstGpuProcessed = true
+                reportStage(
+                    YuvPipelineStage.FIRST_YUV_PROCESSED_GPU,
+                    "input=${frame.width}x${frame.height} enc=${encoderWidth}x${encoderHeight} " +
+                        "nativeMatch=$nativeMatch matrix=${if (activeColorMatrixMode == 0) "BT.709" else "BT.601"} " +
+                        "glErr=${gpuErrorCount.get()} ptsMs=${relativePtsNs / 1_000_000L}"
+                )
+            }
+
+            val elapsedSec = ((android.os.SystemClock.elapsedRealtime() - firstFrameWallMs) / 1000f).coerceAtLeast(0.05f)
+            val measuredFps = if (totalOk > 1L) totalOk / elapsedSec else 0f
+
             lastStats = YuvPipelineStats(
                 formatName = "YUV_420_888",
                 actualInputWidth = frame.width,
@@ -761,36 +1019,96 @@ class CustomVideoPipeline(private val context: Context) {
                 bitDepth = activeBitDepth,
                 colorSpaceLabel = activeColorSpaceLabel,
                 logProfileLabel = activeLogProfile.shortLabel,
-                bakedLutName = activeBakedLutName
+                bakedLutName = activeBakedLutName,
+                stage = currentStage,
+                activeCameraId = activeCameraId,
+                activePhysicalId = activePhysicalId,
+                requestedResLabel = requestedResLabel,
+                rawInputWidth = frame.rawWidth,
+                rawInputHeight = frame.rawHeight,
+                encodedFrameCount = encodedVideoFrames.get(),
+                actualFps = measuredFps,
+                gpuErrorCount = gpuErrorCount.get(),
+                lastGpuError = lastGpuError
             )
 
             if (totalOk % 90L == 0L) {
                 Log.d(
                     tag,
-                    "Progress: processed=$totalOk dropped=${droppedFrames.get()} " +
+                    "Progress: gpu=$totalOk enc=${encodedVideoFrames.get()} drop=${droppedFrames.get()} " +
+                        "fps=${String.format(Locale.US, "%.1f", measuredFps)} glErr=${gpuErrorCount.get()} " +
                         "input=${frame.width}x${frame.height} enc=${encoderWidth}x${encoderHeight} ptsMs=${relativePtsNs / 1_000_000L}"
                 )
             }
         } catch (t: Throwable) {
+            gpuErrorCount.incrementAndGet()
+            lastGpuError = t.localizedMessage ?: t.javaClass.simpleName
             droppedFrames.incrementAndGet()
             Log.e(tag, "GPU YUV frame render/encode error", t)
         }
     }
 
-    fun stop() {
-        if (!isRecording.get() || isStopping.getAndSet(true)) return
+    /**
+     * Aborts the pipeline silently on external startup failure (e.g. Camera2 session failed)
+     * without emitting a duplicate onError callback.
+     */
+    fun abort() {
+        if (isStopping.getAndSet(true)) return
+        isRecording.set(false)
+        glReady.set(false)
+        finalizedCallbackSent.set(true)
+        val uri = outputUri
+        val handler = glHandler
+        if (handler != null) {
+            handler.post {
+                runCatching { audioThread?.join(500) }
+                cleanupInternal()
+                uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            }
+        } else {
+            cleanupInternal()
+            uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        }
+    }
+
+    fun stop(onFinished: (() -> Unit)? = null) {
+        if (!isRecording.get() || isStopping.getAndSet(true)) {
+            onFinished?.invoke()
+            return
+        }
         isRecording.set(false)
         glReady.set(false)
 
         val savedUri = outputUri
-        glHandler?.post {
+        val handler = glHandler
+        if (handler == null) {
+            cleanupInternal()
+            onFinished?.invoke()
+            return
+        }
+        handler.post {
             try {
                 audioThread?.join(700)
-                videoEncoder?.signalEndOfInputStream()
+                runCatching { videoEncoder?.signalEndOfInputStream() }
                 drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
                 drainEncoder(audioEncoder, isVideo = false, endOfStream = true)
 
+                // Guard against audio track never emitting format on short/muted clips
                 synchronized(muxerLock) {
+                    val mx = muxer
+                    if (!muxerStarted && mx != null && videoTrackIndex >= 0 && encodedVideoFrames.get() == 0L) {
+                        Log.w(tag, "Muxer never started before stop (audioTrack=$audioTrackIndex, enableAudio=$enableAudio); starting video-only fallback for drain")
+                        runCatching {
+                            mx.start()
+                            muxerStarted = true
+                            reportStage(YuvPipelineStage.MUXER_STARTED, "video-only recovery (videoTrack=$videoTrackIndex)")
+                        }.onFailure { err ->
+                            Log.e(tag, "Video-only muxer start failed", err)
+                        }
+                        if (muxerStarted) {
+                            drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
+                        }
+                    }
                     if (muxerStarted) {
                         runCatching { muxer?.stop() }.onFailure {
                             Log.e(tag, "MediaMuxer stop failed", it)
@@ -798,25 +1116,84 @@ class CustomVideoPipeline(private val context: Context) {
                         muxerStarted = false
                     }
                 }
-                val finalStats = lastStats
-                Log.i(
-                    tag,
-                    "STOPPED: processed=${processedFrames.get()} dropped=${droppedFrames.get()} " +
-                        "input=${finalStats?.actualInputWidth ?: 0}x${finalStats?.actualInputHeight ?: 0} " +
-                        "enc=${encoderWidth}x${encoderHeight} codec=$encoderCodecName uri=$savedUri"
+
+                // Close PFD before probing finalized MP4 with MediaMetadataRetriever
+                runCatching { outputPfd?.close() }
+                outputPfd = null
+
+                val mp4Meta = if (savedUri != null && encodedVideoFrames.get() > 0L) {
+                    probeFinalMp4(savedUri)
+                } else null
+
+                val encCount = encodedVideoFrames.get()
+                val procCount = processedFrames.get()
+                val baseStats = lastStats
+                val finalStats = baseStats?.copy(
+                    encodedFrameCount = encCount,
+                    droppedFrames = droppedFrames.get(),
+                    gpuErrorCount = gpuErrorCount.get(),
+                    lastGpuError = lastGpuError,
+                    finalMp4Width = mp4Meta?.width ?: 0,
+                    finalMp4Height = mp4Meta?.height ?: 0,
+                    finalMp4DurationMs = mp4Meta?.durationMs ?: 0L,
+                    stage = if (encCount > 0L && (mp4Meta?.durationMs ?: 0L) >= 0L) YuvPipelineStage.FINALIZED else YuvPipelineStage.FAILED
                 )
-                if (savedUri != null && processedFrames.get() > 0L) {
-                    onSavedCallback?.invoke(savedUri, finalStats)
+
+                val verifiedPlayable = savedUri != null && procCount > 0L && encCount > 0L &&
+                    (mp4Meta == null || (mp4Meta.width > 0 && mp4Meta.height > 0))
+
+                if (verifiedPlayable && savedUri != null) {
+                    reportStage(
+                        YuvPipelineStage.FINALIZED,
+                        "gpu=$procCount enc=$encCount drop=${droppedFrames.get()} " +
+                            "input=${finalStats?.actualInputWidth ?: 0}x${finalStats?.actualInputHeight ?: 0} " +
+                            "enc=${encoderWidth}x${encoderHeight} " +
+                            "mp4=${mp4Meta?.width ?: 0}x${mp4Meta?.height ?: 0} durMs=${mp4Meta?.durationMs ?: 0L} " +
+                            "codec=$encoderCodecName uri=$savedUri"
+                    )
+                    if (finalizedCallbackSent.compareAndSet(false, true)) {
+                        onSavedCallback?.invoke(savedUri, finalStats)
+                    }
                 } else {
+                    val reason = when {
+                        procCount == 0L -> "No YUV_420_888 frames reached GPU pipeline"
+                        encCount == 0L -> "GPU processed $procCount frame(s), but MediaCodec/MediaMuxer produced 0 encoded video frames"
+                        else -> "Final MP4 verification failed (0×0 output)"
+                    }
+                    reportStage(YuvPipelineStage.FAILED, reason)
                     savedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-                    onErrorCallback?.invoke("No YUV video frames were captured")
+                    if (finalizedCallbackSent.compareAndSet(false, true)) {
+                        onErrorCallback?.invoke(reason)
+                    }
                 }
             } catch (t: Throwable) {
+                reportStage(YuvPipelineStage.FAILED, "Finalize error: ${t.localizedMessage ?: t.javaClass.simpleName}")
                 Log.e(tag, "Error finalizing YUV MP4", t)
-                onErrorCallback?.invoke(t.localizedMessage ?: "Failed to save YUV video")
+                if (finalizedCallbackSent.compareAndSet(false, true)) {
+                    onErrorCallback?.invoke(t.localizedMessage ?: "Failed to save YUV video")
+                }
             } finally {
                 cleanupInternal()
+                onFinished?.invoke()
             }
+        }
+    }
+
+    private data class Mp4Metadata(val width: Int, val height: Int, val durationMs: Long)
+
+    private fun probeFinalMp4(uri: Uri): Mp4Metadata? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            Mp4Metadata(w, h, dur)
+        } catch (t: Throwable) {
+            Log.w(tag, "Could not inspect finalized MP4 metadata: ${t.message}")
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
@@ -826,13 +1203,18 @@ class CustomVideoPipeline(private val context: Context) {
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding).coerceAtLeast(4096)
-        audioRecord = AudioRecord(
+        val rec = AudioRecord(
             MediaRecorder.AudioSource.CAMCORDER,
             sampleRate,
             channelConfig,
             encoding,
             minBuf * 2
         )
+        check(rec.state == AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            "AudioRecord failed to initialize (state=${rec.state})"
+        }
+        audioRecord = rec
         val audioFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
@@ -850,27 +1232,33 @@ class CustomVideoPipeline(private val context: Context) {
         val thread = Thread({
             val buf = ByteArray(2048)
             var samplesWritten = 0L
-            runCatching { rec.startRecording() }
+            runCatching { rec.startRecording() }.onFailure { err ->
+                Log.w(tag, "AudioRecord.startRecording failed: ${err.message}")
+                return@Thread
+            }
             while (isRecording.get() && !isStopping.get()) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read > 0) {
-                    // Wait to anchor audio timeline closely once first video frame arrives
-                    val inIdx = enc.dequeueInputBuffer(10_000)
+                    // Wait until the first video frame establishes timeline anchor to keep A/V synced
+                    if (!ptsTracker.hasAnchor()) {
+                        continue
+                    }
+                    val inIdx = runCatching { enc.dequeueInputBuffer(10_000) }.getOrDefault(-1)
                     if (inIdx >= 0) {
                         val inBuf = enc.getInputBuffer(inIdx)
                         inBuf?.clear()
                         inBuf?.put(buf, 0, read)
                         val ptsUs = (samplesWritten * 1_000_000L) / 48_000L
-                        enc.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                        runCatching { enc.queueInputBuffer(inIdx, 0, read, ptsUs, 0) }
                         samplesWritten += (read / 2)
                     }
                     drainEncoder(enc, isVideo = false, endOfStream = false)
                 }
             }
-            val eosIdx = enc.dequeueInputBuffer(10_000)
+            val eosIdx = runCatching { enc.dequeueInputBuffer(10_000) }.getOrDefault(-1)
             if (eosIdx >= 0) {
                 val ptsUs = (samplesWritten * 1_000_000L) / 48_000L
-                enc.queueInputBuffer(eosIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                runCatching { enc.queueInputBuffer(eosIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM) }
             }
             runCatching { rec.stop() }
         }, "ProCamYuvAudioPump")
@@ -889,7 +1277,7 @@ class CustomVideoPipeline(private val context: Context) {
             when {
                 status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (!endOfStream) break
-                    if (loops > 8) break
+                    if (loops > 10) break
                 }
                 status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     synchronized(muxerLock) {
@@ -906,14 +1294,30 @@ class CustomVideoPipeline(private val context: Context) {
                             if (ready) {
                                 mx.start()
                                 muxerStarted = true
-                                Log.i(tag, "MediaMuxer started (videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex)")
+                                reportStage(
+                                    YuvPipelineStage.MUXER_STARTED,
+                                    "videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex enableAudio=$enableAudio"
+                                )
                             }
                         }
                     }
                 }
                 status >= 0 -> {
                     val data = codec.getOutputBuffer(status)
-                    if (data != null && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
+                    val isRealFrame = data != null &&
+                        (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                        info.size > 0
+                    if (isRealFrame && isVideo) {
+                        val encN = encodedVideoFrames.incrementAndGet()
+                        if (!loggedFirstEncoded) {
+                            loggedFirstEncoded = true
+                            reportStage(
+                                YuvPipelineStage.FIRST_ENCODED_FRAME_RECEIVED,
+                                "codec=$encoderCodecName size=${info.size}B ptsUs=${info.presentationTimeUs} flags=${info.flags} count=$encN"
+                            )
+                        }
+                    }
+                    if (isRealFrame && data != null) {
                         synchronized(muxerLock) {
                             val mx = muxer
                             val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
@@ -990,6 +1394,7 @@ class CustomVideoPipeline(private val context: Context) {
         pTexelSizeUniform = GLES20.glGetUniformLocation(processProgram, "uTexelSize")
         pHasPrevUniform = GLES20.glGetUniformLocation(processProgram, "uHasPrev")
         pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
+        pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
 
         blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_LOG_LUT_FRAGMENT_SHADER)
         bPosLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
@@ -1062,21 +1467,25 @@ class CustomVideoPipeline(private val context: Context) {
         yuvTexHeight = h
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
 
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, yuvTexIds[0])
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
             GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, null
         )
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, yuvTexIds[1])
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w / 2, h / 2, 0,
             GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, null
         )
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, yuvTexIds[2])
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w / 2, h / 2, 0,
             GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, null
         )
+        checkGlError("ensureYuvTextures_${w}x${h}")
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -1199,21 +1608,31 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uTexelSize;
             uniform float uHasPrev;
             uniform float uLowLightBoost;
+            uniform int uColorMatrixMode;
             varying vec2 vYuvCoord;
             varying vec2 vScreenCoord;
 
             float luma(vec3 c) {
-                return dot(c, vec3(0.299, 0.587, 0.114));
+                return dot(c, vec3(0.2126, 0.7152, 0.0722));
             }
 
             vec3 sampleYuvAsRgb(vec2 uv) {
                 float y = texture2D(uYTex, uv).r;
                 float u = texture2D(uUTex, uv).r - 0.5;
                 float v = texture2D(uVTex, uv).r - 0.5;
-                float r = y + 1.402 * v;
-                float g = y - 0.344136 * u - 0.714136 * v;
-                float b = y + 1.772 * u;
-                return clamp(vec3(r, g, b), 0.0, 1.0);
+                vec3 rgb;
+                if (uColorMatrixMode == 0) {
+                    // Full-range BT.709 (matches COLOR_STANDARD_BT709 + COLOR_RANGE_FULL)
+                    rgb.r = y + 1.5748 * v;
+                    rgb.g = y - 0.187324 * u - 0.468124 * v;
+                    rgb.b = y + 1.8556 * u;
+                } else {
+                    // Full-range BT.601 fallback
+                    rgb.r = y + 1.402 * v;
+                    rgb.g = y - 0.344136 * u - 0.714136 * v;
+                    rgb.b = y + 1.772 * u;
+                }
+                return clamp(rgb, 0.0, 1.0);
             }
 
             void main() {
@@ -1343,13 +1762,22 @@ class CustomVideoPipeline(private val context: Context) {
 
     private fun createConfiguredVideoEncoder(
         bitrateBps: Int,
-        prefer10BitHevc: Boolean
+        prefer10BitHevc: Boolean,
+        cameraChars: CameraCharacteristics?
     ): Pair<MediaCodec, Surface> {
-        // Attempt genuine 10-bit HEVC + BT.2020 wide-gamut encoding when requested
+        // Attempt genuine 10-bit HEVC + BT.2020 wide-gamut encoding when requested AND encoder supports size+fps
         if (prefer10BitHevc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val caps = VideoColorCapabilityProbe.probe(null)
+            val caps = VideoColorCapabilityProbe.probe(cameraChars)
             if (caps.supports10BitHevcEncoder && caps.hevcEncoderName != null) {
                 try {
+                    val hevcCodec = MediaCodec.createByCodecName(caps.hevcEncoderName)
+                    val vidCaps = runCatching {
+                        hevcCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC).videoCapabilities
+                    }.getOrNull()
+                    if (vidCaps != null && !vidCaps.areSizeAndRateSupported(encoderWidth, encoderHeight, targetFps.toDouble())) {
+                        hevcCodec.release()
+                        throw IllegalStateException("HEVC codec ${caps.hevcEncoderName} does not support ${encoderWidth}x${encoderHeight}@${targetFps}fps")
+                    }
                     val hevcBitrate = (bitrateBps * 1.2f).toInt().coerceAtLeast(18_000_000)
                     val fmt = MediaFormat.createVideoFormat(
                         MediaFormat.MIMETYPE_VIDEO_HEVC,
@@ -1367,7 +1795,6 @@ class CustomVideoPipeline(private val context: Context) {
                             setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                         }
                     }
-                    val hevcCodec = MediaCodec.createByCodecName(caps.hevcEncoderName)
                     hevcCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     val surface = hevcCodec.createInputSurface()
                     hevcCodec.start()
@@ -1375,6 +1802,7 @@ class CustomVideoPipeline(private val context: Context) {
                     activeBitDepth = 10
                     activeUseBt2020 = true
                     activeColorSpaceLabel = "BT.2020"
+                    activeColorMatrixMode = 0
                     Log.i(tag, "Configured genuine 10-bit HEVC Main10 BT.2020 encoder: $encoderCodecName bitrate=$hevcBitrate")
                     return hevcCodec to surface
                 } catch (t: Throwable) {
@@ -1406,6 +1834,7 @@ class CustomVideoPipeline(private val context: Context) {
         activeBitDepth = 8
         activeUseBt2020 = false
         activeColorSpaceLabel = "Rec.709"
+        activeColorMatrixMode = 0
         return vCodec to encSurface
     }
 }

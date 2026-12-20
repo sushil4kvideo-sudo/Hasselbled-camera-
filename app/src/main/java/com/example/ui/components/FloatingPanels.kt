@@ -2126,9 +2126,15 @@ fun CameraInfoOverlay(
                 color = PrimaryWhite
             )
             InfoRow("Optics", "${caps.focalLengthMm} · ${caps.apertureLabel}")
-            InfoRow("Camera ID", caps.activeCameraId + (caps.activePhysicalId?.let { " (phys $it)" } ?: ""))
+            InfoRow("Route", caps.activeLensRoute)
+            InfoRow("Camera ID", caps.activeCameraId)
+            if (!caps.activePhysicalId.isNullOrBlank()) {
+                InfoRow("Requested phys ID", caps.activePhysicalId)
+            }
             if (!caps.activePhysicalIdVerified.isNullOrBlank()) {
                 InfoRow("Verified phys ID", caps.activePhysicalIdVerified)
+            } else if (!caps.activePhysicalId.isNullOrBlank()) {
+                InfoRow("Verified phys ID", "Unverified by HAL")
             }
             if (caps.publicCameraIds.isNotEmpty()) {
                 InfoRow("Public IDs", caps.publicCameraIds.joinToString(", "))
@@ -2138,6 +2144,13 @@ fun CameraInfoOverlay(
                     "${it.key}->${it.value.joinToString(",")}"
                 }
                 InfoRow("Physical IDs", physSummary)
+            }
+            if (caps.physicalIdErrors.isNotEmpty()) {
+                val errSummary = caps.physicalIdErrors.entries.joinToString("; ") { "${it.key}: ${it.value}" }
+                InfoRow("Phys errors", errSummary)
+            }
+            if (!caps.lastLensSwitchError.isNullOrBlank()) {
+                InfoRow("Lens switch err", caps.lastLensSwitchError)
             }
             InfoRow("Zoom range", String.format(Locale.US, "%.1f× – %.1f×", caps.minZoom, caps.maxZoom))
             InfoRow("ISO range", "${caps.isoMin} – ${caps.isoMax}")
@@ -2159,6 +2172,12 @@ fun CameraInfoOverlay(
             InfoRow("10-bit HEVC", if (colorCaps.supports10BitHevcEncoder) "Main10 supported" else "8-bit AVC fallback")
             InfoRow("BT.2020 gamut", if (colorCaps.cameraSupportsBt2020 || colorCaps.supports10BitHevcEncoder) "Available" else "Rec.709 only")
             InfoRow("O-Log / LOG", if (colorCaps.hardwareOLogAvailable) "Vendor key detected" else "Software curve (GPU)")
+            if (!caps.lastYuvStageLabel.isNullOrBlank()) {
+                InfoRow("YUV stage", caps.lastYuvStageLabel)
+            }
+            if (!caps.requestedVsActualVideoSummary.isNullOrBlank()) {
+                InfoRow("YUV req/actual", caps.requestedVsActualVideoSummary)
+            }
             if (!caps.lastVideoPipelineStatus.isNullOrBlank()) {
                 InfoRow("Last YUV clip", caps.lastVideoPipelineStatus)
             }

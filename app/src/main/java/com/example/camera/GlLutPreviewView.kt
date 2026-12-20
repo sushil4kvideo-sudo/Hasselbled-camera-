@@ -218,6 +218,30 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         }
     }
 
+    /**
+     * Provides a camera input [Surface] backed by this view's OpenGL ES [SurfaceTexture]
+     * for native Camera2 physical sessions (when CameraX is unbound).
+     */
+    fun provideNativeCameraSurface(width: Int, height: Int, onReady: (Surface) -> Unit) {
+        bufferW = width.coerceAtLeast(16)
+        bufferH = height.coerceAtLeast(16)
+        val attach = { st: SurfaceTexture ->
+            st.setDefaultBufferSize(bufferW, bufferH)
+            val surf = Surface(st)
+            cameraSurface = surf
+            onReady(surf)
+        }
+        val existing = cameraSurfaceTexture
+        if (existing != null) {
+            attach(existing)
+        } else {
+            onCameraSurfaceReady = { st, _, _ -> attach(st) }
+            if (isAvailable && surfaceTexture != null && renderThread == null) {
+                startRenderer(surfaceTexture!!, this.width, this.height)
+            }
+        }
+    }
+
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
         viewW = width
         viewH = height

@@ -113,9 +113,14 @@ class CameraEngine(private val context: Context) {
     private var yuvImageAnalysis: ImageAnalysis? = null
 
     private var usingYuvVideoRecording = false
-    private var usingNativeCam2YuvSession = false
+    private var usingNativeCam2Session = false
     private var isCapturingHiRes = false
+    private var lensSwitchGen = 0L
     private var activePhysicalIdVerified: String? = null
+    private var activeLensRouteLabel: String = "CameraX"
+    private var lastLensSwitchError: String? = null
+    private var lastYuvStageLabel: String? = null
+    private var requestedVsActualVideoSummary: String? = null
     private var lastVideoPipelineStatus: String? = null
     private var lastPhotoCaptureInfo: String? = null
     private var tempNativePreviewSurface: Surface? = null
@@ -127,6 +132,7 @@ class CameraEngine(private val context: Context) {
     private var lastFaceDispatchMs: Long = 0L
     private var activeSensorArrayRect: android.graphics.Rect? = null
     private var activeSensorOrientation: Int = 90
+    private var activeNativeRearLens: DetectedLensInfo? = null
 
     private val panoFrames = mutableListOf<Bitmap>()
 
@@ -151,6 +157,15 @@ class CameraEngine(private val context: Context) {
         discoveryReport = lensDetector.discoverAll()
     }
 
+    private fun resolveMainRearIndex(): Int {
+        val list = discoveryReport.rearLenses
+        val mainIdx = list.indexOfFirst { it.lensType == LensType.WIDE_MAIN && it.physicalId == null }
+            .takeIf { it >= 0 }
+            ?: list.indexOfFirst { it.lensType == LensType.WIDE_MAIN }.takeIf { it >= 0 }
+            ?: 0
+        return mainIdx
+    }
+
     private fun resolveActiveRearLens(selectedIndex: Int): DetectedLensInfo? {
         val list = discoveryReport.rearLenses
         return list.getOrNull(selectedIndex)
@@ -166,7 +181,8 @@ class CameraEngine(private val context: Context) {
         onCapsDiscovered: (CameraHardwareCaps) -> Unit,
         onError: (String) -> Unit,
         glLutPreviewView: GlLutPreviewView? = null,
-        onFacesDetected: ((List<NormalizedFaceRect>) -> Unit)? = null
+        onFacesDetected: ((List<NormalizedFaceRect>) -> Unit)? = null,
+        onLensSwitchFallback: ((Int, String) -> Unit)? = null
     ) {
         latestLifecycleOwner = lifecycleOwner
         latestPreviewView = previewView
@@ -174,7 +190,7 @@ class CameraEngine(private val context: Context) {
         onCapsCallback = onCapsDiscovered
         onFacesDetectedCallback = onFacesDetected
 
-        if (usingYuvVideoRecording || isCapturingHiRes) return
+        if (usingYuvVideoRecording || yuvVideoPipeline.isBusy || isCapturingHiRes) return
 
         val provider = cameraProvider ?: getCameraProvider(context).also { cameraProvider = it }
         val activeRearLens = resolveActiveRearLens(state.selectedRearLensIndex)
@@ -192,7 +208,7 @@ class CameraEngine(private val context: Context) {
         val useGlLut = state.useGlLutPreview && glLutPreviewView != null
         val isPortraitActive = state.isPortraitActive
 
-        if (camera != null &&
+        val alreadyBound = (camera != null || usingNativeCam2Session) &&
             boundLensKey == targetLensKey &&
             boundIsVideo == isVideo &&
             boundAspectRatio == ratio &&
@@ -201,10 +217,126 @@ class CameraEngine(private val context: Context) {
             boundHiRes == isHiRes &&
             boundUseGlLut == useGlLut &&
             boundPortraitActive == isPortraitActive
-        ) {
+        if (alreadyBound) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
             return
+        }
+
+        val myGen = ++lensSwitchGen
+
+        val needNativePhysicalSession = !state.isFrontCamera &&
+            activeRearLens != null &&
+            activeRearLens.physicalId != null &&
+            !activeRearLens.isStandalonePublic &&
+            activeRearLens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+        if (needNativePhysicalSession && activeRearLens != null) {
+            // Route preview + YUV video + still JPEG to the exact same physical sub-camera
+            // via OutputConfiguration.setPhysicalCameraId() so viewfinder & capture never diverge.
+            provider.unbindAll()
+            camera = null
+            preview = null
+            imageCapture = null
+            yuvImageAnalysis = null
+            specialCapture.stopNativeYuvVideoSession()
+            releaseTempNativeSurface()
+
+            val matchedCfg = resolveVerifiedVideoConfig(activeRearLens, videoRes)
+            val streamW = matchedCfg?.width ?: 1280
+            val streamH = matchedCfg?.height ?: 720
+            val targetFps = if (matchedCfg?.supportedFps?.contains(videoFps) == true) {
+                videoFps.value
+            } else {
+                matchedCfg?.supportedFps?.firstOrNull()?.value ?: 30
+            }
+            val displayRotDeg = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
+
+            val launchNative: (Surface?) -> Unit = { previewSurface ->
+                if (myGen != lensSwitchGen) {
+                    // Stale switch cancelled by newer lens selection
+                } else {
+                    activePhysicalIdVerified = null
+                    activeNativeRearLens = activeRearLens
+                    activeLensRouteLabel = "Camera2-Physical (${activeRearLens.physicalId})"
+                    specialCapture.startNativeYuvVideoSession(
+                        lens = activeRearLens,
+                        previewSurface = previewSurface,
+                        yuvWidth = streamW,
+                        yuvHeight = streamH,
+                        targetFps = targetFps,
+                        displayRotationDegrees = displayRotDeg,
+                        pipeline = null,
+                        includeJpegOutput = true,
+                        onActivePhysicalId = { physId ->
+                            if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
+                                activePhysicalIdVerified = physId
+                                scope.launch {
+                                    onCapsCallback?.invoke(queryHardwareCapsNative(activeRearLens))
+                                }
+                            }
+                        },
+                        onStarted = {
+                            scope.launch {
+                                if (myGen != lensSwitchGen) return@launch
+                                usingNativeCam2Session = true
+                                lastLensSwitchError = null
+                                boundLensKey = targetLensKey
+                                boundIsVideo = isVideo
+                                boundAspectRatio = ratio
+                                boundVideoRes = videoRes
+                                boundVideoFps = videoFps
+                                boundHiRes = isHiRes
+                                boundUseGlLut = useGlLut
+                                boundPortraitActive = isPortraitActive
+                                onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
+                                applyLiveControls(state)
+                                updateGlLutPreview(glLutPreviewView, state)
+                            }
+                        },
+                        onError = { err ->
+                            scope.launch {
+                                if (myGen != lensSwitchGen) return@launch
+                                Log.e(lensTag, "Native physical lens switch failed ($targetLensKey): $err")
+                                usingNativeCam2Session = false
+                                activeNativeRearLens = null
+                                activePhysicalIdVerified = null
+                                boundLensKey = ""
+                                lastLensSwitchError = err
+                                releaseTempNativeSurface()
+                                val fallbackIdx = resolveMainRearIndex()
+                                onLensSwitchFallback?.invoke(
+                                    fallbackIdx,
+                                    "Ultra-wide (${activeRearLens.physicalId}) unavailable: $err"
+                                ) ?: onError(err)
+                            }
+                        }
+                    )
+                }
+            }
+
+            if (useGlLut && glLutPreviewView != null) {
+                glLutPreviewView.provideNativeCameraSurface(streamW, streamH) { surf ->
+                    launchNative(surf)
+                }
+            } else {
+                val tv = previewView.getChildAt(0) as? TextureView
+                val surf = tv?.takeIf { it.isAvailable && it.surfaceTexture != null }?.let {
+                    it.surfaceTexture?.setDefaultBufferSize(streamW, streamH)
+                    Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s }
+                }
+                launchNative(surf)
+            }
+            return
+        }
+
+        // Standard CameraX path: cleanly stop any active native Camera2 physical session first
+        if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
+            specialCapture.stopNativeYuvVideoSession()
+            releaseTempNativeSurface()
+            usingNativeCam2Session = false
+            activeNativeRearLens = null
         }
 
         val selector = buildCameraSelector(state.isFrontCamera, activeRearLens)
@@ -389,6 +521,14 @@ class CameraEngine(private val context: Context) {
             boundHiRes = isHiRes
             boundUseGlLut = useGlLut
             boundPortraitActive = isPortraitActive
+            activeLensRouteLabel = when {
+                state.isFrontCamera -> "CameraX-Front (${discoveryReport.frontLens?.cameraId ?: "1"})"
+                activeRearLens?.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO ->
+                    "CameraX-LogicalZoom (${activeRearLens.cameraId})"
+                activeRearLens?.switchMethod == LensSwitchMethod.STANDALONE_CAMERA_ID ->
+                    "CameraX-Standalone (${activeRearLens.physicalId ?: activeRearLens.cameraId})"
+                else -> "CameraX"
+            }
 
             val caps = queryHardwareCaps(bound, state.isFrontCamera, activeRearLens)
             onCapsDiscovered(caps)
@@ -539,9 +679,13 @@ class CameraEngine(private val context: Context) {
         val realZoomMin = (zoomState?.minZoomRatio ?: 1.0f)
         val realZoomMax = (zoomState?.maxZoomRatio ?: 10.0f)
 
-        // Strict hardware-based ultra-wide / tele detection from real discovered lenses (NO fake zoom-ratio guess alone)
-        val hasUltra = discoveryReport.rearLenses.any { it.lensType == LensType.ULTRA_WIDE }
-        val hasTele = discoveryReport.rearLenses.any { it.lensType == LensType.TELEPHOTO }
+        // Strict hardware-based ultra-wide / tele detection from real verified metadata (never guessed)
+        val hasUltra = discoveryReport.rearLenses.any {
+            it.lensType == LensType.ULTRA_WIDE && it.discoveryConfidence == DiscoveryConfidence.HIGH_METADATA
+        }
+        val hasTele = discoveryReport.rearLenses.any {
+            it.lensType == LensType.TELEPHOTO && it.discoveryConfidence == DiscoveryConfidence.HIGH_METADATA
+        }
 
         val rearOptions = discoveryReport.rearLenses.mapIndexed { idx, lens ->
             RearLensUiOption(
@@ -610,19 +754,120 @@ class CameraEngine(private val context: Context) {
             logicalPhysicalMap = discoveryReport.logicalMultiCamPhysicalIds,
             apertureLabel = String.format(Locale.US, "f/%.1f", targetLens?.aperture ?: 1.8f),
             availableApertures = targetLens?.availableApertures.orEmpty(),
-            focalLengthMm = "${targetLens?.focalLength35mmEquiv ?: 24} mm",
+            focalLengthMm = targetLens?.focalLength35mmEquiv?.let { "$it mm" } ?: "Unknown",
             lastVideoPipelineStatus = lastVideoPipelineStatus,
             lastPhotoCaptureInfo = lastPhotoCaptureInfo,
-            videoColorCaps = targetLens?.videoColorCaps ?: VideoColorCapabilityProbe.probe(null)
+            videoColorCaps = targetLens?.videoColorCaps ?: VideoColorCapabilityProbe.probe(null),
+            activeLensRoute = activeLensRouteLabel,
+            physicalIdErrors = discoveryReport.physicalIdErrors,
+            lastLensSwitchError = lastLensSwitchError,
+            lastYuvStageLabel = lastYuvStageLabel,
+            requestedVsActualVideoSummary = requestedVsActualVideoSummary
+        )
+    }
+
+    private fun queryHardwareCapsNative(activeRear: DetectedLensInfo): CameraHardwareCaps {
+        val supportedConfigs = activeRear.supportedVideoConfigs
+        val resList = supportedConfigs.map { it.resolution }.ifEmpty {
+            listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
+        }
+        val fpsMap = supportedConfigs.associate { it.resolution to it.supportedFps }
+        val supports4k = supportedConfigs.any { it.resolution == VideoResolution.RES_4K && it.verifiedYuvStream }
+        val supports60 = supportedConfigs.any { it.supportedFps.contains(VideoFrameRate.FPS_60) && it.verifiedYuvStream }
+
+        val hasUltra = discoveryReport.rearLenses.any {
+            it.lensType == LensType.ULTRA_WIDE && it.discoveryConfidence == DiscoveryConfidence.HIGH_METADATA
+        }
+        val hasTele = discoveryReport.rearLenses.any {
+            it.lensType == LensType.TELEPHOTO && it.discoveryConfidence == DiscoveryConfidence.HIGH_METADATA
+        }
+        val rearOptions = discoveryReport.rearLenses.mapIndexed { idx, lens ->
+            RearLensUiOption(
+                index = idx,
+                cameraId = lens.cameraId,
+                physicalId = lens.physicalId,
+                label = lens.label,
+                zoomEquivalent = lens.zoomEquivalent,
+                isUltraWide = lens.lensType == LensType.ULTRA_WIDE,
+                isTelephoto = lens.lensType == LensType.TELEPHOTO,
+                switchMethodLabel = lens.switchMethod.name,
+                accessNote = lens.accessNote
+            )
+        }
+        val bestMaxJpeg = activeRear.maxResJpegSize ?: activeRear.maxJpegSize
+        val maxJpegLabel = bestMaxJpeg?.let {
+            val mp = (it.width.toLong() * it.height.toLong()) / 1_000_000.0
+            String.format(Locale.US, "%d×%d (%.1f MP)", it.width, it.height, mp)
+        }
+        return CameraHardwareCaps(
+            sensorName = when (activeRear.lensType) {
+                LensType.ULTRA_WIDE -> "Ultra-Wide (Phys ${activeRear.physicalId ?: activeRear.cameraId})"
+                LensType.TELEPHOTO -> "Telephoto (Phys ${activeRear.physicalId ?: activeRear.cameraId})"
+                else -> "Rear Lens (${activeRear.physicalId ?: activeRear.cameraId})"
+            },
+            activeCameraId = activeRear.cameraId,
+            activePhysicalId = activeRear.physicalId,
+            activePhysicalIdVerified = activePhysicalIdVerified,
+            minZoom = 1.0f,
+            maxZoom = activeRear.zoomRatioRange?.upper ?: 4.0f,
+            hasUltraWide = hasUltra,
+            hasTelephoto = hasTele,
+            hasFlash = activeRear.hasFlash,
+            isoMin = activeRear.isoRange.lower,
+            isoMax = activeRear.isoRange.upper,
+            minExposureTimeNs = activeRear.exposureTimeRangeNs.lower,
+            maxExposureTimeNs = activeRear.exposureTimeRangeNs.upper,
+            minFocusDistance = activeRear.minFocusDistance,
+            supportsManualSensor = activeRear.supportsManualSensor,
+            supportsManualFocus = activeRear.supportsManualFocus,
+            supportsRawSensor = activeRear.supportsRawSensor,
+            supportsSustainedRawVideo = activeRear.supportsSustainedRawVideo,
+            supportsVideoStabilization = activeRear.supportsVideoStabilization,
+            ultraHighResSupported = activeRear.supportsUltraHighResSensor,
+            maxJpegLabel = maxJpegLabel,
+            supports4kVideo = supports4k,
+            supports60fps = supports60,
+            supportedVideoResolutions = resList,
+            supportedFpsByRes = fpsMap,
+            availableLensCount = discoveryReport.rearLenses.size + if (discoveryReport.frontLens != null) 1 else 0,
+            rearLensLabels = rearOptions.map { it.label }.ifEmpty { listOf("1×") },
+            rearLensOptions = rearOptions,
+            auxiliaryNote = activeRear.accessNote ?: discoveryReport.inaccessibleNote,
+            publicCameraIds = discoveryReport.allPublicCameraIds,
+            logicalPhysicalMap = discoveryReport.logicalMultiCamPhysicalIds,
+            apertureLabel = String.format(Locale.US, "f/%.1f", activeRear.aperture),
+            availableApertures = activeRear.availableApertures,
+            focalLengthMm = activeRear.focalLength35mmEquiv?.let { "$it mm" } ?: "Unknown",
+            lastVideoPipelineStatus = lastVideoPipelineStatus,
+            lastPhotoCaptureInfo = lastPhotoCaptureInfo,
+            videoColorCaps = activeRear.videoColorCaps,
+            activeLensRoute = activeLensRouteLabel,
+            physicalIdErrors = discoveryReport.physicalIdErrors,
+            lastLensSwitchError = lastLensSwitchError,
+            lastYuvStageLabel = lastYuvStageLabel,
+            requestedVsActualVideoSummary = requestedVsActualVideoSummary
         )
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
     fun applyLiveControls(state: CameraUiState) {
+        if (usingNativeCam2Session) {
+            val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+            val evIdx = (state.evValue / evStep).roundToInt()
+                .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+            val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
+                (state.isVideoActive && state.flashMode == FlashMode.ON)
+            specialCapture.applyNativeControls(evIdx, torchOn)
+            return
+        }
+
         val cam = camera ?: return
         val caps = state.hardwareCaps
 
-        val targetZoom = state.zoomRatio.coerceIn(caps.minZoom, caps.maxZoom)
+        val liveZoomRange = cam.cameraInfo.zoomState.value
+        val minZ = liveZoomRange?.minZoomRatio ?: caps.minZoom
+        val maxZ = liveZoomRange?.maxZoomRatio ?: caps.maxZoom
+        val targetZoom = state.zoomRatio.coerceIn(minZ, maxZ.coerceAtLeast(minZ))
         runCatching { cam.cameraControl.setZoomRatio(targetZoom) }
 
         imageCapture?.flashMode = mapImageFlashMode(state.flashMode)
@@ -848,6 +1093,35 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        if (usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive()) {
+            val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+            val evIdx = (state.evValue / evStep).roundToInt()
+                .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+            val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+            onProcessingChanged(true)
+            specialCapture.capturePhotoFromActiveNativeSession(
+                flashMode = state.flashMode,
+                evIndex = evIdx,
+                displayRotationDegrees = displayRotDeg
+            ) { result ->
+                scope.launch {
+                    onProcessingChanged(false)
+                    result.onSuccess { uri ->
+                        playShutterSuccessSound(state.settings.shutterSound)
+                        val dims = readSavedJpegBounds(uri)
+                        if (dims != null) {
+                            val mp = (dims.first.toLong() * dims.second.toLong()) / 1_000_000.0
+                            lastPhotoCaptureInfo = "Phys ${activeNativeRearLens?.physicalId ?: "?"} · ${dims.first}×${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                        }
+                        onSaved(uri, "Photo saved (phys ${activeNativeRearLens?.physicalId ?: "aux"})")
+                    }.onFailure { err ->
+                        onError(err.localizedMessage ?: "Physical lens photo capture failed")
+                    }
+                }
+            }
+            return
+        }
+
         val cap = imageCapture ?: run {
             onError("Camera not ready")
             return
@@ -974,6 +1248,11 @@ class CameraEngine(private val context: Context) {
 
         scope.launch {
             try {
+                if (usingNativeCam2Session) {
+                    specialCapture.stopNativeYuvVideoSession()
+                    releaseTempNativeSurface()
+                    usingNativeCam2Session = false
+                }
                 cameraProvider?.unbindAll()
                 camera = null
                 boundLensKey = ""
@@ -1038,7 +1317,12 @@ class CameraEngine(private val context: Context) {
 
         scope.launch {
             try {
-                // Release CameraX lock before opening native Camera2 device
+                // Release CameraX or native preview session lock before opening dedicated Hi-Res Camera2 device
+                if (usingNativeCam2Session) {
+                    specialCapture.stopNativeYuvVideoSession()
+                    releaseTempNativeSurface()
+                    usingNativeCam2Session = false
+                }
                 cameraProvider?.unbindAll()
                 camera = null
                 boundLensKey = ""
@@ -1113,6 +1397,11 @@ class CameraEngine(private val context: Context) {
             var burstFrames: List<YuvFrameBuffer> = emptyList()
             var needsFallbackSingle = false
             try {
+                if (usingNativeCam2Session) {
+                    specialCapture.stopNativeYuvVideoSession()
+                    releaseTempNativeSurface()
+                    usingNativeCam2Session = false
+                }
                 cameraProvider?.unbindAll()
                 camera = null
                 boundLensKey = ""
@@ -1161,7 +1450,7 @@ class CameraEngine(private val context: Context) {
 
             // Estimate focal length in pixels for gyro angular-to-pixel shift projection
             val refW = burstFrames[0].width.toFloat()
-            val equivMm = lens.focalLength35mmEquiv.coerceIn(12, 200).toFloat()
+            val equivMm = (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200).toFloat()
             val focalLengthPx = (refW * equivMm / 36f).coerceAtLeast(800f)
 
             reportProgress(true, "Fusing ${burstFrames.size} frames (SR)…")
@@ -1441,7 +1730,7 @@ class CameraEngine(private val context: Context) {
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
-        if (usingYuvVideoRecording || isCapturingHiRes) return
+        if (usingYuvVideoRecording || yuvVideoPipeline.isBusy || isCapturingHiRes) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             onError("YUV GPU video pipeline requires Android 8.0+ (API 26)")
             return
@@ -1458,8 +1747,28 @@ class CameraEngine(private val context: Context) {
             return
         }
 
-        val targetW = matchedConfig.width
-        val targetH = matchedConfig.height
+        val needNativePhysicalSession = !state.isFrontCamera &&
+            targetLens != null &&
+            targetLens.physicalId != null &&
+            !targetLens.isStandalonePublic &&
+            targetLens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+        // On CameraX path, prefer the actual negotiated ImageAnalysis resolution over theoretical config
+        val negotiatedCamXSize = if (!needNativePhysicalSession) {
+            yuvImageAnalysis?.resolutionInfo?.resolution
+        } else null
+        val targetW = negotiatedCamXSize?.width ?: matchedConfig.width
+        val targetH = negotiatedCamXSize?.height ?: matchedConfig.height
+        val requestedResLabel = "${state.videoResolution.label} (${matchedConfig.width}x${matchedConfig.height})"
+        requestedVsActualVideoSummary = if (negotiatedCamXSize != null &&
+            (negotiatedCamXSize.width != matchedConfig.width || negotiatedCamXSize.height != matchedConfig.height)
+        ) {
+            "req=${matchedConfig.width}x${matchedConfig.height} -> camx=${negotiatedCamXSize.width}x${negotiatedCamXSize.height}"
+        } else {
+            "req=${matchedConfig.width}x${matchedConfig.height} -> enc=${targetW}x${targetH}"
+        }
+
         val targetFps = if (matchedConfig.supportedFps.contains(state.videoFrameRate)) {
             state.videoFrameRate.value
         } else {
@@ -1467,19 +1776,20 @@ class CameraEngine(private val context: Context) {
         }
         val bitrate = matchedConfig.maxBitrateBps
         val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+        val metaCamId = targetLens?.physicalId ?: targetLens?.cameraId
         val orientationHint = computeOrientationHint(
-            cameraId = targetLens?.physicalId ?: targetLens?.cameraId,
+            cameraId = metaCamId,
             isFront = state.isFrontCamera,
             displayRotDeg = displayRotDeg
         )
-
-        val needNativePhysicalSession = !state.isFrontCamera &&
-            targetLens != null &&
-            targetLens.physicalId != null &&
-            !targetLens.isStandalonePublic &&
-            targetLens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG
+        val probeChars = metaCamId?.let { id ->
+            runCatching {
+                (context.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(id)
+            }.getOrNull()
+        }
 
         usingYuvVideoRecording = true
+        lastYuvStageLabel = "Preparing"
         lastVideoPipelineStatus = "Starting YUV_420_888 ${targetW}x${targetH} @ ${targetFps}fps"
 
         if (state.settings.shutterSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
@@ -1504,8 +1814,9 @@ class CameraEngine(private val context: Context) {
 
         Log.i(
             yuvTag,
-            "Requesting YUV recording: lens=${targetLens?.identityKey} nativePhys=$needNativePhysicalSession " +
-                "input=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
+            "Requesting YUV recording: lens=${targetLens?.identityKey} route=$activeLensRouteLabel " +
+                "nativePhys=$needNativePhysicalSession req=${matchedConfig.width}x${matchedConfig.height} " +
+                "negotiated=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
                 "log=${logProfile.shortLabel} prefer10b=$prefer10BitHevc bakedLut=${bakedLutName ?: "none"} " +
                 "encoder=${matchedConfig.encoderName}"
         )
@@ -1513,6 +1824,17 @@ class CameraEngine(private val context: Context) {
         val isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
         val beautyForVideo = if (isPortraitVideo) state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f) else 0f
         val bokehForVideo = if (isPortraitVideo) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
+
+        val dispatchCapsUpdate = {
+            scope.launch {
+                val activeCam = camera
+                val activeNat = activeNativeRearLens
+                when {
+                    usingNativeCam2Session && activeNat != null -> onCapsCallback?.invoke(queryHardwareCapsNative(activeNat))
+                    activeCam != null -> onCapsCallback?.invoke(queryHardwareCaps(activeCam, state.isFrontCamera, activeRear))
+                }
+            }
+        }
 
         yuvVideoPipeline.prepareAndStart(
             width = targetW,
@@ -1529,47 +1851,81 @@ class CameraEngine(private val context: Context) {
             bakedLutIntensity = state.settings.proVideoLutIntensity,
             beautyLevel = beautyForVideo,
             bokehLevel = bokehForVideo,
+            cameraId = targetLens?.cameraId ?: "",
+            physicalId = targetLens?.physicalId,
+            requestedResolutionLabel = requestedResLabel,
+            cameraCharacteristics = probeChars,
+            onStageChanged = { stage, _ ->
+                lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
+                dispatchCapsUpdate()
+            },
             onReady = {
                 scope.launch {
                     if (needNativePhysicalSession && targetLens != null) {
-                        usingNativeCam2YuvSession = true
-                        cameraProvider?.unbindAll()
-                        camera = null
-                        boundLensKey = ""
+                        if (usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive()) {
+                            // Preview is already streaming from the exact physical sensor — attach zero-interruption!
+                            specialCapture.attachYuvPipelineToActiveSession(yuvVideoPipeline, orientationHint)
+                            onStarted()
+                        } else {
+                            cameraProvider?.unbindAll()
+                            camera = null
+                            boundLensKey = ""
 
-                        // Re-use PreviewView's TextureView surfaceTexture if available (without taking ownership of it)
-                        val tv = latestPreviewView?.getChildAt(0) as? TextureView
-                        val previewSurface = tv?.takeIf { it.isAvailable && it.surfaceTexture != null }
-                            ?.let { Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s } }
-
-                        specialCapture.startNativeYuvVideoSession(
-                            lens = targetLens,
-                            previewSurface = previewSurface,
-                            yuvWidth = targetW,
-                            yuvHeight = targetH,
-                            targetFps = targetFps,
-                            displayRotationDegrees = displayRotDeg,
-                            pipeline = yuvVideoPipeline,
-                            onActivePhysicalId = { physId ->
-                                activePhysicalIdVerified = physId
-                            },
-                            onStarted = onStarted,
-                            onError = { err ->
-                                Log.e(yuvTag, "Native physical YUV session failed: $err")
-                                usingYuvVideoRecording = false
-                                usingNativeCam2YuvSession = false
-                                lastVideoPipelineStatus = "ERROR: $err"
-                                yuvVideoPipeline.stop()
-                                releaseTempNativeSurface()
-                                onError(err)
+                            val tv = latestPreviewView?.getChildAt(0) as? TextureView
+                            val previewSurface = if (state.useGlLutPreview && latestGlLutPreviewView != null) {
+                                null
+                            } else {
+                                tv?.takeIf { it.isAvailable && it.surfaceTexture != null }
+                                    ?.let { Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s } }
                             }
-                        )
+
+                            val startNative: (Surface?) -> Unit = { surf ->
+                                specialCapture.startNativeYuvVideoSession(
+                                    lens = targetLens,
+                                    previewSurface = surf,
+                                    yuvWidth = targetW,
+                                    yuvHeight = targetH,
+                                    targetFps = targetFps,
+                                    displayRotationDegrees = displayRotDeg,
+                                    pipeline = yuvVideoPipeline,
+                                    onActivePhysicalId = { physId ->
+                                        activePhysicalIdVerified = physId
+                                        dispatchCapsUpdate()
+                                    },
+                                    onStarted = {
+                                        usingNativeCam2Session = true
+                                        activeNativeRearLens = targetLens
+                                        onStarted()
+                                    },
+                                    onError = { err ->
+                                        Log.e(yuvTag, "Native physical YUV session failed: $err")
+                                        usingYuvVideoRecording = false
+                                        usingNativeCam2Session = false
+                                        lastLensSwitchError = err
+                                        lastVideoPipelineStatus = "ERROR: $err"
+                                        yuvVideoPipeline.abort()
+                                        releaseTempNativeSurface()
+                                        dispatchCapsUpdate()
+                                        onError(err)
+                                    }
+                                )
+                            }
+
+                            if (state.useGlLutPreview && latestGlLutPreviewView != null) {
+                                latestGlLutPreviewView!!.provideNativeCameraSurface(targetW, targetH) { surf ->
+                                    startNative(surf)
+                                }
+                            } else {
+                                startNative(previewSurface)
+                            }
+                        }
                     } else {
                         val analysis = yuvImageAnalysis
                         if (analysis == null) {
                             usingYuvVideoRecording = false
                             lastVideoPipelineStatus = "ERROR: YUV ImageAnalysis not bound"
-                            yuvVideoPipeline.stop()
+                            yuvVideoPipeline.abort()
+                            dispatchCapsUpdate()
                             onError("YUV ImageAnalysis not ready — please retry")
                             return@launch
                         }
@@ -1585,12 +1941,18 @@ class CameraEngine(private val context: Context) {
                 usingYuvVideoRecording = false
                 if (stats != null) {
                     lastVideoPipelineStatus = stats.toSummaryLine()
+                    requestedVsActualVideoSummary =
+                        "req=${matchedConfig.width}x${matchedConfig.height} in=${stats.actualInputWidth}x${stats.actualInputHeight} " +
+                            "enc=${stats.encoderWidth}x${stats.encoderHeight} mp4=${stats.finalMp4Width}x${stats.finalMp4Height}"
                     Log.i(yuvTag, "Saved clip summary: ${stats.toSummaryLine()}")
                 }
+                dispatchCapsUpdate()
                 val toast = if (stats != null) {
                     val logBadge = if (stats.logProfileLabel != "Off") " · ${stats.logProfileLabel}" else ""
                     val lutBadge = if (!stats.bakedLutName.isNullOrBlank()) " · Baked LUT" else ""
-                    "Saved ${stats.actualInputWidth}×${stats.actualInputHeight} ${stats.colorSpaceLabel} ${stats.bitDepth}b$logBadge$lutBadge"
+                    val outW = if (stats.finalMp4Width > 0) stats.finalMp4Width else stats.encoderWidth
+                    val outH = if (stats.finalMp4Height > 0) stats.finalMp4Height else stats.encoderHeight
+                    "Saved ${outW}×${outH} ${stats.colorSpaceLabel} ${stats.bitDepth}b$logBadge$lutBadge"
                 } else {
                     "YUV video saved"
                 }
@@ -1600,22 +1962,24 @@ class CameraEngine(private val context: Context) {
                 usingYuvVideoRecording = false
                 lastVideoPipelineStatus = "ERROR: $err"
                 Log.e(yuvTag, "YUV video recording failed: $err")
+                dispatchCapsUpdate()
                 onError(err)
             }
         )
     }
 
     fun stopVideoRecording(playSound: Boolean) {
-        if (usingYuvVideoRecording) {
+        if (usingYuvVideoRecording || yuvVideoPipeline.isBusy) {
             yuvImageAnalysis?.clearAnalyzer()
-            if (usingNativeCam2YuvSession) {
-                specialCapture.stopNativeYuvVideoSession()
-                releaseTempNativeSurface()
-                usingNativeCam2YuvSession = false
-                boundIsVideo = null // force clean CameraX rebind when exiting native physical session
+            if (usingNativeCam2Session) {
+                specialCapture.attachYuvPipelineToActiveSession(null, 0)
             }
-            yuvVideoPipeline.stop()
-            usingYuvVideoRecording = false
+            // Keep usingYuvVideoRecording = true until async muxer finalization finishes
+            yuvVideoPipeline.stop {
+                scope.launch {
+                    usingYuvVideoRecording = false
+                }
+            }
         }
         if (playSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
             runCatching { mediaActionSound?.play(MediaActionSound.STOP_VIDEO_RECORDING) }
@@ -1631,12 +1995,17 @@ class CameraEngine(private val context: Context) {
         runCatching { gyroTracker.stop() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()
-            if (usingNativeCam2YuvSession) specialCapture.stopNativeYuvVideoSession()
+            if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
+                specialCapture.stopNativeYuvVideoSession()
+            }
             releaseTempNativeSurface()
-            if (usingYuvVideoRecording) yuvVideoPipeline.stop()
+            if (usingYuvVideoRecording || yuvVideoPipeline.isBusy) {
+                yuvVideoPipeline.abort()
+            }
         }
         usingYuvVideoRecording = false
-        usingNativeCam2YuvSession = false
+        usingNativeCam2Session = false
+        activeNativeRearLens = null
         panoFrames.forEach { runCatching { it.recycle() } }
         panoFrames.clear()
         runCatching { yuvAnalyzerExecutor.shutdown() }

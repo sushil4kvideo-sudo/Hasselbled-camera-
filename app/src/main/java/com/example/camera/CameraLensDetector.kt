@@ -18,8 +18,65 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
+ * Confidence level of optical lens classification based on real Camera2 metadata.
+ */
+enum class DiscoveryConfidence {
+    HIGH_METADATA,
+    LOW_INCOMPLETE_METADATA,
+    UNKNOWN
+}
+
+/**
+ * Pure, testable optical focal-length classifier.
+ * Never fabricates a focal length or sensor crop factor when metadata is missing.
+ */
+object OpticalClassifier {
+    data class OpticalClassification(
+        val equiv35mm: Int?,
+        val confidence: DiscoveryConfidence,
+        val lensType: LensType
+    )
+
+    fun compute35mmEquivalent(
+        focalLengthMm: Float?,
+        sensorWidthMm: Float?,
+        sensorHeightMm: Float?
+    ): Pair<Int?, DiscoveryConfidence> {
+        if (focalLengthMm == null || focalLengthMm <= 0f) {
+            return null to DiscoveryConfidence.UNKNOWN
+        }
+        if (sensorWidthMm == null || sensorHeightMm == null || sensorWidthMm <= 0f || sensorHeightMm <= 0f) {
+            return null to DiscoveryConfidence.LOW_INCOMPLETE_METADATA
+        }
+        val diag = sqrt(sensorWidthMm * sensorWidthMm + sensorHeightMm * sensorHeightMm)
+        if (diag <= 0f || diag.isNaN() || diag.isInfinite()) {
+            return null to DiscoveryConfidence.UNKNOWN
+        }
+        val eq = ((focalLengthMm * 43.2666f) / diag).roundToInt()
+        if (eq !in 8..400) {
+            return null to DiscoveryConfidence.UNKNOWN
+        }
+        return eq to DiscoveryConfidence.HIGH_METADATA
+    }
+
+    fun classifyRearLens(
+        equiv35mm: Int?,
+        confidence: DiscoveryConfidence
+    ): LensType {
+        if (equiv35mm == null || confidence != DiscoveryConfidence.HIGH_METADATA) {
+            return LensType.UNKNOWN
+        }
+        return when {
+            equiv35mm < 20 -> LensType.ULTRA_WIDE
+            equiv35mm > 40 -> LensType.TELEPHOTO
+            else -> LensType.WIDE_MAIN
+        }
+    }
+}
+
+/**
  * Represents a genuine physical, logical, or standalone lens discovered via Camera2 APIs.
- * Never fabricates camera IDs or claims OEM-gated cameras are accessible.
+ * Never fabricates camera IDs, focal lengths, or claims OEM-gated cameras are accessible.
  */
 data class DetectedLensInfo(
     val cameraId: String,
@@ -27,8 +84,11 @@ data class DetectedLensInfo(
     val isStandalonePublic: Boolean, // true if this exact sensor ID appears in cameraIdList
     val isLogicalMultiCamera: Boolean,
     val isFront: Boolean,
-    val focalLengthMm: Float,
-    val focalLength35mmEquiv: Int,
+    val focalLengthMm: Float?,
+    val focalLength35mmEquiv: Int?,
+    val sensorWidthMm: Float? = null,
+    val sensorHeightMm: Float? = null,
+    val discoveryConfidence: DiscoveryConfidence = DiscoveryConfidence.UNKNOWN,
     val aperture: Float,
     val label: String, // e.g. "0.6", "1×", "2", "Front"
     val zoomEquivalent: Float,
@@ -53,18 +113,23 @@ data class DetectedLensInfo(
     val switchMethod: LensSwitchMethod,
     val accessNote: String? = null,
     val videoColorCaps: VideoColorCaps = VideoColorCaps(),
-    val availableApertures: List<Float> = emptyList()
+    val availableApertures: List<Float> = emptyList(),
+    val isBackwardCompatible: Boolean = true
 ) {
     /** Unique identity key preserving logical parent + physical sub-camera distinction. */
     val identityKey: String
         get() = if (physicalId != null) "${cameraId}:phys:$physicalId" else "${cameraId}:pub"
+
+    val parentLogicalCameraId: String?
+        get() = if (physicalId != null) cameraId else null
 }
 
 enum class LensType {
     ULTRA_WIDE,
     WIDE_MAIN,
     TELEPHOTO,
-    FRONT
+    FRONT,
+    UNKNOWN
 }
 
 enum class LensSwitchMethod {
@@ -91,6 +156,7 @@ data class AuxiliaryDiscoveryReport(
     val rearLenses: List<DetectedLensInfo>, // selectable rear lenses (distinct optical presets)
     val frontLens: DetectedLensInfo?,
     val logicalMultiCamPhysicalIds: Map<String, Set<String>>,
+    val physicalIdErrors: Map<String, String> = emptyMap(),
     val accessibleVendorTagsSample: List<String>,
     val inaccessibleNote: String?
 )
@@ -114,6 +180,7 @@ class CameraLensDetector(private val context: Context) {
         val publicIds = runCatching { cameraManager.cameraIdList.toList() }.getOrDefault(emptyList())
         val publicIdSet = publicIds.toSet()
         val logicalPhysicalMap = mutableMapOf<String, Set<String>>()
+        val physicalIdErrors = mutableMapOf<String, String>()
         val vendorKeysFound = mutableSetOf<String>()
         val allRearCandidates = mutableListOf<DetectedLensInfo>()
         var frontCandidate: DetectedLensInfo? = null
@@ -126,7 +193,9 @@ class CameraLensDetector(private val context: Context) {
 
         for (id in publicIds) {
             val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrElse { err ->
-                Log.w(lensTag, "Cannot query CameraCharacteristics for public ID '$id': ${err.javaClass.simpleName}: ${err.message}")
+                val reason = "${err.javaClass.simpleName}: ${err.message}"
+                physicalIdErrors["pub:$id"] = reason
+                Log.w(lensTag, "Cannot query CameraCharacteristics for public ID '$id': $reason")
                 null
             } ?: continue
 
@@ -179,7 +248,11 @@ class CameraLensDetector(private val context: Context) {
 
             // Enumerate physical sub-cameras inside logical multi-cameras (API 28+)
             if (isLogical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val physIds = runCatching { chars.physicalCameraIds }.getOrDefault(emptySet())
+                val physIds = runCatching { chars.physicalCameraIds }.getOrElse { err ->
+                    physicalIdErrors["logical:$id:list"] = "${err.javaClass.simpleName}: ${err.message}"
+                    Log.w(lensTag, "Logical camera '$id' failed reading physicalCameraIds: ${err.message}")
+                    emptySet()
+                }
                 if (physIds.isNotEmpty()) {
                     logicalPhysicalMap[id] = physIds
                     Log.i(lensTag, "Logical camera '$id' exposes physicalCameraIds=$physIds zoomRange=$zoomRatioRange")
@@ -187,12 +260,20 @@ class CameraLensDetector(private val context: Context) {
                         val physChars = runCatching {
                             cameraManager.getCameraCharacteristics(physId)
                         }.getOrElse { err ->
+                            val reason = "${err.javaClass.simpleName}: ${err.message}"
+                            physicalIdErrors["$id:phys:$physId"] = reason
                             Log.w(
                                 lensTag,
-                                "Physical ID '$physId' inside logical '$id' failed getCameraCharacteristics: ${err.javaClass.simpleName}: ${err.message}"
+                                "Physical ID '$physId' inside logical '$id' failed getCameraCharacteristics: $reason"
                             )
                             null
                         } ?: continue
+
+                        val physFacing = physChars.get(CameraCharacteristics.LENS_FACING)
+                        if (physFacing != null && physFacing != CameraCharacteristics.LENS_FACING_BACK) {
+                            Log.i(lensTag, "Skipping non-rear physical ID '$physId' (facing=$physFacing) inside logical '$id'")
+                            continue
+                        }
 
                         val physInfo = buildLensInfo(
                             cameraId = id,
@@ -212,22 +293,28 @@ class CameraLensDetector(private val context: Context) {
             }
         }
 
-        // Determine reference main wide focal length (~20–34mm eq) for zoom ratio calculations
+        // Determine reference main wide focal length (~20–34mm eq) strictly from verified metadata
         val mainRear = allRearCandidates.firstOrNull {
-            it.focalLength35mmEquiv in 20..34 && it.physicalId == null
-        } ?: allRearCandidates.firstOrNull { it.focalLength35mmEquiv in 20..34 }
+            it.isBackwardCompatible && it.focalLength35mmEquiv != null && it.focalLength35mmEquiv in 20..34 && it.physicalId == null
+        } ?: allRearCandidates.firstOrNull {
+            it.isBackwardCompatible && it.focalLength35mmEquiv != null && it.focalLength35mmEquiv in 20..34
+        } ?: allRearCandidates.firstOrNull { it.isBackwardCompatible && it.physicalId == null }
             ?: allRearCandidates.firstOrNull()
-        val mainEquiv = (mainRear?.focalLength35mmEquiv ?: 24).coerceAtLeast(18)
+        val mainEquiv = mainRear?.focalLength35mmEquiv
 
         // Classify ALL discovered rear candidates without dropping distinct cameraId/physicalId pairs
         val classifiedAll = allRearCandidates
             .distinctBy { it.identityKey }
             .map { lens ->
-                val zoomEq = lens.focalLength35mmEquiv.toFloat() / mainEquiv.toFloat()
+                val equiv = lens.focalLength35mmEquiv
                 val type = when {
-                    lens.focalLength35mmEquiv < 20 -> LensType.ULTRA_WIDE
-                    lens.focalLength35mmEquiv > 40 -> LensType.TELEPHOTO
-                    else -> LensType.WIDE_MAIN
+                    !lens.isBackwardCompatible -> LensType.UNKNOWN
+                    else -> OpticalClassifier.classifyRearLens(equiv, lens.discoveryConfidence)
+                }
+                val zoomEq = if (equiv != null && mainEquiv != null && mainEquiv > 0) {
+                    equiv.toFloat() / mainEquiv.toFloat()
+                } else {
+                    1.0f
                 }
                 val label = when (type) {
                     LensType.ULTRA_WIDE -> {
@@ -240,20 +327,26 @@ class CameraLensDetector(private val context: Context) {
                         "$r"
                     }
                     LensType.FRONT -> "Front"
+                    LensType.UNKNOWN -> if (equiv != null) "${equiv}mm?" else "ID ${lens.physicalId ?: lens.cameraId}"
                 }
 
                 // Determine honest switch mechanism for this specific lens
                 val switchMethod: LensSwitchMethod
                 val accessNote: String?
                 when {
+                    !lens.isBackwardCompatible -> {
+                        switchMethod = LensSwitchMethod.DEFAULT_ONLY
+                        accessNote = "Non-backward-compatible sensor (depth/IR/aux)"
+                    }
                     lens.physicalId == null -> {
                         switchMethod = LensSwitchMethod.STANDALONE_CAMERA_ID
-                        accessNote = null
+                        accessNote = if (lens.discoveryConfidence != DiscoveryConfidence.HIGH_METADATA) {
+                            "Incomplete optical metadata (focal=${lens.focalLengthMm}mm, sensor=${lens.sensorWidthMm}x${lens.sensorHeightMm}mm)"
+                        } else null
                     }
                     lens.isStandalonePublic -> {
-                        // Exposed both inside logical camera and as a standalone ID
                         switchMethod = LensSwitchMethod.STANDALONE_CAMERA_ID
-                        accessNote = "Also exposed standalone as ID '${lens.physicalId}'"
+                        accessNote = "Also exposed standalone as public ID '${lens.physicalId}'"
                     }
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
                         val zRange = lens.zoomRatioRange
@@ -262,7 +355,7 @@ class CameraLensDetector(private val context: Context) {
                                 (type == LensType.TELEPHOTO && zRange.upper >= zoomEq * 0.9f))
                         if (canReachViaLogicalZoom) {
                             switchMethod = LensSwitchMethod.LOGICAL_ZOOM_RATIO
-                            accessNote = "Logical zoomRatio switch on parent '${lens.cameraId}' (range $zRange) + physical fallback"
+                            accessNote = "Logical zoomRatio switch on parent '${lens.cameraId}' (range $zRange); physical ID '${lens.physicalId}' must be verified in CaptureResult"
                         } else {
                             switchMethod = LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG
                             accessNote = "Hidden physical ID '${lens.physicalId}' in logical '${lens.cameraId}'; requires OutputConfiguration.setPhysicalCameraId"
@@ -282,21 +375,29 @@ class CameraLensDetector(private val context: Context) {
                     accessNote = accessNote ?: lens.accessNote
                 )
             }
-            .sortedWith(compareBy({ it.focalLength35mmEquiv }, { if (it.physicalId == null) 0 else 1 }))
+            .sortedWith(
+                compareBy(
+                    { it.focalLength35mmEquiv ?: Int.MAX_VALUE },
+                    { if (it.physicalId == null) 0 else 1 }
+                )
+            )
 
-        // Build selectable rear lenses: group by optical role/focal bucket so we don't hide extra distinct sensors,
-        // while keeping the best switching representative for the zoom bar (prefer standalone/logical main over duplicate).
+        // Selectable rear lenses: exclude UNKNOWN/non-compatible entries so we never show fake optical buttons
         val selectableRear = buildSelectableRearLenses(classifiedAll)
 
-        val hasUltraWide = classifiedAll.any { it.lensType == LensType.ULTRA_WIDE }
+        val verifiedUltraWide = classifiedAll.any {
+            it.lensType == LensType.ULTRA_WIDE && it.discoveryConfidence == DiscoveryConfidence.HIGH_METADATA
+        }
         val note = when {
-            !hasUltraWide && logicalPhysicalMap.isEmpty() -> {
-                "No ultra-wide camera exposed by Camera2 public IDs ($publicIds) and no logical multi-camera physical IDs reported. " +
-                    "OEM-restricted auxiliary cameras (common on Motorola/Qualcomm devices) cannot be accessed by third-party apps without OEM exposure."
+            !verifiedUltraWide && logicalPhysicalMap.isEmpty() && physicalIdErrors.isEmpty() -> {
+                "Outcome A (HAL-hidden): No ultra-wide camera exposed in public IDs ($publicIds) and no logical multi-camera physical IDs reported. " +
+                    "On Motorola/Qualcomm devices, OEM-restricted auxiliary sensors cannot be opened by third-party Camera2 apps."
             }
-            !hasUltraWide -> {
-                "Logical multi-camera physical IDs checked ($logicalPhysicalMap), but none have an ultra-wide (<20mm eq) focal length. " +
-                    "If the device physically has an ultra-wide sensor, it is OEM-gated from Camera2 discovery."
+            !verifiedUltraWide && physicalIdErrors.isNotEmpty() -> {
+                "Outcome B/E (Query error): Physical camera queries failed (${physicalIdErrors.entries.joinToString("; ") { "${it.key}=${it.value}" }})."
+            }
+            !verifiedUltraWide -> {
+                "Outcome C (Metadata/non-UW): Logical physical IDs checked ($logicalPhysicalMap), but none have verified ultra-wide (<20mm eq) metadata."
             }
             else -> {
                 val uw = selectableRear.firstOrNull { it.lensType == LensType.ULTRA_WIDE }
@@ -307,22 +408,28 @@ class CameraLensDetector(private val context: Context) {
         // Structured diagnostic dump
         classifiedAll.forEach { l ->
             val yuvSummary = l.supportedVideoConfigs.joinToString(",") {
-                "${it.resolution.shortLabel}@${it.supportedFps.joinToString("/") { f -> f.value.toString() }}(yuv=${it.verifiedYuvStream},in=${it.width}x${it.height})"
+                "${it.resolution.shortLabel}@${it.supportedFps.joinToString("/") { f -> f.value.toString() }}(yuv=${it.verifiedYuvStream},in=${it.width}x${it.height},minDurNs=${it.minFrameDurationNs})"
             }.ifEmpty { "none-verified" }
             Log.i(
                 lensTag,
-                "Candidate [${l.identityKey}] type=${l.lensType} standalone=${l.isStandalonePublic} logical=${l.isLogicalMultiCamera} " +
-                    "focal=${l.focalLengthMm}mm(${l.focalLength35mmEquiv}mm eq) zoomEq=${"%.2f".format(l.zoomEquivalent)} " +
+                "Candidate [${l.identityKey}] type=${l.lensType} conf=${l.discoveryConfidence} compat=${l.isBackwardCompatible} " +
+                    "standalone=${l.isStandalonePublic} logical=${l.isLogicalMultiCamera} " +
+                    "focal=${l.focalLengthMm ?: "null"}mm sensor=${l.sensorWidthMm ?: "null"}x${l.sensorHeightMm ?: "null"}mm " +
+                    "equiv35=${l.focalLength35mmEquiv ?: "null"}mm zoomEq=${"%.2f".format(l.zoomEquivalent)} " +
                     "zoomRange=${l.zoomRatioRange} switch=${l.switchMethod} " +
                     "jpeg=${l.maxJpegSize?.let { "${it.width}x${it.height}" }} " +
                     "ultraHighRes=${l.supportsUltraHighResSensor} maxResJpeg=${l.maxResJpegSize?.let { "${it.width}x${it.height}" }} " +
                     "pixelArray=${l.pixelArraySize?.let { "${it.width}x${it.height}" }} " +
+                    "activeArray=${l.activeArraySize?.let { "${it.width()}x${it.height()}" }} " +
                     "yuvConfigs=[$yuvSummary] note=${l.accessNote ?: "ok"}"
             )
         }
+        if (physicalIdErrors.isNotEmpty()) {
+            Log.w(lensTag, "Physical/public query errors: $physicalIdErrors")
+        }
         Log.i(
             lensTag,
-            "Selectable rear lenses: ${selectableRear.map { "${it.label}[${it.identityKey}|${it.switchMethod}]" }}"
+            "Selectable rear lenses: ${selectableRear.map { "${it.label}[${it.identityKey}|${it.switchMethod}|${it.discoveryConfidence}]" }}"
         )
         if (note != null) Log.i(lensTag, "Note: $note")
 
@@ -332,7 +439,8 @@ class CameraLensDetector(private val context: Context) {
             rearLenses = selectableRear,
             frontLens = frontCandidate,
             logicalMultiCamPhysicalIds = logicalPhysicalMap,
-            accessibleVendorTagsSample = vendorKeysFound.take(12),
+            physicalIdErrors = physicalIdErrors,
+            accessibleVendorTagsSample = vendorKeysFound.take(16),
             inaccessibleNote = note
         )
     }
@@ -341,28 +449,37 @@ class CameraLensDetector(private val context: Context) {
      * Produces selectable rear lenses while preserving distinct focal lengths (e.g., 14mm vs 16mm UW,
      * 24mm wide, 50mm/75mm tele) and preferring the most reliable switch route when two entries
      * refer to the exact same physical sensor.
+     * Excludes non-compatible or UNKNOWN-classification entries from fake optical zoom presets.
      */
     private fun buildSelectableRearLenses(all: List<DetectedLensInfo>): List<DetectedLensInfo> {
+        val candidates = all.filter { l ->
+            l.isBackwardCompatible && l.lensType != LensType.UNKNOWN
+        }.ifEmpty {
+            // Always keep at least one primary backward-compatible rear camera even if metadata was incomplete
+            all.filter { it.isBackwardCompatible && it.physicalId == null }.ifEmpty { all.take(1) }
+        }
+
         val result = mutableListOf<DetectedLensInfo>()
-        // Group strictly by 35mm focal proximity (within 3mm) so distinct sensors are NOT collapsed by lensType alone
-        val sorted = all.sortedBy { it.focalLength35mmEquiv }
+        val sorted = candidates.sortedBy { it.focalLength35mmEquiv ?: 24 }
         for (lens in sorted) {
             val existingIdx = result.indexOfFirst { existing ->
-                abs(existing.focalLength35mmEquiv - lens.focalLength35mmEquiv) <= 3 &&
-                    existing.lensType == lens.lensType
+                val a = existing.focalLength35mmEquiv
+                val b = lens.focalLength35mmEquiv
+                a != null && b != null && abs(a - b) <= 3 && existing.lensType == lens.lensType
             }
             if (existingIdx < 0) {
                 result.add(lens)
             } else {
                 val existing = result[existingIdx]
-                // Prefer logical/standalone public entry for WIDE_MAIN (so CameraX gets full multi-cam zoom range),
-                // and prefer standalone public ID for UW/TELE if directly openable; otherwise prefer hidden physical entry with direct access.
                 val preferNew = when (lens.lensType) {
                     LensType.WIDE_MAIN -> {
                         (lens.isLogicalMultiCamera && !existing.isLogicalMultiCamera) ||
                             (lens.physicalId == null && existing.physicalId != null && !existing.isLogicalMultiCamera)
                     }
                     else -> {
+                        // Prefer direct standalone public ID; for hidden physical IDs, prefer explicit
+                        // OutputConfiguration.setPhysicalCameraId routing when parent zoom range cannot reach it,
+                        // or logical zoomRatio when supported by parent zoom range.
                         (lens.isStandalonePublic && lens.physicalId == null && existing.physicalId != null) ||
                             (lens.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO && existing.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG)
                     }
@@ -386,22 +503,25 @@ class CameraLensDetector(private val context: Context) {
         avcEncoder: MediaCodecInfo?
     ): DetectedLensInfo {
         val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-        val focalMm = focalLengths?.firstOrNull() ?: if (isFront) 3.4f else 4.5f
+        val focalMm = focalLengths?.firstOrNull()?.takeIf { it > 0f && !it.isNaN() }
         val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val sensorW = sensorSize?.width?.takeIf { it > 0f && !it.isNaN() }
+        val sensorH = sensorSize?.height?.takeIf { it > 0f && !it.isNaN() }
         val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
 
-        val equiv35 = if (sensorSize != null && sensorSize.width > 0f && sensorSize.height > 0f) {
-            val diag = sqrt(sensorSize.width * sensorSize.width + sensorSize.height * sensorSize.height)
-            ((focalMm * 43.2666f) / diag).roundToInt().coerceIn(10, 250)
-        } else {
-            (focalMm * 5.4f).roundToInt().coerceIn(12, 200)
-        }
+        val (equiv35, confidence) = OpticalClassifier.compute35mmEquivalent(
+            focalLengthMm = focalMm,
+            sensorWidthMm = sensorW,
+            sensorHeightMm = sensorH
+        )
 
         val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
         val aperture = apertures?.firstOrNull() ?: 1.8f
         val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val isBackwardCompatible = caps.isEmpty() ||
+            caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
         val manualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
         val supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
         val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -466,11 +586,14 @@ class CameraLensDetector(private val context: Context) {
             isFront = isFront,
             focalLengthMm = focalMm,
             focalLength35mmEquiv = equiv35,
+            sensorWidthMm = sensorW,
+            sensorHeightMm = sensorH,
+            discoveryConfidence = confidence,
             aperture = aperture,
-            label = if (isFront) "Front" else "${equiv35}mm",
+            label = if (isFront) "Front" else (equiv35?.let { "${it}mm" } ?: "ID ${physicalId ?: cameraId}"),
             zoomEquivalent = 1f,
             zoomRatioRange = parentZoomRange,
-            lensType = if (isFront) LensType.FRONT else LensType.WIDE_MAIN,
+            lensType = if (isFront) LensType.FRONT else LensType.UNKNOWN,
             hasFlash = hasFlash,
             supportsManualSensor = manualSensor,
             supportsManualFocus = manualFocus,
@@ -489,7 +612,8 @@ class CameraLensDetector(private val context: Context) {
             supportedVideoConfigs = videoConfigs,
             switchMethod = LensSwitchMethod.STANDALONE_CAMERA_ID,
             videoColorCaps = VideoColorCapabilityProbe.probe(chars),
-            availableApertures = apertures?.toList()?.distinct()?.sorted().orEmpty()
+            availableApertures = apertures?.toList()?.distinct()?.sorted().orEmpty(),
+            isBackwardCompatible = isBackwardCompatible
         )
     }
 

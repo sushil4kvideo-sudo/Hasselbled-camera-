@@ -583,8 +583,11 @@ fun ZoomSelectorRow(
         items.forEach { item ->
             val isSelected = item == activeItem
             val label = if (isSelected) {
-                if (item.isUltraWide && selectedOpt?.isUltraWide == true && zoomRatio >= 0.9f) {
-                    "${item.idleLabel}×"
+                val isDedicatedSensor = selectedOpt != null &&
+                    selectedOpt.switchMethodLabel != "LOGICAL_ZOOM_RATIO" &&
+                    selectedOpt.isUltraWide
+                if (isDedicatedSensor && abs(zoomRatio - 1.0f) < 0.08f) {
+                    "${selectedOpt!!.label}×"
                 } else {
                     formatZoomPill(zoomRatio)
                 }
