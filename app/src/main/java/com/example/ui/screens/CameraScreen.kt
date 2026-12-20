@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -102,6 +103,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.camera.CameraEngine
+import com.example.camera.GlLutPreviewView
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraUiState
@@ -113,14 +115,18 @@ import com.example.ui.components.CameraInfoOverlay
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
 import com.example.ui.components.FrostedGlassPanel
+import com.example.ui.components.HiResModeTogglePill
 import com.example.ui.components.InfoCircleIcon
 import com.example.ui.components.LiveBackdropState
 import com.example.ui.components.LiveBackdropUpdater
+import com.example.ui.components.LogProfilePanel
+import com.example.ui.components.LutPickerPanel
 import com.example.ui.components.ModeSelectorRow
 import com.example.ui.components.MoreModesPanelContent
 import com.example.ui.components.MorphingGlassOverlay
 import com.example.ui.components.ProControlStrip
 import com.example.ui.components.ProValueSliderPanel
+import com.example.ui.components.ProVideoModeControlStrip
 import com.example.ui.components.QuickSettingsPanelContent
 import com.example.ui.components.ShutterDeck
 import com.example.ui.components.SixDotMenuIcon
@@ -157,9 +163,11 @@ fun CameraScreen(
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
+    val glLutPreviewView = remember { GlLutPreviewView(context) }
 
-    LaunchedEffect(previewView) {
+    LaunchedEffect(previewView, glLutPreviewView, state.useGlLutPreview) {
         backdropState.previewView = previewView
+        backdropState.directTextureView = if (state.useGlLutPreview) glLutPreviewView else null
     }
 
     var hasCameraPermission by remember {
@@ -191,6 +199,20 @@ fun CameraScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { /* User viewed or picked an item */ }
 
+    // Zero-permission Document Picker for importing custom .cube 3D LUT files
+    val cubeLutPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val displayName = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+            viewModel.importCubeLut(uri, displayName)
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             permissionLauncher.launch(
@@ -201,11 +223,12 @@ fun CameraScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            glLutPreviewView.release()
             cameraEngine.release()
         }
     }
 
-    // Bind camera whenever lens, mode family, aspect ratio, HI-RES, video resolution, or recording ends
+    // Bind camera whenever lens, mode family, aspect ratio, HI-RES, video resolution, GL LUT routing, or recording ends
     LaunchedEffect(
         hasCameraPermission,
         state.isFrontCamera,
@@ -215,6 +238,7 @@ fun CameraScreen(
         state.videoResolution,
         state.videoFrameRate,
         state.activeMoreSubMode == MoreSubMode.HI_RES,
+        state.useGlLutPreview,
         state.isRecording
     ) {
         if (hasCameraPermission && !state.isRecording) {
@@ -223,8 +247,26 @@ fun CameraScreen(
                 previewView = previewView,
                 state = state,
                 onCapsDiscovered = viewModel::updateHardwareCaps,
-                onError = viewModel::showToast
+                onError = viewModel::showToast,
+                glLutPreviewView = glLutPreviewView
             )
+        }
+    }
+
+    // Push live LOG / LUT / intensity / monitoring-vs-baked updates to GPU preview shader with zero camera rebind
+    LaunchedEffect(
+        hasCameraPermission,
+        state.activeLogProfile,
+        state.settings.proVideo10BitHevc,
+        state.settings.proVideoLutEnabled,
+        state.settings.proVideoLutId,
+        state.settings.proVideoLutIntensity,
+        state.settings.proVideoMonitoringLut,
+        state.settings.proVideoBakedLut,
+        state.lutPresets
+    ) {
+        if (hasCameraPermission && state.useGlLutPreview) {
+            cameraEngine.updateGlLutPreview(glLutPreviewView, state)
         }
     }
 
@@ -284,7 +326,8 @@ fun CameraScreen(
                     state = latestState,
                     onProcessingChanged = viewModel::setProcessingCapture,
                     onSaved = viewModel::onMediaSaved,
-                    onError = viewModel::showToast
+                    onError = viewModel::showToast,
+                    onProcessingStatus = viewModel::setProcessingStatus
                 )
             }
         }
@@ -307,7 +350,9 @@ fun CameraScreen(
         ActivePanel.NIGHT_FRAMES_PICKER,
         ActivePanel.PRO_SLIDER,
         ActivePanel.INFO_OVERLAY,
-        ActivePanel.MODE_EDITOR
+        ActivePanel.MODE_EDITOR,
+        ActivePanel.LOG_PANEL,
+        ActivePanel.LUT_PANEL
     ) || (state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null)
 
     LiveBackdropUpdater(
@@ -354,8 +399,12 @@ fun CameraScreen(
                     state = state,
                     hasCameraPermission = hasCameraPermission,
                     previewView = previewView,
+                    glLutPreviewView = glLutPreviewView,
                     backdropState = backdropState,
                     viewModel = viewModel,
+                    onImportCubeLut = {
+                        cubeLutPickerLauncher.launch(arrayOf("*/*"))
+                    },
                     onGrantPermission = {
                         permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
                     },
@@ -369,7 +418,12 @@ fun CameraScreen(
                     },
                     onFocusTap = { x, y ->
                         if (hasCameraPermission) {
-                            cameraEngine.focusAt(previewView, x, y)
+                            cameraEngine.focusAt(
+                                previewView = previewView,
+                                x = x,
+                                y = y,
+                                activeView = if (state.useGlLutPreview) glLutPreviewView else null
+                            )
                             viewModel.showFocusPoint(x, y)
                             if (state.settings.touchToCapture && !state.isVideoActive && state.activePanel == ActivePanel.NONE) {
                                 triggerCapture()
@@ -406,8 +460,10 @@ private fun CameraMainViewport(
     state: CameraUiState,
     hasCameraPermission: Boolean,
     previewView: PreviewView,
+    glLutPreviewView: GlLutPreviewView,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
+    onImportCubeLut: () -> Unit,
     onGrantPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onFocusTap: (Float, Float) -> Unit,
@@ -514,10 +570,23 @@ private fun CameraMainViewport(
                     }
             ) {
                 if (hasCameraPermission) {
-                    AndroidView(
-                        factory = { previewView },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (state.useGlLutPreview) {
+                        AndroidView(
+                            factory = {
+                                (glLutPreviewView.parent as? android.view.ViewGroup)?.removeView(glLutPreviewView)
+                                glLutPreviewView
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        AndroidView(
+                            factory = {
+                                (previewView.parent as? android.view.ViewGroup)?.removeView(previewView)
+                                previewView
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 } else {
                     PermissionEmptyView(
                         onGrant = onGrantPermission,
@@ -620,6 +689,28 @@ private fun CameraMainViewport(
                             .padding(top = 8.dp)
                             .graphicsLayer { alpha = topBarAlpha }
                     )
+
+                    if (state.activeMoreSubMode == MoreSubMode.PRO_VIDEO && !isVideoQualityOpen && !state.isRecording) {
+                        ProVideoModeControlStrip(
+                            state = state,
+                            onOpenLogPanel = { viewModel.togglePanel(ActivePanel.LOG_PANEL) },
+                            onOpenLutPanel = { viewModel.togglePanel(ActivePanel.LUT_PANEL) },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 62.dp)
+                        )
+                    }
+                }
+
+                // Compact HI-RES toggle pill (50MP 4-Frame SR vs Sensor Max)
+                if (state.activeMoreSubMode == MoreSubMode.HI_RES && !isMoreSheet && state.activePanel == ActivePanel.NONE) {
+                    HiResModeTogglePill(
+                        multiFrameEnabled = state.settings.hiResMultiFrameEnabled,
+                        onToggle = viewModel::toggleHiResMultiFrame,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 12.dp)
+                    )
                 }
 
                 // Hardware info popover (PRO mode) with bouncy pop-in
@@ -649,7 +740,14 @@ private fun CameraMainViewport(
                     exit = fadeOut(tween(180)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = if (isVideo) 72.dp else 18.dp)
+                        .padding(
+                            top = when {
+                                state.activeMoreSubMode == MoreSubMode.PRO_VIDEO -> 114.dp
+                                isVideo -> 72.dp
+                                state.activeMoreSubMode == MoreSubMode.HI_RES -> 64.dp
+                                else -> 18.dp
+                            }
+                        )
                 ) {
                     state.statusToast?.let { msg ->
                         Box(
@@ -693,7 +791,11 @@ private fun CameraMainViewport(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = if (state.activeMoreSubMode == MoreSubMode.NIGHT) "Processing Night burst…" else "Processing…",
+                            text = state.processingLabel ?: when (state.activeMoreSubMode) {
+                                MoreSubMode.NIGHT -> "Processing Night burst…"
+                                MoreSubMode.HI_RES -> "Processing Hi-Res…"
+                                else -> "Processing…"
+                            },
                             fontFamily = InterFontFamily,
                             fontWeight = FontWeight.Medium,
                             fontSize = 13.sp,
@@ -954,6 +1056,47 @@ private fun CameraMainViewport(
                     onDone = viewModel::closePanel
                 )
             }
+
+            // PRO VIDEO LOG / O-Log frosted glass panel
+            androidx.compose.animation.AnimatedVisibility(
+                visible = state.activePanel == ActivePanel.LOG_PANEL && state.activeMoreSubMode == MoreSubMode.PRO_VIDEO,
+                enter = bouncyEnter,
+                exit = snappyExit,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 176.dp)
+            ) {
+                LogProfilePanel(
+                    state = state,
+                    backdropState = backdropState,
+                    onSelectProfile = viewModel::setLogProfile,
+                    onToggle10BitHevc = viewModel::toggle10BitHevc,
+                    onDismiss = viewModel::closePanel
+                )
+            }
+
+            // PRO VIDEO 3D LUT frosted glass panel
+            androidx.compose.animation.AnimatedVisibility(
+                visible = state.activePanel == ActivePanel.LUT_PANEL && state.activeMoreSubMode == MoreSubMode.PRO_VIDEO,
+                enter = bouncyEnter,
+                exit = snappyExit,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 176.dp)
+            ) {
+                LutPickerPanel(
+                    state = state,
+                    backdropState = backdropState,
+                    onToggleEnabled = viewModel::toggleLutEnabled,
+                    onSelectLut = viewModel::selectLut,
+                    onIntensityChange = viewModel::setLutIntensity,
+                    onToggleMonitoring = viewModel::toggleMonitoringLut,
+                    onToggleBaked = viewModel::toggleBakedLut,
+                    onImportCube = onImportCubeLut,
+                    onDeleteCustom = viewModel::deleteCustomLut,
+                    onDismiss = viewModel::closePanel
+                )
+            }
         }
 
         // Keep ShutterDeck mounted so the 4:3 viewfinder NEVER jumps vertically when menus expand/collapse!
@@ -1086,7 +1229,10 @@ private fun CameraMainViewport(
                 onNightFramesClick = viewModel::cycleNightBurstFrames,
                 onNightTripodToggle = viewModel::toggleNightTripodMode,
                 onSettingsClick = viewModel::openSettings,
-                onSwipeDownDismiss = viewModel::closePanel
+                onSwipeDownDismiss = viewModel::closePanel,
+                onLogClick = { viewModel.togglePanel(ActivePanel.LOG_PANEL) },
+                onLutClick = { viewModel.togglePanel(ActivePanel.LUT_PANEL) },
+                onHiResSrToggle = viewModel::toggleHiResMultiFrame
             )
         }
     )

@@ -3,6 +3,10 @@ package com.example.data
 import android.net.Uri
 import androidx.annotation.StringRes
 import com.example.R
+import com.example.camera.LogProfile
+import com.example.camera.LutPreset
+import com.example.camera.LutRepository
+import com.example.camera.VideoColorCaps
 
 enum class PrimaryMode(@StringRes val labelRes: Int) {
     PRO(R.string.mode_pro),
@@ -83,7 +87,9 @@ enum class ActivePanel {
     NIGHT_FRAMES_PICKER,
     PRO_SLIDER,
     INFO_OVERLAY,
-    MODE_EDITOR
+    MODE_EDITOR,
+    LOG_PANEL,
+    LUT_PANEL
 }
 
 enum class CompositionGrid(val label: String) {
@@ -139,7 +145,18 @@ data class CameraSettings(
     val videoStabilization: Boolean = true,
     val recordAudio: Boolean = true,
     val hapticFeedback: Boolean = true,
-    val uiScalePercent: Int = 100
+    val uiScalePercent: Int = 100,
+    // Pro Video LOG / 10-bit HEVC / BT.2020 settings
+    val proVideoLogProfile: String = LogProfile.OFF.name,
+    val proVideo10BitHevc: Boolean = true,
+    // Pro Video LUT settings
+    val proVideoLutEnabled: Boolean = false,
+    val proVideoLutId: String = LutRepository.ID_OLOG_TO_709,
+    val proVideoLutIntensity: Float = 1.0f,
+    val proVideoMonitoringLut: Boolean = true,
+    val proVideoBakedLut: Boolean = false,
+    // High Resolution 50MP multi-frame super-resolution setting
+    val hiResMultiFrameEnabled: Boolean = true
 )
 
 data class RearLensUiOption(
@@ -195,7 +212,8 @@ data class CameraHardwareCaps(
     val apertureLabel: String = "f/1.8",
     val focalLengthMm: String = "24 mm",
     val lastVideoPipelineStatus: String? = null,
-    val lastPhotoCaptureInfo: String? = null
+    val lastPhotoCaptureInfo: String? = null,
+    val videoColorCaps: VideoColorCaps = VideoColorCaps()
 )
 
 data class FocusPointUi(
@@ -251,6 +269,8 @@ data class CameraUiState(
     // Hardware & settings
     val hardwareCaps: CameraHardwareCaps = CameraHardwareCaps(),
     val settings: CameraSettings = CameraSettings(),
+    val lutPresets: List<LutPreset> = emptyList(),
+    val processingLabel: String? = null,
     val primaryModeOrder: List<PrimaryMode> = listOf(
         PrimaryMode.PRO,
         PrimaryMode.VIDEO,
@@ -270,4 +290,19 @@ data class CameraUiState(
             isVideoActive -> AspectRatioOption.RATIO_16_9
             else -> aspectRatio
         }
+
+    val activeLogProfile: LogProfile
+        get() = if (activeMoreSubMode == MoreSubMode.PRO_VIDEO) {
+            LogProfile.fromStorage(settings.proVideoLogProfile)
+        } else {
+            LogProfile.OFF
+        }
+
+    val activeLutPreset: LutPreset?
+        get() = lutPresets.firstOrNull { it.id == settings.proVideoLutId }
+            ?: lutPresets.firstOrNull()
+
+    val useGlLutPreview: Boolean
+        get() = activeMoreSubMode == MoreSubMode.PRO_VIDEO &&
+            (activeLogProfile.isLog || (settings.proVideoLutEnabled && (settings.proVideoMonitoringLut || settings.proVideoBakedLut)))
 }

@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.camera.LogProfile
+import com.example.camera.LutRepository
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraHardwareCaps
@@ -23,6 +25,7 @@ import com.example.data.TimerOption
 import com.example.data.VideoFrameRate
 import com.example.data.VideoResolution
 import com.example.data.VolumeAction
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,12 +33,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepo = SettingsRepository(application.applicationContext)
+    val lutRepository = LutRepository(application.applicationContext)
 
-    private val _uiState = MutableStateFlow(CameraUiState())
+    private val _uiState = MutableStateFlow(CameraUiState(lutPresets = lutRepository.builtInPresets))
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
     private var timerJob: Job? = null
@@ -46,6 +51,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { saved ->
                 _uiState.update { it.copy(settings = saved) }
+            }
+        }
+        refreshLutPresets()
+    }
+
+    fun refreshLutPresets() {
+        viewModelScope.launch {
+            val all = withContext(Dispatchers.IO) { lutRepository.listAllPresets() }
+            _uiState.update { state ->
+                val stillExists = all.any { it.id == state.settings.proVideoLutId }
+                state.copy(
+                    lutPresets = all,
+                    settings = if (stillExists) state.settings else state.settings.copy(proVideoLutId = LutRepository.ID_OLOG_TO_709)
+                )
             }
         }
     }
@@ -72,14 +91,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         val notice = when (subMode) {
             MoreSubMode.PANO -> "Panorama ready — tap 3× while panning right"
-            MoreSubMode.HI_RES -> "High-resolution sensor output enabled"
+            MoreSubMode.HI_RES -> if (_uiState.value.settings.hiResMultiFrameEnabled) {
+                "50MP 4-Frame Super Resolution active"
+            } else {
+                "High-resolution sensor output enabled"
+            }
             MoreSubMode.NIGHT -> "Night multi-frame capture ready (${_uiState.value.nightBurstFrames} frames)"
             MoreSubMode.MACRO -> "Close macro focus locked where supported"
             MoreSubMode.SLO_MO -> "High-fps recording limited to device hardware"
             MoreSubMode.TIME_LAPSE -> "Time-lapse ready"
             MoreSubMode.TEXT -> "Document clarity enhancement active"
             MoreSubMode.TILT_SHIFT -> "Drag band to focus — blur applied on capture"
-            MoreSubMode.PRO_VIDEO -> "PRO Video manual + GPU low-light pipeline active"
+            MoreSubMode.PRO_VIDEO -> {
+                val log = LogProfile.fromStorage(_uiState.value.settings.proVideoLogProfile)
+                if (log.isLog) "PRO Video · ${log.displayName}" else "PRO Video manual + GPU low-light pipeline active"
+            }
         }
         showToast(notice)
     }
@@ -312,7 +338,157 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setProcessingCapture(processing: Boolean) {
-        _uiState.update { it.copy(isProcessingCapture = processing) }
+        _uiState.update { it.copy(isProcessingCapture = processing, processingLabel = if (processing) it.processingLabel else null) }
+    }
+
+    fun setProcessingStatus(processing: Boolean, label: String?) {
+        _uiState.update { it.copy(isProcessingCapture = processing, processingLabel = if (processing) label else null) }
+    }
+
+    // --- PRO VIDEO LOG / O-LOG & 10-bit HEVC Controls ---
+
+    fun setLogProfile(profile: LogProfile) {
+        if (_uiState.value.isRecording) {
+            showToast("Stop recording to switch LOG profile")
+            return
+        }
+        updateSettings { cur ->
+            // Automatically pair matching CST conversion LUT if currently pointing at the other CST
+            val suggestedLut = when {
+                profile == LogProfile.O_LOG_SW && cur.proVideoLutId == LutRepository.ID_PROLOG_TO_709 -> LutRepository.ID_OLOG_TO_709
+                profile == LogProfile.PRO_LOG && cur.proVideoLutId == LutRepository.ID_OLOG_TO_709 -> LutRepository.ID_PROLOG_TO_709
+                else -> cur.proVideoLutId
+            }
+            cur.copy(proVideoLogProfile = profile.name, proVideoLutId = suggestedLut)
+        }
+        val msg = when (profile) {
+            LogProfile.OFF -> "Standard Rec.709 color profile"
+            LogProfile.O_LOG_SW -> "O-Log (SW Curve) enabled — log encoding active"
+            LogProfile.PRO_LOG -> "Pro Log (SW Curve) enabled — wide latitude"
+        }
+        showToast(msg)
+    }
+
+    fun toggle10BitHevc() {
+        if (_uiState.value.isRecording) {
+            showToast("Stop recording to change bit depth")
+            return
+        }
+        val caps = _uiState.value.hardwareCaps.videoColorCaps
+        val cur = _uiState.value.settings.proVideo10BitHevc
+        val next = !cur
+        if (next && !caps.supports10BitHevcEncoder) {
+            showToast("10-bit HEVC Main10 not supported — will record 8-bit Rec.709")
+        } else {
+            showToast(if (next) "10-bit HEVC BT.2020 enabled (when codec accepts)" else "8-bit AVC Rec.709 selected")
+        }
+        updateSettings { it.copy(proVideo10BitHevc = next) }
+    }
+
+    // --- PRO VIDEO 3D LUT Controls ---
+
+    fun toggleLutEnabled() {
+        val next = !_uiState.value.settings.proVideoLutEnabled
+        updateSettings { it.copy(proVideoLutEnabled = next) }
+        val activePreset = _uiState.value.activeLutPreset
+        val log = _uiState.value.activeLogProfile
+        if (next && activePreset?.isConversionLut == true && !log.isLog) {
+            showToast("${activePreset.name} requires LOG mode — bypassed on Rec.709")
+        } else {
+            showToast(if (next) "LUT enabled: ${activePreset?.name ?: "3D LUT"}" else "LUT bypassed")
+        }
+    }
+
+    fun selectLut(lutId: String) {
+        val preset = _uiState.value.lutPresets.firstOrNull { it.id == lutId }
+        val log = _uiState.value.activeLogProfile
+        updateSettings { it.copy(proVideoLutId = lutId, proVideoLutEnabled = true) }
+        if (preset != null) {
+            if (preset.isConversionLut && !log.isLog) {
+                showToast("${preset.name} needs LOG mode active — enable O-Log or Pro Log")
+            } else {
+                showToast("LUT: ${preset.name}")
+            }
+        }
+    }
+
+    fun setLutIntensity(intensity: Float) {
+        val clamped = intensity.coerceIn(0f, 1f)
+        _uiState.update { it.copy(settings = it.settings.copy(proVideoLutIntensity = clamped)) }
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(proVideoLutIntensity = clamped) }
+        }
+    }
+
+    fun toggleMonitoringLut() {
+        val cur = _uiState.value.settings
+        val next = !cur.proVideoMonitoringLut
+        updateSettings { it.copy(proVideoMonitoringLut = next) }
+        showToast(
+            if (next) "Monitoring LUT ON — preview only, file stays LOG"
+            else "Monitoring LUT OFF"
+        )
+    }
+
+    fun toggleBakedLut() {
+        if (_uiState.value.isRecording) {
+            showToast("Stop recording to toggle Baked LUT")
+            return
+        }
+        val cur = _uiState.value.settings
+        val next = !cur.proVideoBakedLut
+        updateSettings { it.copy(proVideoBakedLut = next) }
+        showToast(
+            if (next) "Baked LUT ON — grade written into recorded video"
+            else "Baked LUT OFF — raw LOG preserved in recording"
+        )
+    }
+
+    fun importCubeLut(uri: Uri, displayName: String?) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                lutRepository.importCubeLut(uri, displayName)
+            }
+            result.onSuccess { preset ->
+                val all = withContext(Dispatchers.IO) { lutRepository.listAllPresets() }
+                _uiState.update { it.copy(lutPresets = all) }
+                updateSettings { it.copy(proVideoLutId = preset.id, proVideoLutEnabled = true) }
+                showToast("Imported ${preset.name} (${preset.size}³)")
+            }.onFailure { err ->
+                showToast(err.localizedMessage ?: "Invalid .cube LUT file")
+            }
+        }
+    }
+
+    fun deleteCustomLut(lutId: String) {
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) { lutRepository.deleteCustomLut(lutId) }
+            if (deleted) {
+                val all = withContext(Dispatchers.IO) { lutRepository.listAllPresets() }
+                val wasSelected = _uiState.value.settings.proVideoLutId == lutId
+                _uiState.update { state ->
+                    val fallbackId = if (wasSelected) {
+                        LutRepository.ID_OLOG_TO_709
+                    } else state.settings.proVideoLutId
+                    state.copy(lutPresets = all, settings = state.settings.copy(proVideoLutId = fallbackId))
+                }
+                if (wasSelected) {
+                    updateSettings { it.copy(proVideoLutId = LutRepository.ID_OLOG_TO_709) }
+                }
+                showToast("Custom LUT removed")
+            }
+        }
+    }
+
+    // --- HIGH RESOLUTION 50MP MULTI-FRAME SR Toggle ---
+
+    fun toggleHiResMultiFrame() {
+        val next = !_uiState.value.settings.hiResMultiFrameEnabled
+        updateSettings { it.copy(hiResMultiFrameEnabled = next) }
+        showToast(
+            if (next) "50MP 4-Frame Super Resolution enabled"
+            else "Single-frame Sensor Max JPEG enabled"
+        )
     }
 
     fun selectProParam(param: ProParam) {

@@ -1134,7 +1134,10 @@ fun QuickSettingsPanelContent(
     onNightTripodToggle: () -> Unit,
     onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier,
-    onSwipeDownDismiss: () -> Unit = {}
+    onSwipeDownDismiss: () -> Unit = {},
+    onLogClick: () -> Unit = {},
+    onLutClick: () -> Unit = {},
+    onHiResSrToggle: () -> Unit = {}
 ) {
     val aspectItem = QuickSettingEntry(
         label = stringResource(R.string.quick_aspect_ratio),
@@ -1340,6 +1343,64 @@ fun QuickSettingsPanelContent(
         onClick = onNightTripodToggle
     ) { tint -> Icon(Icons.Rounded.TripOrigin, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp)) }
 
+    val logItem = QuickSettingEntry(
+        label = stringResource(R.string.quick_log_profile),
+        active = state.activeLogProfile.isLog,
+        testTag = "quick_log_profile",
+        onClick = onLogClick
+    ) { tint ->
+        Text(
+            text = if (state.activeLogProfile.isLog) "LOG" else "709",
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 12.5.sp,
+            color = tint,
+            maxLines = 1
+        )
+    }
+
+    val lutItem = QuickSettingEntry(
+        label = stringResource(R.string.quick_lut),
+        active = state.settings.proVideoLutEnabled,
+        testTag = "quick_lut",
+        onClick = onLutClick
+    ) { tint ->
+        Text(
+            text = "LUT",
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 12.5.sp,
+            color = tint,
+            maxLines = 1
+        )
+    }
+
+    val hiResSrItem = QuickSettingEntry(
+        label = stringResource(R.string.quick_sr_50mp),
+        active = state.settings.hiResMultiFrameEnabled,
+        testTag = "quick_hi_res_sr",
+        onClick = onHiResSrToggle
+    ) { tint ->
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = if (state.settings.hiResMultiFrameEnabled) "50MP" else "MAX",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 11.5.sp,
+                lineHeight = 12.sp,
+                color = tint
+            )
+            Text(
+                text = if (state.settings.hiResMultiFrameEnabled) "4-FRM" else "1-FRM",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 8.sp,
+                lineHeight = 9.sp,
+                color = tint.copy(alpha = 0.88f)
+            )
+        }
+    }
+
     val settingsItem = QuickSettingEntry(
         label = stringResource(R.string.quick_settings),
         active = false,
@@ -1352,13 +1413,15 @@ fun QuickSettingsPanelContent(
             nightFramesItem, tripodItem, aspectItem, timerItem, gridItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.PRO_VIDEO -> listOf(
-            stabItem, lowLightItem, gridItem, audioItem, timerItem, settingsItem
+            logItem, lutItem, stabItem, lowLightItem, gridItem, audioItem, timerItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.SLO_MO || state.activeMoreSubMode == MoreSubMode.TIME_LAPSE -> listOf(
             stabItem, gridItem, timerItem, settingsItem
         )
-        state.activeMoreSubMode == MoreSubMode.HI_RES ||
-            state.activeMoreSubMode == MoreSubMode.MACRO ||
+        state.activeMoreSubMode == MoreSubMode.HI_RES -> listOf(
+            hiResSrItem, aspectItem, gridItem, timerItem, settingsItem
+        )
+        state.activeMoreSubMode == MoreSubMode.MACRO ||
             state.activeMoreSubMode == MoreSubMode.TEXT ||
             state.activeMoreSubMode == MoreSubMode.TILT_SHIFT ||
             state.activeMoreSubMode == MoreSubMode.PANO -> listOf(
@@ -2054,6 +2117,10 @@ fun CameraInfoOverlay(
                 "${maxRes.label} · ${maxFps}fps (YUV)"
             } ?: "Unverified"
             InfoRow("Video max", videoSummary)
+            val colorCaps = caps.videoColorCaps
+            InfoRow("10-bit HEVC", if (colorCaps.supports10BitHevcEncoder) "Main10 supported" else "8-bit AVC fallback")
+            InfoRow("BT.2020 gamut", if (colorCaps.cameraSupportsBt2020 || colorCaps.supports10BitHevcEncoder) "Available" else "Rec.709 only")
+            InfoRow("O-Log / LOG", if (colorCaps.hardwareOLogAvailable) "Vendor key detected" else "Software curve (GPU)")
             if (!caps.lastVideoPipelineStatus.isNullOrBlank()) {
                 InfoRow("Last YUV clip", caps.lastVideoPipelineStatus)
             }

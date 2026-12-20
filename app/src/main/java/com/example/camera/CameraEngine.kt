@@ -95,6 +95,8 @@ class CameraEngine(private val context: Context) {
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val specialCapture = Camera2SpecialCapture(context)
+    private val lutRepository = LutRepository(context)
+    private val gyroTracker = GyroMotionTracker(context)
     private val yuvAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ProCamYuvAnalyzer").apply { priority = Thread.NORM_PRIORITY + 1 }
     }
@@ -118,6 +120,7 @@ class CameraEngine(private val context: Context) {
     private var tempNativePreviewSurface: Surface? = null
     private var latestLifecycleOwner: LifecycleOwner? = null
     private var latestPreviewView: PreviewView? = null
+    private var latestGlLutPreviewView: GlLutPreviewView? = null
     private var onCapsCallback: ((CameraHardwareCaps) -> Unit)? = null
 
     private val panoFrames = mutableListOf<Bitmap>()
@@ -136,6 +139,7 @@ class CameraEngine(private val context: Context) {
     private var boundVideoRes: VideoResolution? = null
     private var boundVideoFps: VideoFrameRate? = null
     private var boundHiRes: Boolean? = null
+    private var boundUseGlLut: Boolean? = null
 
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
@@ -154,10 +158,12 @@ class CameraEngine(private val context: Context) {
         previewView: PreviewView,
         state: CameraUiState,
         onCapsDiscovered: (CameraHardwareCaps) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        glLutPreviewView: GlLutPreviewView? = null
     ) {
         latestLifecycleOwner = lifecycleOwner
         latestPreviewView = previewView
+        latestGlLutPreviewView = glLutPreviewView
         onCapsCallback = onCapsDiscovered
 
         if (usingYuvVideoRecording || isCapturingHiRes) return
@@ -175,6 +181,7 @@ class CameraEngine(private val context: Context) {
         val videoRes = state.videoResolution
         val videoFps = state.videoFrameRate
         val isHiRes = state.activeMoreSubMode == MoreSubMode.HI_RES
+        val useGlLut = state.useGlLutPreview && glLutPreviewView != null
 
         if (camera != null &&
             boundLensKey == targetLensKey &&
@@ -182,9 +189,11 @@ class CameraEngine(private val context: Context) {
             boundAspectRatio == ratio &&
             boundVideoRes == videoRes &&
             boundVideoFps == videoFps &&
-            boundHiRes == isHiRes
+            boundHiRes == isHiRes &&
+            boundUseGlLut == useGlLut
         ) {
             applyLiveControls(state)
+            updateGlLutPreview(glLutPreviewView, state)
             return
         }
 
@@ -226,8 +235,13 @@ class CameraEngine(private val context: Context) {
             }
         )
 
-        val previewUseCase = previewBuilder.build()
-            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+        val previewUseCase = previewBuilder.build().also { pv ->
+            if (useGlLut && glLutPreviewView != null) {
+                pv.setSurfaceProvider(glLutPreviewView.createSurfaceProvider())
+            } else {
+                pv.setSurfaceProvider(previewView.surfaceProvider)
+            }
+        }
 
         val targetLens = if (state.isFrontCamera) discoveryReport.frontLens else activeRearLens
 
@@ -301,13 +315,60 @@ class CameraEngine(private val context: Context) {
             boundVideoRes = videoRes
             boundVideoFps = videoFps
             boundHiRes = isHiRes
+            boundUseGlLut = useGlLut
 
             val caps = queryHardwareCaps(bound, state.isFrontCamera, activeRearLens)
             onCapsDiscovered(caps)
             applyLiveControls(state)
+            updateGlLutPreview(glLutPreviewView, state)
         } catch (t: Throwable) {
             Log.e(tag, "Failed to bind camera use cases for $targetLensKey (isVideo=$isVideo)", t)
             onError(t.localizedMessage ?: "Unable to start camera")
+        }
+    }
+
+    /**
+     * Pushes current LOG curve + Monitoring/Baked LUT state directly to the GPU preview shader
+     * without rebinding CameraX. Strictly enforces [BuiltInLuts.resolveLutRouting] to prevent
+     * double LUT application or CST LUT misuse on Rec.709 footage.
+     */
+    fun updateGlLutPreview(glLutPreviewView: GlLutPreviewView?, state: CameraUiState) {
+        if (glLutPreviewView == null) return
+        val logProfile = state.activeLogProfile
+        val preset = state.activeLutPreset
+        val (applyToPreview, _) = BuiltInLuts.resolveLutRouting(
+            lutEnabled = state.settings.proVideoLutEnabled,
+            lutPreset = preset,
+            monitoringLutEnabled = state.settings.proVideoMonitoringLut,
+            bakedLutEnabled = state.settings.proVideoBakedLut,
+            activeLogProfile = logProfile
+        )
+        val useBt2020 = state.settings.proVideo10BitHevc &&
+            state.hardwareCaps.videoColorCaps.supports10BitHevcEncoder &&
+            logProfile.isLog
+        if (!applyToPreview || preset == null) {
+            glLutPreviewView.updateColorState(
+                logProfile = logProfile,
+                applyLutToPreview = false,
+                lutKey = null,
+                lutData = null,
+                lutIntensity = state.settings.proVideoLutIntensity,
+                useBt2020 = useBt2020
+            )
+            return
+        }
+        scope.launch {
+            val lutData = withContext(Dispatchers.IO) {
+                lutRepository.loadLutSync(preset.id)
+            }
+            glLutPreviewView.updateColorState(
+                logProfile = logProfile,
+                applyLutToPreview = lutData != null,
+                lutKey = preset.id,
+                lutData = lutData,
+                lutIntensity = state.settings.proVideoLutIntensity,
+                useBt2020 = useBt2020
+            )
         }
     }
 
@@ -464,7 +525,8 @@ class CameraEngine(private val context: Context) {
             apertureLabel = String.format(Locale.US, "f/%.1f", targetLens?.aperture ?: 1.8f),
             focalLengthMm = "${targetLens?.focalLength35mmEquiv ?: 24} mm",
             lastVideoPipelineStatus = lastVideoPipelineStatus,
-            lastPhotoCaptureInfo = lastPhotoCaptureInfo
+            lastPhotoCaptureInfo = lastPhotoCaptureInfo,
+            videoColorCaps = targetLens?.videoColorCaps ?: VideoColorCapabilityProbe.probe(null)
         )
     }
 
@@ -588,9 +650,17 @@ class CameraEngine(private val context: Context) {
         runCatching { c2Control.setCaptureRequestOptions(builder.build()) }
     }
 
-    fun focusAt(previewView: PreviewView, x: Float, y: Float) {
+    fun focusAt(previewView: PreviewView, x: Float, y: Float, activeView: android.view.View? = null) {
         val cam = camera ?: return
-        val point = previewView.meteringPointFactory.createPoint(x, y)
+        val factory = if (activeView != null && activeView.width > 0 && activeView.height > 0) {
+            androidx.camera.core.SurfaceOrientedMeteringPointFactory(
+                activeView.width.toFloat(),
+                activeView.height.toFloat()
+            )
+        } else {
+            previewView.meteringPointFactory
+        }
+        val point = factory.createPoint(x, y)
         val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
             .setAutoCancelDuration(3, TimeUnit.SECONDS)
             .build()
@@ -607,10 +677,15 @@ class CameraEngine(private val context: Context) {
         state: CameraUiState,
         onProcessingChanged: (Boolean) -> Unit,
         onSaved: (Uri, String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onProcessingStatus: ((Boolean, String?) -> Unit)? = null
     ) {
         if (state.activeMoreSubMode == MoreSubMode.HI_RES) {
-            captureTrueHiRes(state, onProcessingChanged, onSaved, onError)
+            if (state.settings.hiResMultiFrameEnabled) {
+                captureMultiFrame50Mp(state, onProcessingChanged, onProcessingStatus, onSaved, onError)
+            } else {
+                captureTrueHiRes(state, onProcessingChanged, onSaved, onError)
+            }
             return
         }
 
@@ -723,10 +798,123 @@ class CameraEngine(private val context: Context) {
                 val pv = latestPreviewView
                 val cb = onCapsCallback
                 if (owner != null && pv != null && cb != null) {
-                    bindCamera(owner, pv, state, cb) { err ->
+                    bindCamera(owner, pv, state, cb, { err ->
                         Log.e(hiResTag, "Failed rebinding CameraX after HI_RES capture: $err")
-                    }
+                    }, latestGlLutPreviewView)
                 }
+            }
+        }
+    }
+
+    /**
+     * Genuine 4-frame ~12MP -> targeting ~50MP Multi-Frame Super-Resolution capture:
+     * 1. Records gyroscope angular velocity while capturing 4 un-recompressed YUV_420_888 frames.
+     * 2. Immediately rebinds CameraX preview so the viewfinder stays responsive.
+     * 3. Runs gyro-seeded subpixel optical flow alignment, normalized Gaussian drizzle splatting,
+     *    motion deghosting, and edge-preserving noise reduction in the background.
+     * 4. Falls back cleanly to single-frame [captureTrueHiRes] if YUV burst is unsupported.
+     */
+    private fun captureMultiFrame50Mp(
+        state: CameraUiState,
+        onProcessingChanged: (Boolean) -> Unit,
+        onProcessingStatus: ((Boolean, String?) -> Unit)?,
+        onSaved: (Uri, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isCapturingHiRes) return
+        val lens = if (state.isFrontCamera) discoveryReport.frontLens else resolveActiveRearLens(state.selectedRearLensIndex)
+        if (lens == null) {
+            onError("No active camera available for 50MP SR capture")
+            return
+        }
+
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val evIndex = (state.evValue / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+
+        fun reportProgress(active: Boolean, msg: String?) {
+            onProcessingStatus?.invoke(active, msg) ?: onProcessingChanged(active)
+        }
+
+        isCapturingHiRes = true
+        reportProgress(true, "Capturing 0/4 frames…")
+
+        scope.launch {
+            var burstFrames: List<YuvFrameBuffer> = emptyList()
+            var needsFallbackSingle = false
+            try {
+                cameraProvider?.unbindAll()
+                camera = null
+                boundLensKey = ""
+
+                gyroTracker.start()
+                val burstRes = specialCapture.captureBurstYuvFrames(
+                    lens = lens,
+                    frameCount = 4,
+                    flashMode = state.flashMode,
+                    evIndex = evIndex,
+                    zoomRatio = state.zoomRatio,
+                    displayRotationDegrees = displayRotDeg,
+                    onFrameCaptured = { done, total ->
+                        scope.launch {
+                            reportProgress(true, "Capturing $done/$total frames…")
+                        }
+                    }
+                )
+                gyroTracker.stop()
+
+                burstRes.onSuccess { frames ->
+                    burstFrames = frames
+                }.onFailure { err ->
+                    Log.w("[SR_50MP]", "YUV burst unavailable (${err.message}); falling back to single-frame Hi-Res")
+                    needsFallbackSingle = true
+                }
+            } finally {
+                gyroTracker.stop()
+                isCapturingHiRes = false
+                // Immediately restore live viewfinder preview while heavy SR fusion runs in background
+                val owner = latestLifecycleOwner
+                val pv = latestPreviewView
+                val cb = onCapsCallback
+                if (owner != null && pv != null && cb != null) {
+                    bindCamera(owner, pv, state, cb, { err ->
+                        Log.e("[SR_50MP]", "Failed rebinding CameraX after SR burst: $err")
+                    }, latestGlLutPreviewView)
+                }
+            }
+
+            if (needsFallbackSingle || burstFrames.size < 2) {
+                reportProgress(false, null)
+                captureTrueHiRes(state, onProcessingChanged, onSaved, onError)
+                return@launch
+            }
+
+            // Estimate focal length in pixels for gyro angular-to-pixel shift projection
+            val refW = burstFrames[0].width.toFloat()
+            val equivMm = lens.focalLength35mmEquiv.coerceIn(12, 200).toFloat()
+            val focalLengthPx = (refW * equivMm / 36f).coerceAtLeast(800f)
+
+            reportProgress(true, "Fusing ${burstFrames.size} frames (SR)…")
+            val srResult = SuperResolutionProcessor.fuseAndSave(
+                context = context,
+                frames = burstFrames,
+                gyroTracker = gyroTracker,
+                focalLengthPx = focalLengthPx,
+                onProgress = { msg ->
+                    scope.launch { reportProgress(true, msg) }
+                }
+            )
+            reportProgress(false, null)
+
+            srResult.onSuccess { sr ->
+                val detailFlag = if (sr.hasGenuineSubpixelDiversity) "subpx" else "low-shift"
+                lastPhotoCaptureInfo = "${sr.savedWidth}×${sr.savedHeight} (${String.format(Locale.US, "%.1f", sr.megapixels)} MP · ${sr.alignedFrameCount}/${sr.inputFrameCount}f SR · $detailFlag)"
+                playShutterSuccessSound(state.settings.shutterSound)
+                onSaved(sr.uri, sr.toastMessage)
+            }.onFailure { err ->
+                Log.e("[SR_50MP]", "Super-resolution fusion failed", err)
+                onError(err.localizedMessage ?: "50MP SR fusion failed")
             }
         }
     }
@@ -1029,10 +1217,27 @@ class CameraEngine(private val context: Context) {
             runCatching { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) }
         }
 
+        // Resolve LOG profile + 10-bit HEVC + strict non-double-LUT routing
+        val logProfile = state.activeLogProfile
+        val prefer10BitHevc = state.activeMoreSubMode == MoreSubMode.PRO_VIDEO && state.settings.proVideo10BitHevc
+        val preset = state.activeLutPreset
+        val (_, applyToEncoder) = BuiltInLuts.resolveLutRouting(
+            lutEnabled = state.settings.proVideoLutEnabled,
+            lutPreset = preset,
+            monitoringLutEnabled = state.settings.proVideoMonitoringLut,
+            bakedLutEnabled = state.settings.proVideoBakedLut,
+            activeLogProfile = logProfile
+        )
+        val bakedLutData = if (applyToEncoder && preset != null) {
+            runCatching { lutRepository.loadLutSync(preset.id) }.getOrNull()
+        } else null
+        val bakedLutName = if (bakedLutData != null) preset?.name else null
+
         Log.i(
             yuvTag,
             "Requesting YUV recording: lens=${targetLens?.identityKey} nativePhys=$needNativePhysicalSession " +
                 "input=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
+                "log=${logProfile.shortLabel} prefer10b=$prefer10BitHevc bakedLut=${bakedLutName ?: "none"} " +
                 "encoder=${matchedConfig.encoderName}"
         )
 
@@ -1044,6 +1249,11 @@ class CameraEngine(private val context: Context) {
             orientationHint = orientationHint,
             recordAudio = hasAudioPermission && state.settings.recordAudio,
             lowLightBoost = state.lowLightVideoBoost,
+            logProfile = logProfile,
+            prefer10BitHevc = prefer10BitHevc,
+            bakedLutData = bakedLutData,
+            bakedLutName = bakedLutName,
+            bakedLutIntensity = state.settings.proVideoLutIntensity,
             onReady = {
                 scope.launch {
                     if (needNativePhysicalSession && targetLens != null) {
@@ -1102,10 +1312,10 @@ class CameraEngine(private val context: Context) {
                     lastVideoPipelineStatus = stats.toSummaryLine()
                     Log.i(yuvTag, "Saved clip summary: ${stats.toSummaryLine()}")
                 }
-                val toast = if (stats != null && stats.nativeResolutionMatch) {
-                    "YUV video saved (${stats.actualInputWidth}×${stats.actualInputHeight}·${stats.targetFps})"
-                } else if (stats != null) {
-                    "YUV video saved (input ${stats.actualInputWidth}×${stats.actualInputHeight})"
+                val toast = if (stats != null) {
+                    val logBadge = if (stats.logProfileLabel != "Off") " · ${stats.logProfileLabel}" else ""
+                    val lutBadge = if (!stats.bakedLutName.isNullOrBlank()) " · Baked LUT" else ""
+                    "Saved ${stats.actualInputWidth}×${stats.actualInputHeight} ${stats.colorSpaceLabel} ${stats.bitDepth}b$logBadge$lutBadge"
                 } else {
                     "YUV video saved"
                 }
@@ -1143,6 +1353,7 @@ class CameraEngine(private val context: Context) {
     }
 
     fun release() {
+        runCatching { gyroTracker.stop() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()
             if (usingNativeCam2YuvSession) specialCapture.stopNativeYuvVideoSession()

@@ -70,6 +70,7 @@ import kotlin.math.roundToInt
 @Stable
 class LiveBackdropState {
     var previewView: PreviewView? = null
+    var directTextureView: TextureView? = null
     var previewBoundsInRoot by mutableStateOf(Rect.Zero)
     var blurredFrame by mutableStateOf<Bitmap?>(null)
     var frameVersion by mutableStateOf(0)
@@ -86,8 +87,7 @@ class LiveBackdropState {
     }
 
     suspend fun captureAndBlurFrame() {
-        val pv = previewView ?: return
-        val tv = findTextureView(pv) ?: return
+        val tv = directTextureView ?: findTextureView(previewView) ?: return
         if (!tv.isAvailable || tv.width <= 0 || tv.height <= 0) return
 
         // Downsample strongly (~1/9 scale) for real-time GPU/CPU-friendly optical blur

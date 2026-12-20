@@ -58,11 +58,17 @@ data class YuvPipelineStats(
     val codecName: String,
     val processedFrames: Long,
     val droppedFrames: Long,
-    val nativeResolutionMatch: Boolean
+    val nativeResolutionMatch: Boolean,
+    val bitDepth: Int = 8,
+    val colorSpaceLabel: String = "Rec.709",
+    val logProfileLabel: String = "Off",
+    val bakedLutName: String? = null
 ) {
     fun toSummaryLine(): String {
         val matchTag = if (nativeResolutionMatch) "native" else "mismatch"
-        return "YUV_420_888 ${actualInputWidth}x${actualInputHeight} -> ${encoderWidth}x${encoderHeight} ($matchTag) · $processedFrames ok / $droppedFrames drop · $codecName"
+        val logTag = if (logProfileLabel != "Off") " · $logProfileLabel" else ""
+        val lutTag = if (!bakedLutName.isNullOrBlank()) " · LUT:$bakedLutName" else ""
+        return "$colorSpaceLabel ${bitDepth}b ${actualInputWidth}x${actualInputHeight} -> ${encoderWidth}x${encoderHeight} ($matchTag)$logTag$lutTag · $processedFrames ok / $droppedFrames drop · $codecName"
     }
 }
 
@@ -255,6 +261,22 @@ class CustomVideoPipeline(private val context: Context) {
     private var bPosLoc = -1
     private var bTexLoc = -1
     private var bTexUniform = -1
+    private var bLutTexUniform = -1
+    private var bLogModeUniform = -1
+    private var bUseBt2020Uniform = -1
+    private var bLutEnabledUniform = -1
+    private var bLutIntensityUniform = -1
+    private var bLutSizeUniform = -1
+
+    private var lutTexId = 0
+    private var lutTexSize = 2
+    private var activeLogProfile: LogProfile = LogProfile.OFF
+    private var activeUseBt2020: Boolean = false
+    private var activeBitDepth: Int = 8
+    private var activeColorSpaceLabel: String = "Rec.709"
+    private var activeBakedLutName: String? = null
+    private var activeBakedLutData: Lut3DData? = null
+    private var activeBakedLutIntensity: Float = 1.0f
 
     private var encoderWidth = 1280
     private var encoderHeight = 720
@@ -292,6 +314,11 @@ class CustomVideoPipeline(private val context: Context) {
         orientationHint: Int,
         recordAudio: Boolean,
         lowLightBoost: Boolean,
+        logProfile: LogProfile = LogProfile.OFF,
+        prefer10BitHevc: Boolean = false,
+        bakedLutData: Lut3DData? = null,
+        bakedLutName: String? = null,
+        bakedLutIntensity: Float = 1.0f,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
         onError: (String) -> Unit
@@ -306,8 +333,17 @@ class CustomVideoPipeline(private val context: Context) {
         encoderHeight = height and -2
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = ((orientationHint % 360) + 360) % 360
-        lowLightBoostStrength = if (lowLightBoost) 0.85f else 0.35f
+        // Preserve un-crushed shadow latitude when encoding genuine LOG footage
+        lowLightBoostStrength = when {
+            logProfile.isLog -> 0.0f
+            lowLightBoost -> 0.85f
+            else -> 0.35f
+        }
         enableAudio = recordAudio
+        activeLogProfile = logProfile
+        activeBakedLutData = bakedLutData
+        activeBakedLutName = if (bakedLutData != null) bakedLutName else null
+        activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
         onSavedCallback = onSaved
         onErrorCallback = onError
 
@@ -350,22 +386,12 @@ class CustomVideoPipeline(private val context: Context) {
                     setOrientationHint(orientationHintDegrees)
                 }
 
-                // 2. Configure hardware AVC encoder (COLOR_FormatSurface fed by GLSL YUV shader)
-                val videoFormat = MediaFormat.createVideoFormat(
-                    MediaFormat.MIMETYPE_VIDEO_AVC,
-                    encoderWidth,
-                    encoderHeight
-                ).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
-                val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                encoderCodecName = runCatching { vCodec.name }.getOrDefault("video/avc")
-                vCodec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val encSurface = vCodec.createInputSurface()
-                vCodec.start()
+                // 2. Configure hardware encoder: attempt genuine 10-bit HEVC + BT.2020 when requested & supported,
+                //    falling back cleanly to verified 8-bit AVC Rec.709 if the device codec rejects Main10.
+                val (vCodec, encSurface) = createConfiguredVideoEncoder(
+                    bitrateBps = bitrateBps,
+                    prefer10BitHevc = prefer10BitHevc
+                )
                 videoEncoder = vCodec
                 encoderInputSurface = encSurface
 
@@ -675,7 +701,7 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-            // Pass 2: Blit processed RGBA FBO to MediaCodec AVC input Surface
+            // Pass 2: Blit clean FBO through BT.709->BT.2020 + O-Log/ProLog + optional baked 3D LUT -> MediaCodec Surface
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
             GLES20.glUseProgram(blitProgram)
@@ -686,6 +712,14 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexIds[writeFboIndex])
             GLES20.glUniform1i(bTexUniform, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+            GLES20.glUniform1i(bLutTexUniform, 1)
+            GLES20.glUniform1i(bLogModeUniform, activeLogProfile.shaderMode)
+            GLES20.glUniform1f(bUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
+            GLES20.glUniform1f(bLutEnabledUniform, if (activeBakedLutData != null) 1f else 0f)
+            GLES20.glUniform1f(bLutIntensityUniform, activeBakedLutIntensity)
+            GLES20.glUniform1f(bLutSizeUniform, lutTexSize.toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
             // Stamp monotonic GPU presentation time & submit processed frame to MediaCodec
@@ -711,7 +745,11 @@ class CustomVideoPipeline(private val context: Context) {
                 codecName = encoderCodecName,
                 processedFrames = totalOk,
                 droppedFrames = droppedFrames.get(),
-                nativeResolutionMatch = nativeMatch
+                nativeResolutionMatch = nativeMatch,
+                bitDepth = activeBitDepth,
+                colorSpaceLabel = activeColorSpaceLabel,
+                logProfileLabel = activeLogProfile.shortLabel,
+                bakedLutName = activeBakedLutName
             )
 
             if (totalOk % 90L == 0L) {
@@ -941,10 +979,35 @@ class CustomVideoPipeline(private val context: Context) {
         pHasPrevUniform = GLES20.glGetUniformLocation(processProgram, "uHasPrev")
         pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
 
-        blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
+        blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_LOG_LUT_FRAGMENT_SHADER)
         bPosLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
         bTexLoc = GLES20.glGetAttribLocation(blitProgram, "aTexCoord")
         bTexUniform = GLES20.glGetUniformLocation(blitProgram, "uTex")
+        bLutTexUniform = GLES20.glGetUniformLocation(blitProgram, "uLutTex")
+        bLogModeUniform = GLES20.glGetUniformLocation(blitProgram, "uLogMode")
+        bUseBt2020Uniform = GLES20.glGetUniformLocation(blitProgram, "uUseBt2020")
+        bLutEnabledUniform = GLES20.glGetUniformLocation(blitProgram, "uLutEnabled")
+        bLutIntensityUniform = GLES20.glGetUniformLocation(blitProgram, "uLutIntensity")
+        bLutSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uLutSize")
+
+        // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
+        val lutIds = IntArray(1)
+        GLES20.glGenTextures(1, lutIds, 0)
+        lutTexId = lutIds[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        val lutToUpload = activeBakedLutData ?: BuiltInLuts.generateIdentity(size = 2)
+        val atlasBuf = lutToUpload.packTo2DAtlasRgba8()
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+            lutToUpload.size * lutToUpload.size, lutToUpload.size,
+            0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, atlasBuf
+        )
+        lutTexSize = lutToUpload.size
 
         GLES20.glGenTextures(3, yuvTexIds, 0)
         for (tex in yuvTexIds) {
@@ -1060,6 +1123,8 @@ class CustomVideoPipeline(private val context: Context) {
             runCatching {
                 GLES20.glDeleteTextures(3, yuvTexIds, 0)
                 GLES20.glDeleteTextures(2, fboTexIds, 0)
+                if (lutTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                lutTexId = 0
                 GLES20.glDeleteFramebuffers(2, fboIds, 0)
                 if (processProgram != 0) GLES20.glDeleteProgram(processProgram)
                 if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
@@ -1193,13 +1258,95 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
-        private const val BLIT_FRAGMENT_SHADER = """
-            precision mediump float;
+        private const val BLIT_LOG_LUT_FRAGMENT_SHADER = """
+            precision highp float;
             uniform sampler2D uTex;
+            uniform sampler2D uLutTex;
+            uniform int uLogMode;
+            uniform float uUseBt2020;
+            uniform float uLutEnabled;
+            uniform float uLutIntensity;
+            uniform float uLutSize;
             varying vec2 vTexCoord;
+        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + """
             void main() {
-                gl_FragColor = texture2D(uTex, vTexCoord);
+                vec3 cleanRgb = texture2D(uTex, vTexCoord).rgb;
+                vec3 logRgb = applyLogCurve(cleanRgb, uLogMode, uUseBt2020);
+                vec3 finalRgb = logRgb;
+                if (uLutEnabled > 0.5) {
+                    vec3 lutRgb = sampleLut3D(uLutTex, logRgb, uLutSize);
+                    finalRgb = mix(logRgb, lutRgb, clamp(uLutIntensity, 0.0, 1.0));
+                }
+                gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
             }
         """
+    }
+
+    private fun createConfiguredVideoEncoder(
+        bitrateBps: Int,
+        prefer10BitHevc: Boolean
+    ): Pair<MediaCodec, Surface> {
+        // Attempt genuine 10-bit HEVC + BT.2020 wide-gamut encoding when requested
+        if (prefer10BitHevc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val caps = VideoColorCapabilityProbe.probe(null)
+            if (caps.supports10BitHevcEncoder && caps.hevcEncoderName != null) {
+                try {
+                    val hevcBitrate = (bitrateBps * 1.2f).toInt().coerceAtLeast(18_000_000)
+                    val fmt = MediaFormat.createVideoFormat(
+                        MediaFormat.MIMETYPE_VIDEO_HEVC,
+                        encoderWidth,
+                        encoderHeight
+                    ).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                        setInteger(MediaFormat.KEY_BIT_RATE, hevcBitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                        setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                        }
+                    }
+                    val hevcCodec = MediaCodec.createByCodecName(caps.hevcEncoderName)
+                    hevcCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val surface = hevcCodec.createInputSurface()
+                    hevcCodec.start()
+                    encoderCodecName = hevcCodec.name
+                    activeBitDepth = 10
+                    activeUseBt2020 = true
+                    activeColorSpaceLabel = "BT.2020"
+                    Log.i(tag, "Configured genuine 10-bit HEVC Main10 BT.2020 encoder: $encoderCodecName bitrate=$hevcBitrate")
+                    return hevcCodec to surface
+                } catch (t: Throwable) {
+                    Log.w(tag, "10-bit HEVC Main10 rejected by hardware codec; falling back honestly to 8-bit AVC Rec.709", t)
+                }
+            }
+        }
+
+        val avcFormat = MediaFormat.createVideoFormat(
+            MediaFormat.MIMETYPE_VIDEO_AVC,
+            encoderWidth,
+            encoderHeight
+        ).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+        }
+        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoderCodecName = runCatching { vCodec.name }.getOrDefault("video/avc")
+        vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val encSurface = vCodec.createInputSurface()
+        vCodec.start()
+        activeBitDepth = 8
+        activeUseBt2020 = false
+        activeColorSpaceLabel = "Rec.709"
+        return vCodec to encSurface
     }
 }

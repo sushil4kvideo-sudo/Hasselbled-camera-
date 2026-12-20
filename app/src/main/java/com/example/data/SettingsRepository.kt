@@ -5,9 +5,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.camera.LogProfile
+import com.example.camera.LutRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -37,6 +40,14 @@ class SettingsRepository(private val context: Context) {
         val RECORD_AUDIO = booleanPreferencesKey("record_audio")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
+        val PRO_VIDEO_LOG_PROFILE = stringPreferencesKey("pro_video_log_profile")
+        val PRO_VIDEO_10BIT_HEVC = booleanPreferencesKey("pro_video_10bit_hevc")
+        val PRO_VIDEO_LUT_ENABLED = booleanPreferencesKey("pro_video_lut_enabled")
+        val PRO_VIDEO_LUT_ID = stringPreferencesKey("pro_video_lut_id")
+        val PRO_VIDEO_LUT_INTENSITY = floatPreferencesKey("pro_video_lut_intensity")
+        val PRO_VIDEO_MONITORING_LUT = booleanPreferencesKey("pro_video_monitoring_lut")
+        val PRO_VIDEO_BAKED_LUT = booleanPreferencesKey("pro_video_baked_lut")
+        val HIRES_MULTI_FRAME = booleanPreferencesKey("hires_multi_frame_enabled")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map { prefs ->
@@ -67,7 +78,15 @@ class SettingsRepository(private val context: Context) {
             videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
             recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
-            uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150)
+            uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
+            proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
+            proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
+            proVideoLutEnabled = prefs[Keys.PRO_VIDEO_LUT_ENABLED] ?: false,
+            proVideoLutId = prefs[Keys.PRO_VIDEO_LUT_ID] ?: LutRepository.ID_OLOG_TO_709,
+            proVideoLutIntensity = (prefs[Keys.PRO_VIDEO_LUT_INTENSITY] ?: 1.0f).coerceIn(0f, 1f),
+            proVideoMonitoringLut = prefs[Keys.PRO_VIDEO_MONITORING_LUT] ?: true,
+            proVideoBakedLut = prefs[Keys.PRO_VIDEO_BAKED_LUT] ?: false,
+            hiResMultiFrameEnabled = prefs[Keys.HIRES_MULTI_FRAME] ?: true
         )
     }
 
@@ -100,7 +119,15 @@ class SettingsRepository(private val context: Context) {
                 videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
                 recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
                 hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
-                uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150)
+                uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
+                proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
+                proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
+                proVideoLutEnabled = prefs[Keys.PRO_VIDEO_LUT_ENABLED] ?: false,
+                proVideoLutId = prefs[Keys.PRO_VIDEO_LUT_ID] ?: LutRepository.ID_OLOG_TO_709,
+                proVideoLutIntensity = (prefs[Keys.PRO_VIDEO_LUT_INTENSITY] ?: 1.0f).coerceIn(0f, 1f),
+                proVideoMonitoringLut = prefs[Keys.PRO_VIDEO_MONITORING_LUT] ?: true,
+                proVideoBakedLut = prefs[Keys.PRO_VIDEO_BAKED_LUT] ?: false,
+                hiResMultiFrameEnabled = prefs[Keys.HIRES_MULTI_FRAME] ?: true
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -122,6 +149,14 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.RECORD_AUDIO] = next.recordAudio
             prefs[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
             prefs[Keys.UI_SCALE_PERCENT] = next.uiScalePercent.coerceIn(50, 150)
+            prefs[Keys.PRO_VIDEO_LOG_PROFILE] = next.proVideoLogProfile
+            prefs[Keys.PRO_VIDEO_10BIT_HEVC] = next.proVideo10BitHevc
+            prefs[Keys.PRO_VIDEO_LUT_ENABLED] = next.proVideoLutEnabled
+            prefs[Keys.PRO_VIDEO_LUT_ID] = next.proVideoLutId
+            prefs[Keys.PRO_VIDEO_LUT_INTENSITY] = next.proVideoLutIntensity.coerceIn(0f, 1f)
+            prefs[Keys.PRO_VIDEO_MONITORING_LUT] = next.proVideoMonitoringLut
+            prefs[Keys.PRO_VIDEO_BAKED_LUT] = next.proVideoBakedLut
+            prefs[Keys.HIRES_MULTI_FRAME] = next.hiResMultiFrameEnabled
         }
     }
 

@@ -39,6 +39,23 @@
     <string name="quick_blur_level">Blur</string>
     <string name="quick_night_frames">Frames</string>
     <string name="quick_tripod">Tripod</string>
+    <string name="quick_log_profile">LOG</string>
+    <string name="quick_lut">LUT</string>
+    <string name="quick_sr_50mp">50MP SR</string>
+
+    <!-- Pro Video LOG & LUT -->
+    <string name="log_panel_title">Color Profile / LOG</string>
+    <string name="log_off">Rec.709</string>
+    <string name="log_olog_sw">O-Log (SW)</string>
+    <string name="log_pro_log">Pro Log</string>
+    <string name="log_10bit_hevc">10-bit HEVC · BT.2020</string>
+    <string name="lut_panel_title">3D LUT System</string>
+    <string name="lut_import_cube">Import .cube</string>
+    <string name="lut_monitoring">Monitoring LUT</string>
+    <string name="lut_baked">Baked LUT</string>
+    <string name="lut_intensity">Intensity</string>
+    <string name="sr_mode_50mp">50MP 4-Frame SR</string>
+    <string name="sr_mode_single">Sensor Max</string>
 
     <!-- Video Resolution / FPS -->
     <string name="label_resolution">Resolution</string>
