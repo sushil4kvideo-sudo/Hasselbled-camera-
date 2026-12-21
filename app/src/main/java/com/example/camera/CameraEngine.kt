@@ -423,8 +423,13 @@ class CameraEngine(private val context: Context) {
 
         val myGen = ++lensSwitchGen
 
-        val needNativePhysicalSession = !state.isFrontCamera &&
-            requiresNativeCamera2LensSession(activeRearLens)
+        // The 4K YUV stream is configured as a dedicated Camera2 ImageReader stream.
+        // Avoid binding CameraX Preview + ImageAnalysis together for 4K: CameraX can negotiate
+        // a lower YUV size (or reject the multi-use-case combination) even when Camera2 exposes
+        // the exact 3840x2160 YUV output.
+        val needsNative4kVideoSession = isVideo && videoRes == VideoResolution.RES_4K
+        val needNativePhysicalSession = !state.isFrontCamera && activeRearLens != null &&
+            (requiresNativeCamera2LensSession(activeRearLens) || needsNative4kVideoSession)
 
         if (needNativePhysicalSession && activeRearLens != null) {
             // Route preview + YUV to the exact same physical sub-camera. In video mode,
