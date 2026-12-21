@@ -893,7 +893,7 @@ class CameraLensDetector(private val context: Context) {
                 val capabilities = info.getCapabilitiesForType("video/avc")
                 capabilities.colorFormats.contains(
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                ) && capabilities.videoCapabilities.areSizeAndRateSupported(3840, 2160, 30.0)
+                ) && capabilities.videoCapabilities?.areSizeAndRateSupported(3840, 2160, 30.0) == true
             }.getOrDefault(false)
 
             // Select an actual UHD-capable AVC encoder first. A generic "hardware AVC exists"
