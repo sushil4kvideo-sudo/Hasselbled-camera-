@@ -3889,6 +3889,7 @@ class CameraEngine(private val context: Context) {
     }
 
     fun release() {
+        _instantPhotoPreviewActive.value = false
         runCatching { gyroTracker.stop() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()
