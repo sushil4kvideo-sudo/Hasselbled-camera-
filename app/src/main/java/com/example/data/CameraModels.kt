@@ -193,6 +193,11 @@ data class CameraSettings(
     val videoStabilization: Boolean = true,
     val recordAudio: Boolean = true,
     val hapticFeedback: Boolean = true,
+    // Real-time YUV video image quality controls: 0=Off, 1=Low, 2=Standard, 3=High, 4=Maximum.
+    val videoNoiseReductionLevel: Int = 2,
+    val videoSharpnessLevel: Int = 1,
+    // Pre-warm the alternate rear lens for low-gap main/ultra-wide handoff when Camera2 supports it.
+    val videoInstantLensSwitchEnabled: Boolean = false,
     val uiScalePercent: Int = 100,
     // Pro Video LOG / 10-bit HEVC / BT.2020 settings
     val proVideoLogProfile: String = LogProfile.OFF.name,
