@@ -587,6 +587,7 @@ private fun CameraMainViewport(
         selectedZoomLens != null &&
         selectedZoomLens.switchMethodLabel != "LOGICAL_ZOOM_RATIO"
     ) 1.0f else state.hardwareCaps.minZoom.coerceAtLeast(0.4f)
+    val latestZoomBounds = rememberUpdatedState(effectiveZoomMin to state.hardwareCaps.maxZoom)
     val isQuickOpen = state.activePanel == ActivePanel.QUICK_SETTINGS
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
@@ -883,9 +884,10 @@ private fun CameraMainViewport(
                     .pointerInput(Unit) {
                         detectTransformGestures { _, _, zoomChange, _ ->
                             if (zoomChange != 1f) {
+                                val (minZoom, reportedMaxZoom) = latestZoomBounds.value
                                 val nextZoom = (zoomInputValue * zoomChange).coerceIn(
-                                    effectiveZoomMin,
-                                    state.hardwareCaps.maxZoom.coerceAtLeast(effectiveZoomMin)
+                                    minZoom,
+                                    reportedMaxZoom.coerceAtLeast(minZoom)
                                 )
                                 zoomInputValue = nextZoom
                                 latestZoomInput.value(nextZoom)
