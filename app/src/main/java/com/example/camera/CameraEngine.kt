@@ -232,7 +232,7 @@ class CameraEngine(private val context: Context) {
         val publicIds = runCatching { manager.cameraIdList.toList() }
             .getOrElse { listOf("QUERY_FAILED: ${it.javaClass.simpleName}: ${it.message}") }
         val concurrentCameraSets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { manager.concurrentCameraIds.map { it.toList().sorted() } }.getOrDefault(emptySet())
+            runCatching { manager.concurrentCameraIds.map { it.toList().sorted() } }.getOrDefault(emptyList())
         } else emptySet()
         val openedId = if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
         val physicalRouting = lens.physicalId != null && !lens.isStandalonePublic &&
