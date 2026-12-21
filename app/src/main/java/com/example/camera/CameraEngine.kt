@@ -358,20 +358,19 @@ class CameraEngine(private val context: Context) {
             if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
 
         fun canRunTogether(candidate: DetectedLensInfo): Boolean {
-            val sameLogicalPhysicalPair = selectedLens.physicalId != null &&
-                candidate.physicalId != null &&
-                !selectedLens.isStandalonePublic &&
-                !candidate.isStandalonePublic &&
-                selectedLens.cameraId == candidate.cameraId &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                runCatching {
-                    val parent = manager.getCameraCharacteristics(selectedLens.cameraId)
-                    val physicalIds = parent.physicalCameraIds
-                    parent.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true &&
-                        selectedLens.physicalId in physicalIds &&
-                        candidate.physicalId in physicalIds
-                }.getOrDefault(false)
+            val sameLogicalPhysicalPair =
+                (selectedLens.physicalId != null || selectedLens.isLogicalMultiCamera) &&
+                    candidate.physicalId != null &&
+                    selectedLens.cameraId == candidate.cameraId &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    runCatching {
+                        val parent = manager.getCameraCharacteristics(selectedLens.cameraId)
+                        val physicalIds = parent.physicalCameraIds
+                        parent.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                            ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true &&
+                            (selectedLens.physicalId == null || selectedLens.physicalId in physicalIds) &&
+                            candidate.physicalId in physicalIds
+                    }.getOrDefault(false)
             if (sameLogicalPhysicalPair) return true
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
             val firstId = openId(selectedLens)
