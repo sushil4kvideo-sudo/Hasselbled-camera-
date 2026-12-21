@@ -529,7 +529,7 @@ fun ZoomSelectorRow(
                 val tZoom = teleOpt.zoomEquivalent.coerceAtLeast(2.0f)
                 add(ZoomBarItem(tZoom, teleOpt.label, teleOpt.index, isUltraWide = false))
             } else if (maxZoom >= 1.9f) {
-                add(ZoomBarItem(2.0f, "2", wideMainOpt?.index, isUltraWide = false))
+                add(ZoomBarItem(2.0f, "2", null, isUltraWide = false))
             }
         }
     }
