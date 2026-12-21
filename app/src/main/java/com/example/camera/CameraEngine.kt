@@ -285,7 +285,7 @@ class CameraEngine(private val context: Context) {
             val matchedCfg = resolveVerifiedVideoConfig(activeRearLens, videoRes)
             val streamW = matchedCfg?.width ?: 1280
             val streamH = matchedCfg?.height ?: 720
-            val previewSize = resolveNativePreviewSize(activeRearLens, ratio)
+            val previewSize = resolveNativePreviewSize(activeRearLens, ratio.ratio)
             val targetFps = if (matchedCfg?.supportedFps?.contains(videoFps) == true) {
                 videoFps.value
             } else {
@@ -1916,7 +1916,7 @@ class CameraEngine(private val context: Context) {
                         boundLensKey = ""
 
                         val tv = latestPreviewView?.getChildAt(0) as? TextureView
-                        val recordPreviewSize = resolveNativePreviewSize(targetLens, state.effectiveAspectRatio)
+                        val recordPreviewSize = resolveNativePreviewSize(targetLens, state.effectiveAspectRatio.ratio)
                         val previewSurface = if (state.useGlLutPreview && latestGlLutPreviewView != null) {
                             null
                         } else {
