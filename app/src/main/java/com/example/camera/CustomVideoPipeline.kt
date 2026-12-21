@@ -753,6 +753,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bMaskRotUniform = -1
     private var bMaskMirrorUniform = -1
     private var bMirrorXUniform = -1
+    private var bCropScaleUniform = -1
 
     // Fused single-pass YUV -> ToneMap -> Sharpen -> Log -> 3D LUT shader locations
     private var fPosLoc = -1
@@ -1235,7 +1236,9 @@ class CustomVideoPipeline(private val context: Context) {
                 outputPfd = pfd
                 muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
                     // YUV frames are rotated into final display orientation in the GPU; do not add a second container rotation.
-                    setOrientationHint(0)
+                    // Keep encoded pixels in the codec's native landscape buffer orientation.
+                    // The MP4 container carries the sensor-to-display rotation exactly once.
+                    setOrientationHint(orientationHintDegrees)
                 }
 
                 // 2. Configure hardware encoder: attempt genuine 10-bit HEVC + BT.2020 when requested & supported,
@@ -1610,6 +1613,16 @@ class CustomVideoPipeline(private val context: Context) {
             1f / encoderWidth.coerceAtLeast(1).toFloat(),
             1f / encoderHeight.coerceAtLeast(1).toFloat()
         )
+        val cropScale = YuvAspectCropCalculator.textureScale(
+            inputWidth = encoderWidth,
+            inputHeight = encoderHeight,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
+            rotationDegrees = rotationDegrees
+        )
+        if (bCropScaleUniform >= 0) {
+            GLES20.glUniform2f(bCropScaleUniform, cropScale[0], cropScale[1])
+        }
         GLES20.glUniform1i(bRotationUniform, PreviewTransformMath.normalizeDegrees(rotationDegrees))
         if (bMirrorXUniform >= 0) GLES20.glUniform1f(bMirrorXUniform, if (mirrorX) 1f else 0f)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -1787,7 +1800,10 @@ class CustomVideoPipeline(private val context: Context) {
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
-                    drawFusedYuvPass(frame, encoderWidth, encoderHeight, frame.rotationDegrees, mirrorX = false, eisOffset = eisOffset, checkErr = checkErr)
+                    // Do not rotate pixels inside the encoder canvas. Rotating a 16:9 frame
+                    // into a still-16:9 canvas crops it back to landscape; the MP4 rotation
+                    // metadata below presents it as portrait when the phone is upright.
+                    drawFusedYuvPass(frame, encoderWidth, encoderHeight, 0, mirrorX = false, eisOffset = eisOffset, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -1863,10 +1879,12 @@ class CustomVideoPipeline(private val context: Context) {
                     inputHeight = frame.height,
                     outputWidth = encoderWidth,
                     outputHeight = encoderHeight,
-                    rotationDegrees = frame.rotationDegrees
+                    // The processing FBO is the unrotated encoder-sized source canvas.
+                    // Preview rotation/cropping is applied later by the blit pass.
+                    rotationDegrees = 0
                 )
                 if (pRotationUniform >= 0) {
-                    GLES20.glUniform1i(pRotationUniform, PreviewTransformMath.normalizeDegrees(frame.rotationDegrees))
+                    GLES20.glUniform1i(pRotationUniform, 0)
                 }
                 if (pCropScaleUniform >= 0) {
                     GLES20.glUniform2f(pCropScaleUniform, processCropScale[0], processCropScale[1])
@@ -1894,7 +1912,7 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                         drawBlitPass(
                             previewOutputWidth, previewOutputHeight,
-                            0, mirrorX = activeMirrorPreview, checkErr = false
+                            frame.rotationDegrees, mirrorX = activeMirrorPreview, checkErr = false
                         )
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
@@ -1905,7 +1923,7 @@ class CustomVideoPipeline(private val context: Context) {
                 } else {
                     drawBlitPass(
                         previewOutputWidth, previewOutputHeight,
-                        0, mirrorX = activeMirrorPreview, checkErr = checkErr
+                        frame.rotationDegrees, mirrorX = activeMirrorPreview, checkErr = checkErr
                     )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
@@ -2505,6 +2523,7 @@ class CustomVideoPipeline(private val context: Context) {
         bTexelSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uTexelSize")
         bRotationUniform = GLES20.glGetUniformLocation(blitProgram, "uRotationDegrees")
         bMirrorXUniform = GLES20.glGetUniformLocation(blitProgram, "uMirrorX")
+        bCropScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uCropScale")
         bMaskTexUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskTex")
         bMaskValidUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskValid")
         bMaskRotUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskRotationDeg")
@@ -3054,11 +3073,16 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec2 aTexCoord;
             uniform int uRotationDegrees;
             uniform float uMirrorX;
+            uniform vec2 uCropScale;
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = aPosition;
-                float ux = (uMirrorX > 0.5) ? (1.0 - aTexCoord.x) : aTexCoord.x;
-                float uy = 1.0 - aTexCoord.y;
+                // Crop the unrotated encoder FBO to the actual preview aspect before
+                // applying the sensor-to-display rotation. This prevents portrait
+                // preview stretching when the two-pass image path is active.
+                vec2 outputUv = (vec2(aTexCoord.x, 1.0 - aTexCoord.y) - vec2(0.5)) * uCropScale + vec2(0.5);
+                float ux = (uMirrorX > 0.5) ? (1.0 - outputUv.x) : outputUv.x;
+                float uy = outputUv.y;
                 vec2 uv;
                 if (uRotationDegrees == 90) {
                     uv = vec2(uy, ux);
