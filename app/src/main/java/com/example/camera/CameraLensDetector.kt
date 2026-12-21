@@ -146,14 +146,34 @@ enum class LensSwitchMethod {
 
 data class SupportedVideoConfig(
     val resolution: VideoResolution,
+    // Actual YUV_420_888 sensor input dimensions. These must match Camera2/CameraX exactly.
     val width: Int,
     val height: Int,
     val supportedFps: List<VideoFrameRate>,
     val maxBitrateBps: Int,
     val minFrameDurationNs: Long,
     val verifiedYuvStream: Boolean,
-    val encoderName: String? = null
+    val encoderName: String? = null,
+    // Encoded MP4 dimensions can differ from the sensor input for Camera Pro-style 8 MP UHD.
+    val outputWidth: Int = width,
+    val outputHeight: Int = height
 )
+
+/**
+ * Camera Pro-compatible eligibility for treating a real 8 MP-class 4:3 YUV stream as
+ * the source for a UHD 3840x2160 encoded output. The output is cropped and scaled by
+ * the GPU; this does not claim that the sensor natively outputs 3840x2160 pixels.
+ */
+internal object CameraVideoInputPolicy {
+    fun isEightMpFourThreeSource(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        val pixels = width.toLong() * height.toLong()
+        val aspect = minOf(width, height).toFloat() / maxOf(width, height).toFloat()
+        return pixels >= 7_500_000L &&
+            pixels < 12_000_000L &&
+            abs(aspect - (3f / 4f)) <= 0.04f
+    }
+}
 
 data class AuxiliaryDiscoveryReport(
     val allPublicCameraIds: List<String>,
@@ -755,6 +775,59 @@ class CameraLensDetector(private val context: Context) {
                     encoderName = avcEncoder?.name
                 )
             )
+        }
+
+        // Camera Pro rule: an approximately 8 MP 4:3 YUV source can feed a UHD
+        // encoder canvas. Keep the real sensor input dimensions separate from the MP4
+        // output dimensions; the GPU renderer performs the center crop and scale.
+        if (results.none { it.resolution == VideoResolution.RES_4K }) {
+            val eightMpSource = yuvSizes
+                .filter { CameraVideoInputPolicy.isEightMpFourThreeSource(it.width, it.height) }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            if (eightMpSource != null) {
+                val minDurNs = runCatching {
+                    map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, eightMpSource)
+                }.getOrDefault(0L)
+                val sensor30 = aeSupports30 && (minDurNs == 0L || minDurNs <= 34_500_000L)
+                val encoder30 = runCatching {
+                    avcCaps?.areSizeAndRateSupported(3840, 2160, 30.0) == true
+                }.getOrDefault(false)
+                if (sensor30 && encoder30) {
+                    val fpsList = mutableListOf(VideoFrameRate.FPS_30)
+                    val sensor60 = aeSupports60 && minDurNs in 1L..17_500_000L
+                    val encoder60 = runCatching {
+                        avcCaps?.areSizeAndRateSupported(3840, 2160, 60.0) == true
+                    }.getOrDefault(false)
+                    if (sensor60 && encoder60) fpsList.add(VideoFrameRate.FPS_60)
+
+                    results.add(
+                        SupportedVideoConfig(
+                            resolution = VideoResolution.RES_4K,
+                            width = eightMpSource.width,
+                            height = eightMpSource.height,
+                            supportedFps = fpsList,
+                            maxBitrateBps = 45_000_000,
+                            minFrameDurationNs = minDurNs,
+                            verifiedYuvStream = true,
+                            encoderName = avcEncoder?.name,
+                            outputWidth = 3840,
+                            outputHeight = 2160
+                        )
+                    )
+                    Log.i(
+                        yuvTag,
+                        "cam=$cameraId UHD enabled via 8 MP 4:3 YUV input " +
+                            "${eightMpSource.width}x${eightMpSource.height} -> 3840x2160@30 " +
+                            "(GPU crop/scale; not native 4K sensor output)"
+                    )
+                } else {
+                    Log.d(
+                        yuvTag,
+                        "cam=$cameraId 8 MP input ${eightMpSource.width}x${eightMpSource.height} " +
+                            "cannot feed UHD@30: minDurNs=$minDurNs sensor30=$sensor30 encoder30=$encoder30"
+                    )
+                }
+            }
         }
 
         // If there is no canonical size, only expose a fallback YUV stream when it is
