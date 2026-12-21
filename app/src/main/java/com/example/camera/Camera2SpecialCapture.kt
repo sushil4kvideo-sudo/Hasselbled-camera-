@@ -155,8 +155,14 @@ class Camera2SpecialCapture(private val context: Context) {
             if (frame.transform != null) {
                 mgcEisStatus = "ACTIVE — timestamp-matched 12-strip correction"
                 mgcEisUnavailableReason = ""
-            } else if (!mgcEisStatus.startsWith("ACTIVE")) {
-                mgcEisStatus = "WARMING UP — pose unavailable for this frame"
+            } else if (session.isPoseSourceReady) {
+                mgcEisStatus = "DEGRADED — this frame used safety-crop fallback"
+                mgcEisUnavailableReason =
+                    "The current timestamp-matched frame had no valid 12-strip MGC pose; no gyro correction was applied to this frame."
+            } else {
+                mgcEisStatus = "WARMING UP — calibrated gyro pose not ready"
+                mgcEisUnavailableReason =
+                    "Waiting for calibrated gyro samples and a timestamp-matched MGC reconstruction."
             }
             pipeline.submitMgcStabilizationFrame(frame, rotationDegrees)
         }
