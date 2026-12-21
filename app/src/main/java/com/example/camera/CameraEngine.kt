@@ -488,7 +488,8 @@ class CameraEngine(private val context: Context) {
         glLutPreviewView: GlLutPreviewView? = null,
         yuvPreviewView: YuvPreviewView? = null,
         onFacesDetected: ((List<NormalizedFaceRect>) -> Unit)? = null,
-        onLensSwitchFallback: ((Int, String, String) -> Unit)? = null
+        onLensSwitchFallback: ((Int, String, String) -> Unit)? = null,
+        onCameraReady: (() -> Unit)? = null
     ) {
         latestLifecycleOwner = lifecycleOwner
         latestPreviewView = previewView
@@ -534,6 +535,7 @@ class CameraEngine(private val context: Context) {
         if (alreadyBound) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
+            onCameraReady?.invoke()
             return
         }
 
@@ -549,7 +551,7 @@ class CameraEngine(private val context: Context) {
                     releaseYuvPreviewSurface()
                     bindCamera(
                         lifecycleOwner, previewView, state, onCapsDiscovered, onError,
-                        glLutPreviewView, yuvPreviewView, onFacesDetected, onLensSwitchFallback
+                        glLutPreviewView, yuvPreviewView, onFacesDetected, onLensSwitchFallback, onCameraReady
                     )
                 }
             }
@@ -678,6 +680,7 @@ class CameraEngine(private val context: Context) {
                                 val liveState = latestCameraUiState ?: state
                                 applyLiveControls(liveState)
                                 updateGlLutPreview(glLutPreviewView, liveState)
+                                onCameraReady?.invoke()
                             }
                         },
                         onError = { err ->
@@ -938,6 +941,7 @@ class CameraEngine(private val context: Context) {
             val liveState = latestCameraUiState ?: state
             applyLiveControls(liveState)
             updateGlLutPreview(glLutPreviewView, liveState)
+            onCameraReady?.invoke()
         } catch (t: Throwable) {
             Log.e(tag, "Failed to bind camera use cases for $targetLensKey (isVideo=$isVideo)", t)
             onError(t.localizedMessage ?: "Unable to start camera")
