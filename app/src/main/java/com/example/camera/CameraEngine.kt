@@ -320,9 +320,15 @@ class CameraEngine(private val context: Context) {
         _instantNativePreviewIsUltraWide.value = isUltraWide
         val view = latestInstantLensPreviewView
         _instantNativePreviewVisible.value = view?.isFrameReady(isUltraWide) == true
-        view?.post {
-            if (latestInstantLensPreviewView === view) {
-                view.setActiveUltraWide(isUltraWide)
+        if (view != null) {
+            // The normal selector action runs on the main thread. Flip alpha/Z immediately
+            // in that same frame; only marshal when a Camera2 callback invokes this method.
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                if (latestInstantLensPreviewView === view) view.setActiveUltraWide(isUltraWide)
+            } else {
+                view.post {
+                    if (latestInstantLensPreviewView === view) view.setActiveUltraWide(isUltraWide)
+                }
             }
         }
     }
