@@ -4035,12 +4035,12 @@ class CameraEngine(private val context: Context) {
             android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
             android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
-                matrix.postRotate(90f)
                 matrix.postScale(-1f, 1f)
+                matrix.postRotate(270f)
             }
             android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
-                matrix.postRotate(270f)
                 matrix.postScale(-1f, 1f)
+                matrix.postRotate(90f)
             }
             else -> return src
         }
