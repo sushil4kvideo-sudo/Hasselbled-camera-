@@ -867,6 +867,24 @@ private fun CameraMainViewport(
             return
         }
 
+        // The alternate lens is already live: swap its warmed Camera2 session/readers directly.
+        // This also permits the same handoff while recording; no recorder/session restart occurs.
+        if (cameraEngine.switchRearLensInstantly(index)) {
+            retainCurrentPreviewFrame()
+            viewModel.selectRearLens(
+                index,
+                targetLocalFinal,
+                initialZoomRatio = targetLocalFinal,
+                allowWhileRecording = true
+            )
+            pendingLensZoomTransition = null
+            startPreviewHandoffPulse()
+            return
+        }
+        // Never mutate the selected sensor if the camera HAL did not provide a ready standby
+        // stream during recording. The recorder must keep its current valid input.
+        if (latestState.isRecording) return
+
         val sourceMaxZoom = if (currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
             latestState.hardwareCaps.maxZoom
         } else {
