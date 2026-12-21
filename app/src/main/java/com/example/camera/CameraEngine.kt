@@ -3281,11 +3281,17 @@ class CameraEngine(private val context: Context) {
                     displayRotationDegrees = displayRotDeg
                 )
 
-                result.onSuccess { hr ->
+                val hr = result.getOrNull()
+                if (hr != null) {
+                    if (state.isFrontCamera) {
+                        val normalized = normalizeSavedJpegMirror(hr.uri, state.settings.mirrorSelfie)
+                        if (!normalized) Log.w(hiResTag, "Hi-Res selfie normalization failed; original JPEG retained")
+                    }
                     lastPhotoCaptureInfo = "${hr.savedWidth}×${hr.savedHeight} (${String.format(Locale.US, "%.1f", hr.megapixels)} MP · ${hr.pixelModeLabel})"
                     playShutterSuccessSound(state.settings.shutterSound)
                     onSaved(hr.uri, hr.toastMessage)
-                }.onFailure { err ->
+                } else {
+                    val err = result.exceptionOrNull() ?: IllegalStateException("Hi-Res capture failed")
                     Log.e(hiResTag, "True HI_RES capture failed", err)
                     onError(err.localizedMessage ?: "Hi-Res capture failed")
                 }
@@ -3411,13 +3417,19 @@ class CameraEngine(private val context: Context) {
             )
             reportProgress(false, null)
 
-            srResult.onSuccess { sr ->
+            val sr = srResult.getOrNull()
+            if (sr != null) {
+                if (state.isFrontCamera) {
+                    val normalized = normalizeSavedJpegMirror(sr.uri, state.settings.mirrorSelfie)
+                    if (!normalized) Log.w("[SR_50MP]", "Front selfie SR normalization failed; original EXIF retained")
+                }
                 val detailFlag = if (sr.hasGenuineSubpixelDiversity) "subpx" else "low-shift"
                 lastSuperResSummary = "${sr.timings.toSummary()} | ${sr.alignedFrameCount}/${sr.inputFrameCount}f"
                 lastPhotoCaptureInfo = "${sr.savedWidth}×${sr.savedHeight} (${String.format(Locale.US, "%.1f", sr.megapixels)} MP · ${sr.alignedFrameCount}/${sr.inputFrameCount}f SR · $detailFlag · ${sr.timings.totalMs}ms)"
                 playShutterSuccessSound(state.settings.shutterSound)
                 onSaved(sr.uri, sr.toastMessage)
-            }.onFailure { err ->
+            } else {
+                val err = srResult.exceptionOrNull() ?: IllegalStateException("50MP SR fusion failed")
                 Log.e("[SR_50MP]", "Super-resolution fusion failed", err)
                 onError(err.localizedMessage ?: "50MP SR fusion failed")
             }
@@ -3542,6 +3554,9 @@ class CameraEngine(private val context: Context) {
                         focalLengthPx = focalLengthPx,
                         onProgress = { msg -> scope.launch { reportProgress(true, msg) } }
                     )
+                    if (state.isFrontCamera && state.settings.mirrorSelfie) {
+                        mirrorBitmapHorizontallyInPlace(result.bitmap)
+                    }
                     val uri = saveBitmapToMediaStore(result.bitmap, prefix = "NIGHT_")
                     result.bitmap.recycle()
                     reportProgress(false, null)
@@ -3744,13 +3759,24 @@ class CameraEngine(private val context: Context) {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     playShutterSuccessSound(state.settings.shutterSound)
                     val uri = outputFileResults.savedUri ?: return
-                    val dims = readSavedJpegBounds(uri)
-                    if (dims != null) {
-                        val mp = (dims.first.toLong() * dims.second.toLong()) / 1_000_000.0
-                        lastPhotoCaptureInfo = "${dims.first}×${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
-                        Log.i(hiResTag, "Standard photo saved: ${dims.first}x${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)")
+                    scope.launch {
+                        if (state.isFrontCamera) {
+                            val normalized = normalizeSavedJpegMirror(
+                                uri = uri,
+                                desiredMirror = state.settings.mirrorSelfie
+                            )
+                            if (!normalized) {
+                                Log.w(hiResTag, "Could not bake front selfie transform into JPEG; original EXIF retained")
+                            }
+                        }
+                        val dims = readSavedJpegBounds(uri)
+                        if (dims != null) {
+                            val mp = (dims.first.toLong() * dims.second.toLong()) / 1_000_000.0
+                            lastPhotoCaptureInfo = "${dims.first}×${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                            Log.i(hiResTag, "Standard photo saved: ${dims.first}x${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)")
+                        }
+                        onSaved(uri, "Photo saved")
                     }
-                    onSaved(uri, "Photo saved")
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -4008,9 +4034,92 @@ class CameraEngine(private val context: Context) {
             android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
             android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
             else -> return src
         }
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    }
+
+    /**
+     * Normalizes a saved JPEG to upright pixels and enforces the requested selfie mirror state.
+     * CameraX/Camera2 may encode reflection only in EXIF; this bakes that transform into pixels
+     * so apps that ignore EXIF still display the same final image as the mirrored viewfinder.
+     */
+    private suspend fun normalizeSavedJpegMirror(uri: Uri, desiredMirror: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            var decoded: Bitmap? = null
+            var upright: Bitmap? = null
+            var output: Bitmap? = null
+            try {
+                val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@withContext false
+                val exifTags = extractExifTags(rawBytes)
+                val orientation = runCatching {
+                    android.media.ExifInterface(java.io.ByteArrayInputStream(rawBytes))
+                        .getAttributeInt(
+                            android.media.ExifInterface.TAG_ORIENTATION,
+                            android.media.ExifInterface.ORIENTATION_NORMAL
+                        )
+                }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+                val alreadyMirrored = orientation == android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL ||
+                    orientation == android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL ||
+                    orientation == android.media.ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orientation == android.media.ExifInterface.ORIENTATION_TRANSVERSE
+
+                decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                    ?: return@withContext false
+                upright = rotateBitmapForExifOrientation(decoded!!, orientation)
+                val needsPixelFlip = alreadyMirrored != desiredMirror
+                output = if (needsPixelFlip) {
+                    val mirror = Matrix().apply { postScale(-1f, 1f) }
+                    Bitmap.createBitmap(upright!!, 0, 0, upright!!.width, upright!!.height, mirror, true)
+                } else {
+                    upright
+                }
+
+                val written = context.contentResolver.openOutputStream(uri, "wt")?.use { stream ->
+                    output!!.compress(Bitmap.CompressFormat.JPEG, 98, stream)
+                } ?: false
+                if (written) applyExifTagsToUri(uri, exifTags)
+                Log.i(
+                    hiResTag,
+                    "JPEG output normalized: mirror=$desiredMirror exifMirror=$alreadyMirrored " +
+                        "size=${output?.width}x${output?.height} uri=$uri"
+                )
+                written
+            } catch (t: Throwable) {
+                Log.e(hiResTag, "Failed normalizing saved JPEG mirror state", t)
+                false
+            } finally {
+                if (output != null && output !== upright) output?.recycle()
+                if (upright != null) upright?.recycle()
+                if (decoded != null && decoded !== upright) decoded?.recycle()
+            }
+        }
+
+    private fun mirrorBitmapHorizontallyInPlace(bitmap: Bitmap) {
+        check(bitmap.isMutable) { "Night-mode output bitmap must be mutable for in-place mirroring" }
+        val row = IntArray(bitmap.width)
+        for (y in 0 until bitmap.height) {
+            bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+            var left = 0
+            var right = row.lastIndex
+            while (left < right) {
+                val tmp = row[left]
+                row[left] = row[right]
+                row[right] = tmp
+                left++
+                right--
+            }
+            bitmap.setPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+        }
     }
 
     private suspend fun saveBitmapToMediaStore(bitmap: Bitmap, prefix: String): Uri? =
