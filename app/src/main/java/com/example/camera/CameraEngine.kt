@@ -170,6 +170,12 @@ class CameraEngine(private val context: Context) {
     private var boundUseGlLut: Boolean? = null
     private var boundPortraitActive: Boolean? = null
 
+    fun setYuvPreviewView(view: YuvPreviewView) {
+        latestYuvPreviewView = view
+    }
+
+    fun currentYuvPreviewView(): YuvPreviewView? = latestYuvPreviewView
+
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
     }
