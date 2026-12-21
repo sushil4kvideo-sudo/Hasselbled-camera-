@@ -93,6 +93,7 @@ class Camera2SpecialCapture(private val context: Context) {
     @Volatile private var activeYuvInputIdentity: String? = null
     private var yuvPrimaryRotHint: Int = 0
     private var yuvStandbyRotHint: Int = 0
+    private var yuvStandbyFirstFrameReceived: Boolean = false
     private var lastNativeAfRegion: android.hardware.camera2.params.MeteringRectangle? = null
     private var lastNativeAeRegion: android.hardware.camera2.params.MeteringRectangle? = null
     private var lastNativeDisplayRotationDegrees: Int = 0
@@ -153,6 +154,7 @@ class Camera2SpecialCapture(private val context: Context) {
 
     fun isInstantYuvInputReady(): Boolean = synchronized(sessionLock) {
         yuvStandbyReader != null && yuvStandbyLens != null && yuvPrimarySession != null &&
+            yuvStandbyFirstFrameReceived &&
             (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
     }
 
@@ -302,6 +304,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvJpegReader = jpegReader
             yuvStandbyJpegReader = standbyJpegReader
             yuvStandbyUsesSeparateDevice = standbyUsesSeparateDevice && effectiveStandby != null
+            yuvStandbyFirstFrameReceived = false
             yuvStandbyDevice = null
             yuvStandbySession = null
             yuvPrimarySession = null
@@ -344,6 +347,16 @@ class Camera2SpecialCapture(private val context: Context) {
 
         standbyReader?.setOnImageAvailableListener({ rdr ->
             val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val notifyReady = synchronized(sessionLock) {
+                if (yuvStandbyReader === rdr && !yuvStandbyFirstFrameReceived) {
+                    yuvStandbyFirstFrameReceived = true
+                    true
+                } else false
+            }
+            if (notifyReady) {
+                Log.i(yuvTag, "Standby YUV first frame received: ${effectiveStandby?.identityKey}")
+                onStandbyReady?.invoke()
+            }
             val selected = effectiveStandby?.let { activeYuvInputIdentity == it.identityKey } == true
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
@@ -384,13 +397,17 @@ class Camera2SpecialCapture(private val context: Context) {
                         reader = standbyYuv,
                         jpegReader = standbyJpegReader,
                         targetFps = targetFps,
-                        onReady = { onStandbyReady?.invoke() },
+                        onReady = {
+                            Log.i(yuvTag, "Concurrent standby session configured; waiting for its first YUV frame")
+                        },
                         onError = { detail ->
                             Log.w(yuvTag, "Concurrent standby ${standby.identityKey} unavailable: $detail")
                             onStandbyError?.invoke(detail)
                         }
                     )
-                } else onStandbyReady?.invoke()
+                } else {
+                    Log.i(yuvTag, "Logical standby output configured; waiting for its first YUV frame")
+                }
             }
         }
 
@@ -1026,6 +1043,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         if (yuvStandbyDevice === device) {
                             yuvStandbyDevice = null
                             yuvStandbySession = null
+                            yuvStandbyFirstFrameReceived = false
                             if (yuvActiveDevice === device) {
                                 yuvActiveDevice = yuvDevice
                                 yuvSession = yuvPrimarySession
@@ -1043,6 +1061,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         if (yuvStandbyDevice === device) {
                             yuvStandbyDevice = null
                             yuvStandbySession = null
+                            yuvStandbyFirstFrameReceived = false
                             if (yuvActiveDevice === device) {
                                 yuvActiveDevice = yuvDevice
                                 yuvSession = yuvPrimarySession
@@ -1256,6 +1275,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvLens = null
             yuvStandbyLens = null
             yuvStandbyUsesSeparateDevice = false
+            yuvStandbyFirstFrameReceived = false
             activeYuvInputIdentity = null
             yuvPrimaryRotHint = 0
             yuvStandbyRotHint = 0
