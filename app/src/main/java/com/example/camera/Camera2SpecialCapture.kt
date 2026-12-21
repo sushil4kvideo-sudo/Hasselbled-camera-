@@ -20,6 +20,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
@@ -138,7 +139,7 @@ class Camera2SpecialCapture(private val context: Context) {
             lens.cameraId
         }
 
-        val thread = HandlerThread("ProCamCam2YuvVideo")
+        val thread = HandlerThread("ProCamCam2YuvVideo", Process.THREAD_PRIORITY_DISPLAY)
         thread.start()
         val handler = Handler(thread.looper)
         val executor = Executor { cmd -> handler.post(cmd) }
@@ -157,8 +158,10 @@ class Camera2SpecialCapture(private val context: Context) {
             ImageReader.newInstance(jSize.width, jSize.height, ImageFormat.JPEG, 2)
         } else null
         // Plane packing copies several megabytes per frame. Keep it off the Camera2
-        // session Handler so capture results, AF/AE and live control updates stay responsive.
-        val imageThread = if (reader != null) HandlerThread("ProCamCam2YuvIngest").apply { start() } else null
+        // session Handler and at URGENT_DISPLAY priority so 4K frames stay on cadence.
+        val imageThread = if (reader != null) {
+            HandlerThread("ProCamCam2YuvIngest", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        } else null
         val imageHandler = imageThread?.let { Handler(it.looper) }
 
         synchronized(sessionLock) {
