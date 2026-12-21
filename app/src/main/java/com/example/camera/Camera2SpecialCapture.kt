@@ -79,6 +79,13 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvTargetFps: Int = 30
     private var yuvLens: DetectedLensInfo? = null
     private var yuvFirstFrameNotified: Boolean = false
+    // Preserve the exact session request topology when applying live zoom/EV/torch updates.
+    // A session-only YUV output in Photo preview must not silently become a repeating target.
+    private var nativeYuvIncludeYuvInRepeatingRequest: Boolean = true
+    private var nativeYuvUseRecordTemplate: Boolean = true
+    private var nativeYuvVideoStabilizationEnabled: Boolean = false
+    private var lastNativeEvIndex: Int = 0
+    private var lastNativeTorchOn: Boolean = false
     @Volatile var lastNativeSessionFailureDetails: String? = null
         private set
 
@@ -156,6 +163,11 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvTargetFps = targetFps
             yuvLens = lens
             yuvFirstFrameNotified = false
+            nativeYuvIncludeYuvInRepeatingRequest = includeYuvInRepeatingRequest
+            nativeYuvUseRecordTemplate = useRecordTemplate
+            nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
+            lastNativeEvIndex = 0
+            lastNativeTorchOn = false
             activeYuvRotHint = rotHint
             activeYuvPipeline = pipeline
         }
@@ -412,7 +424,7 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
-    fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f) {
+    fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
         val yuvSurface: Surface?
@@ -420,33 +432,49 @@ class Camera2SpecialCapture(private val context: Context) {
         val handler: Handler
         val fps: Int
         val lens: DetectedLensInfo
+        val useRecordTemplate: Boolean
+        val videoStabilizationEnabled: Boolean
         synchronized(sessionLock) {
-            device = yuvActiveDevice ?: return
-            session = yuvSession ?: return
-            yuvSurface = yuvReader?.surface
+            device = yuvActiveDevice ?: return false
+            session = yuvSession ?: return false
+            useRecordTemplate = nativeYuvUseRecordTemplate
+            videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
+            // Use a YUV target only when this session was explicitly configured to stream it.
+            // The Photo preview compatibility reader remains attached to the session but idle.
+            yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) yuvReader?.surface else null
             previewSurface = yuvPreviewSurface
-            if (yuvSurface == null && (previewSurface == null || !previewSurface.isValid)) return
-            handler = yuvHandler ?: return
+            if (yuvSurface == null && (previewSurface == null || !previewSurface.isValid)) return false
+            handler = yuvHandler ?: return false
             fps = yuvTargetFps
-            lens = yuvLens ?: return
+            lens = yuvLens ?: return false
+            lastNativeEvIndex = evIndex
+            lastNativeTorchOn = torchOn
         }
-        runCatching {
+        return runCatching {
             val req = device.createCaptureRequest(
-                if (yuvSurface != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             ).apply {
                 if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
-                yuvSurface?.let { addTarget(it) }
+                yuvSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 set(
                     CaptureRequest.CONTROL_AF_MODE,
-                    if (yuvSurface != null) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                     else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                if (yuvSurface != null) {
+                if (useRecordTemplate) {
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    if (videoStabilizationEnabled) {
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    } else {
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                    }
+                )
                 applyZoomToRequest(this, lens, zoomRatio)
                 set(
                     CaptureRequest.FLASH_MODE,
@@ -454,7 +482,18 @@ class Camera2SpecialCapture(private val context: Context) {
                 )
             }
             session.setRepeatingRequest(req.build(), null, handler)
+            true
+        }.onFailure {
+            Log.w(yuvTag, "Failed applying live Camera2 controls", it)
+        }.getOrDefault(false)
+    }
+
+    fun applyNativeZoom(zoomRatio: Float): Boolean {
+        val controls = synchronized(sessionLock) {
+            if (yuvActiveDevice == null || yuvSession == null) return false
+            lastNativeEvIndex to lastNativeTorchOn
         }
+        return applyNativeControls(controls.first, controls.second, zoomRatio)
     }
 
     /**
@@ -656,6 +695,11 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvPreviewSurface = null
             yuvLens = null
             yuvFirstFrameNotified = false
+            nativeYuvIncludeYuvInRepeatingRequest = true
+            nativeYuvUseRecordTemplate = true
+            nativeYuvVideoStabilizationEnabled = false
+            lastNativeEvIndex = 0
+            lastNativeTorchOn = false
         }
         runCatching { oldSession?.stopRepeating() }
         runCatching { oldSession?.close() }
