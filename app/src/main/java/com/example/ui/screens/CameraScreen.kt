@@ -460,6 +460,7 @@ fun CameraScreen(
                     hasCameraPermission = hasCameraPermission,
                     previewView = previewView,
                     glLutPreviewView = glLutPreviewView,
+                    yuvPreviewView = yuvPreviewView,
                     backdropState = backdropState,
                     viewModel = viewModel,
                     onImportCubeLut = {
@@ -521,6 +522,7 @@ private fun CameraMainViewport(
     hasCameraPermission: Boolean,
     previewView: PreviewView,
     glLutPreviewView: GlLutPreviewView,
+    yuvPreviewView: YuvPreviewView,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
     onImportCubeLut: () -> Unit,
