@@ -723,6 +723,11 @@ class CameraEngine(private val context: Context) {
      * Fast-path main/ultra-wide selection used by both the regular selector and the active
      * recorder. Returns true only after a continuously running standby stream was selected.
      */
+    fun isInstantLensSessionReady(): Boolean =
+        !((latestCameraUiState?.isFrontCamera) ?: true) &&
+            usingNativeCam2Session &&
+            specialCapture.isInstantYuvInputReady()
+
     fun switchRearLensInstantly(index: Int, targetZoomRatio: Float): Boolean {
         val state = latestCameraUiState ?: return false
         if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
