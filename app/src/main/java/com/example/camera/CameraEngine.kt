@@ -2307,6 +2307,17 @@ class CameraEngine(private val context: Context) {
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
+        if (yuvVideoPipeline.isPreviewing) {
+            if (isSwitchingYuvPreviewToRecord) return
+            isSwitchingYuvPreviewToRecord = true
+            yuvVideoPipeline.stopPreview {
+                scope.launch {
+                    isSwitchingYuvPreviewToRecord = false
+                    startVideoRecording(lifecycleOwner, state, hasAudioPermission, onStarted, onSaved, onError)
+                }
+            }
+            return
+        }
         if (usingYuvVideoRecording || yuvVideoPipeline.isBusy || isCapturingHiRes) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             onError("YUV GPU video pipeline requires Android 8.0+ (API 26)")
@@ -2324,6 +2335,7 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        val alreadyNativeYuvSession = usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive()
         val requiresPhysicalIdSession = !state.isFrontCamera &&
             requiresNativeCamera2LensSession(targetLens)
 
@@ -2338,10 +2350,10 @@ class CameraEngine(private val context: Context) {
 
         // If CameraX cannot deliver the exact YUV dimensions, reopen the rear sensor through
         // Camera2 ImageReader at the exact verified stream size instead of exporting 1080p/4:3.
-        val needNativePhysicalSession = requiresPhysicalIdSession ||
+        val needNativePhysicalSession = alreadyNativeYuvSession || requiresPhysicalIdSession ||
             (!state.isFrontCamera && targetLens != null && !cameraXMatchesRequested)
 
-        if (state.isFrontCamera && !cameraXMatchesRequested) {
+        if (state.isFrontCamera && !alreadyNativeYuvSession && !cameraXMatchesRequested) {
             val actual = cameraXAnalysisSize?.let { "${it.width}x${it.height}" } ?: "unavailable"
             val msg = "Front camera YUV stream is ${actual}; exact ${matchedConfig.width}x${matchedConfig.height} is required. No lower-resolution MP4 was created."
             Log.e(yuvTag, msg)
@@ -2450,6 +2462,12 @@ class CameraEngine(private val context: Context) {
             physicalId = targetLens?.physicalId,
             requestedResolutionLabel = requestedResLabel,
             cameraCharacteristics = probeChars,
+            previewSurface = latestYuvPreviewSurface?.takeIf { it.isValid },
+            previewWidth = latestYuvPreviewWidth,
+            previewHeight = latestYuvPreviewHeight,
+            gyroTracker = gyroTracker,
+            enableGyroEis = state.settings.videoStabilization,
+            focalLengthPx = (targetW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
                 dispatchCapsUpdate()
