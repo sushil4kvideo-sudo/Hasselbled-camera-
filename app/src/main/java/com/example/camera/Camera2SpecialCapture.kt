@@ -90,7 +90,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvTargetFps: Int = 30
     private var yuvLens: DetectedLensInfo? = null
     private var yuvStandbyLens: DetectedLensInfo? = null
-    @Volatile private var activeYuvInputIdentity: String? = null
+    @Volatile @Volatile private var activeYuvInputIdentity: String? = null
     private var yuvPrimaryRotHint: Int = 0
     private var yuvStandbyRotHint: Int = 0
     private var lastNativeDisplayRotationDegrees: Int = 0
