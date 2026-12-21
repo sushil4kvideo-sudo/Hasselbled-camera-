@@ -2548,6 +2548,28 @@ class CameraEngine(private val context: Context) {
     }
 
     fun focusAt(previewView: PreviewView, x: Float, y: Float, activeView: android.view.View? = null) {
+        if (usingNativeCam2Session) {
+            val yuvView = latestYuvPreviewView
+            val width = yuvView?.width?.takeIf { it > 0 }
+                ?: activeView?.width?.takeIf { it > 0 }
+                ?: previewView.width
+            val height = yuvView?.height?.takeIf { it > 0 }
+                ?: activeView?.height?.takeIf { it > 0 }
+                ?: previewView.height
+            if (width > 0 && height > 0) {
+                val displayRotation = rotationEnumToDegrees(
+                    yuvView?.display?.rotation ?: previewView.display?.rotation ?: Surface.ROTATION_0
+                )
+                val state = latestCameraUiState
+                if (specialCapture.focusAt(
+                        normalizedX = (x / width.toFloat()).coerceIn(0f, 1f),
+                        normalizedY = (y / height.toFloat()).coerceIn(0f, 1f),
+                        displayRotationDegrees = displayRotation,
+                        zoomRatio = state?.zoomRatio ?: 1.0f
+                    )
+                ) return
+            }
+        }
         val cam = camera ?: return
         val factory = if (activeView != null && activeView.width > 0 && activeView.height > 0) {
             androidx.camera.core.SurfaceOrientedMeteringPointFactory(
