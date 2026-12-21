@@ -532,7 +532,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                     )
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    if (useRecordTemplate && yuvSurface != null) {
+                    if (useRecordTemplate) {
                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
