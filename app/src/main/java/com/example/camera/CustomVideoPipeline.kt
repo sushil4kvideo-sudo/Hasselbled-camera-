@@ -349,6 +349,10 @@ class CustomVideoPipeline(private val context: Context) {
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    @Volatile private var previewOnly: Boolean = false
+    private var previewOutputWidth: Int = 0
+    private var previewOutputHeight: Int = 0
 
     private var videoEncoder: MediaCodec? = null
     private var audioEncoder: MediaCodec? = null
@@ -369,6 +373,17 @@ class CustomVideoPipeline(private val context: Context) {
     private val maxPendingMuxerSamples = 90
 
     private var encoderInputSurface: Surface? = null
+    @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
+    @Volatile private var gyroEisEnabled: Boolean = false
+    @Volatile private var eisFocalLengthPx: Float = 0f
+    private var lastEisTimestampNs: Long = 0L
+    private var cumulativeEisX: Float = 0f
+    private var cumulativeEisY: Float = 0f
+    private var smoothedEisX: Float = 0f
+    private var smoothedEisY: Float = 0f
+    private var pEisOffsetUniform = -1
+    private var pEisZoomUniform = -1
+    private var bRotationUniform = -1
 
     // Separate GL_TEXTURE_2D planes for genuine YUV_420_888 upload
     private val yuvTexIds = IntArray(3)
@@ -460,6 +475,9 @@ class CustomVideoPipeline(private val context: Context) {
     val isActive: Boolean
         get() = isRecording.get()
 
+    val isPreviewing: Boolean
+        get() = isRecording.get() && previewOnly
+
     val isBusy: Boolean
         get() = isRecording.get() || isStopping.get()
 
@@ -489,6 +507,169 @@ class CustomVideoPipeline(private val context: Context) {
      * and MediaMuxer. Once ready, invokes [onReady] on the GL thread so camera YUV frames can begin.
      */
     @SuppressLint("MissingPermission")
+    /**
+     * Starts the exact YUV->GPU shader used by recording as a live viewfinder renderer.
+     * The EGL window target is a TextureView Surface; no MediaCodec or file is created.
+     */
+    fun startPreview(
+        width: Int,
+        height: Int,
+        fps: Int,
+        previewSurface: Surface,
+        previewWidth: Int,
+        previewHeight: Int,
+        lowLightBoost: Boolean,
+        logProfile: LogProfile,
+        bakedLutData: Lut3DData?,
+        bakedLutName: String?,
+        bakedLutIntensity: Float,
+        beautyLevel: Float,
+        bokehLevel: Float,
+        cameraId: String,
+        physicalId: String?,
+        gyroTracker: GyroMotionTracker?,
+        enableGyroEis: Boolean,
+        focalLengthPx: Float,
+        onReady: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isRecording.get() || isStopping.get()) {
+            onError("YUV preview renderer is already active")
+            return
+        }
+        encoderWidth = (width and -2).coerceAtLeast(16)
+        encoderHeight = (height and -2).coerceAtLeast(16)
+        targetFps = fps.coerceIn(24, 60)
+        orientationHintDegrees = 0
+        lowLightBoostStrength = when {
+            logProfile.isLog -> 0.0f
+            lowLightBoost -> 0.85f
+            else -> 0.35f
+        }
+        enableAudio = false
+        activeLogProfile = logProfile
+        activeBakedLutData = bakedLutData
+        activeBakedLutName = if (bakedLutData != null) bakedLutName else null
+        activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
+        activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
+        activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+        activeCameraId = cameraId
+        activePhysicalId = physicalId
+        requestedResLabel = "Live YUV preview"
+        gyroTrackerForEis = gyroTracker
+        gyroEisEnabled = enableGyroEis
+        eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        resetEisState()
+        previewOnly = true
+        previewOutputWidth = previewWidth.coerceAtLeast(16)
+        previewOutputHeight = previewHeight.coerceAtLeast(16)
+        outputUri = null
+        onSavedCallback = null
+        onErrorCallback = onError
+        onStageChangedCallback = null
+        isStopping.set(false)
+        glReady.set(false)
+        processScheduled.set(false)
+        hasPrevFrame = false
+        loggedFirstReceived = false
+        loggedFirstGpuProcessed = false
+        loggedFirstEncoded = false
+        firstFrameWallMs = 0L
+        lastStats = null
+        lastGpuError = null
+        yuvTexWidth = 0
+        yuvTexHeight = 0
+        ptsTracker.reset()
+        processedFrames.set(0L)
+        droppedFrames.set(0L)
+        encodedVideoFrames.set(0L)
+        gpuErrorCount.set(0L)
+        synchronized(slotLock) { hasPendingFrame = false }
+
+        val thread = HandlerThread("ProCamYuvLivePreview")
+        thread.start()
+        glThread = thread
+        val handler = Handler(thread.looper)
+        glHandler = handler
+        handler.post {
+            try {
+                initEgl(previewSurface)
+                initGlResources(encoderWidth, encoderHeight)
+                synchronized(slotLock) {
+                    stagingSlot.ensureCapacity(encoderWidth, encoderHeight, encoderWidth * 2)
+                    renderSlot.ensureCapacity(encoderWidth, encoderHeight, encoderWidth * 2)
+                }
+                isRecording.set(true)
+                glReady.set(true)
+                Log.i(
+                    tag,
+                    "Started shared YUV viewfinder renderer input=${encoderWidth}x${encoderHeight} " +
+                        "output=${previewOutputWidth}x${previewOutputHeight} fps=$targetFps gyroEis=$gyroEisEnabled"
+                )
+                onReady()
+            } catch (t: Throwable) {
+                Log.e(tag, "Failed to initialize YUV live preview renderer", t)
+                cleanupInternal()
+                onError(t.localizedMessage ?: "YUV preview initialization failed")
+            }
+        }
+    }
+
+    /** Stops preview-only processing without attempting to finalize an MP4. */
+    fun stopPreview(onFinished: (() -> Unit)? = null) {
+        if (!previewOnly) {
+            onFinished?.invoke()
+            return
+        }
+        if (isStopping.getAndSet(true)) {
+            onFinished?.invoke()
+            return
+        }
+        isRecording.set(false)
+        glReady.set(false)
+        val handler = glHandler
+        if (handler == null) {
+            cleanupInternal()
+            onFinished?.invoke()
+            return
+        }
+        handler.post {
+            cleanupInternal()
+            onFinished?.invoke()
+        }
+    }
+
+    private fun resetEisState() {
+        lastEisTimestampNs = 0L
+        cumulativeEisX = 0f
+        cumulativeEisY = 0f
+        smoothedEisX = 0f
+        smoothedEisY = 0f
+    }
+
+    private fun calculateEisOffset(timestampNs: Long, width: Int, height: Int): Pair<Float, Float> {
+        if (!gyroEisEnabled || gyroTrackerForEis == null || eisFocalLengthPx <= 1f) {
+            lastEisTimestampNs = timestampNs
+            return 0f to 0f
+        }
+        val previous = lastEisTimestampNs
+        lastEisTimestampNs = timestampNs
+        if (previous <= 0L || timestampNs <= previous) return 0f to 0f
+
+        val delta = gyroTrackerForEis?.estimatePixelShift(previous, timestampNs, eisFocalLengthPx)
+            ?: (0f to 0f)
+        cumulativeEisX += delta.first
+        cumulativeEisY += delta.second
+        // Keep slow camera movement while cancelling high-frequency hand shake.
+        smoothedEisX += (cumulativeEisX - smoothedEisX) * 0.025f
+        smoothedEisY += (cumulativeEisY - smoothedEisY) * 0.025f
+        val maxX = width * 0.032f
+        val maxY = height * 0.032f
+        val correctionX = (cumulativeEisX - smoothedEisX).coerceIn(-maxX, maxX)
+        val correctionY = (cumulativeEisY - smoothedEisY).coerceIn(-maxY, maxY)
+        return (-correctionX / width.toFloat()) to (-correctionY / height.toFloat())
+    }
+
     fun prepareAndStart(
         width: Int,
         height: Int,
@@ -508,6 +689,12 @@ class CustomVideoPipeline(private val context: Context) {
         physicalId: String? = null,
         requestedResolutionLabel: String = "",
         cameraCharacteristics: CameraCharacteristics? = null,
+        previewSurface: Surface? = null,
+        previewWidth: Int = 0,
+        previewHeight: Int = 0,
+        gyroTracker: GyroMotionTracker? = null,
+        enableGyroEis: Boolean = false,
+        focalLengthPx: Float = 0f,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -543,6 +730,13 @@ class CustomVideoPipeline(private val context: Context) {
         activePhysicalId = physicalId
         requestedResLabel = requestedResolutionLabel
         cameraCharacteristicsForProbe = cameraCharacteristics
+        gyroTrackerForEis = gyroTracker
+        gyroEisEnabled = enableGyroEis
+        eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        resetEisState()
+        previewOnly = false
+        previewOutputWidth = previewWidth.coerceAtLeast(0)
+        previewOutputHeight = previewHeight.coerceAtLeast(0)
         onStageChangedCallback = onStageChanged
         onSavedCallback = onSaved
         onErrorCallback = onError
@@ -622,7 +816,7 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 // 4. Initialize EGL14 context bound to MediaCodec input Surface
-                initEgl(encSurface)
+                initEgl(encSurface, previewSurface, previewOutputWidth, previewOutputHeight)
 
                 // 5. Compile YUV->RGB + bilateral/temporal NR GLSL shaders & allocate ping-pong FBOs
                 initGlResources(encoderWidth, encoderHeight)
