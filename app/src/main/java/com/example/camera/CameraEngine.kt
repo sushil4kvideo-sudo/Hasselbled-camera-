@@ -362,7 +362,7 @@ class CameraEngine(private val context: Context) {
             }
 
             if (useGlLut && glLutPreviewView != null) {
-                glLutPreviewView.provideNativeCameraSurface(streamW, streamH) { surf ->
+                glLutPreviewView.provideNativeCameraSurface(previewSize.width, previewSize.height) { surf ->
                     launchNative(surf)
                 }
             } else {
@@ -1908,6 +1908,7 @@ class CameraEngine(private val context: Context) {
                         // The lens preview deliberately has no YUV reader. Re-open the session
                         // with YUV only when recording begins.
                         specialCapture.stopNativeYuvVideoSession()
+                        releaseTempNativeSurface()
                         usingNativeCam2Session = false
                         activeNativeRearLens = null
                         cameraProvider?.unbindAll()

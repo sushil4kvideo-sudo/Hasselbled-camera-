@@ -516,9 +516,20 @@ class Camera2SpecialCapture(private val context: Context) {
         }
 
         override fun onConfigureFailed(session: CameraCaptureSession) {
-            Log.e(yuvTag, "Native Camera2 session configure failed (requestedPhys=${requestedPhysicalId ?: "none"})")
+            val previewState = if (previewSurface?.isValid == true) "on" else "off"
+            val yuvState = yuvSurface?.let { "${yuvReader?.width}x${yuvReader?.height}" } ?: "off"
+            val jpegState = yuvJpegReader?.let { "${it.width}x${it.height}" } ?: "off"
+            val logicalId = runCatching { device.id }.getOrDefault("unknown")
+            Log.e(
+                yuvTag,
+                "Camera2 HAL configureFailed: logical=$logicalId physical=${requestedPhysicalId ?: "none"} " +
+                    "preview=$previewState yuv=$yuvState jpeg=$jpegState"
+            )
             stopNativeYuvVideoSession()
-            onError("Camera2 HAL rejected physical stream configuration (${requestedPhysicalId ?: "default"})")
+            onError(
+                "Camera2 HAL rejected physical stream configuration " +
+                    "(logical=$logicalId physical=${requestedPhysicalId ?: "default"} preview=$previewState yuv=$yuvState jpeg=$jpegState)"
+            )
         }
     }
 
