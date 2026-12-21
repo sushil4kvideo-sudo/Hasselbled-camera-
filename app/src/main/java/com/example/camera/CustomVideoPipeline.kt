@@ -591,6 +591,8 @@ class CustomVideoPipeline(private val context: Context) {
         physicalId: String? = null,
         requestedResolutionLabel: String = "",
         cameraCharacteristics: CameraCharacteristics? = null,
+        timingCameraCharacteristics: CameraCharacteristics? = cameraCharacteristics,
+        enableEisPlus: Boolean = false,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
