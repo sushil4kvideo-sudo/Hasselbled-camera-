@@ -70,6 +70,8 @@ class Camera2SpecialCapture(private val context: Context) {
     @Volatile private var activeJpegCallback: ((Result<Uri>) -> Unit)? = null
     private var yuvThread: HandlerThread? = null
     private var yuvHandler: Handler? = null
+    private var yuvImageThread: HandlerThread? = null
+    private var yuvImageHandler: Handler? = null
     private var yuvDevice: CameraDevice? = null
     private var yuvActiveDevice: CameraDevice? = null
     private var yuvSession: CameraCaptureSession? = null
@@ -154,10 +156,16 @@ class Camera2SpecialCapture(private val context: Context) {
             val jSize = lens.maxJpegSize ?: Size(yuvWidth, yuvHeight)
             ImageReader.newInstance(jSize.width, jSize.height, ImageFormat.JPEG, 2)
         } else null
+        // Plane packing copies several megabytes per frame. Keep it off the Camera2
+        // session Handler so capture results, AF/AE and live control updates stay responsive.
+        val imageThread = if (reader != null) HandlerThread("ProCamCam2YuvIngest").apply { start() } else null
+        val imageHandler = imageThread?.let { Handler(it.looper) }
 
         synchronized(sessionLock) {
             yuvThread = thread
             yuvHandler = handler
+            yuvImageThread = imageThread
+            yuvImageHandler = imageHandler
             yuvReader = reader
             yuvJpegReader = jpegReader
             yuvPreviewSurface = previewSurface
@@ -191,7 +199,7 @@ class Camera2SpecialCapture(private val context: Context) {
             } else {
                 img.close()
             }
-        }, handler)
+        }, imageHandler ?: handler)
 
         jpegReader?.setOnImageAvailableListener({ rdr ->
             val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -696,6 +704,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val oldReader: ImageReader?
         val oldJpegReader: ImageReader?
         val oldThread: HandlerThread?
+        val oldImageThread: HandlerThread?
         synchronized(sessionLock) {
             activeYuvPipeline = null
             activeJpegCallback = null
@@ -705,6 +714,8 @@ class Camera2SpecialCapture(private val context: Context) {
             oldJpegReader = yuvJpegReader; yuvJpegReader = null
             oldThread = yuvThread; yuvThread = null
             yuvHandler = null
+            oldImageThread = yuvImageThread; yuvImageThread = null
+            yuvImageHandler = null
             yuvPreviewSurface = null
             yuvLens = null
             yuvFirstFrameNotified = false
@@ -719,6 +730,7 @@ class Camera2SpecialCapture(private val context: Context) {
         runCatching { oldDevice?.close() }
         runCatching { oldReader?.close() }
         runCatching { oldJpegReader?.close() }
+        runCatching { oldImageThread?.quitSafely() }
         runCatching { oldThread?.quitSafely() }
     }
 

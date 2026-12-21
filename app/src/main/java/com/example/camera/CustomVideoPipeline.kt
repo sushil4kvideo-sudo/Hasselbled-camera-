@@ -412,6 +412,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var pTexelSizeUniform = -1
     private var pHasPrevUniform = -1
     private var pLowLightUniform = -1
+    private var pAdvancedDenoiseUniform = -1
 
     private var bPosLoc = -1
     private var bTexLoc = -1
@@ -442,6 +443,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var encoderHeight = 720
     private var targetFps = 30
     private var orientationHintDegrees = 0
+    private var previewOutputRotationDegrees = 0
     private var lowLightBoostStrength = 0.65f
     private var enableAudio = false
 
@@ -542,6 +544,7 @@ class CustomVideoPipeline(private val context: Context) {
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = ((previewRotationDegrees % 360) + 360) % 360
+        previewOutputRotationDegrees = (orientationHintDegrees + 180) % 360
         lowLightBoostStrength = when {
             logProfile.isLog -> 0.0f
             lowLightBoost -> 0.85f
@@ -714,6 +717,7 @@ class CustomVideoPipeline(private val context: Context) {
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = ((orientationHint % 360) + 360) % 360
+        previewOutputRotationDegrees = (orientationHintDegrees + 180) % 360
         // Preserve un-crushed shadow latitude when encoding genuine LOG footage
         lowLightBoostStrength = when {
             logProfile.isLog -> 0.0f
@@ -837,7 +841,7 @@ class CustomVideoPipeline(private val context: Context) {
                     "camId=$activeCameraId physId=${activePhysicalId ?: "none"} " +
                         "requested=${requestedResLabel.ifEmpty { "${encoderWidth}x${encoderHeight}" }} " +
                         "encoder=${encoderWidth}x${encoderHeight}@${targetFps}fps " +
-                        "orientHint=$orientationHintDegrees bitrate=$bitrateBps audio=$enableAudio " +
+                        "orientHint=$orientationHintDegrees previewRotation=$previewOutputRotationDegrees bitrate=$bitrateBps audio=$enableAudio " +
                         "color=$activeColorSpaceLabel/${activeBitDepth}b matrix=${if (activeColorMatrixMode == 0) "BT.709" else "BT.601"} " +
                         "codec=$encoderCodecName"
                 )
@@ -1156,9 +1160,7 @@ class CustomVideoPipeline(private val context: Context) {
             )
             checkGlError("yuv_upload")
 
-            // Drain pending encoder packets before submitting new frame
-            drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
-
+            // The hardware encoder is drained once after this frame is submitted to its input surface.
             // Pass 1: YUV->RGB (matched matrix) + Bilateral Spatial NR + Motion-aware Temporal NR + Tone Map + Adaptive Sharpen -> FBO
             val writeFbo = fboIds[writeFboIndex]
             val prevTex = fboTexIds[1 - writeFboIndex]
@@ -1184,6 +1186,10 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glUniform2f(pTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
             GLES20.glUniform1f(pHasPrevUniform, if (hasPrevFrame) 1f else 0f)
             GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
+            if (pAdvancedDenoiseUniform >= 0) {
+                // The 5-tap bilateral + temporal filter is reserved for explicit Low Light Boost.
+                GLES20.glUniform1f(pAdvancedDenoiseUniform, if (lowLightBoostStrength >= 0.8f) 1f else 0f)
+            }
             if (pColorMatrixModeUniform >= 0) {
                 GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
             }
@@ -1216,7 +1222,7 @@ class CustomVideoPipeline(private val context: Context) {
                     check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                         "eglMakeCurrent(preview) failed"
                     }
-                    drawBlitPass(previewOutputWidth, previewOutputHeight, orientationHintDegrees)
+                    drawBlitPass(previewOutputWidth, previewOutputHeight, previewOutputRotationDegrees)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                     check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
@@ -1225,7 +1231,7 @@ class CustomVideoPipeline(private val context: Context) {
                 }
             } else {
                 // Preview-only mode uses the same processing passes and final blit shader as recording.
-                drawBlitPass(previewOutputWidth, previewOutputHeight, orientationHintDegrees)
+                drawBlitPass(previewOutputWidth, previewOutputHeight, previewOutputRotationDegrees)
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                 check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
             }
@@ -1760,6 +1766,7 @@ class CustomVideoPipeline(private val context: Context) {
         pTexelSizeUniform = GLES20.glGetUniformLocation(processProgram, "uTexelSize")
         pHasPrevUniform = GLES20.glGetUniformLocation(processProgram, "uHasPrev")
         pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
+        pAdvancedDenoiseUniform = GLES20.glGetUniformLocation(processProgram, "uAdvancedDenoise")
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
         pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
         pEisZoomUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoom")
@@ -1993,6 +2000,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uTexelSize;
             uniform float uHasPrev;
             uniform float uLowLightBoost;
+            uniform float uAdvancedDenoise;
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoom;
@@ -2029,29 +2037,34 @@ class CustomVideoPipeline(private val context: Context) {
                 vec3 center = sampleYuvAsRgb(sampleCoord);
                 float cL = luma(center);
 
-                // 1. Edge-preserving spatial bilateral filter (5-tap cross on real YUV->RGB samples)
-                vec3 n1 = sampleYuvAsRgb(sampleCoord + vec2(uTexelSize.x, 0.0));
-                vec3 n2 = sampleYuvAsRgb(sampleCoord - vec2(uTexelSize.x, 0.0));
-                vec3 n3 = sampleYuvAsRgb(sampleCoord + vec2(0.0, uTexelSize.y));
-                vec3 n4 = sampleYuvAsRgb(sampleCoord - vec2(0.0, uTexelSize.y));
+                // Full-resolution video must sustain the requested frame cadence.
+                // Run the expensive 5-tap bilateral + temporal history only when Low Light Boost
+                // is explicitly enabled; the normal-light path samples the YUV source once.
+                vec3 denoised = center;
+                vec3 temporal = center;
+                if (uAdvancedDenoise > 0.5) {
+                    vec3 n1 = sampleYuvAsRgb(sampleCoord + vec2(uTexelSize.x, 0.0));
+                    vec3 n2 = sampleYuvAsRgb(sampleCoord - vec2(uTexelSize.x, 0.0));
+                    vec3 n3 = sampleYuvAsRgb(sampleCoord + vec2(0.0, uTexelSize.y));
+                    vec3 n4 = sampleYuvAsRgb(sampleCoord - vec2(0.0, uTexelSize.y));
 
-                float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
-                float denom = 2.0 * sigma * sigma;
-                float w1 = exp(-pow(luma(n1) - cL, 2.0) / denom);
-                float w2 = exp(-pow(luma(n2) - cL, 2.0) / denom);
-                float w3 = exp(-pow(luma(n3) - cL, 2.0) / denom);
-                float w4 = exp(-pow(luma(n4) - cL, 2.0) / denom);
+                    float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
+                    float denom = 2.0 * sigma * sigma;
+                    float w1 = exp(-pow(luma(n1) - cL, 2.0) / denom);
+                    float w2 = exp(-pow(luma(n2) - cL, 2.0) / denom);
+                    float w3 = exp(-pow(luma(n3) - cL, 2.0) / denom);
+                    float w4 = exp(-pow(luma(n4) - cL, 2.0) / denom);
+                    float wSum = 1.0 + w1 + w2 + w3 + w4;
+                    denoised = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / wSum;
 
-                float wSum = 1.0 + w1 + w2 + w3 + w4;
-                vec3 denoised = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / wSum;
-
-                // 2. Motion-aware adaptive temporal noise reduction via ping-pong FBO
-                vec3 temporal = denoised;
-                if (uHasPrev > 0.5) {
-                    vec3 prev = texture2D(uPrevTex, vScreenCoord).rgb;
-                    float diff = abs(luma(denoised) - luma(prev));
-                    float motionAlpha = clamp((diff - 0.012) * 16.0, mix(0.32, 0.58, smoothstep(0.05, 0.40, cL)), 1.0);
-                    temporal = mix(prev, denoised, motionAlpha);
+                    // Motion-aware temporal filtering is only needed in the low-light path.
+                    temporal = denoised;
+                    if (uHasPrev > 0.5) {
+                        vec3 prev = texture2D(uPrevTex, vScreenCoord).rgb;
+                        float diff = abs(luma(denoised) - luma(prev));
+                        float motionAlpha = clamp((diff - 0.012) * 16.0, mix(0.32, 0.58, smoothstep(0.05, 0.40, cL)), 1.0);
+                        temporal = mix(prev, denoised, motionAlpha);
+                    }
                 }
 
                 // 3. Adaptive low-light shadow lift + soft-knee highlight protection
