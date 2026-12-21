@@ -316,10 +316,37 @@ fun SettingsScreen(
                     SettingsSectionHeader(stringResource(R.string.settings_section_video))
                     SettingsGroupCard {
                         SettingsRowToggle(
-                            title = "Video stabilization",
+                            title = "MGC EIS+ stabilization",
+                            subtitle = "12-strip gyro correction with rolling-shutter compensation",
                             checked = settings.videoStabilization,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(videoStabilization = v) } },
                             testTag = "setting_video_stab"
+                        )
+                        SettingsDivider()
+                        SettingsRowSlider(
+                            title = "EIS+ intensity",
+                            subtitle = "Stabilization strength used by the native MGC engine",
+                            value = settings.mgcEisIntensity,
+                            valueFormatter = { "${(it * 100f).roundToInt()}%" },
+                            valueRange = 0f..1f,
+                            steps = 19,
+                            testTag = "setting_mgc_eis_intensity",
+                            onValueChange = { value ->
+                                onUpdateSettings { it.copy(mgcEisIntensity = value.coerceIn(0f, 1f)) }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsRowSlider(
+                            title = "Ahead frames",
+                            subtitle = "Number of future frames used for motion prediction (0–10)",
+                            value = settings.mgcEisAheadFrames.toFloat(),
+                            valueFormatter = { "${it.roundToInt()} frames" },
+                            valueRange = 0f..10f,
+                            steps = 9,
+                            testTag = "setting_mgc_eis_ahead_frames",
+                            onValueChange = { value ->
+                                onUpdateSettings { it.copy(mgcEisAheadFrames = value.roundToInt().coerceIn(0, 10)) }
+                            }
                         )
                         SettingsDivider()
                         SettingsRowToggle(
@@ -698,6 +725,72 @@ private fun SettingsRowToggle(
             }
         }
         ReferenceOrangeSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingsRowSlider(
+    title: String,
+    subtitle: String,
+    value: Float,
+    valueFormatter: (Float) -> String,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    testTag: String,
+    onValueChange: (Float) -> Unit
+) {
+    var draftValue by remember { mutableFloatStateOf(value) }
+    LaunchedEffect(value) {
+        draftValue = value
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 12.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = title,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Normal,
+                fontSize = 16.sp,
+                color = PrimaryWhite
+            )
+            Text(
+                text = valueFormatter(draftValue),
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                color = AccentOrange
+            )
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = subtitle,
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Normal,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = MutedGrey
+        )
+        Slider(
+            value = draftValue.coerceIn(valueRange),
+            onValueChange = { draftValue = it.coerceIn(valueRange) },
+            onValueChangeFinished = { onValueChange(draftValue.coerceIn(valueRange)) },
+            valueRange = valueRange,
+            steps = steps,
+            colors = SliderDefaults.colors(
+                thumbColor = PrimaryWhite,
+                activeTrackColor = AccentOrange,
+                inactiveTrackColor = ToggleOffTrack,
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 

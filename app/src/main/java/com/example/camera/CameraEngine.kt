@@ -1037,11 +1037,29 @@ class CameraEngine(private val context: Context) {
 
         val analysisBuilder = ImageAnalysis.Builder()
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setBackpressureStrategy(
+                if (state.settings.videoStabilization) ImageAnalysis.STRATEGY_BLOCK_PRODUCER
+                else ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+            )
             .setResolutionSelector(yuvResSelector)
-            .setImageQueueDepth(2)
+            .setImageQueueDepth(if (state.settings.videoStabilization) 12 else 2)
 
         Camera2Interop.Extender(analysisBuilder).apply {
+            if (state.settings.videoStabilization) {
+                setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        yuvVideoPipeline.submitMgcCaptureResult(
+                            result,
+                            request,
+                            activeRearLens?.physicalId
+                        )
+                    }
+                })
+            }
             val fps = videoFps.value
             val minFps = if (state.lowLightVideoBoost) fps.coerceAtMost(24) else fps.coerceAtMost(30)
             setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(minFps, fps))
@@ -1611,6 +1629,10 @@ class CameraEngine(private val context: Context) {
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
+            stabilizationInputWidth = config.width,
+            stabilizationInputHeight = config.height,
+            mgcEisIntensity = state.settings.mgcEisIntensity,
+            mgcEisAheadFrames = state.settings.mgcEisAheadFrames,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
@@ -1755,7 +1777,9 @@ class CameraEngine(private val context: Context) {
         state.settings.proVideo10BitHevc,
         state.lowLightVideoBoost,
         state.settings.portraitFaceBeautyLevel,
-        state.portraitBlurLevel
+        state.portraitBlurLevel,
+        state.settings.mgcEisIntensity,
+        state.settings.mgcEisAheadFrames
     ).joinToString("|")
 
     private fun resolveVerifiedVideoConfig(
@@ -2083,12 +2107,9 @@ class CameraEngine(private val context: Context) {
         val c2Control = runCatching { Camera2CameraControl.from(cam.cameraControl) }.getOrNull() ?: return
         val builder = CaptureRequestOptions.Builder()
 
-        if (state.isVideoActive && state.settings.videoStabilization && caps.supportsVideoStabilization) {
-            builder.setCaptureRequestOption(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            )
-        } else if (state.isVideoActive) {
+        if (state.isVideoActive) {
+            // Processed YUV output applies app-side MGC EIS+ (or the gyro fallback).
+            // Do not stack hardware EIS with the per-frame mesh correction.
             builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
@@ -3350,6 +3371,10 @@ class CameraEngine(private val context: Context) {
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
+            stabilizationInputWidth = inputW,
+            stabilizationInputHeight = inputH,
+            mgcEisIntensity = state.settings.mgcEisIntensity,
+            mgcEisAheadFrames = state.settings.mgcEisAheadFrames,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,

@@ -1,0 +1,23 @@
+package com.example.camera.stabilization
+
+/** JNI boundary for the source-reconstructed MGC type-18 EIS core. */
+internal object MgcEisNativeBridge {
+    private val loaded: Boolean = runCatching { System.loadLibrary("mgc_eis_native") }.isSuccess
+    fun isAvailable(): Boolean = loaded
+
+    external fun create(width: Int, height: Int, frontFacing: Boolean, strength: Float,
+        lookaheadFrames: Int, positionLockEnabled: Boolean, positionLockCropZoom: Float,
+        defaultVideoCropZoom: Float): Long
+    external fun updatePositionLockCropZoom(handle: Long, cropZoom: Float): Boolean
+    external fun release(handle: Long)
+    external fun processGyro(handle: Long, x: Float, y: Float, z: Float, timestampNs: Long): Boolean
+    external fun processLensOffset(handle: Long, xShiftPixels: Float, yShiftPixels: Float,
+        timestampNs: Long, cameraType: Int): Boolean
+    external fun processLensIntrinsics(handle: Long, fx: Float, fy: Float, cx: Float,
+        cy: Float, skew: Float, timestampNs: Long, cameraType: Int): Boolean
+    external fun processFrame(handle: Long, sourceTimestampNs: Long, firstRowCenterTimestampNs: Long,
+        exposureTimeNs: Long, frameDurationNs: Long, rollingShutterSkewNs: Long,
+        inverseFocalLength: Float, activeWidth: Int, activeHeight: Int, cropWidth: Int,
+        cropHeight: Int, preCorrectionActiveWidth: Int, preCorrectionActiveHeight: Int,
+        nominalLensIntrinsics: FloatArray?, rowHomographies: FloatArray, state: FloatArray): Long
+}

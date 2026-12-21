@@ -14,6 +14,10 @@ import com.example.camera.LutRepository
 import com.example.camera.MasterControlMode
 import com.example.camera.MasterFormat
 import com.example.camera.MasterStyleRegistry
+import com.example.camera.stabilization.MGC_EIS_DEFAULT_AHEAD_FRAMES
+import com.example.camera.stabilization.MGC_EIS_DEFAULT_INTENSITY
+import com.example.camera.stabilization.normalizeMgcEisAheadFrames
+import com.example.camera.stabilization.normalizeMgcEisIntensity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -40,6 +44,8 @@ class SettingsRepository(private val context: Context) {
         val TOUCH_CAPTURE = booleanPreferencesKey("touch_capture")
         val SAVE_RAW_PRO = booleanPreferencesKey("save_raw_pro")
         val VIDEO_STABILIZATION = booleanPreferencesKey("video_stabilization")
+        val MGC_EIS_INTENSITY = floatPreferencesKey("mgc_eis_intensity")
+        val MGC_EIS_AHEAD_FRAMES = intPreferencesKey("mgc_eis_ahead_frames")
         val RECORD_AUDIO = booleanPreferencesKey("record_audio")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val VIDEO_NOISE_REDUCTION_LEVEL = intPreferencesKey("video_noise_reduction_level")
@@ -87,6 +93,8 @@ class SettingsRepository(private val context: Context) {
             touchToCapture = prefs[Keys.TOUCH_CAPTURE] ?: false,
             saveRawInPro = prefs[Keys.SAVE_RAW_PRO] ?: false,
             videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
+            mgcEisIntensity = normalizeMgcEisIntensity(prefs[Keys.MGC_EIS_INTENSITY] ?: MGC_EIS_DEFAULT_INTENSITY),
+            mgcEisAheadFrames = normalizeMgcEisAheadFrames(prefs[Keys.MGC_EIS_AHEAD_FRAMES] ?: MGC_EIS_DEFAULT_AHEAD_FRAMES),
             recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             videoNoiseReductionLevel = (prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] ?: 2).coerceIn(0, 4),
@@ -136,6 +144,8 @@ class SettingsRepository(private val context: Context) {
                 touchToCapture = prefs[Keys.TOUCH_CAPTURE] ?: false,
                 saveRawInPro = prefs[Keys.SAVE_RAW_PRO] ?: false,
                 videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
+                mgcEisIntensity = normalizeMgcEisIntensity(prefs[Keys.MGC_EIS_INTENSITY] ?: MGC_EIS_DEFAULT_INTENSITY),
+                mgcEisAheadFrames = normalizeMgcEisAheadFrames(prefs[Keys.MGC_EIS_AHEAD_FRAMES] ?: MGC_EIS_DEFAULT_AHEAD_FRAMES),
                 recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
                 hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             videoNoiseReductionLevel = (prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] ?: 2).coerceIn(0, 4),
@@ -173,6 +183,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TOUCH_CAPTURE] = next.touchToCapture
             prefs[Keys.SAVE_RAW_PRO] = next.saveRawInPro
             prefs[Keys.VIDEO_STABILIZATION] = next.videoStabilization
+            prefs[Keys.MGC_EIS_INTENSITY] = normalizeMgcEisIntensity(next.mgcEisIntensity)
+            prefs[Keys.MGC_EIS_AHEAD_FRAMES] = normalizeMgcEisAheadFrames(next.mgcEisAheadFrames)
             prefs[Keys.RECORD_AUDIO] = next.recordAudio
             prefs[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
             prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] = next.videoNoiseReductionLevel.coerceIn(0, 4)

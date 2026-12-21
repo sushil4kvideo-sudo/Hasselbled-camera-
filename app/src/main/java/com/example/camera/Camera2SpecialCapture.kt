@@ -223,14 +223,14 @@ class Camera2SpecialCapture(private val context: Context) {
         }
 
         val reader = if (includeYuvOutput) {
-            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
+            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 10)
         } else null
         val standbyReader = if (includeYuvOutput && effectiveStandby != null) {
             ImageReader.newInstance(
                 requireNotNull(standbyYuvWidth),
                 requireNotNull(standbyYuvHeight),
                 ImageFormat.YUV_420_888,
-                4
+                10
             )
         } else null
         val jpegReader = if (includeJpegOutput) {
@@ -270,7 +270,9 @@ class Camera2SpecialCapture(private val context: Context) {
         }
 
         reader?.setOnImageAvailableListener({ rdr ->
-            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val pipeForQueue = activeYuvPipeline
+            val img = (if (pipeForQueue?.isMgcEisActive == true) rdr.acquireNextImage() else rdr.acquireLatestImage())
+                ?: return@setOnImageAvailableListener
             val selected = activeYuvInputIdentity == lens.identityKey
             val pipe = activeYuvPipeline
             if (selected) {
@@ -290,7 +292,9 @@ class Camera2SpecialCapture(private val context: Context) {
         }, imageHandler ?: handler)
 
         standbyReader?.setOnImageAvailableListener({ rdr ->
-            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val pipeForQueue = activeYuvPipeline
+            val img = (if (pipeForQueue?.isMgcEisActive == true) rdr.acquireNextImage() else rdr.acquireLatestImage())
+                ?: return@setOnImageAvailableListener
             val selected = effectiveStandby?.let { activeYuvInputIdentity == it.identityKey } == true
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
@@ -757,6 +761,8 @@ class Camera2SpecialCapture(private val context: Context) {
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
+                            // Feed every completed sensor timestamp to MGC before it leaves the Camera2 callback.
+                            activeYuvPipeline?.submitMgcCaptureResult(result, request, lens.physicalId)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                                 if (phys != null && phys != lastPhysReported) {
