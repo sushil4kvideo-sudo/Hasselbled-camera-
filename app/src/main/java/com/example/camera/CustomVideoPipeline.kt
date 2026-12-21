@@ -727,6 +727,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var pTexelSizeUniform = -1
     private var pLowLightUniform = -1
     private var pAdvancedDenoiseUniform = -1
+    private var pSharpnessUniform = -1
     private var pEisOffsetUniform = -1
     private var pEisZoomInvUniform = -1
 
@@ -762,6 +763,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fTexelSizeUniform = -1
     private var fLowLightUniform = -1
     private var fAdvancedDenoiseUniform = -1
+    private var fSharpnessUniform = -1
     private var fColorMatrixModeUniform = -1
     private var fEisOffsetUniform = -1
     private var fEisZoomInvUniform = -1
@@ -796,6 +798,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var activeBakedLutIntensity: Float = 1.0f
     @Volatile private var activeBeautyLevel: Float = 0.0f
     @Volatile private var activeBokehLevel: Float = 0.0f
+    @Volatile private var activeVideoNoiseReduction: Float = 0.5f
+    @Volatile private var activeVideoSharpness: Float = 0.25f
 
     private var encoderWidth = 1280
     private var encoderHeight = 720
@@ -898,6 +902,8 @@ class CustomVideoPipeline(private val context: Context) {
         focalLengthPx: Float,
         portraitEngine: PortraitAiEngine? = null,
         mirrorPreview: Boolean = false,
+        videoNoiseReductionLevel: Int = 2,
+        videoSharpnessLevel: Int = 1,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -922,6 +928,8 @@ class CustomVideoPipeline(private val context: Context) {
         activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+        activeVideoNoiseReduction = videoNoiseReductionLevel.coerceIn(0, 4) / 4f
+        activeVideoSharpness = videoSharpnessLevel.coerceIn(0, 4) / 4f
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
@@ -1036,6 +1044,12 @@ class CustomVideoPipeline(private val context: Context) {
         previewOutputHeight = height.coerceAtLeast(16)
     }
 
+    /** Update GPU video image quality live without recreating the encoder or camera session. */
+    fun updateVideoImageQualitySettings(noiseReductionLevel: Int, sharpnessLevel: Int) {
+        activeVideoNoiseReduction = noiseReductionLevel.coerceIn(0, 4) / 4f
+        activeVideoSharpness = sharpnessLevel.coerceIn(0, 4) / 4f
+    }
+
     private fun resetEisState() {
         lastEisTimestampNs = 0L
         cumulativeEisX = 0f
@@ -1101,6 +1115,8 @@ class CustomVideoPipeline(private val context: Context) {
         focalLengthPx: Float = 0f,
         portraitEngine: PortraitAiEngine? = null,
         mirrorPreview: Boolean = false,
+        videoNoiseReductionLevel: Int = 2,
+        videoSharpnessLevel: Int = 1,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -1133,6 +1149,8 @@ class CustomVideoPipeline(private val context: Context) {
         activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+        activeVideoNoiseReduction = videoNoiseReductionLevel.coerceIn(0, 4) / 4f
+        activeVideoSharpness = videoSharpnessLevel.coerceIn(0, 4) / 4f
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
@@ -1623,7 +1641,8 @@ class CustomVideoPipeline(private val context: Context) {
 
         GLES20.glUniform2f(fTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
         GLES20.glUniform1f(fLowLightUniform, lowLightBoostStrength)
-        GLES20.glUniform1f(fAdvancedDenoiseUniform, if (lowLightBoostStrength >= 0.8f) 1f else 0f)
+        GLES20.glUniform1f(fAdvancedDenoiseUniform, activeVideoNoiseReduction)
+        GLES20.glUniform1f(fSharpnessUniform, activeVideoSharpness)
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
         GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
         GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
@@ -1813,7 +1832,10 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glUniform2f(pTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
                 GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
                 if (pAdvancedDenoiseUniform >= 0) {
-                    GLES20.glUniform1f(pAdvancedDenoiseUniform, if (lowLightBoostStrength >= 0.8f) 1f else 0f)
+                    GLES20.glUniform1f(pAdvancedDenoiseUniform, activeVideoNoiseReduction)
+                }
+                if (pSharpnessUniform >= 0) {
+                    GLES20.glUniform1f(pSharpnessUniform, activeVideoSharpness)
                 }
                 if (pColorMatrixModeUniform >= 0) {
                     GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
@@ -2433,6 +2455,7 @@ class CustomVideoPipeline(private val context: Context) {
         pTexelSizeUniform = GLES20.glGetUniformLocation(processProgram, "uTexelSize")
         pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
         pAdvancedDenoiseUniform = GLES20.glGetUniformLocation(processProgram, "uAdvancedDenoise")
+        pSharpnessUniform = GLES20.glGetUniformLocation(processProgram, "uSharpnessStrength")
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
         pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
         pEisZoomInvUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoomInv")
@@ -2471,6 +2494,7 @@ class CustomVideoPipeline(private val context: Context) {
         fTexelSizeUniform = GLES20.glGetUniformLocation(fusedProgram, "uTexelSize")
         fLowLightUniform = GLES20.glGetUniformLocation(fusedProgram, "uLowLightBoost")
         fAdvancedDenoiseUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdvancedDenoise")
+        fSharpnessUniform = GLES20.glGetUniformLocation(fusedProgram, "uSharpnessStrength")
         fColorMatrixModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uColorMatrixMode")
         fEisOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisOffset")
         fEisZoomInvUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisZoomInv")
@@ -2756,6 +2780,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uTexelSize;
             uniform float uLowLightBoost;
             uniform float uAdvancedDenoise;
+            uniform float uSharpnessStrength;
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
@@ -2803,25 +2828,25 @@ class CustomVideoPipeline(private val context: Context) {
                 vec3 center = sampleYuvAsRgb(sampleCoord);
                 float cL = luma(center);
 
-                vec3 denoised = center;
-                if (uAdvancedDenoise > 0.5) {
-                    vec3 n1 = sampleYuvAsRgb(sampleCoord + vec2(uTexelSize.x, 0.0));
-                    vec3 n2 = sampleYuvAsRgb(sampleCoord - vec2(uTexelSize.x, 0.0));
-                    vec3 n3 = sampleYuvAsRgb(sampleCoord + vec2(0.0, uTexelSize.y));
-                    vec3 n4 = sampleYuvAsRgb(sampleCoord - vec2(0.0, uTexelSize.y));
+                vec3 n1 = sampleYuvAsRgb(sampleCoord + vec2(uTexelSize.x, 0.0));
+                vec3 n2 = sampleYuvAsRgb(sampleCoord - vec2(uTexelSize.x, 0.0));
+                vec3 n3 = sampleYuvAsRgb(sampleCoord + vec2(0.0, uTexelSize.y));
+                vec3 n4 = sampleYuvAsRgb(sampleCoord - vec2(0.0, uTexelSize.y));
 
-                    float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
-                    float negInvDenom = -0.5 / (sigma * sigma);
-                    float d1 = luma(n1) - cL;
-                    float d2 = luma(n2) - cL;
-                    float d3 = luma(n3) - cL;
-                    float d4 = luma(n4) - cL;
-                    float w1 = exp(d1 * d1 * negInvDenom);
-                    float w2 = exp(d2 * d2 * negInvDenom);
-                    float w3 = exp(d3 * d3 * negInvDenom);
-                    float w4 = exp(d4 * d4 * negInvDenom);
-                    denoised = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / (1.0 + w1 + w2 + w3 + w4);
-                }
+                // Shared four-tap neighbourhood supports adjustable NR and edge sharpness.
+                float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
+                float negInvDenom = -0.5 / (sigma * sigma);
+                float d1 = luma(n1) - cL;
+                float d2 = luma(n2) - cL;
+                float d3 = luma(n3) - cL;
+                float d4 = luma(n4) - cL;
+                float w1 = exp(d1 * d1 * negInvDenom);
+                float w2 = exp(d2 * d2 * negInvDenom);
+                float w3 = exp(d3 * d3 * negInvDenom);
+                float w4 = exp(d4 * d4 * negInvDenom);
+                vec3 bilateral = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) /
+                    (1.0 + w1 + w2 + w3 + w4);
+                vec3 denoised = mix(center, bilateral, clamp(uAdvancedDenoise, 0.0, 1.0));
 
                 float tL = luma(denoised);
                 float darkWeight = 1.0 - smoothstep(0.04, 0.36, tL);
@@ -2829,12 +2854,12 @@ class CustomVideoPipeline(private val context: Context) {
                 vec3 lifted = denoised * shadowGain;
                 vec3 protectedRgb = lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65);
 
-                vec3 highPass = center - denoised;
+                vec3 localAverage = (n1 + n2 + n3 + n4) * 0.25;
+                vec3 highPass = center - localAverage;
                 float edgeMag = length(highPass);
-                float sharpAmt = smoothstep(0.025, 0.14, edgeMag) * 0.42;
-                vec3 result = clamp(protectedRgb + highPass * sharpAmt, 0.0, 1.0);
-
-                gl_FragColor = vec4(result, 1.0);
+                float edgeGate = smoothstep(0.018, 0.12, edgeMag);
+                float sharpAmt = edgeGate * clamp(uSharpnessStrength, 0.0, 1.0) * 0.32;
+                vec3 result = clamp(protectedRgb + highPass * sharpAmt, 0.0, 1.0);                gl_FragColor = vec4(result, 1.0);
             }
         """
 
@@ -2874,6 +2899,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uTexelSize;
             uniform float uLowLightBoost;
             uniform float uAdvancedDenoise;
+            uniform float uSharpnessStrength;
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
@@ -2936,33 +2962,34 @@ class CustomVideoPipeline(private val context: Context) {
             void main() {
                 vec2 sampleCoord = clamp((vYuvCoord - vec2(0.5)) * uEisZoomInv + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
                 vec3 center = sampleYuvAsRgbF(sampleCoord);
-                vec3 denoised = center;
-                if (uAdvancedDenoise > 0.5) {
-                    float cL = lumaF(center);
-                    vec3 n1 = sampleYuvAsRgbF(sampleCoord + vec2(uTexelSize.x, 0.0));
-                    vec3 n2 = sampleYuvAsRgbF(sampleCoord - vec2(uTexelSize.x, 0.0));
-                    vec3 n3 = sampleYuvAsRgbF(sampleCoord + vec2(0.0, uTexelSize.y));
-                    vec3 n4 = sampleYuvAsRgbF(sampleCoord - vec2(0.0, uTexelSize.y));
-                    float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
-                    float negInvDenom = -0.5 / (sigma * sigma);
-                    float d1 = lumaF(n1) - cL;
-                    float d2 = lumaF(n2) - cL;
-                    float d3 = lumaF(n3) - cL;
-                    float d4 = lumaF(n4) - cL;
-                    float w1 = exp(d1 * d1 * negInvDenom);
-                    float w2 = exp(d2 * d2 * negInvDenom);
-                    float w3 = exp(d3 * d3 * negInvDenom);
-                    float w4 = exp(d4 * d4 * negInvDenom);
-                    denoised = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / (1.0 + w1 + w2 + w3 + w4);
-                }
+                float cL = lumaF(center);
+                vec3 n1 = sampleYuvAsRgbF(sampleCoord + vec2(uTexelSize.x, 0.0));
+                vec3 n2 = sampleYuvAsRgbF(sampleCoord - vec2(uTexelSize.x, 0.0));
+                vec3 n3 = sampleYuvAsRgbF(sampleCoord + vec2(0.0, uTexelSize.y));
+                vec3 n4 = sampleYuvAsRgbF(sampleCoord - vec2(0.0, uTexelSize.y));
+                float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
+                float negInvDenom = -0.5 / (sigma * sigma);
+                float d1 = lumaF(n1) - cL;
+                float d2 = lumaF(n2) - cL;
+                float d3 = lumaF(n3) - cL;
+                float d4 = lumaF(n4) - cL;
+                float w1 = exp(d1 * d1 * negInvDenom);
+                float w2 = exp(d2 * d2 * negInvDenom);
+                float w3 = exp(d3 * d3 * negInvDenom);
+                float w4 = exp(d4 * d4 * negInvDenom);
+                vec3 bilateral = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) /
+                    (1.0 + w1 + w2 + w3 + w4);
+                vec3 denoised = mix(center, bilateral, clamp(uAdvancedDenoise, 0.0, 1.0));
 
                 float tL = lumaF(denoised);
                 float darkWeight = 1.0 - smoothstep(0.04, 0.36, tL);
                 vec3 lifted = denoised * (1.0 + darkWeight * uLowLightBoost * 0.42);
                 vec3 protectedRgb = lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65);
 
-                vec3 highPass = center - denoised;
-                float sharpAmt = smoothstep(0.025, 0.14, length(highPass)) * 0.42;
+                vec3 localAverage = (n1 + n2 + n3 + n4) * 0.25;
+                vec3 highPass = center - localAverage;
+                float edgeGate = smoothstep(0.018, 0.12, length(highPass));
+                float sharpAmt = edgeGate * clamp(uSharpnessStrength, 0.0, 1.0) * 0.32;
                 vec3 workRgb = clamp(protectedRgb + highPass * sharpAmt, 0.0, 1.0);
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
