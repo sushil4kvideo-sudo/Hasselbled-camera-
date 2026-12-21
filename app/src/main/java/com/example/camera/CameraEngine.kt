@@ -174,6 +174,11 @@ class CameraEngine(private val context: Context) {
     private var activeSensorArrayRect: android.graphics.Rect? = null
     private var activeSensorOrientation: Int = 90
     private var activeNativeRearLens: DetectedLensInfo? = null
+    private var boundInstantVideoSwitchEnabled: Boolean? = null
+    private var activeYuvRecordingFps: Int = 30
+    private var activeYuvRecordingOutputWidth: Int = 0
+    private var activeYuvRecordingOutputHeight: Int = 0
+    private var activeYuvRecordingResolution: VideoResolution? = null
 
     private val panoFrames = mutableListOf<Bitmap>()
 
@@ -325,6 +330,49 @@ class CameraEngine(private val context: Context) {
         return list.getOrNull(selectedIndex)
             ?: list.firstOrNull { it.lensType == LensType.WIDE_MAIN }
             ?: list.firstOrNull()
+    }
+
+    /**
+     * Camera Pro-style instant switching is prepared only for two physical outputs of one
+     * logical Camera2 multi-camera. Other pairs remain eligible for the recording-preserving
+     * re-open fallback, but are not labelled as instant.
+     */
+    private fun resolveInstantVideoStandbyPair(
+        selectedLens: DetectedLensInfo,
+        state: CameraUiState,
+        primaryConfig: SupportedVideoConfig
+    ): Pair<DetectedLensInfo, SupportedVideoConfig>? {
+        if (!state.settings.videoInstantLensSwitchEnabled ||
+            state.isFrontCamera ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+            selectedLens.physicalId == null ||
+            selectedLens.isStandalonePublic
+        ) return null
+
+        val standbyType = when (selectedLens.lensType) {
+            LensType.ULTRA_WIDE -> LensType.WIDE_MAIN
+            LensType.WIDE_MAIN -> LensType.ULTRA_WIDE
+            else -> return null
+        }
+        val standby = discoveryReport.rearLenses.firstOrNull { candidate ->
+            candidate.lensType == standbyType &&
+                candidate.cameraId == selectedLens.cameraId &&
+                candidate.physicalId != null &&
+                !candidate.isStandalonePublic
+        } ?: return null
+        val standbyConfig = resolveVerifiedVideoConfig(standby, state.videoResolution)
+            ?.takeIf { it.verifiedYuvStream } ?: return null
+        if (standbyConfig.outputWidth != primaryConfig.outputWidth ||
+            standbyConfig.outputHeight != primaryConfig.outputHeight
+        ) return null
+
+        val selectedFps = if (primaryConfig.supportedFps.contains(state.videoFrameRate)) {
+            state.videoFrameRate
+        } else {
+            primaryConfig.supportedFps.firstOrNull() ?: return null
+        }
+        if (!standbyConfig.supportedFps.contains(selectedFps)) return null
+        return standby to standbyConfig
     }
 
     /**
@@ -588,7 +636,8 @@ class CameraEngine(private val context: Context) {
             boundUseGlLut == useGlLut &&
             boundPortraitActive == isPortraitActive &&
             boundYuvPreviewProcessingKey == yuvProcessingKey &&
-            boundMirrorSelfie == state.settings.mirrorSelfie
+            boundMirrorSelfie == state.settings.mirrorSelfie &&
+            boundInstantVideoSwitchEnabled == state.settings.videoInstantLensSwitchEnabled
         if (alreadyBound) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
