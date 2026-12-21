@@ -768,17 +768,6 @@ class Camera2SpecialCapture(private val context: Context) {
                     applyNativeControls(controls.first, controls.second, zoomRatio)
                 }
 
-                override fun onCaptureFailed(
-                    session: CameraCaptureSession,
-                    request: CaptureRequest,
-                    failure: CameraCaptureSession.CaptureFailure
-                ) {
-                    Log.w(yuvTag, "Tap-to-focus request failed: ${failure.reason}")
-                    val controls = synchronized(sessionLock) {
-                        lastNativeEvIndex to lastNativeTorchOn
-                    }
-                    applyNativeControls(controls.first, controls.second, zoomRatio)
-                }
             }, handler)
             true
         }.onFailure {
