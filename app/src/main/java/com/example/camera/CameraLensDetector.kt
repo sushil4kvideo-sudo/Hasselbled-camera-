@@ -188,7 +188,7 @@ class CameraLensDetector(private val context: Context) {
         if (manufacturer in setOf("google", "huawei", "honor")) return emptyList()
 
         val candidates = buildList {
-            addAll((0..5).map(Int::toString))
+            addAll((0..5).map { it.toString() })
             if (manufacturer.contains("samsung")) addAll(listOf("52", "54", "56", "58"))
         }
 
@@ -438,7 +438,7 @@ class CameraLensDetector(private val context: Context) {
         }
         val note = when {
             !verifiedUltraWide && logicalPhysicalMap.isEmpty() && physicalIdErrors.isEmpty() -> {
-                "Outcome A (HAL-hidden): No ultra-wide camera exposed in public IDs ($publicIds) and no logical multi-camera physical IDs reported. " +
+                "Outcome A (HAL-hidden): No verified ultra-wide camera in public IDs ($publicIds) or additional probed IDs ($probedIds), and no logical multi-camera physical IDs reported. " +
                     "On Motorola/Qualcomm devices, OEM-restricted auxiliary sensors cannot be opened by third-party Camera2 apps."
             }
             !verifiedUltraWide && physicalIdErrors.isNotEmpty() -> {
