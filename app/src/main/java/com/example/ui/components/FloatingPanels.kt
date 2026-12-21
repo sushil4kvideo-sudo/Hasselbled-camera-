@@ -8,6 +8,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -18,15 +19,19 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -68,9 +73,11 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -83,10 +90,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
 import com.example.R
 import com.example.camera.LogProfile
 import com.example.data.AspectRatioOption
@@ -1137,12 +1147,26 @@ fun VideoQualityPanelContent(
     }
 }
 
+private data class InlineQuickOption(
+    val label: String,
+    val selected: Boolean,
+    val testTag: String,
+    val onSelect: () -> Unit
+)
+
+private data class InlinePickerSpec(
+    val itemTestTag: String,
+    val title: String,
+    val options: List<InlineQuickOption>
+)
+
 private data class QuickSettingEntry(
     val label: String,
     val active: Boolean,
     val enabled: Boolean = true,
     val testTag: String,
     val onClick: () -> Unit,
+    val inlinePicker: InlinePickerSpec? = null,
     val content: @Composable (Color) -> Unit
 )
 
@@ -1229,13 +1253,51 @@ fun QuickSettingsPanelContent(
     onLutClick: () -> Unit = {},
     onHiResSrToggle: () -> Unit = {},
     onFaceBeautyClick: () -> Unit = {},
-    onSwitchCamera: () -> Unit = {}
+    onSwitchCamera: () -> Unit = {},
+    inlinePickerResetKey: Any? = null,
+    onInlinePickerExpandedChanged: ((Boolean) -> Unit)? = null,
+    onSelectAspectRatio: ((AspectRatioOption) -> Unit)? = null,
+    onSelectTimer: ((TimerOption) -> Unit)? = null,
+    onSelectShootingMethod: ((ShootingMethod) -> Unit)? = null,
+    onSelectNightFrames: ((Int) -> Unit)? = null,
+    onSelectPortraitBlur: ((Float) -> Unit)? = null
 ) {
+    var expandedItemKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(inlinePickerResetKey, state.primaryMode, state.activeMoreSubMode) {
+        expandedItemKey = null
+    }
+
+    LaunchedEffect(expandedItemKey) {
+        onInlinePickerExpandedChanged?.invoke(expandedItemKey != null)
+    }
+
+    val aspectLabel = stringResource(R.string.quick_aspect_ratio)
     val aspectItem = QuickSettingEntry(
-        label = stringResource(R.string.quick_aspect_ratio),
+        label = aspectLabel,
         active = state.aspectRatio != AspectRatioOption.RATIO_4_3,
         testTag = "quick_aspect_ratio",
-        onClick = onAspectRatioClick
+        onClick = onAspectRatioClick,
+        inlinePicker = onSelectAspectRatio?.let { select ->
+            InlinePickerSpec(
+                itemTestTag = "quick_aspect_ratio",
+                title = aspectLabel,
+                options = listOf(
+                    InlineQuickOption("1:1", state.aspectRatio == AspectRatioOption.RATIO_1_1, "quick_aspect_option_ratio_1_1") {
+                        select(AspectRatioOption.RATIO_1_1)
+                    },
+                    InlineQuickOption("4:3", state.aspectRatio == AspectRatioOption.RATIO_4_3, "quick_aspect_option_ratio_4_3") {
+                        select(AspectRatioOption.RATIO_4_3)
+                    },
+                    InlineQuickOption("16:9", state.aspectRatio == AspectRatioOption.RATIO_16_9, "quick_aspect_option_ratio_16_9") {
+                        select(AspectRatioOption.RATIO_16_9)
+                    },
+                    InlineQuickOption("Full", state.aspectRatio == AspectRatioOption.FULL, "quick_aspect_option_full") {
+                        select(AspectRatioOption.FULL)
+                    }
+                )
+            )
+        }
     ) { tint ->
         Text(
             text = if (state.aspectRatio == AspectRatioOption.FULL) "FULL" else state.aspectRatio.label,
@@ -1289,11 +1351,29 @@ fun QuickSettingsPanelContent(
         onClick = onActionModeToggle
     ) { tint -> ActionModeRunnerIcon(color = tint, size = 25.dp) }
 
+    val timerLabel = stringResource(R.string.quick_timer)
     val timerItem = QuickSettingEntry(
-        label = stringResource(R.string.quick_timer),
+        label = timerLabel,
         active = state.timerOption != TimerOption.OFF,
         testTag = "quick_timer",
-        onClick = onTimerClick
+        onClick = onTimerClick,
+        inlinePicker = onSelectTimer?.let { select ->
+            InlinePickerSpec(
+                itemTestTag = "quick_timer",
+                title = timerLabel,
+                options = listOf(
+                    InlineQuickOption("Off", state.timerOption == TimerOption.OFF, "quick_timer_option_off") {
+                        select(TimerOption.OFF)
+                    },
+                    InlineQuickOption("3 s", state.timerOption == TimerOption.SEC_3, "quick_timer_option_sec_3") {
+                        select(TimerOption.SEC_3)
+                    },
+                    InlineQuickOption("10 s", state.timerOption == TimerOption.SEC_10, "quick_timer_option_sec_10") {
+                        select(TimerOption.SEC_10)
+                    }
+                )
+            )
+        }
     ) { tint ->
         if (state.timerOption == TimerOption.OFF) {
             StopwatchTimerIcon(color = tint, size = 24.dp)
@@ -1309,11 +1389,29 @@ fun QuickSettingsPanelContent(
         }
     }
 
+    val shootingLabel = stringResource(R.string.quick_shooting_methods)
     val shootingItem = QuickSettingEntry(
-        label = stringResource(R.string.quick_shooting_methods),
+        label = shootingLabel,
         active = state.shootingMethod != ShootingMethod.TAP,
         testTag = "quick_shooting_methods",
-        onClick = onShootingMethodsClick
+        onClick = onShootingMethodsClick,
+        inlinePicker = onSelectShootingMethod?.let { select ->
+            InlinePickerSpec(
+                itemTestTag = "quick_shooting_methods",
+                title = shootingLabel,
+                options = listOf(
+                    InlineQuickOption("Tap", state.shootingMethod == ShootingMethod.TAP, "quick_shooting_option_tap") {
+                        select(ShootingMethod.TAP)
+                    },
+                    InlineQuickOption("Palm", state.shootingMethod == ShootingMethod.PALM, "quick_shooting_option_palm") {
+                        select(ShootingMethod.PALM)
+                    },
+                    InlineQuickOption("Voice", state.shootingMethod == ShootingMethod.VOICE, "quick_shooting_option_voice") {
+                        select(ShootingMethod.VOICE)
+                    }
+                )
+            )
+        }
     ) { tint ->
         if (state.shootingMethod == ShootingMethod.TAP) {
             ShootingMethodsIcon(color = tint, size = 24.dp)
@@ -1332,8 +1430,9 @@ fun QuickSettingsPanelContent(
 
     val stabItem = QuickSettingEntry(
         label = stringResource(R.string.quick_stabilization),
-        active = state.settings.videoStabilization && state.hardwareCaps.supportsVideoStabilization,
-        enabled = state.hardwareCaps.supportsVideoStabilization,
+        active = state.settings.videoStabilization &&
+            (state.hardwareCaps.supportsVideoStabilization || state.hardwareCaps.supportsGyroEis),
+        enabled = state.hardwareCaps.supportsVideoStabilization || state.hardwareCaps.supportsGyroEis,
         testTag = "quick_stabilization",
         onClick = onStabilizationToggle
     ) { tint -> Icon(Icons.Rounded.VideoStable, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp)) }
@@ -1393,11 +1492,32 @@ fun QuickSettingsPanelContent(
         }
     }
 
+    val blurLabel = stringResource(R.string.quick_blur_level)
     val blurItem = QuickSettingEntry(
-        label = stringResource(R.string.quick_blur_level),
+        label = blurLabel,
         active = state.portraitBlurLevel > 0.05f,
         testTag = "quick_blur_level",
-        onClick = onPortraitBlurClick
+        onClick = onPortraitBlurClick,
+        inlinePicker = onSelectPortraitBlur?.let { select ->
+            InlinePickerSpec(
+                itemTestTag = "quick_blur_level",
+                title = blurLabel,
+                options = listOf(
+                    InlineQuickOption("Off", state.portraitBlurLevel < 0.05f, "quick_blur_option_off") {
+                        select(0f)
+                    },
+                    InlineQuickOption("Low", state.portraitBlurLevel >= 0.05f && state.portraitBlurLevel < 0.45f, "quick_blur_option_low") {
+                        select(0.33f)
+                    },
+                    InlineQuickOption("Med", state.portraitBlurLevel >= 0.45f && state.portraitBlurLevel < 0.8f, "quick_blur_option_med") {
+                        select(0.66f)
+                    },
+                    InlineQuickOption("High", state.portraitBlurLevel >= 0.8f, "quick_blur_option_high") {
+                        select(1f)
+                    }
+                )
+            )
+        }
     ) { tint ->
         val label = when {
             state.portraitBlurLevel < 0.05f -> null
@@ -1412,11 +1532,29 @@ fun QuickSettingsPanelContent(
         }
     }
 
+    val nightFramesLabel = stringResource(R.string.quick_night_frames)
     val nightFramesItem = QuickSettingEntry(
-        label = stringResource(R.string.quick_night_frames),
+        label = nightFramesLabel,
         active = true,
         testTag = "quick_night_frames",
-        onClick = onNightFramesClick
+        onClick = onNightFramesClick,
+        inlinePicker = onSelectNightFrames?.let { select ->
+            InlinePickerSpec(
+                itemTestTag = "quick_night_frames",
+                title = nightFramesLabel,
+                options = listOf(
+                    InlineQuickOption("3f", state.nightBurstFrames == 3, "quick_night_frames_option_3") {
+                        select(3)
+                    },
+                    InlineQuickOption("5f", state.nightBurstFrames == 5, "quick_night_frames_option_5") {
+                        select(5)
+                    },
+                    InlineQuickOption("7f", state.nightBurstFrames == 7, "quick_night_frames_option_7") {
+                        select(7)
+                    }
+                )
+            )
+        }
     ) { tint ->
         Text(
             text = "${state.nightBurstFrames}f",
@@ -1553,6 +1691,12 @@ fun QuickSettingsPanelContent(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = expandedItemKey != null,
+                onClick = { expandedItemKey = null }
+            )
             .pointerInput(Unit) {
                 var accumY = 0f
                 detectVerticalDragGestures(
@@ -1561,7 +1705,11 @@ fun QuickSettingsPanelContent(
                         accumY += dragAmount
                         if (accumY > 56f) {
                             accumY = 0f
-                            onSwipeDownDismiss()
+                            if (expandedItemKey != null) {
+                                expandedItemKey = null
+                            } else {
+                                onSwipeDownDismiss()
+                            }
                         }
                     }
                 )
@@ -1571,25 +1719,250 @@ fun QuickSettingsPanelContent(
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         items.chunked(4).forEach { rowItems ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Start
-            ) {
-                rowItems.forEach { entry ->
-                    QuickSettingCircleItem(
-                        label = entry.label,
-                        active = entry.active,
-                        enabled = entry.enabled,
-                        onClick = entry.onClick,
-                        testTag = entry.testTag,
-                        modifier = Modifier.weight(1f),
-                        content = entry.content
+            QuickSettingsRowWithInlinePicker(
+                rowItems = rowItems,
+                expandedItemKey = expandedItemKey,
+                onRequestExpand = { key ->
+                    expandedItemKey = if (expandedItemKey == key) null else key
+                },
+                onCollapse = { expandedItemKey = null }
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickSettingsRowWithInlinePicker(
+    rowItems: List<QuickSettingEntry>,
+    expandedItemKey: String?,
+    onRequestExpand: (String) -> Unit,
+    onCollapse: () -> Unit
+) {
+    val activeColInRow = rowItems.indexOfFirst {
+        it.testTag == expandedItemKey && it.inlinePicker != null
+    }
+    val activeSpecInRow = if (activeColInRow >= 0) rowItems[activeColInRow].inlinePicker else null
+
+    var retainedCol by remember { mutableStateOf(0) }
+    var retainedSpec by remember { mutableStateOf<InlinePickerSpec?>(null) }
+    val expandAnim = remember { Animatable(0f) }
+
+    if (activeColInRow >= 0 && activeSpecInRow != null) {
+        retainedCol = activeColInRow
+        retainedSpec = activeSpecInRow
+    }
+
+    val isRowExpanded = activeSpecInRow != null
+    LaunchedEffect(isRowExpanded, expandedItemKey) {
+        if (isRowExpanded) {
+            expandAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = FloatingPanelMotion.OptionPillOpenSpring
+            )
+        } else {
+            expandAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = FloatingPanelMotion.OptionPillCloseTween
+            )
+            retainedSpec = null
+        }
+    }
+
+    val currentSpec = activeSpecInRow ?: retainedSpec
+    val currentCol = if (activeColInRow >= 0) activeColInRow else retainedCol
+    val showPillLayer = currentSpec != null
+    val hasAnyExpanded = expandedItemKey != null
+    val density = LocalDensity.current
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val rowWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val cellWidthPx = rowWidthPx / 4f
+        val circleRadiusPx = with(density) { 28.dp.toPx() }
+        val pillTopPx = with(density) { 8.dp.toPx() }
+        val pillHeightPx = with(density) { 56.dp.toPx() }
+        val pillInsetPx = with(density) { 4.dp.toPx() }
+        val expandedLeftPx = pillInsetPx
+        val expandedRightPx = (rowWidthPx - pillInsetPx).coerceAtLeast(expandedLeftPx + 1f)
+        val expandedWidthPx = expandedRightPx - expandedLeftPx
+        val expandedWidthDp = with(density) { expandedWidthPx.toDp() }
+        val circleCenterXPx = cellWidthPx * (currentCol + 0.5f)
+        val circleLeftPx = (circleCenterXPx - circleRadiusPx).coerceAtLeast(0f)
+        val circleRightPx = (circleCenterXPx + circleRadiusPx).coerceAtMost(rowWidthPx)
+
+        // Base 4-column circle row (stays measured at fixed height — zero layout jump!)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Start
+        ) {
+            rowItems.forEachIndexed { colIndex, entry ->
+                val isOrigin = currentSpec != null && colIndex == currentCol
+                QuickSettingCircleItem(
+                    label = entry.label,
+                    active = entry.active,
+                    enabled = entry.enabled,
+                    onClick = {
+                        when {
+                            isRowExpanded -> {
+                                if (entry.inlinePicker != null && entry.testTag != expandedItemKey) {
+                                    onRequestExpand(entry.testTag)
+                                } else {
+                                    onCollapse()
+                                }
+                            }
+                            hasAnyExpanded && entry.testTag != expandedItemKey -> {
+                                if (entry.inlinePicker != null) {
+                                    onRequestExpand(entry.testTag)
+                                } else {
+                                    onCollapse()
+                                }
+                            }
+                            entry.inlinePicker != null -> onRequestExpand(entry.testTag)
+                            else -> {
+                                onCollapse()
+                                entry.onClick()
+                            }
+                        }
+                    },
+                    testTag = entry.testTag,
+                    circleAlphaProvider = {
+                        val p = expandAnim.value.coerceIn(0f, 1f)
+                        if (currentSpec == null || p <= 0.001f) {
+                            1f
+                        } else if (isOrigin) {
+                            (1f - p * 1.4f).coerceIn(0f, 1f)
+                        } else {
+                            (1f - p * 2.2f).coerceIn(0f, 1f)
+                        }
+                    },
+                    contentAlphaProvider = {
+                        val p = expandAnim.value.coerceIn(0f, 1f)
+                        if (currentSpec == null || p <= 0.001f) {
+                            1f
+                        } else if (isOrigin) {
+                            (1f - p * 3.5f).coerceIn(0f, 1f)
+                        } else {
+                            (1f - p * 2.2f).coerceIn(0f, 1f)
+                        }
+                    },
+                    labelAlphaProvider = {
+                        val p = expandAnim.value.coerceIn(0f, 1f)
+                        if (currentSpec == null || p <= 0.001f) {
+                            1f
+                        } else if (isOrigin) {
+                            (1f - p * 2.8f).coerceIn(0f, 1f)
+                        } else {
+                            (1f - p * 2.4f).coerceIn(0f, 1f)
+                        }
+                    },
+                    scaleProvider = {
+                        val p = expandAnim.value.coerceIn(0f, 1f)
+                        if (currentSpec == null || isOrigin || p <= 0.001f) 1f else lerp(1f, 0.90f, p)
+                    },
+                    clickableEnabled = entry.enabled && !isRowExpanded,
+                    modifier = Modifier.weight(1f),
+                    content = entry.content
+                )
+            }
+            repeat(4 - rowItems.size) {
+                Spacer(modifier = Modifier.weight(1f))
+            }
+        }
+
+        // Expanding frosted stadium pill anchored directly on the tapped circle's column
+        if (showPillLayer && currentSpec != null) {
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(0, pillTopPx.roundToInt()) }
+                    .layout { measurable, _ ->
+                        val p = expandAnim.value
+                        val pClamped = p.coerceIn(0f, 1.03f)
+                        val curLeft = lerp(circleLeftPx, expandedLeftPx, pClamped).coerceIn(0f, rowWidthPx - 1f)
+                        val curRight = lerp(circleRightPx, expandedRightPx, pClamped).coerceIn(curLeft + 1f, rowWidthPx)
+                        val curW = (curRight - curLeft).roundToInt().coerceAtLeast(1)
+                        val curH = pillHeightPx.roundToInt().coerceAtLeast(1)
+                        val placeable = measurable.measure(Constraints.fixed(curW, curH))
+                        layout(rowWidthPx.roundToInt(), curH) {
+                            placeable.place(curLeft.roundToInt(), 0)
+                        }
+                    }
+                    .graphicsLayer {
+                        val p = expandAnim.value.coerceIn(0f, 1f)
+                        alpha = (p / 0.16f).coerceIn(0f, 1f)
+                    }
+                    .clip(CircleShape)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0x46FFFFFF), Color(0x30FFFFFF))
+                        )
                     )
-                }
-                repeat(4 - rowItems.size) {
-                    Spacer(modifier = Modifier.weight(1f))
+                    .border(width = 0.8.dp, color = Color(0x42FFFFFF), shape = CircleShape)
+                    .testTag("quick_inline_pill_${currentSpec.itemTestTag}"),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                // Full-width option row stays stationary in card space as the pill wipes across it
+                Row(
+                    modifier = Modifier
+                        .requiredWidth(expandedWidthDp)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            val p = expandAnim.value
+                            val pClamped = p.coerceIn(0f, 1.03f)
+                            val curLeft = lerp(circleLeftPx, expandedLeftPx, pClamped).coerceIn(0f, rowWidthPx - 1f)
+                            translationX = expandedLeftPx - curLeft
+                            alpha = ((p.coerceIn(0f, 1f) - 0.14f) / 0.45f).coerceIn(0f, 1f)
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    currentSpec.options.forEach { option ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(
+                                    enabled = isRowExpanded,
+                                    onClick = {
+                                        option.onSelect()
+                                        onCollapse()
+                                    }
+                                )
+                                .testTag(option.testTag),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = option.label,
+                                fontFamily = InterFontFamily,
+                                fontWeight = if (option.selected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontSize = 14.sp,
+                                color = if (option.selected) AccentOrange else PrimaryWhite,
+                                maxLines = 1,
+                                softWrap = false,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
                 }
             }
+
+            // Category title fades in centered directly below the expanded pill (same label band)
+            Text(
+                text = currentSpec.title,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                color = PrimaryWhite,
+                maxLines = 1,
+                softWrap = false,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 74.dp)
+                    .graphicsLayer {
+                        val p = expandAnim.value.coerceIn(0f, 1f)
+                        alpha = ((p - 0.20f) / 0.45f).coerceIn(0f, 1f)
+                    }
+            )
         }
     }
 }
@@ -1607,6 +1980,11 @@ private fun QuickSettingCircleItem(
     testTag: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    clickableEnabled: Boolean = enabled,
+    circleAlphaProvider: () -> Float = { 1f },
+    contentAlphaProvider: () -> Float = { 1f },
+    labelAlphaProvider: () -> Float = { 1f },
+    scaleProvider: () -> Float = { 1f },
     content: @Composable (Color) -> Unit
 ) {
     val contentTint by animateColorAsState(
@@ -1621,13 +1999,20 @@ private fun QuickSettingCircleItem(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = clickableEnabled, onClick = onClick)
             .padding(vertical = 4.dp)
             .testTag(testTag),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            modifier = Modifier.size(64.dp),
+            modifier = Modifier
+                .size(64.dp)
+                .graphicsLayer {
+                    val s = scaleProvider()
+                    scaleX = s
+                    scaleY = s
+                    alpha = circleAlphaProvider()
+                },
             contentAlignment = Alignment.Center
         ) {
             if (active && enabled) {
@@ -1676,7 +2061,14 @@ private fun QuickSettingCircleItem(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                content(contentTint)
+                Box(
+                    modifier = Modifier.graphicsLayer {
+                        alpha = contentAlphaProvider()
+                    },
+                    contentAlignment = Alignment.Center
+                ) {
+                    content(contentTint)
+                }
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -1687,10 +2079,19 @@ private fun QuickSettingCircleItem(
             fontSize = 11.sp,
             lineHeight = 13.sp,
             color = PrimaryWhite,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
+            maxLines = 1,
+            softWrap = false,
             textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 2.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp)
+                .graphicsLayer { alpha = labelAlphaProvider() }
+                .basicMarquee(
+                    iterations = Int.MAX_VALUE,
+                    initialDelayMillis = 700,
+                    repeatDelayMillis = 1200,
+                    velocity = 28.dp
+                )
         )
     }
 }

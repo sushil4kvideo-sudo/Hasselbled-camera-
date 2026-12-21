@@ -108,6 +108,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private var nativeYuvVideoStabilizationEnabled: Boolean = false
     private var lastNativeEvIndex: Int = 0
     private var lastNativeTorchOn: Boolean = false
+    @Volatile private var lastCapturedExposureTimeNs: Long = 0L
     @Volatile var lastNativeSessionFailureDetails: String? = null
         private set
 
@@ -354,7 +355,7 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             val yuvConsumer = activeYuvFrameConsumer
             if (selected && pipe != null) {
-                pipe.submitYuvImage(img, rotHint)
+                pipe.submitYuvImage(img, rotHint, exposureTimeNs = lastCapturedExposureTimeNs)
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
             } else {
@@ -377,7 +378,7 @@ class Camera2SpecialCapture(private val context: Context) {
             val selected = effectiveStandby?.let { activeYuvInputIdentity == it.identityKey } == true
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
-                pipe.submitYuvImage(img, standbyRotation)
+                pipe.submitYuvImage(img, standbyRotation, exposureTimeNs = lastCapturedExposureTimeNs)
             } else {
                 img.close()
             }
@@ -901,14 +902,22 @@ class Camera2SpecialCapture(private val context: Context) {
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization
                 set(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    if (videoStabilizationEnabled) {
+                    if (applyHalEis) {
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                     } else {
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                     }
                 )
+                if (lens.supportsOis) {
+                    set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        if (applyHalEis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                        else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
                 applyZoomToRequest(this, lens, zoomRatio)
                 set(
                     CaptureRequest.FLASH_MODE,
@@ -1242,14 +1251,22 @@ class Camera2SpecialCapture(private val context: Context) {
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                     // Apply hardware EIS to the actual native recording request; the CameraX
                     // control path is bypassed entirely for hidden/physical Camera2 sessions.
+                    val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization
                     set(
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                        if (videoStabilizationEnabled) {
+                        if (applyHalEis) {
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                         } else {
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                         }
                     )
+                    if (lens.supportsOis) {
+                        set(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            if (applyHalEis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                            else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
                     // Start the first repeating request at the requested zoom. This matters
                     // during handoff: the destination sensor must hold the old field of view
                     // until Compose starts the post-ready zoom animation.
@@ -1263,6 +1280,9 @@ class Camera2SpecialCapture(private val context: Context) {
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
+                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
+                                if (expNs > 0L) lastCapturedExposureTimeNs = expNs
+                            }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                                 if (phys != null && phys != lastPhysReported) {

@@ -720,16 +720,12 @@ class CustomVideoPipeline(private val context: Context) {
     private var encoderInputSurface: Surface? = null
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
     @Volatile private var gyroEisEnabled: Boolean = false
-    /** True only after this exact rendered frame interval has valid, continuous gyro coverage. */
-    @Volatile private var eisCorrectionReady: Boolean = false
     @Volatile private var eisFocalLengthPx: Float = 0f
-    private val eisClockLock = Any()
-    @Volatile private var cameraToElapsedRealtimeOffsetNs: Long? = null
-    private var lastEisTimestampNs: Long = 0L
-    private var cumulativeEisX: Float = 0f
-    private var cumulativeEisY: Float = 0f
-    private var smoothedEisX: Float = 0f
-    private var smoothedEisY: Float = 0f
+    @Volatile private var eisSensorOrientationDeg: Int = 90
+    @Volatile private var eisZoomRatio: Float = 1.0f
+    private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
+    private val eisEngine = EisStabilizerEngine()
+    @Volatile private var eisLastTransform: EisFrameTransform = EisFrameTransform()
     // Separate GL_TEXTURE_2D planes for genuine YUV_420_888 upload
     private val yuvTexIds = IntArray(3)
     private var uvPackedTexId = 0
@@ -777,6 +773,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var pSharpnessUniform = -1
     private var pEisOffsetUniform = -1
     private var pEisZoomInvUniform = -1
+    private var pEisRotUniform = -1
+    private var pFrameSizeUniform = -1
     private var pRotationUniform = -1
     private var pCropScaleUniform = -1
 
@@ -789,6 +787,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var bhBokehStyleUniform = -1
     private var bhEisOffsetUniform = -1
     private var bhEisZoomInvUniform = -1
+    private var bhEisRotUniform = -1
+    private var bhFrameSizeUniform = -1
 
     private var bvPosLoc = -1
     private var bvTexLoc = -1
@@ -801,6 +801,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var bvBokehStyleUniform = -1
     private var bvEisOffsetUniform = -1
     private var bvEisZoomInvUniform = -1
+    private var bvEisRotUniform = -1
+    private var bvFrameSizeUniform = -1
 
     private var bPosLoc = -1
     private var bTexLoc = -1
@@ -827,6 +829,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var bMaskMirrorUniform = -1
     private var bEisOffsetUniform = -1
     private var bEisZoomInvUniform = -1
+    private var bEisRotUniform = -1
+    private var bFrameSizeUniform = -1
     private var bMirrorXUniform = -1
     private var bMirrorYUniform = -1
     private var bCropScaleUniform = -1
@@ -846,6 +850,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var fColorMatrixModeUniform = -1
     private var fEisOffsetUniform = -1
     private var fEisZoomInvUniform = -1
+    private var fEisRotUniform = -1
+    private var fFrameSizeUniform = -1
     private var fRotationUniform = -1
     private var fCropScaleUniform = -1
     private var fMirrorXUniform = -1
@@ -993,6 +999,9 @@ class CustomVideoPipeline(private val context: Context) {
         gyroTracker: GyroMotionTracker?,
         enableGyroEis: Boolean,
         focalLengthPx: Float,
+        sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
+        isTimestampSourceRealtime: Boolean = false,
+        initialZoomRatio: Float = 1.0f,
         portraitEngine: PortraitAiEngine? = null,
         depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
@@ -1060,6 +1069,9 @@ class CustomVideoPipeline(private val context: Context) {
         gyroTrackerForEis = gyroTracker
         gyroEisEnabled = enableGyroEis
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
+        eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
+        eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         resetEisState()
         previewOnly = true
         previewOutputWidth = previewWidth.coerceAtLeast(16)
@@ -1222,70 +1234,59 @@ class CustomVideoPipeline(private val context: Context) {
     private fun currentLensKey(): String =
         "video_${activeCameraId}_${activePhysicalId ?: ""}_$activeIsFrontCamera"
 
-    private fun resetEisState() {
-        synchronized(eisClockLock) { cameraToElapsedRealtimeOffsetNs = null }
-        lastEisTimestampNs = 0L
-        cumulativeEisX = 0f
-        cumulativeEisY = 0f
-        smoothedEisX = 0f
-        smoothedEisY = 0f
-        eisCorrectionReady = false
+    /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
+    fun updateEisEnabled(enabled: Boolean, tracker: GyroMotionTracker?) {
+        gyroTrackerForEis = tracker
+        gyroEisEnabled = enabled
     }
 
-    private fun calculateEisOffset(
+    /** Updates live digital zoom ratio so gyro EIS+ scales angular pixel shifts accurately. */
+    fun updateEisZoomRatio(zoomRatio: Float) {
+        if (zoomRatio.isFinite() && zoomRatio > 0f) {
+            eisZoomRatio = zoomRatio.coerceAtLeast(1.0f)
+        }
+    }
+
+    /** Updates active sensor calibration after an instant physical lens switch. */
+    fun updateEisLensMetadata(
+        focalLengthPx: Float,
+        sensorOrientationDegrees: Int,
+        isFrontCamera: Boolean,
+        isTimestampSourceRealtime: Boolean
+    ) {
+        eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
+        activeIsFrontCamera = isFrontCamera
+        eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
+        resetEisState()
+    }
+
+    private fun resetEisState() {
+        eisClockSync.reset()
+        eisEngine.reset()
+        eisLastTransform.setIdentity()
+    }
+
+    private fun calculateEisTransform(
         motionTimestampNs: Long,
         width: Int,
-        height: Int,
-        rotationDegrees: Int
-    ): Pair<Float, Float> {
+        height: Int
+    ): EisFrameTransform {
         val tracker = gyroTrackerForEis
         if (!gyroEisEnabled || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
-            lastEisTimestampNs = motionTimestampNs
-            cumulativeEisX = 0f
-            cumulativeEisY = 0f
-            smoothedEisX = 0f
-            smoothedEisY = 0f
-            eisCorrectionReady = false
-            return 0f to 0f
+            return eisEngine.updateDisabled(immediate = false)
         }
-
-        val previous = lastEisTimestampNs
-        if (previous <= 0L || motionTimestampNs <= previous ||
-            !tracker.hasPixelShiftCoverage(previous, motionTimestampNs)
-        ) {
-            lastEisTimestampNs = motionTimestampNs
-            cumulativeEisX = 0f
-            cumulativeEisY = 0f
-            smoothedEisX = 0f
-            smoothedEisY = 0f
-            eisCorrectionReady = false
-            return 0f to 0f
-        }
-        lastEisTimestampNs = motionTimestampNs
-        eisCorrectionReady = true
-
-        val delta = tracker.estimatePixelShift(
-            fromNs = previous,
-            toNs = motionTimestampNs,
+        val config = EisConfig(
+            width = width,
+            height = height,
+            sensorOrientationDegrees = eisSensorOrientationDeg,
+            isFrontCamera = activeIsFrontCamera,
             focalLengthPx = eisFocalLengthPx,
-            rotationDegrees = rotationDegrees
+            zoomRatio = eisZoomRatio
         )
-        cumulativeEisX += delta.first
-        cumulativeEisY += delta.second
-        // Keep slow camera movement while cancelling high-frequency hand shake.
-        // Keep low-frequency intentional pans while filtering hand-shake motion more decisively.
-        smoothedEisX += (cumulativeEisX - smoothedEisX) * 0.06f
-        smoothedEisY += (cumulativeEisY - smoothedEisY) * 0.06f
-        // The shader samples with an inverse 1.08x zoom. Keep every translated sample
-        // inside the valid source image so GL_CLAMP_TO_EDGE never stretches the side borders.
-        val sampleScale = 1f / 1.08f
-        val safeMarginX = (((1f - sampleScale) * 0.5f) - (2f / width.toFloat())).coerceAtLeast(0f)
-        val safeMarginY = (((1f - sampleScale) * 0.5f) - (2f / height.toFloat())).coerceAtLeast(0f)
-        val maxX = minOf(width * 0.032f, width * safeMarginX)
-        val maxY = minOf(height * 0.032f, height * safeMarginY)
-        val correctionX = (cumulativeEisX - smoothedEisX).coerceIn(-maxX, maxX)
-        val correctionY = (cumulativeEisY - smoothedEisY).coerceIn(-maxY, maxY)
-        return (-correctionX / width.toFloat()) to (-correctionY / height.toFloat())
+        return eisEngine.update(motionTimestampNs, config) { fromNs, toNs, outDeltaRad ->
+            tracker.integrateInterval(fromNs, toNs, outDeltaRad)
+        }
     }
 
     fun prepareAndStart(
@@ -1314,6 +1315,9 @@ class CustomVideoPipeline(private val context: Context) {
         gyroTracker: GyroMotionTracker? = null,
         enableGyroEis: Boolean = false,
         focalLengthPx: Float = 0f,
+        sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
+        isTimestampSourceRealtime: Boolean = false,
+        initialZoomRatio: Float = 1.0f,
         portraitEngine: PortraitAiEngine? = null,
         depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
@@ -1390,6 +1394,9 @@ class CustomVideoPipeline(private val context: Context) {
         gyroTrackerForEis = gyroTracker
         gyroEisEnabled = enableGyroEis
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
+        eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
+        eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         resetEisState()
         previewOnly = false
         previewOutputWidth = previewWidth.coerceAtLeast(0)
@@ -1581,7 +1588,7 @@ class CustomVideoPipeline(private val context: Context) {
      * Submits a real native Camera2 YUV_420_888 [Image] from [android.media.ImageReader].
      * ALWAYS closes [image] in a `finally` block so ImageReader buffers never stall or leak.
      */
-    fun submitYuvImage(image: Image, rotationDegrees: Int) {
+    fun submitYuvImage(image: Image, rotationDegrees: Int, exposureTimeNs: Long = 0L) {
         try {
             if (!isRecording.get() || isStopping.get() || !glReady.get()) return
             if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
@@ -1618,7 +1625,8 @@ class CustomVideoPipeline(private val context: Context) {
                 cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = image.timestamp,
                 rotationDegrees = rotationDegrees,
-                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos()
+                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos(),
+                exposureTimeNs = exposureTimeNs
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -1636,32 +1644,15 @@ class CustomVideoPipeline(private val context: Context) {
         cropL: Int, cropT: Int, cropW: Int, cropH: Int,
         timestampNs: Long,
         rotationDegrees: Int,
-        realtimeAtIngestNs: Long
+        realtimeAtIngestNs: Long,
+        exposureTimeNs: Long = 0L
     ) {
         val packStartNs = System.nanoTime()
-        // SENSOR_INFO_TIMESTAMP_SOURCE can be UNKNOWN. Calibrate one stable epoch offset from
-        // the first image callback instead of comparing unrelated absolute nanosecond clocks.
-        val mappedMotionTimestampNs = synchronized(eisClockLock) {
-            val candidateOffset = realtimeAtIngestNs - timestampNs
-            val currentOffset = cameraToElapsedRealtimeOffsetNs
-            val currentMapped = currentOffset?.let { timestampNs + it }
-            // A camera device / physical sensor can reset its timestamp epoch during lens
-            // handoff. Rebase only on a large discontinuity; normal callback jitter is ignored.
-            val needsRebase = currentMapped == null ||
-                kotlin.math.abs(currentMapped - realtimeAtIngestNs) > 250_000_000L
-            val offset = if (needsRebase) {
-                cameraToElapsedRealtimeOffsetNs = candidateOffset
-                Log.i(
-                    tag,
-                    "EIS camera clock bridge ${if (currentOffset == null) "calibrated" else "re-based"} " +
-                        "offset=${candidateOffset / 1_000_000L}ms"
-                )
-                candidateOffset
-            } else {
-                currentOffset
-            }
-            timestampNs + offset!!
-        }
+        val mappedMotionTimestampNs = eisClockSync.mapToMotionTimestampNs(
+            imageTimestampNs = timestampNs,
+            realtimeAtIngestNs = realtimeAtIngestNs,
+            exposureTimeNs = exposureTimeNs
+        )
         val uvW = cropW / 2
         val uvH = cropH / 2
         val maxSpan = maxOf(
@@ -1832,8 +1823,7 @@ class CustomVideoPipeline(private val context: Context) {
     }
 
     private fun drawBokehPyramidPasses(
-        eisOffset: Pair<Float, Float>,
-        eisZoomInv: Float,
+        eis: EisFrameTransform,
         checkErr: Boolean
     ) {
         if (!hasUploadedMask || maskTexId == 0 || fboWidth <= 0 || fboHeight <= 0) {
@@ -1866,8 +1856,10 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(bhMaskRotUniform, uploadedMaskRotDeg)
         GLES20.glUniform1f(bhMaskMirrorUniform, if (uploadedMaskMirrorX) 1f else 0f)
         GLES20.glUniform1f(bhBokehStyleUniform, activeBokehStyle.shaderFactor)
-        GLES20.glUniform2f(bhEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(bhEisZoomInvUniform, eisZoomInv)
+        GLES20.glUniform2f(bhEisOffsetUniform, eis.offsetU, eis.offsetV)
+        GLES20.glUniform1f(bhEisZoomInvUniform, eis.zoomInv)
+        if (bhEisRotUniform >= 0) GLES20.glUniform2f(bhEisRotUniform, eis.cosRoll, eis.sinRoll)
+        if (bhFrameSizeUniform >= 0) GLES20.glUniform2f(bhFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
         // Pass 1.5b: 16-tap Circular Golden-Angle (Vogel) Optical Disc Gather with variable CoC
@@ -1890,8 +1882,10 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1f(bvMaskMirrorUniform, if (uploadedMaskMirrorX) 1f else 0f)
         GLES20.glUniform1f(bvBokehLevelUniform, activeBokehLevel)
         GLES20.glUniform1f(bvBokehStyleUniform, activeBokehStyle.shaderFactor)
-        GLES20.glUniform2f(bvEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(bvEisZoomInvUniform, eisZoomInv)
+        GLES20.glUniform2f(bvEisOffsetUniform, eis.offsetU, eis.offsetV)
+        GLES20.glUniform1f(bvEisZoomInvUniform, eis.zoomInv)
+        if (bvEisRotUniform >= 0) GLES20.glUniform2f(bvEisRotUniform, eis.cosRoll, eis.sinRoll)
+        if (bvFrameSizeUniform >= 0) GLES20.glUniform2f(bvFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
         bokehPyramidReady = true
@@ -1900,8 +1894,7 @@ class CustomVideoPipeline(private val context: Context) {
 
     private fun drawBlitPass(
         transform: YuvAspectCropCalculator.RenderTargetTransform,
-        eisOffset: Pair<Float, Float>,
-        eisZoomInv: Float,
+        eis: EisFrameTransform,
         checkErr: Boolean
     ) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -1933,8 +1926,10 @@ class CustomVideoPipeline(private val context: Context) {
         if (bMaskConfidenceUniform >= 0) GLES20.glUniform1f(bMaskConfidenceUniform, currentMaskConfidence)
         GLES20.glUniform1i(bMaskRotUniform, uploadedMaskRotDeg)
         GLES20.glUniform1f(bMaskMirrorUniform, if (uploadedMaskMirrorX) 1f else 0f)
-        GLES20.glUniform2f(bEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(bEisZoomInvUniform, eisZoomInv)
+        GLES20.glUniform2f(bEisOffsetUniform, eis.offsetU, eis.offsetV)
+        GLES20.glUniform1f(bEisZoomInvUniform, eis.zoomInv)
+        if (bEisRotUniform >= 0) GLES20.glUniform2f(bEisRotUniform, eis.cosRoll, eis.sinRoll)
+        if (bFrameSizeUniform >= 0) GLES20.glUniform2f(bFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
         GLES20.glUniform1f(bBokehReadyUniform, if (bokehPyramidReady) 1f else 0f)
         GLES20.glUniform1f(bBokehStyleUniform, activeBokehStyle.shaderFactor)
 
@@ -1967,8 +1962,7 @@ class CustomVideoPipeline(private val context: Context) {
     private fun drawFusedYuvPass(
         frame: YuvFrameSlot,
         transform: YuvAspectCropCalculator.RenderTargetTransform,
-        eisOffset: Pair<Float, Float>,
-        eisZoomInv: Float,
+        eis: EisFrameTransform,
         checkErr: Boolean
     ) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -1995,8 +1989,10 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1f(fAdvancedDenoiseUniform, activeVideoNoiseReduction)
         GLES20.glUniform1f(fSharpnessUniform, activeVideoSharpness)
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
-        GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(fEisZoomInvUniform, eisZoomInv)
+        GLES20.glUniform2f(fEisOffsetUniform, eis.offsetU, eis.offsetV)
+        GLES20.glUniform1f(fEisZoomInvUniform, eis.zoomInv)
+        if (fEisRotUniform >= 0) GLES20.glUniform2f(fEisRotUniform, eis.cosRoll, eis.sinRoll)
+        if (fFrameSizeUniform >= 0) GLES20.glUniform2f(fFrameSizeUniform, frame.width.toFloat(), frame.height.toFloat())
         GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
         if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
@@ -2023,15 +2019,12 @@ class CustomVideoPipeline(private val context: Context) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
-            val eisOffset = calculateEisOffset(
+            val eis = calculateEisTransform(
                 motionTimestampNs = frame.motionTimestampNs,
                 width = frame.width,
-                height = frame.height,
-                rotationDegrees = previewOutputRotationDegrees
+                height = frame.height
             )
-            // Both fused and multi-pass renderers consume the same per-frame readiness.
-            // Never zoom/crop the image merely because the settings toggle is ON.
-            val eisZoomInv = if (eisCorrectionReady) (1f / 1.08f) else 1.0f
+            eisLastTransform = eis
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = SystemClock.elapsedRealtime()
             }
@@ -2297,7 +2290,7 @@ class CustomVideoPipeline(private val context: Context) {
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
-                    drawFusedYuvPass(frame, transforms.encoder, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
+                    drawFusedYuvPass(frame, transforms.encoder, eis = eis, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -2314,7 +2307,7 @@ class CustomVideoPipeline(private val context: Context) {
                         check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                             "eglMakeCurrent(preview) failed"
                         }
-                        drawFusedYuvPass(frame, transforms.preview, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = false)
+                        drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = false)
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
@@ -2322,7 +2315,7 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                     }
                 } else {
-                    drawFusedYuvPass(frame, transforms.preview, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
+                    drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
@@ -2359,10 +2352,16 @@ class CustomVideoPipeline(private val context: Context) {
                     GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
                 }
                 if (pEisOffsetUniform >= 0) {
-                    GLES20.glUniform2f(pEisOffsetUniform, eisOffset.first, eisOffset.second)
+                    GLES20.glUniform2f(pEisOffsetUniform, eis.offsetU, eis.offsetV)
                 }
                 if (pEisZoomInvUniform >= 0) {
-                    GLES20.glUniform1f(pEisZoomInvUniform, eisZoomInv)
+                    GLES20.glUniform1f(pEisZoomInvUniform, eis.zoomInv)
+                }
+                if (pEisRotUniform >= 0) {
+                    GLES20.glUniform2f(pEisRotUniform, eis.cosRoll, eis.sinRoll)
+                }
+                if (pFrameSizeUniform >= 0) {
+                    GLES20.glUniform2f(pFrameSizeUniform, frame.width.toFloat(), frame.height.toFloat())
                 }
                 if (pRotationUniform >= 0) {
                     GLES20.glUniform1i(pRotationUniform, 0)
@@ -2375,14 +2374,14 @@ class CustomVideoPipeline(private val context: Context) {
 
                 // Pass 1.5: Downscaled separable foreground-excluded optical bokeh pyramid (only when active)
                 if (activeBokehLevel > 0.05f && hasUploadedMask) {
-                    drawBokehPyramidPasses(eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
+                    drawBokehPyramidPasses(eis = eis, checkErr = checkErr)
                 } else {
                     bokehPyramidReady = false
                 }
 
                 // Pass 2: Independent target crop/orientation/mirror directly from the uncropped sensor FBO.
                 if (videoEncoder != null) {
-                    drawBlitPass(transforms.encoder, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
+                    drawBlitPass(transforms.encoder, eis = eis, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -2399,7 +2398,7 @@ class CustomVideoPipeline(private val context: Context) {
                         check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                             "eglMakeCurrent(preview) failed"
                         }
-                        drawBlitPass(transforms.preview, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = false)
+                        drawBlitPass(transforms.preview, eis = eis, checkErr = false)
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
@@ -2407,7 +2406,7 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                     }
                 } else {
-                    drawBlitPass(transforms.preview, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
+                    drawBlitPass(transforms.preview, eis = eis, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
@@ -2420,11 +2419,18 @@ class CustomVideoPipeline(private val context: Context) {
             val totalOk = processedFrames.incrementAndGet()
             if (gyroEisEnabled && (totalOk == 1L || totalOk % 120L == 0L)) {
                 val tracker = gyroTrackerForEis
+                val rollDeg = Math.toDegrees(eis.rollRadians.toDouble())
                 Log.i(
                     "[EIS+]",
-                    "gpuFrame=$totalOk active=${tracker?.isActive == true} samples=${tracker?.sampleCount ?: 0} " +
-                        "motionTs=${frame.motionTimestampNs} offsetPx=(${"%.2f".format(Locale.US, eisOffset.first * frame.width)}, " +
-                        "${"%.2f".format(Locale.US, eisOffset.second * frame.height)}) crop=1.08x"
+                    "gpuFrame=$totalOk state=${if (!eis.active) "idle" else if (eis.holding) "hold" else "active"} " +
+                        "tsSrc=${if (eisClockSync.isRealtimeSource) "REALTIME" else "BRIDGED"} " +
+                        "sensorOrient=${eisSensorOrientationDeg} front=$activeIsFrontCamera " +
+                        "gyroHz=${"%.0f".format(Locale.US, tracker?.estimatedHz ?: 0f)} " +
+                        "samples=${tracker?.sampleCount ?: 0} zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x " +
+                        "crop=${"%.3f".format(Locale.US, eis.cropZoom)}x " +
+                        "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)}, ${"%.2f".format(Locale.US, eis.rawCorrectionPxY)}) " +
+                        "roll=${"%.2f".format(Locale.US, rollDeg)}deg " +
+                        "integrated=${eisEngine.integratedFrames} held=${eisEngine.heldFrames}"
                 )
             }
             if (!loggedFirstGpuProcessed) {
@@ -3002,6 +3008,8 @@ class CustomVideoPipeline(private val context: Context) {
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
         pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
         pEisZoomInvUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoomInv")
+        pEisRotUniform = GLES20.glGetUniformLocation(processProgram, "uEisRot")
+        pFrameSizeUniform = GLES20.glGetUniformLocation(processProgram, "uFrameSize")
         pRotationUniform = GLES20.glGetUniformLocation(processProgram, "uRotationDegrees")
         pCropScaleUniform = GLES20.glGetUniformLocation(processProgram, "uCropScale")
 
@@ -3015,6 +3023,8 @@ class CustomVideoPipeline(private val context: Context) {
         bhBokehStyleUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uBokehStyle")
         bhEisOffsetUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisOffset")
         bhEisZoomInvUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisZoomInv")
+        bhEisRotUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisRot")
+        bhFrameSizeUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uFrameSize")
 
         bokehBlurVProgram = buildProgram(BOKEH_PYRAMID_VERTEX_SHADER, BOKEH_DISC_FRAGMENT_SHADER)
         bvPosLoc = GLES20.glGetAttribLocation(bokehBlurVProgram, "aPosition")
@@ -3028,6 +3038,8 @@ class CustomVideoPipeline(private val context: Context) {
         bvBokehStyleUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uBokehStyle")
         bvEisOffsetUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisOffset")
         bvEisZoomInvUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisZoomInv")
+        bvEisRotUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisRot")
+        bvFrameSizeUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uFrameSize")
 
         blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_LOG_LUT_FRAGMENT_SHADER)
         bPosLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
@@ -3059,6 +3071,8 @@ class CustomVideoPipeline(private val context: Context) {
         bMaskMirrorUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskMirrorX")
         bEisOffsetUniform = GLES20.glGetUniformLocation(blitProgram, "uEisOffset")
         bEisZoomInvUniform = GLES20.glGetUniformLocation(blitProgram, "uEisZoomInv")
+        bEisRotUniform = GLES20.glGetUniformLocation(blitProgram, "uEisRot")
+        bFrameSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uFrameSize")
 
         fusedProgram = buildProgram(YUV_FUSED_VERTEX_SHADER, YUV_FUSED_FRAGMENT_SHADER)
         fPosLoc = GLES20.glGetAttribLocation(fusedProgram, "aPosition")
@@ -3075,6 +3089,8 @@ class CustomVideoPipeline(private val context: Context) {
         fColorMatrixModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uColorMatrixMode")
         fEisOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisOffset")
         fEisZoomInvUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisZoomInv")
+        fEisRotUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisRot")
+        fFrameSizeUniform = GLES20.glGetUniformLocation(fusedProgram, "uFrameSize")
         fRotationUniform = GLES20.glGetUniformLocation(fusedProgram, "uRotationDegrees")
         fCropScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uCropScale")
         fMirrorXUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorX")
@@ -3459,6 +3475,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
+            uniform vec2 uEisRot;
+            uniform vec2 uFrameSize;
             varying vec2 vYuvCoord;
             varying vec2 vScreenCoord;
 
@@ -3498,7 +3516,10 @@ class CustomVideoPipeline(private val context: Context) {
             }
 
             void main() {
-                vec2 sampleCoord = (vYuvCoord - vec2(0.5)) * uEisZoomInv + vec2(0.5) + uEisOffset;
+                vec2 pEis = (vYuvCoord - vec2(0.5)) * uFrameSize;
+                vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
+                                 pEis.x * uEisRot.y + pEis.y * uEisRot.x);
+                vec2 sampleCoord = (rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset;
                 sampleCoord = clamp(sampleCoord, vec2(0.001), vec2(0.999));
                 vec3 center = sampleYuvAsRgb(sampleCoord);
                 float cL = luma(center);
@@ -3582,6 +3603,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
+            uniform vec2 uEisRot;
+            uniform vec2 uFrameSize;
             uniform int uLogMode;
             uniform float uUseBt2020;
             uniform float uLutEnabled;
@@ -3639,7 +3662,10 @@ class CustomVideoPipeline(private val context: Context) {
             }
 
             void main() {
-                vec2 sampleCoord = clamp((vYuvCoord - vec2(0.5)) * uEisZoomInv + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
+                vec2 pEis = (vYuvCoord - vec2(0.5)) * uFrameSize;
+                vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
+                                 pEis.x * uEisRot.y + pEis.y * uEisRot.x);
+                vec2 sampleCoord = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
                 vec3 center = sampleYuvAsRgbF(sampleCoord);
                 float cL = lumaF(center);
                 vec3 n1 = sampleYuvAsRgbF(sampleCoord + vec2(uTexelSize.x, 0.0));
@@ -3736,11 +3762,16 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uBokehStyle;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
+            uniform vec2 uEisRot;
+            uniform vec2 uFrameSize;
             varying vec2 vTexCoord;
 
             vec2 fboUvToMaskUv(vec2 fboUv, int rotDeg, float mirrorX) {
                 vec2 sensorTopDown = vec2(fboUv.x, 1.0 - fboUv.y);
-                vec2 eisUv = clamp((sensorTopDown - vec2(0.5)) * uEisZoomInv + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
+                vec2 pEis = (sensorTopDown - vec2(0.5)) * uFrameSize;
+                vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
+                                 pEis.x * uEisRot.y + pEis.y * uEisRot.x);
+                vec2 eisUv = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
                 float sx = eisUv.x;
                 float sy = eisUv.y;
                 vec2 u;
@@ -3797,11 +3828,16 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uBokehStyle;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
+            uniform vec2 uEisRot;
+            uniform vec2 uFrameSize;
             varying vec2 vTexCoord;
 
             vec2 fboUvToMaskUv(vec2 fboUv, int rotDeg, float mirrorX) {
                 vec2 sensorTopDown = vec2(fboUv.x, 1.0 - fboUv.y);
-                vec2 eisUv = clamp((sensorTopDown - vec2(0.5)) * uEisZoomInv + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
+                vec2 pEis = (sensorTopDown - vec2(0.5)) * uFrameSize;
+                vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
+                                 pEis.x * uEisRot.y + pEis.y * uEisRot.x);
+                vec2 eisUv = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
                 float sx = eisUv.x;
                 float sy = eisUv.y;
                 vec2 u;
@@ -3922,6 +3958,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uMaskMirrorX;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
+            uniform vec2 uEisRot;
+            uniform vec2 uFrameSize;
             uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
         """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + """
@@ -3943,7 +3981,10 @@ class CustomVideoPipeline(private val context: Context) {
             // into upright AI mask UV (top-left origin).
             vec2 rawFboUvToMaskUv(vec2 fboUv, int rotDeg, float mirrorX) {
                 vec2 sensorTopDown = vec2(fboUv.x, 1.0 - fboUv.y);
-                vec2 eisUv = clamp((sensorTopDown - vec2(0.5)) * uEisZoomInv + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
+                vec2 pEis = (sensorTopDown - vec2(0.5)) * uFrameSize;
+                vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
+                                 pEis.x * uEisRot.y + pEis.y * uEisRot.x);
+                vec2 eisUv = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
                 float sx = eisUv.x;
                 float sy = eisUv.y;
                 vec2 u;

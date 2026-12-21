@@ -109,6 +109,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -140,6 +141,7 @@ import com.example.ui.components.CameraInfoOverlay
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
 import com.example.ui.components.FaceBeautyPanel
+import com.example.ui.components.FloatingPanelMotion
 import com.example.ui.components.FrostedGlassPanel
 import com.example.ui.components.HiResModeTogglePill
 import com.example.ui.components.InfoCircleIcon
@@ -538,12 +540,26 @@ fun CameraScreen(
     LiveBackdropUpdater(
         backdropState = backdropState,
         active = hasCameraPermission && glassPanelVisible && !state.isSettingsOpen,
-        fps = 18
+        fps = 30
     )
 
-    // Back press closes active floating panel first
+    // Coordinate Back press so an expanded inline quick-setting pill collapses before the sheet closes.
+    var isQuickInlinePickerOpen by remember { mutableStateOf(false) }
+    var quickInlinePickerResetToken by remember { mutableStateOf(0) }
+    LaunchedEffect(state.activePanel) {
+        if (state.activePanel != ActivePanel.QUICK_SETTINGS) {
+            isQuickInlinePickerOpen = false
+        }
+    }
+
+    // Back press closes active inline pill or active floating panel first
     BackHandler(enabled = !state.isSettingsOpen && state.activePanel != ActivePanel.NONE) {
-        viewModel.closePanel()
+        if (state.activePanel == ActivePanel.QUICK_SETTINGS && isQuickInlinePickerOpen) {
+            quickInlinePickerResetToken++
+            isQuickInlinePickerOpen = false
+        } else {
+            viewModel.closePanel()
+        }
     }
 
     // Full-screen UI scaling (50% to 150%, default 100%) applied across the entire app
@@ -637,7 +653,9 @@ fun CameraScreen(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         }
-                    }
+                    },
+                    quickInlinePickerResetToken = quickInlinePickerResetToken,
+                    onQuickInlinePickerExpandedChanged = { isQuickInlinePickerOpen = it }
                 )
             }
         }
@@ -674,7 +692,9 @@ private fun CameraMainViewport(
     onOpenAppSettings: () -> Unit,
     onFocusTap: (Float, Float) -> Unit,
     onShutterClick: () -> Unit,
-    onGalleryClick: () -> Unit
+    onGalleryClick: () -> Unit,
+    quickInlinePickerResetToken: Int = 0,
+    onQuickInlinePickerExpandedChanged: (Boolean) -> Unit = {}
 ) {
     val isVideo = state.isVideoActive
     val isPano = state.activeMoreSubMode == MoreSubMode.PANO
@@ -1215,10 +1235,14 @@ private fun CameraMainViewport(
                 modifier = previewModifier
                     .clip(RoundedCornerShape(if (isVideo) 0.dp else 0.dp))
                     .onGloballyPositioned { coords ->
-                        backdropState.previewBoundsInRoot = Rect(
+                        backdropState.previewCoords = coords
+                        val nextBounds = Rect(
                             offset = coords.positionInRoot(),
                             size = Size(coords.size.width.toFloat(), coords.size.height.toFloat())
                         )
+                        if (backdropState.previewBoundsInRoot != nextBounds) {
+                            backdropState.previewBoundsInRoot = nextBounds
+                        }
                     }
                     .pointerInput(state.activePanel, isMoreSheet) {
                         detectTapGestures { offset ->
@@ -1508,17 +1532,19 @@ private fun CameraMainViewport(
                     )
                 }
 
-                // Hardware info popover (PRO mode) with bouncy pop-in
+                // Hardware info popover (PRO mode) matching reference open/close curves
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.activePanel == ActivePanel.INFO_OVERLAY,
-                    enter = fadeIn(tween(160)) + scaleIn(
-                        initialScale = 0.80f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
+                    enter = fadeIn(tween(150)) + scaleIn(
+                        initialScale = 0.84f,
+                        animationSpec = FloatingPanelMotion.OpenSpring
                     ),
-                    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.85f),
+                    exit = fadeOut(
+                        tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+                    ) + scaleOut(
+                        targetScale = 0.84f,
+                        animationSpec = FloatingPanelMotion.CloseTween
+                    ),
                     modifier = Modifier.align(Alignment.Center)
                 ) {
                     CameraInfoOverlay(
@@ -1651,16 +1677,16 @@ private fun CameraMainViewport(
                             AnimatedContent(
                                 targetState = state.activePanel == ActivePanel.ZOOM_DIAL,
                                 transitionSpec = {
-                                    (fadeIn(tween(170)) + scaleIn(
-                                        initialScale = 0.78f,
+                                    (fadeIn(tween(150)) + scaleIn(
+                                        initialScale = 0.84f,
                                         transformOrigin = TransformOrigin(0.5f, 1f),
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMediumLow
-                                        )
-                                    )) togetherWith (fadeOut(tween(120)) + scaleOut(
-                                        targetScale = 0.85f,
-                                        transformOrigin = TransformOrigin(0.5f, 1f)
+                                        animationSpec = FloatingPanelMotion.OpenSpring
+                                    )) togetherWith (fadeOut(
+                                        tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+                                    ) + scaleOut(
+                                        targetScale = 0.84f,
+                                        transformOrigin = TransformOrigin(0.5f, 1f),
+                                        animationSpec = FloatingPanelMotion.CloseTween
                                     ))
                                 },
                                 label = "video_zoom_transition"
@@ -1714,15 +1740,28 @@ private fun CameraMainViewport(
                             if (isProVideo) {
                                 androidx.compose.animation.AnimatedVisibility(
                                     visible = state.activePanel == ActivePanel.PRO_SLIDER,
-                                    enter = fadeIn(tween(160)) + scaleIn(
+                                    enter = fadeIn(tween(150)) + scaleIn(
                                         initialScale = 0.84f,
                                         transformOrigin = TransformOrigin(0.5f, 1f),
+                                        animationSpec = FloatingPanelMotion.OpenSpring
+                                    ) + slideInVertically(
                                         animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMediumLow
+                                            dampingRatio = 0.78f,
+                                            stiffness = 360f
                                         )
-                                    ) + slideInVertically { it / 3 },
-                                    exit = fadeOut(tween(120)) + slideOutVertically { it / 3 }
+                                    ) { it / 4 },
+                                    exit = fadeOut(
+                                        tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+                                    ) + scaleOut(
+                                        targetScale = 0.84f,
+                                        transformOrigin = TransformOrigin(0.5f, 1f),
+                                        animationSpec = FloatingPanelMotion.CloseTween
+                                    ) + slideOutVertically(
+                                        animationSpec = tween<IntOffset>(
+                                            durationMillis = FloatingPanelMotion.CLOSE_DURATION_MS,
+                                            easing = FloatingPanelMotion.CloseEasing
+                                        )
+                                    ) { it / 4 }
                                 ) {
                                     ProValueSliderPanel(
                                         state = state,
@@ -1767,21 +1806,21 @@ private fun CameraMainViewport(
                             AnimatedContent(
                                 targetState = state.activePanel,
                                 transitionSpec = {
-                                    (fadeIn(tween(170)) + scaleIn(
-                                        initialScale = 0.80f,
+                                    (fadeIn(tween(150)) + scaleIn(
+                                        initialScale = 0.84f,
                                         transformOrigin = TransformOrigin(0.5f, 1f),
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMediumLow
-                                        )
+                                        animationSpec = FloatingPanelMotion.OpenSpring
                                     ) + slideInVertically(
                                         animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMediumLow
+                                            dampingRatio = 0.78f,
+                                            stiffness = 360f
                                         )
-                                    ) { it / 4 }) togetherWith (fadeOut(tween(115)) + scaleOut(
-                                        targetScale = 0.86f,
-                                        transformOrigin = TransformOrigin(0.5f, 1f)
+                                    ) { it / 4 }) togetherWith (fadeOut(
+                                        tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+                                    ) + scaleOut(
+                                        targetScale = 0.84f,
+                                        transformOrigin = TransformOrigin(0.5f, 1f),
+                                        animationSpec = FloatingPanelMotion.CloseTween
                                     ))
                                 },
                                 label = "bottom_preview_control_transition"
@@ -1906,25 +1945,33 @@ private fun CameraMainViewport(
                 }
             }
 
-            // Mode Editor sheet opened by pencil icon on MORE
-            val bouncyEnter = fadeIn(tween(180)) +
+            // Mode Editor & floating glass sheets sharing exact reference open/close curves
+            val bouncyEnter = fadeIn(tween(150)) +
                 scaleIn(
-                    initialScale = 0.82f,
+                    initialScale = 0.84f,
                     transformOrigin = TransformOrigin(0.5f, 1f),
-                    animationSpec = spring(
-                        dampingRatio = 0.84f,
-                        stiffness = 380f
-                    )
+                    animationSpec = FloatingPanelMotion.OpenSpring
                 ) +
                 slideInVertically(
                     animationSpec = spring(
-                        dampingRatio = 0.84f,
-                        stiffness = 380f
+                        dampingRatio = 0.78f,
+                        stiffness = 360f
                     )
                 ) { it / 4 }
-            val snappyExit = fadeOut(tween(130)) +
-                scaleOut(targetScale = 0.86f, transformOrigin = TransformOrigin(0.5f, 1f)) +
-                slideOutVertically { it / 5 }
+            val snappyExit = fadeOut(
+                tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+            ) +
+                scaleOut(
+                    targetScale = 0.84f,
+                    transformOrigin = TransformOrigin(0.5f, 1f),
+                    animationSpec = FloatingPanelMotion.CloseTween
+                ) +
+                slideOutVertically(
+                    animationSpec = tween<IntOffset>(
+                        durationMillis = FloatingPanelMotion.CLOSE_DURATION_MS,
+                        easing = FloatingPanelMotion.CloseEasing
+                    )
+                ) { it / 4 }
 
             androidx.compose.animation.AnimatedVisibility(
                 visible = state.activePanel == ActivePanel.MODE_EDITOR,
@@ -2158,12 +2205,9 @@ private fun CameraMainViewport(
         }
     )
 
-    // 2. Continuous pill-to-menu morph: 6-dot button OR Mode Selector pill -> QuickSettingsPanel
-    val quickSourceRect = if (state.quickMenuSource == QuickMenuSource.MODE_SELECTOR) {
-        activeModePillBounds
-    } else {
-        quickButtonBounds
-    }
+    // 2. Continuous pill-to-menu morph: ALWAYS emerges from bottom-center above active mode pill
+    // (matches reference video even when tapped from the top-right 6-dot button).
+    val quickSourceRect = activeModePillBounds
     MorphingGlassOverlay(
         expanded = isQuickOpen,
         sourceRectInRoot = quickSourceRect,
@@ -2181,9 +2225,7 @@ private fun CameraMainViewport(
         shadowElevation = 20.dp,
         modifier = Modifier.fillMaxSize(),
         collapsedContent = {
-            if (state.quickMenuSource == QuickMenuSource.SIX_DOT) {
-                SixDotMenuIcon(color = PureBlack, size = 19.dp)
-            } else {
+            if (state.quickMenuSource == QuickMenuSource.MODE_SELECTOR) {
                 Text(
                     text = stringResource(state.primaryMode.labelRes),
                     fontFamily = InterFontFamily,
@@ -2216,7 +2258,14 @@ private fun CameraMainViewport(
                 onLutClick = { viewModel.togglePanel(ActivePanel.LUT_PANEL) },
                 onHiResSrToggle = viewModel::toggleHiResMultiFrame,
                 onFaceBeautyClick = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
-                onSwitchCamera = viewModel::switchCamera
+                onSwitchCamera = viewModel::switchCamera,
+                inlinePickerResetKey = isQuickOpen to quickInlinePickerResetToken,
+                onInlinePickerExpandedChanged = onQuickInlinePickerExpandedChanged,
+                onSelectAspectRatio = { viewModel.setAspectRatio(it, closePanel = false) },
+                onSelectTimer = { viewModel.setTimerOption(it, closePanel = false) },
+                onSelectShootingMethod = { viewModel.setShootingMethod(it, closePanel = false) },
+                onSelectNightFrames = { viewModel.setNightBurstFrames(it, closePanel = false) },
+                onSelectPortraitBlur = viewModel::setPortraitBlurLevel
             )
         }
     )

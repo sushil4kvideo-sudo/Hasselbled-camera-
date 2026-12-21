@@ -258,6 +258,8 @@ data class CameraHardwareCaps(
     val supportsRawSensor: Boolean = false,
     val supportsSustainedRawVideo: Boolean = false,
     val supportsVideoStabilization: Boolean = false,
+    val supportsGyroEis: Boolean = false,
+    val supportsOis: Boolean = false,
     val ultraHighResSupported: Boolean = false,
     val maxJpegLabel: String? = null,
     val supports4kVideo: Boolean = false,

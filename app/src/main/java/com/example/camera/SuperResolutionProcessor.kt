@@ -362,20 +362,43 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
 
-    private val samples = mutableListOf<GyroSample>()
+    // Primitive ring buffer: zero heap allocations per high-frequency sensor event (O(1) push/trim).
+    private val capacity = 4096
+    private val timestamps = LongArray(capacity)
+    private val wxBuf = FloatArray(capacity)
+    private val wyBuf = FloatArray(capacity)
+    private val wzBuf = FloatArray(capacity)
+    private var head = 0
+    private var count = 0
+    private val historyWindowNs = 6_000_000_000L
+    private val maxGapNs = 50_000_000L
+
     private val lock = Any()
     private val lifecycleLock = Any()
     @Volatile private var active = false
+    @Volatile private var registeredDelayLabel = "none"
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
-    private val maxSamples = 8192
-    private val historyWindowNs = 6_000_000_000L
 
-    val sampleCount: Int get() = synchronized(lock) { samples.size }
+    val sampleCount: Int get() = synchronized(lock) { count }
     val isActive: Boolean get() = active
     val isAvailable: Boolean get() = gyroSensor != null
+
+    val estimatedHz: Float
+        get() = synchronized(lock) {
+            if (count < 2) return@synchronized 0f
+            val lookback = minOf(count, 64)
+            val newestIdx = indexAt(count - 1)
+            val olderIdx = indexAt(count - lookback)
+            val dtNs = timestamps[newestIdx] - timestamps[olderIdx]
+            if (dtNs <= 0L) 0f else ((lookback - 1) * 1_000_000_000f) / dtNs.toFloat()
+        }
+
     val status: String
-        get() = "sensor=${gyroSensor?.stringType ?: "unavailable"} active=$active samples=$sampleCount"
+        get() = "sensor=${gyroSensor?.stringType ?: "unavailable"} active=$active " +
+            "rate=${registeredDelayLabel} hz=${"%.0f".format(estimatedHz)} samples=$sampleCount"
+
+    private fun indexAt(logicalIndex: Int): Int = (head + logicalIndex) % capacity
 
     fun start(): Boolean = synchronized(lifecycleLock) {
         if (active) return@synchronized true
@@ -388,20 +411,38 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
             return@synchronized false
         }
 
-        synchronized(lock) { samples.clear() }
+        synchronized(lock) {
+            head = 0
+            count = 0
+        }
         val thread = sensorThread?.takeIf { it.isAlive } ?: HandlerThread("ProCamGyroscope").also {
             it.start()
             sensorThread = it
             sensorHandler = Handler(it.looper)
         }
         val handler = sensorHandler ?: Handler(thread.looper).also { sensorHandler = it }
-        val registered = runCatching {
+
+        // Prefer SENSOR_DELAY_FASTEST (needs HIGH_SAMPLING_RATE_SENSORS on API 31+);
+        // fall back cleanly to 5000us (200Hz) if rejected or throws SecurityException.
+        var registered = runCatching {
             sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)
         }.onFailure {
-            Log.e("[EIS+]", "Gyroscope listener registration threw", it)
+            Log.w("[EIS+]", "SENSOR_DELAY_FASTEST registration rejected; falling back to 200Hz", it)
         }.getOrDefault(false)
+        registeredDelayLabel = if (registered) "fastest" else "fallback_200hz"
+        if (!registered) {
+            registered = runCatching {
+                sm.registerListener(this, sensor, 5_000, handler)
+            }.onFailure {
+                Log.e("[EIS+]", "Gyroscope 200Hz listener registration threw", it)
+            }.getOrDefault(false)
+        }
         active = registered
-        Log.i("[EIS+]", "Gyroscope registration=${if (registered) "success" else "failed"} sensor=${sensor.stringType}")
+        Log.i(
+            "[EIS+]",
+            "Gyroscope registration=${if (registered) "success" else "failed"} " +
+                "sensor=${sensor.stringType} mode=$registeredDelayLabel"
+        )
         registered
     }
 
@@ -423,22 +464,104 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     }
 
     /**
+     * Zero-allocation continuous 3-axis trapezoidal gyro integration across `[fromNs, toNs]`.
+     * Writes integrated `(rx, ry, rz)` radians into [outDeltaRad] (length >= 3).
+     * Returns `false` if bracketing samples are missing or any gap exceeds [maxGapNs].
+     */
+    fun integrateInterval(fromNs: Long, toNs: Long, outDeltaRad: DoubleArray): Boolean {
+        if (fromNs <= 0L || toNs <= fromNs || outDeltaRad.size < 3) return false
+        synchronized(lock) {
+            if (count < 2) return false
+            // Binary search last logical index with timestamp <= fromNs
+            var low = 0
+            var high = count
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                val ts = timestamps[indexAt(mid)]
+                if (ts <= fromNs) low = mid + 1 else high = mid
+            }
+            var leftLog = low - 1
+            if (leftLog < 0 || leftLog >= count - 1) return false
+
+            var lIdx = indexAt(leftLog)
+            var rIdx = indexAt(leftLog + 1)
+            var lt = timestamps[lIdx]
+            var rt = timestamps[rIdx]
+            if (lt > fromNs || rt < fromNs || rt - lt > maxGapNs) return false
+
+            val startSpan = (rt - lt).toDouble()
+            val startT = if (startSpan > 0.0) ((fromNs - lt).toDouble() / startSpan).coerceIn(0.0, 1.0) else 0.0
+            var prevX = wxBuf[lIdx] + (wxBuf[rIdx] - wxBuf[lIdx]) * startT
+            var prevY = wyBuf[lIdx] + (wyBuf[rIdx] - wyBuf[lIdx]) * startT
+            var prevZ = wzBuf[lIdx] + (wzBuf[rIdx] - wzBuf[lIdx]) * startT
+
+            var cursorNs = fromNs
+            var accX = 0.0
+            var accY = 0.0
+            var accZ = 0.0
+
+            while (cursorNs < toNs) {
+                if (rt - lt > maxGapNs) return false
+                val segEndNs = if (rt < toNs) rt else toNs
+                if (segEndNs <= cursorNs) {
+                    leftLog++
+                    if (leftLog >= count - 1) return false
+                    lIdx = indexAt(leftLog)
+                    rIdx = indexAt(leftLog + 1)
+                    lt = timestamps[lIdx]
+                    rt = timestamps[rIdx]
+                    continue
+                }
+                val span = (rt - lt).toDouble()
+                val t = if (span > 0.0) ((segEndNs - lt).toDouble() / span).coerceIn(0.0, 1.0) else 0.0
+                val nextX = wxBuf[lIdx] + (wxBuf[rIdx] - wxBuf[lIdx]) * t
+                val nextY = wyBuf[lIdx] + (wyBuf[rIdx] - wyBuf[lIdx]) * t
+                val nextZ = wzBuf[lIdx] + (wzBuf[rIdx] - wzBuf[lIdx]) * t
+                val dt = (segEndNs - cursorNs) / 1_000_000_000.0
+                accX += (prevX + nextX) * 0.5 * dt
+                accY += (prevY + nextY) * 0.5 * dt
+                accZ += (prevZ + nextZ) * 0.5 * dt
+
+                cursorNs = segEndNs
+                prevX = nextX
+                prevY = nextY
+                prevZ = nextZ
+                if (cursorNs < toNs) {
+                    leftLog++
+                    if (leftLog >= count - 1) return false
+                    lIdx = indexAt(leftLog)
+                    rIdx = indexAt(leftLog + 1)
+                    lt = timestamps[lIdx]
+                    rt = timestamps[rIdx]
+                }
+            }
+            outDeltaRad[0] = accX
+            outDeltaRad[1] = accY
+            outDeltaRad[2] = accZ
+            return cursorNs == toNs
+        }
+    }
+
+    /**
      * Returns recent RMS angular speed (rad/s) over the last [windowMs] milliseconds.
      * Used by Night Mode preview planner to avoid motion blur during handheld capture.
      */
-    fun recentAngularSpeedRadPerSec(windowMs: Long = 350L): Float {
-        val snap = synchronized(lock) { samples.toList() }
-        if (snap.isEmpty()) return 0f
-        val cutoff = snap.last().timestampNs - windowMs * 1_000_000L
+    fun recentAngularSpeedRadPerSec(windowMs: Long = 350L): Float = synchronized(lock) {
+        if (count == 0) return@synchronized 0f
+        val lastIdx = indexAt(count - 1)
+        val cutoff = timestamps[lastIdx] - windowMs * 1_000_000L
         var sumSq = 0.0
-        var count = 0
-        for (i in snap.lastIndex downTo 0) {
-            val sample = snap[i]
-            if (sample.timestampNs < cutoff) break
-            sumSq += (sample.wx * sample.wx + sample.wy * sample.wy + sample.wz * sample.wz).toDouble()
-            count++
+        var n = 0
+        for (i in count - 1 downTo 0) {
+            val idx = indexAt(i)
+            if (timestamps[idx] < cutoff) break
+            val wx = wxBuf[idx]
+            val wy = wyBuf[idx]
+            val wz = wzBuf[idx]
+            sumSq += (wx * wx + wy * wy + wz * wz).toDouble()
+            n++
         }
-        return if (count > 0) kotlin.math.sqrt(sumSq / count).toFloat() else 0f
+        if (n > 0) kotlin.math.sqrt(sumSq / n).toFloat() else 0f
     }
 
     /**
@@ -465,26 +588,27 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         rotationDegrees = rotationDegrees
     )
 
-    /**
-     * Copy only the bracketing samples and samples inside this frame interval. The old
-     * implementation copied the entire six-second gyro history for every video frame.
-     */
     private fun snapshotForInterval(fromNs: Long, toNs: Long): List<GyroSample> =
         synchronized(lock) {
-            if (samples.size < 2 || fromNs <= 0L || toNs <= fromNs) {
+            if (count < 2 || fromNs <= 0L || toNs <= fromNs) {
                 return@synchronized emptyList()
             }
             var low = 0
-            var high = samples.size
+            var high = count
             while (low < high) {
                 val mid = (low + high) ushr 1
-                if (samples[mid].timestampNs <= fromNs) low = mid + 1 else high = mid
+                if (timestamps[indexAt(mid)] <= fromNs) low = mid + 1 else high = mid
             }
             val start = (low - 1).coerceAtLeast(0)
             var end = low
-            while (end < samples.size && samples[end].timestampNs < toNs) end++
-            val last = end.coerceAtMost(samples.lastIndex)
-            samples.subList(start, last + 1).toList()
+            while (end < count && timestamps[indexAt(end)] < toNs) end++
+            val last = end.coerceAtMost(count - 1)
+            val result = ArrayList<GyroSample>(last - start + 1)
+            for (i in start..last) {
+                val idx = indexAt(i)
+                result.add(GyroSample(timestamps[idx], wxBuf[idx], wyBuf[idx], wzBuf[idx]))
+            }
+            result
         }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -503,11 +627,24 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
 
         synchronized(lock) {
             val timestamp = event.timestamp
-            if (samples.isNotEmpty() && timestamp <= samples.last().timestampNs) return
-            samples.add(GyroSample(timestamp, wx, wy, wz))
+            if (count > 0 && timestamp <= timestamps[indexAt(count - 1)]) return
+
+            if (count == capacity) {
+                head = (head + 1) % capacity
+                count--
+            }
+            val writeIdx = indexAt(count)
+            timestamps[writeIdx] = timestamp
+            wxBuf[writeIdx] = wx
+            wyBuf[writeIdx] = wy
+            wzBuf[writeIdx] = wz
+            count++
+
             val cutoff = timestamp - historyWindowNs
-            while (samples.size > 2 && samples.first().timestampNs < cutoff) samples.removeAt(0)
-            while (samples.size > maxSamples) samples.removeAt(0)
+            while (count > 2 && timestamps[head] < cutoff) {
+                head = (head + 1) % capacity
+                count--
+            }
         }
     }
 

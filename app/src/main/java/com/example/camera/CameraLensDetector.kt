@@ -114,7 +114,10 @@ data class DetectedLensInfo(
     val accessNote: String? = null,
     val videoColorCaps: VideoColorCaps = VideoColorCaps(),
     val availableApertures: List<Float> = emptyList(),
-    val isBackwardCompatible: Boolean = true
+    val isBackwardCompatible: Boolean = true,
+    val sensorOrientation: Int = if (isFront) 270 else 90,
+    val supportsOis: Boolean = false,
+    val isTimestampSourceRealtime: Boolean = false
 ) {
     /** Unique identity key preserving logical parent + physical sub-camera distinction. */
     val identityKey: String
@@ -611,6 +614,16 @@ class CameraLensDetector(private val context: Context) {
 
         val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
         val hasStab = stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+        val hasOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (isFront) 270 else 90
+        val tsSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+        val isRealtimeTs = tsSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        Log.i(
+            "[EIS+]",
+            "Lens ${physicalId ?: cameraId} (front=$isFront): sensorOrient=${sensorOrientation}deg " +
+                "tsSource=${if (isRealtimeTs) "REALTIME" else "UNKNOWN"} halEis=$hasStab ois=$hasOis"
+        )
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
@@ -693,7 +706,10 @@ class CameraLensDetector(private val context: Context) {
             switchMethod = LensSwitchMethod.STANDALONE_CAMERA_ID,
             videoColorCaps = VideoColorCapabilityProbe.probe(chars),
             availableApertures = apertures?.toList()?.distinct()?.sorted().orEmpty(),
-            isBackwardCompatible = isBackwardCompatible
+            isBackwardCompatible = isBackwardCompatible,
+            sensorOrientation = sensorOrientation,
+            supportsOis = hasOis,
+            isTimestampSourceRealtime = isRealtimeTs
         )
     }
 

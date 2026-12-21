@@ -277,8 +277,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setAspectRatio(option: AspectRatioOption) {
-        _uiState.update { it.copy(aspectRatio = option, activePanel = ActivePanel.NONE) }
+    fun setAspectRatio(option: AspectRatioOption, closePanel: Boolean = true) {
+        _uiState.update {
+            it.copy(
+                aspectRatio = option,
+                activePanel = if (closePanel) ActivePanel.NONE else it.activePanel
+            )
+        }
     }
 
     fun cycleAspectRatio() {
@@ -297,8 +302,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setTimerOption(option: TimerOption) {
-        _uiState.update { it.copy(timerOption = option, activePanel = ActivePanel.NONE) }
+    fun setTimerOption(option: TimerOption, closePanel: Boolean = true) {
+        _uiState.update {
+            it.copy(
+                timerOption = option,
+                activePanel = if (closePanel) ActivePanel.NONE else it.activePanel
+            )
+        }
     }
 
     fun cycleTimerOption() {
@@ -309,8 +319,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setShootingMethod(method: ShootingMethod) {
-        _uiState.update { it.copy(shootingMethod = method, activePanel = ActivePanel.NONE) }
+    fun setShootingMethod(method: ShootingMethod, closePanel: Boolean = true) {
+        _uiState.update {
+            it.copy(
+                shootingMethod = method,
+                activePanel = if (closePanel) ActivePanel.NONE else it.activePanel
+            )
+        }
         if (method != ShootingMethod.TAP) {
             showToast("${method.label} capture indicator enabled")
         }
@@ -406,8 +421,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setNightBurstFrames(frames: Int) {
-        _uiState.update { it.copy(nightBurstFrames = frames.coerceIn(3, 7), activePanel = ActivePanel.NONE) }
+    fun setNightBurstFrames(frames: Int, closePanel: Boolean = true) {
+        _uiState.update {
+            it.copy(
+                nightBurstFrames = frames.coerceIn(3, 7),
+                activePanel = if (closePanel) ActivePanel.NONE else it.activePanel
+            )
+        }
         showToast("Night capture: $frames frames")
     }
 
