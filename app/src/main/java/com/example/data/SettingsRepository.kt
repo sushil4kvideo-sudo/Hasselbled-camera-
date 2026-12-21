@@ -135,7 +135,7 @@ class SettingsRepository(private val context: Context) {
                 } ?: CompositionGrid.OFF,
                 showLevelIndicator = prefs[Keys.SHOW_LEVEL] ?: false,
                 shutterSound = prefs[Keys.SHUTTER_SOUND] ?: true,
-                mirrorSelfie = prefs[Keys.MIRROR_SELFIE] ?: false,
+                mirrorSelfie = prefs[Keys.MIRROR_SELFIE] ?: true,
                 locationTags = prefs[Keys.LOCATION_TAGS] ?: true,
                 photoFormat = prefs[Keys.PHOTO_FORMAT]?.let {
                     runCatching { PhotoFormat.valueOf(it) }.getOrNull()
