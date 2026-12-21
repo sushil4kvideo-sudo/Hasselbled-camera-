@@ -1013,8 +1013,13 @@ class CameraEngine(private val context: Context) {
             .setResolutionSelector(previewResSelector)
             .setTargetRotation(displayRotEnum)
             .setMirrorMode(
-                if (state.settings.mirrorSelfie) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY
-                else MirrorMode.MIRROR_MODE_OFF
+                // Do not mirror the live video viewfinder. The Mirror Selfie preference
+                // remains available for still-photo preview/capture only.
+                if (state.isFrontCamera && !state.isVideoActive && state.settings.mirrorSelfie) {
+                    MirrorMode.MIRROR_MODE_ON_FRONT_ONLY
+                } else {
+                    MirrorMode.MIRROR_MODE_OFF
+                }
             )
 
         // Refresh sensor active array & orientation for real-time normalized face rect projection
@@ -1900,7 +1905,8 @@ class CameraEngine(private val context: Context) {
             previewHeight = outHeight,
             previewRotationDegrees = orientationHint,
             isFrontCamera = state.isFrontCamera,
-            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
+            // Front-camera video must show the real scene orientation; never apply selfie mirroring.
+            mirrorPreview = false,
             lowLightBoost = state.lowLightVideoBoost,
             logProfile = profile,
             bakedLutData = lutData,
@@ -3708,7 +3714,8 @@ class CameraEngine(private val context: Context) {
             previewWidth = latestYuvPreviewWidth,
             previewHeight = latestYuvPreviewHeight,
             isFrontCamera = state.isFrontCamera,
-            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
+            // Front-camera video must show the real scene orientation; never apply selfie mirroring.
+            mirrorPreview = false,
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
@@ -3972,14 +3979,14 @@ class CameraEngine(private val context: Context) {
         latestYuvPreviewOrientationHint = hint
         yuvVideoPipeline.updatePreviewOrientation(
             orientationHint = hint,
-            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
+            mirrorPreview = state.isFrontCamera && !state.isVideoActive && state.settings.mirrorSelfie
         )
     }
 
     fun updateMirrorPreference(state: CameraUiState) {
         yuvVideoPipeline.updatePreviewOrientation(
             orientationHint = latestYuvPreviewOrientationHint,
-            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
+            mirrorPreview = state.isFrontCamera && !state.isVideoActive && state.settings.mirrorSelfie
         )
     }
 
