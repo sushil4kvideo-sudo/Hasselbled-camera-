@@ -123,6 +123,13 @@ class Camera2SpecialCapture(private val context: Context) {
         yuvDevice != null && yuvPrimarySession != null
     }
 
+    fun markMgcEisUnavailable(reason: String) {
+        mgcEisRequested = true
+        mgcEisStatus = "UNAVAILABLE"
+        mgcEisUnavailableReason = reason
+        Log.w("[MGC_EIS+]", reason)
+    }
+
     fun mgcEisDiagnosticsSnapshot(): String = buildString {
         appendLine("MGC EIS+ status=$mgcEisStatus")
         appendLine("requested=$mgcEisRequested")
@@ -1026,6 +1033,13 @@ class Camera2SpecialCapture(private val context: Context) {
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization && activeMgcEisSession?.isOperational != true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    activeMgcEisSession?.isOperational == true && mgcEisCoordinator.shouldRequestOisSamples
+                ) {
+                    runCatching {
+                        set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CaptureRequest.STATISTICS_OIS_DATA_MODE_ON)
+                    }
+                }
                 set(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     if (applyHalEis) {
@@ -1497,7 +1511,7 @@ class Camera2SpecialCapture(private val context: Context) {
     fun stopNativeYuvVideoSession() {
         activeMgcEisSession?.stop()
         activeMgcEisSession = null
-        if (mgcEisRequested) {
+        if (mgcEisRequested && mgcEisStatus != "UNAVAILABLE") {
             mgcEisStatus = "STOPPED"
             mgcEisUnavailableReason = "Recording session stopped."
         }

@@ -4631,6 +4631,11 @@ class CameraEngine(private val context: Context) {
 
         if (matchedConfig == null || !matchedConfig.verifiedYuvStream) {
             val msg = "No verified YUV_420_888 stream available for ${state.videoResolution.label} on this lens"
+            if (state.settings.videoStabilization) {
+                specialCapture.markMgcEisUnavailable(
+                    "MGC EIS+ unavailable: no verified Camera2 YUV stream for the selected ${if (state.isFrontCamera) "front" else "rear"} lens at ${state.videoResolution.label}."
+                )
+            }
             Log.e(yuvTag, msg)
             onError(msg)
             return

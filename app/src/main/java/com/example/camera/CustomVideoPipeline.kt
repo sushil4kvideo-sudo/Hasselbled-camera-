@@ -2466,6 +2466,7 @@ class CustomVideoPipeline(private val context: Context) {
                     mgcEisMesh.draw(
                         positionLocation = pPosLoc,
                         textureCoordinateLocation = pYuvTexLoc,
+                        screenCoordinateLocation = pScreenTexLoc,
                         rowHomographies = requireNotNull(frame.mgcRowHomographies)
                     )
                 } else {
