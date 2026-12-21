@@ -3411,6 +3411,7 @@ class CameraEngine(private val context: Context) {
                 frames = burstFrames,
                 gyroTracker = gyroTracker,
                 focalLengthPx = focalLengthPx,
+                mirrorDisplayHorizontal = state.isFrontCamera && state.settings.mirrorSelfie,
                 onProgress = { msg ->
                     scope.launch { reportProgress(true, msg) }
                 }
@@ -3419,10 +3420,6 @@ class CameraEngine(private val context: Context) {
 
             val sr = srResult.getOrNull()
             if (sr != null) {
-                if (state.isFrontCamera) {
-                    val normalized = normalizeSavedJpegMirror(sr.uri, state.settings.mirrorSelfie)
-                    if (!normalized) Log.w("[SR_50MP]", "Front selfie SR normalization failed; original EXIF retained")
-                }
                 val detailFlag = if (sr.hasGenuineSubpixelDiversity) "subpx" else "low-shift"
                 lastSuperResSummary = "${sr.timings.toSummary()} | ${sr.alignedFrameCount}/${sr.inputFrameCount}f"
                 lastPhotoCaptureInfo = "${sr.savedWidth}×${sr.savedHeight} (${String.format(Locale.US, "%.1f", sr.megapixels)} MP · ${sr.alignedFrameCount}/${sr.inputFrameCount}f SR · $detailFlag · ${sr.timings.totalMs}ms)"
