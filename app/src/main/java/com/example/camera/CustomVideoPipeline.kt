@@ -1235,7 +1235,7 @@ class CustomVideoPipeline(private val context: Context) {
                     ?: throw IllegalStateException("Cannot open MP4 output descriptor")
                 outputPfd = pfd
                 muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-                    // YUV frames are rotated into final display orientation in the GPU; do not add a second container rotation.
+                    // Encoded pixels stay in the codec's native landscape buffer orientation; the MP4 rotation metadata presents the clip upright.
                     // Keep encoded pixels in the codec's native landscape buffer orientation.
                     // The MP4 container carries the sensor-to-display rotation exactly once.
                     setOrientationHint(orientationHintDegrees)
