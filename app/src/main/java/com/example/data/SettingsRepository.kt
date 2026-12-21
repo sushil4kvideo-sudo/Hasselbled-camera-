@@ -16,6 +16,7 @@ import com.example.camera.MasterFormat
 import com.example.camera.MasterStyleRegistry
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 
 private val Context.cameraSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "pro_camera_settings"
@@ -30,6 +31,7 @@ class SettingsRepository(private val context: Context) {
         val SHOW_LEVEL = booleanPreferencesKey("show_level")
         val SHUTTER_SOUND = booleanPreferencesKey("shutter_sound")
         val MIRROR_SELFIE = booleanPreferencesKey("mirror_selfie")
+        val MIRROR_SELFIE_DEFAULT_MIGRATED = booleanPreferencesKey("mirror_selfie_default_migrated_v1")
         val LOCATION_TAGS = booleanPreferencesKey("location_tags")
         val PHOTO_FORMAT = stringPreferencesKey("photo_format")
         val PRESERVE_SETTINGS = booleanPreferencesKey("preserve_settings")
@@ -62,7 +64,18 @@ class SettingsRepository(private val context: Context) {
         val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
     }
 
-    val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map { prefs ->
+    val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data
+        .onStart {
+            // Existing installs previously defaulted this preference to false. Upgrade them
+            // once to the expected mirror-style selfie behavior while preserving future toggles.
+            context.cameraSettingsDataStore.edit { prefs ->
+                if (prefs[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] != true) {
+                    prefs[Keys.MIRROR_SELFIE] = true
+                    prefs[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] = true
+                }
+            }
+        }
+        .map { prefs ->
         CameraSettings(
             watermarkEnabled = prefs[Keys.WATERMARK_ENABLED] ?: false,
             watermarkText = prefs[Keys.WATERMARK_TEXT] ?: "Shot on Pro Camera",
@@ -71,7 +84,7 @@ class SettingsRepository(private val context: Context) {
             } ?: CompositionGrid.OFF,
             showLevelIndicator = prefs[Keys.SHOW_LEVEL] ?: false,
             shutterSound = prefs[Keys.SHUTTER_SOUND] ?: true,
-            mirrorSelfie = prefs[Keys.MIRROR_SELFIE] ?: false,
+            mirrorSelfie = prefs[Keys.MIRROR_SELFIE] ?: true,
             locationTags = prefs[Keys.LOCATION_TAGS] ?: true,
             photoFormat = prefs[Keys.PHOTO_FORMAT]?.let {
                 runCatching { PhotoFormat.valueOf(it) }.getOrNull()
