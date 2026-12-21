@@ -13,6 +13,8 @@ import android.media.ExifInterface
 import android.media.Image
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -222,37 +224,159 @@ object FrameQualityScorer {
 }
 
 /**
- * Lightweight gyroscope recorder capturing angular velocity during burst acquisition
- * to seed image registration with physical camera shake vectors.
+ * Pure time-domain gyro integration used by the video stabilizer. Camera image timestamps and
+ * SensorEvent timestamps are not guaranteed to share an epoch on every device, so callers must
+ * first map camera timestamps onto elapsed-realtime before asking for a motion estimate.
+ */
+internal data class GyroSample(
+    val timestampNs: Long,
+    val wx: Float,
+    val wy: Float,
+    val wz: Float
+)
+
+internal object GyroMotionMath {
+    private const val MAX_SENSOR_GAP_NS = 50_000_000L
+
+    /**
+     * Integrates angular velocity only across the requested interval, interpolating both ends.
+     * Returning zero for incomplete/stale coverage is safer than applying a guessed correction.
+     */
+    fun estimatePixelShift(
+        samples: List<GyroSample>,
+        fromNs: Long,
+        toNs: Long,
+        focalLengthPx: Float,
+        rotationDegrees: Int = 0
+    ): Pair<Float, Float> {
+        if (fromNs <= 0L || toNs <= fromNs || focalLengthPx <= 1f || samples.size < 2) {
+            return 0f to 0f
+        }
+        var leftIndex = samples.indexOfLast { it.timestampNs <= fromNs }
+        if (leftIndex < 0 || leftIndex >= samples.lastIndex) return 0f to 0f
+
+        var left = samples[leftIndex]
+        var right = samples[leftIndex + 1]
+        if (left.timestampNs > fromNs || right.timestampNs < fromNs ||
+            right.timestampNs - left.timestampNs > MAX_SENSOR_GAP_NS
+        ) return 0f to 0f
+
+        fun interpolate(a: GyroSample, b: GyroSample, timestampNs: Long): DoubleArray {
+            val span = (b.timestampNs - a.timestampNs).toDouble()
+            val t = ((timestampNs - a.timestampNs).toDouble() / span).coerceIn(0.0, 1.0)
+            return doubleArrayOf(
+                a.wx + (b.wx - a.wx) * t,
+                a.wy + (b.wy - a.wy) * t,
+                a.wz + (b.wz - a.wz) * t
+            )
+        }
+
+        var cursorNs = fromNs
+        var rate = interpolate(left, right, cursorNs)
+        var rotationX = 0.0
+        var rotationY = 0.0
+        while (cursorNs < toNs) {
+            if (right.timestampNs - left.timestampNs > MAX_SENSOR_GAP_NS) return 0f to 0f
+            val segmentEndNs = minOf(right.timestampNs, toNs)
+            if (segmentEndNs <= cursorNs) {
+                leftIndex++
+                if (leftIndex >= samples.lastIndex) return 0f to 0f
+                left = samples[leftIndex]
+                right = samples[leftIndex + 1]
+                continue
+            }
+            val nextRate = interpolate(left, right, segmentEndNs)
+            val dt = (segmentEndNs - cursorNs) / 1_000_000_000.0
+            rotationX += (rate[0] + nextRate[0]) * 0.5 * dt
+            rotationY += (rate[1] + nextRate[1]) * 0.5 * dt
+            cursorNs = segmentEndNs
+            rate = nextRate
+            if (cursorNs < toNs) {
+                leftIndex++
+                if (leftIndex >= samples.lastIndex) return 0f to 0f
+                left = samples[leftIndex]
+                right = samples[leftIndex + 1]
+            }
+        }
+
+        var dx = (rotationY * focalLengthPx).toFloat().coerceIn(-96f, 96f)
+        var dy = (-rotationX * focalLengthPx).toFloat().coerceIn(-96f, 96f)
+        when (((rotationDegrees % 360) + 360) % 360) {
+            90 -> { val oldX = dx; dx = -dy; dy = oldX }
+            180 -> { dx = -dx; dy = -dy }
+            270 -> { val oldX = dx; dx = dy; dy = -oldX }
+        }
+        return dx to dy
+    }
+}
+
+/**
+ * Gyroscope recorder shared by video EIS, Night Mode and multi-frame capture. Sensor callbacks
+ * run on a dedicated thread so high-rate motion sampling never competes with Compose/UI work.
  */
 class GyroMotionTracker(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
 
-    private data class Sample(val timestampNs: Long, val wx: Float, val wy: Float, val wz: Float)
-    private val samples = mutableListOf<Sample>()
+    private val samples = mutableListOf<GyroSample>()
     private val lock = Any()
+    private val lifecycleLock = Any()
     @Volatile private var active = false
-    private val maxSamples = 4096
-    private val historyWindowNs = 2_000_000_000L
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
+    private val maxSamples = 8192
+    private val historyWindowNs = 6_000_000_000L
 
     val sampleCount: Int get() = synchronized(lock) { samples.size }
+    val isActive: Boolean get() = active
+    val isAvailable: Boolean get() = gyroSensor != null
+    val status: String
+        get() = "sensor=${gyroSensor?.stringType ?: "unavailable"} active=$active samples=$sampleCount"
 
-    fun start() {
-        if (active) return
-        val sm = sensorManager ?: return
-        val sensor = gyroSensor ?: return
-        synchronized(lock) { samples.clear() }
-        active = true
-        runCatching {
-            sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST)
+    fun start(): Boolean = synchronized(lifecycleLock) {
+        if (active) return@synchronized true
+        val sm = sensorManager ?: run {
+            Log.w("[EIS+]", "SensorManager unavailable; software EIS cannot start")
+            return@synchronized false
         }
+        val sensor = gyroSensor ?: run {
+            Log.w("[EIS+]", "Device has no calibrated or uncalibrated gyroscope")
+            return@synchronized false
+        }
+
+        synchronized(lock) { samples.clear() }
+        val thread = sensorThread?.takeIf { it.isAlive } ?: HandlerThread("ProCamGyroscope").also {
+            it.start()
+            sensorThread = it
+            sensorHandler = Handler(it.looper)
+        }
+        val handler = sensorHandler ?: Handler(thread.looper).also { sensorHandler = it }
+        val registered = runCatching {
+            sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)
+        }.onFailure {
+            Log.e("[EIS+]", "Gyroscope listener registration threw", it)
+        }.getOrDefault(false)
+        active = registered
+        Log.i("[EIS+]", "Gyroscope registration=${if (registered) "success" else "failed"} sensor=${sensor.stringType}")
+        registered
     }
 
     fun stop() {
-        if (!active) return
-        active = false
-        runCatching { sensorManager?.unregisterListener(this) }
+        synchronized(lifecycleLock) {
+            active = false
+            runCatching { sensorManager?.unregisterListener(this) }
+        }
+    }
+
+    /** Final owner cleanup; normal stop/start cycles keep the handler thread reusable. */
+    fun close() {
+        stop()
+        synchronized(lifecycleLock) {
+            runCatching { sensorThread?.quitSafely() }
+            sensorThread = null
+            sensorHandler = null
+        }
     }
 
     /**
@@ -262,61 +386,61 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     fun recentAngularSpeedRadPerSec(windowMs: Long = 350L): Float {
         val snap = synchronized(lock) { samples.toList() }
         if (snap.isEmpty()) return 0f
-        val latestTs = snap.last().timestampNs
-        val cutoff = latestTs - windowMs * 1_000_000L
+        val cutoff = snap.last().timestampNs - windowMs * 1_000_000L
         var sumSq = 0.0
-        var cnt = 0
+        var count = 0
         for (i in snap.lastIndex downTo 0) {
-            val s = snap[i]
-            if (s.timestampNs < cutoff) break
-            sumSq += (s.wx * s.wx + s.wy * s.wy + s.wz * s.wz).toDouble()
-            cnt++
+            val sample = snap[i]
+            if (sample.timestampNs < cutoff) break
+            sumSq += (sample.wx * sample.wx + sample.wy * sample.wy + sample.wz * sample.wz).toDouble()
+            count++
         }
-        return if (cnt > 0) kotlin.math.sqrt(sumSq / cnt).toFloat() else 0f
+        return if (count > 0) kotlin.math.sqrt(sumSq / count).toFloat() else 0f
     }
 
     /**
-     * Integrates gyroscope angular velocity between [fromNs] and [toNs] and projects onto
-     * estimated image pixel displacement `(dx, dy)` using focal length in pixels.
+     * Converts integrated pitch/yaw into image-pixel displacement. [rotationDegrees] rotates
+     * device-axis motion into the upright YUV image coordinate system.
      */
-    fun estimatePixelShift(fromNs: Long, toNs: Long, focalLengthPx: Float): Pair<Float, Float> {
-        if (fromNs <= 0L || toNs <= fromNs || focalLengthPx <= 1f) return 0f to 0f
-        val snap: List<Sample> = synchronized(lock) { samples.toList() }
-        if (snap.size < 2) return 0f to 0f
-
-        var rotX = 0.0
-        var rotY = 0.0
-        for (i in 1 until snap.size) {
-            val prev = snap[i - 1]
-            val cur = snap[i]
-            val t0 = maxOf(prev.timestampNs, fromNs)
-            val t1 = minOf(cur.timestampNs, toNs)
-            if (t1 <= t0) continue
-            val dt = (t1 - t0) / 1_000_000_000.0
-            rotX += ((prev.wx + cur.wx) * 0.5) * dt
-            rotY += ((prev.wy + cur.wy) * 0.5) * dt
-        }
-        val dx = (rotY * focalLengthPx).toFloat().coerceIn(-48f, 48f)
-        val dy = (-rotX * focalLengthPx).toFloat().coerceIn(-48f, 48f)
-        return dx to dy
-    }
+    fun estimatePixelShift(
+        fromNs: Long,
+        toNs: Long,
+        focalLengthPx: Float,
+        rotationDegrees: Int = 0
+    ): Pair<Float, Float> = GyroMotionMath.estimatePixelShift(
+        samples = synchronized(lock) { samples.toList() },
+        fromNs = fromNs,
+        toNs = toNs,
+        focalLengthPx = focalLengthPx,
+        rotationDegrees = rotationDegrees
+    )
 
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type != Sensor.TYPE_GYROSCOPE) return
+        if (!active || event == null) return
+        val type = event.sensor.type
+        if (type != Sensor.TYPE_GYROSCOPE && type != Sensor.TYPE_GYROSCOPE_UNCALIBRATED) return
+        val values = event.values
+        if (values.size < 3) return
+        val biasX = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[3] else 0f
+        val biasY = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[4] else 0f
+        val biasZ = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[5] else 0f
+        val wx = values[0] - biasX
+        val wy = values[1] - biasY
+        val wz = values[2] - biasZ
+        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) return
+
         synchronized(lock) {
             val timestamp = event.timestamp
-            samples.add(Sample(timestamp, event.values[0], event.values[1], event.values[2]))
+            if (samples.isNotEmpty() && timestamp <= samples.last().timestampNs) return
+            samples.add(GyroSample(timestamp, wx, wy, wz))
             val cutoff = timestamp - historyWindowNs
-            while (samples.size > 2 && samples.first().timestampNs < cutoff) {
-                samples.removeAt(0)
-            }
+            while (samples.size > 2 && samples.first().timestampNs < cutoff) samples.removeAt(0)
             while (samples.size > maxSamples) samples.removeAt(0)
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 }
-
 /**
  * Pure, unit-testable, LUT-accelerated mathematical core for subpixel alignment,
  * optical flow, exposure normalization, deghosting, and ultra-fast multi-frame SR fusion.
