@@ -365,7 +365,7 @@ class CustomVideoPipeline(private val context: Context) {
     // Some devices deliver AAC output format later than AVC (or never, if AudioRecord fails).
     // Keep early encoded packets until tracks are known instead of silently discarding the GOP.
     private val pendingMuxerSamples = ArrayDeque<PendingEncodedSample>()
-    private var audioFormatFallbackRunnable: Runnable? = null
+    @Volatile private var audioFormatFallbackRunnable: Runnable? = null
     private val maxPendingMuxerSamples = 90
 
     private var encoderInputSurface: Surface? = null
@@ -1259,6 +1259,10 @@ class CustomVideoPipeline(private val context: Context) {
             }
             while (isRecording.get() && !isStopping.get()) {
                 val read = rec.read(buf, 0, buf.size)
+                if (read < 0) {
+                    Log.w(tag, "AudioRecord.read failed: $read; ending AAC input pump")
+                    break
+                }
                 if (read > 0) {
                     // Wait until the first video frame establishes timeline anchor to keep A/V synced
                     if (!ptsTracker.hasAnchor()) {
@@ -1316,6 +1320,7 @@ class CustomVideoPipeline(private val context: Context) {
                 audioFormatFallbackRunnable = null
                 if (!muxerStarted && enableAudio && videoTrackIndex >= 0 && audioTrackIndex < 0) {
                     Log.w(tag, "AAC output format timed out; starting a verified video-only YUV MP4")
+                    runCatching { audioRecord?.stop() }
                     runCatching {
                         startMuxerLocked("AAC format timeout; video-only fallback", forceVideoOnly = true)
                     }.onFailure { err ->
@@ -1425,13 +1430,15 @@ class CustomVideoPipeline(private val context: Context) {
                             if (muxerStarted) {
                                 val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
                                 if (trackIdx >= 0) {
-                                    val dup = data.duplicate()
-                                    dup.position(info.offset)
-                                    dup.limit(info.offset + info.size)
-                                    val bytes = ByteArray(info.size)
-                                    dup.get(bytes)
+                                    val sampleInfo = MediaCodec.BufferInfo().apply {
+                                        set(info.offset, info.size, ptsUs, info.flags)
+                                    }
+                                    val outputBuffer = data.duplicate().apply {
+                                        position(info.offset)
+                                        limit(info.offset + info.size)
+                                    }
                                     runCatching {
-                                        writeMuxerSampleLocked(trackIdx, bytes, ptsUs, info.flags)
+                                        muxer?.writeSampleData(trackIdx, outputBuffer, sampleInfo)
                                     }.onFailure { err ->
                                         Log.e(tag, "Failed writing encoded ${if (isVideo) "video" else "audio"} sample", err)
                                     }
