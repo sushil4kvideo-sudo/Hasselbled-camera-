@@ -562,12 +562,12 @@ class MasterRawCapture(private val context: Context) {
             android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> orientationMatrix.postScale(-1f, 1f)
             android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> orientationMatrix.postScale(1f, -1f)
             android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
-                orientationMatrix.postRotate(90f)
                 orientationMatrix.postScale(-1f, 1f)
+                orientationMatrix.postRotate(270f)
             }
             android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
-                orientationMatrix.postRotate(270f)
                 orientationMatrix.postScale(-1f, 1f)
+                orientationMatrix.postRotate(90f)
             }
         }
         val upright = if (exifOrientation == android.media.ExifInterface.ORIENTATION_NORMAL) {
