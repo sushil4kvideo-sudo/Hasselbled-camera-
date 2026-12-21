@@ -118,7 +118,11 @@ data class DetectedLensInfo(
 ) {
     /** Unique identity key preserving logical parent + physical sub-camera distinction. */
     val identityKey: String
-        get() = if (physicalId != null) "${cameraId}:phys:$physicalId" else "${cameraId}:pub"
+        get() = when {
+            physicalId != null -> "${cameraId}:phys:$physicalId"
+            isStandalonePublic -> "${cameraId}:pub"
+            else -> "${cameraId}:probed"
+        }
 
     val parentLogicalCameraId: String?
         get() = if (physicalId != null) cameraId else null
@@ -221,7 +225,15 @@ class CameraLensDetector(private val context: Context) {
     fun discoverAll(): AuxiliaryDiscoveryReport {
         val publicIds = runCatching { cameraManager.cameraIdList.toList() }.getOrDefault(emptyList())
         val publicIdSet = publicIds.toSet()
-        val probedIds = probeAdditionalRearCameraIds(publicIdSet)
+        // Physical IDs reported by logical cameras are queryable through getCameraCharacteristics(),
+        // but are not standalone IDs that can be passed to openCamera(). Exclude them from numeric probing.
+        val logicalPhysicalIdsForProbe = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            publicIds.flatMap { id ->
+                runCatching { cameraManager.getCameraCharacteristics(id).physicalCameraIds }
+                    .getOrDefault(emptySet())
+            }.toSet()
+        } else emptySet()
+        val probedIds = probeAdditionalRearCameraIds(publicIdSet + logicalPhysicalIdsForProbe)
         val enumerationIds = (publicIds + probedIds).distinct()
         val logicalPhysicalMap = mutableMapOf<String, Set<String>>()
         val physicalIdErrors = mutableMapOf<String, String>()
@@ -525,11 +537,11 @@ class CameraLensDetector(private val context: Context) {
                             (lens.physicalId == null && existing.physicalId != null && !existing.isLogicalMultiCamera)
                     }
                     else -> {
-                        // Prefer direct standalone public ID; for hidden physical IDs, prefer explicit
-                        // OutputConfiguration.setPhysicalCameraId routing when parent zoom range cannot reach it,
-                        // or logical zoomRatio when supported by parent zoom range.
+                        // Prefer a directly public sensor, then logical zoom, then the documented
+                        // physical-output route over a numeric probe that may only be queryable metadata.
                         (lens.isStandalonePublic && lens.physicalId == null && existing.physicalId != null) ||
-                            (lens.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO && existing.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG)
+                            (lens.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO && existing.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG) ||
+                            (lens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG && existing.switchMethod == LensSwitchMethod.PROBED_CAMERA_ID)
                     }
                 }
                 if (preferNew) {
