@@ -3154,9 +3154,9 @@ class CustomVideoPipeline(private val context: Context) {
                         runCatching {
                             val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
                             caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
-                                caps.videoCapabilities.areSizeAndRateSupported(
+                                caps.videoCapabilities?.areSizeAndRateSupported(
                                     encoderWidth, encoderHeight, targetFps.toDouble()
-                                )
+                                ) == true
                         }.getOrDefault(false)
                 }
         }.getOrDefault(emptyList())
