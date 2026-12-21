@@ -1643,9 +1643,19 @@ class CameraEngine(private val context: Context) {
             releaseYuvPreviewSurface()
 
             if (state.settings.videoStabilization) {
-                gyroTracker.start()
+                val gyroStarted = gyroTracker.start()
+                if (!gyroStarted) {
+                    Log.w(
+                        "[EIS+]",
+                        "Gyro EIS unavailable (" + gyroTracker.status +
+                            "); using Camera2 HAL EIS when this lens supports it"
+                    )
+                } else {
+                    Log.i("[EIS+]", "Software gyro EIS active: " + gyroTracker.status)
+                }
             } else {
                 gyroTracker.stop()
+                Log.i("[EIS+]", "Video stabilization disabled by user")
             }
 
             previewView.provideOutputSurface { surface, outWidth, outHeight ->
@@ -1699,9 +1709,10 @@ class CameraEngine(private val context: Context) {
                             onStandbyError = { detail ->
                                 Log.w(lensTag, "Standby lens stream unavailable; standard lens switching remains available: $detail")
                             },
-                            // Digital EIS+ is applied inside the shared GPU shader using gyro motion.
-                            // Do not stack HAL EIS crop on top of the software stabilization crop.
-                            videoStabilizationEnabled = false,
+                            // Prefer the gyro-driven GPU path. Use HAL EIS only if sensor sampling
+                            // could not be registered; never stack both crops on the same frame.
+                            videoStabilizationEnabled = state.settings.videoStabilization &&
+                                !gyroTracker.isActive && lens.supportsVideoStabilization,
                             includeYuvOutput = true,
                             includeJpegOutput = false,
                             includeYuvInRepeatingRequest = true,
@@ -2070,7 +2081,7 @@ class CameraEngine(private val context: Context) {
             cameraId = lens.cameraId,
             physicalId = lens.physicalId,
             gyroTracker = gyroTracker,
-            enableGyroEis = state.settings.videoStabilization,
+            enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
@@ -4298,7 +4309,7 @@ class CameraEngine(private val context: Context) {
         _instantNativePreviewIsUltraWide.value = false
         latestInstantLensPreviewView?.setActiveUltraWide(false)
         runCatching { latestInstantLensPreviewView?.releasePreviewSurfaces() }
-        runCatching { gyroTracker.stop() }
+        runCatching { gyroTracker.close() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()
             portraitImageAnalysis?.clearAnalyzer()
