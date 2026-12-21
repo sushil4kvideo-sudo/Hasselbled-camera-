@@ -187,6 +187,7 @@ fun CameraScreen(
     val glLutPreviewView = remember { GlLutPreviewView(context) }
     val yuvPreviewView = remember { YuvPreviewView(context) }
     cameraEngine.setYuvPreviewView(yuvPreviewView)
+    var cameraReadyEpoch by remember { mutableStateOf(0) }
 
     LaunchedEffect(
         state.isVideoActive,
@@ -300,7 +301,8 @@ fun CameraScreen(
                 glLutPreviewView = glLutPreviewView,
                 yuvPreviewView = yuvPreviewView,
                 onFacesDetected = viewModel::updateTrackedFaces,
-                onLensSwitchFallback = viewModel::onLensSwitchFallback
+                onLensSwitchFallback = viewModel::onLensSwitchFallback,
+                onCameraReady = { cameraReadyEpoch += 1 }
             )
         }
     }
@@ -486,6 +488,7 @@ fun CameraScreen(
                     state = state,
                     hasCameraPermission = hasCameraPermission,
                     cameraEngine = cameraEngine,
+                    cameraReadyEpoch = cameraReadyEpoch,
                     previewView = previewView,
                     glLutPreviewView = glLutPreviewView,
                     yuvPreviewView = yuvPreviewView,
@@ -544,11 +547,21 @@ fun CameraScreen(
     }
 }
 
+private data class PendingLensZoomTransition(
+    val targetLensIndex: Int,
+    val requestedAtReadyEpoch: Int,
+    val startZoom: Float,
+    val targetZoom: Float,
+    val minZoom: Float,
+    val maxZoom: Float
+)
+
 @Composable
 private fun CameraMainViewport(
     state: CameraUiState,
     hasCameraPermission: Boolean,
     cameraEngine: CameraEngine,
+    cameraReadyEpoch: Int,
     previewView: PreviewView,
     glLutPreviewView: GlLutPreviewView,
     yuvPreviewView: YuvPreviewView,
@@ -629,6 +642,7 @@ private fun CameraMainViewport(
     }
 
     var handoffLogZoomDelta by remember { mutableStateOf(0f) }
+    var pendingLensZoomTransition by remember { mutableStateOf<PendingLensZoomTransition?>(null) }
 
     fun selectRearLensWithTransition(index: Int, targetZoom: Float) {
         val option = state.hardwareCaps.rearLensOptions.getOrNull(index)
@@ -643,28 +657,46 @@ private fun CameraMainViewport(
             }
         ).coerceAtLeast(0.4f)
 
-        if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
-            val minZoom = minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f)
-            val maxZoom = state.hardwareCaps.maxZoom.coerceAtLeast(minZoom)
-            viewModel.selectRearLens(index, targetZoom, initialZoomRatio = startEquivalentZoom)
-            runZoomStopAnimation(startEquivalentZoom, targetZoom, minZoom, maxZoom)
-            return
-        }
-
-        val maxLocalZoom = state.hardwareCaps.maxZoom.coerceAtLeast(1.0f)
-        val targetLocalStart = com.example.camera.lensHandoffStartZoom(
-            currentEquivalentZoom = startEquivalentZoom,
-            targetLensEquivalent = targetZoom.coerceAtLeast(0.4f),
-            minLocalZoom = 1.0f,
-            maxLocalZoom = maxLocalZoom
-        )
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
-        handoffLogZoomDelta = 0f
-        // Start the new sensor at the crop that matches the previous field of view, then
-        // smoothly zoom to its native 1x. This avoids the immediate 2x -> 1x visual jump.
+        pendingLensZoomTransition = null
+        val maxLocalZoom = state.hardwareCaps.maxZoom.coerceAtLeast(1.0f)
+        val targetLocalStart: Float
+        val animationTarget: Float
+        val animationMin: Float
+        val animationMax: Float
+        if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            targetLocalStart = startEquivalentZoom.coerceIn(
+                minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f),
+                state.hardwareCaps.maxZoom.coerceAtLeast(2.0f)
+            )
+            animationTarget = targetZoom
+            animationMin = minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f)
+            animationMax = state.hardwareCaps.maxZoom.coerceAtLeast(animationMin)
+        } else {
+            targetLocalStart = com.example.camera.lensHandoffStartZoom(
+                currentEquivalentZoom = startEquivalentZoom,
+                targetLensEquivalent = targetZoom.coerceAtLeast(0.4f),
+                minLocalZoom = 1.0f,
+                maxLocalZoom = maxLocalZoom
+            )
+            animationTarget = 1.0f
+            animationMin = 1.0f
+            animationMax = maxLocalZoom
+            handoffLogZoomDelta = 0f
+        }
+
+        // Hold the matched field-of-view on the destination sensor until CameraX/Camera2
+        // confirms its repeating preview is live. Only then animate to the final zoom stop.
         viewModel.selectRearLens(index, targetZoom, initialZoomRatio = targetLocalStart)
-        runZoomStopAnimation(targetLocalStart, 1.0f, 1.0f, maxLocalZoom)
+        pendingLensZoomTransition = PendingLensZoomTransition(
+            targetLensIndex = index,
+            requestedAtReadyEpoch = cameraReadyEpoch,
+            startZoom = targetLocalStart,
+            targetZoom = animationTarget,
+            minZoom = animationMin,
+            maxZoom = animationMax
+        )
         previewHandoffJob = lensTransitionScope.launch {
             previewHandoffProgress.snapTo(0f)
             previewHandoffProgress.animateTo(
@@ -677,6 +709,23 @@ private fun CameraMainViewport(
     val latestZoomForPinch = rememberUpdatedState(state.zoomRatio)
     val latestZoomInput = rememberUpdatedState<(Float) -> Unit> { ratio ->
         applyZoomFromUser(ratio)
+    }
+
+    LaunchedEffect(cameraReadyEpoch, state.selectedRearLensIndex, pendingLensZoomTransition) {
+        val pending = pendingLensZoomTransition ?: return@LaunchedEffect
+        if (state.selectedRearLensIndex != pending.targetLensIndex) {
+            pendingLensZoomTransition = null
+            return@LaunchedEffect
+        }
+        if (cameraReadyEpoch > pending.requestedAtReadyEpoch) {
+            pendingLensZoomTransition = null
+            runZoomStopAnimation(
+                pending.startZoom,
+                pending.targetZoom,
+                pending.minZoom,
+                pending.maxZoom
+            )
+        }
     }
 
     val handoffEnvelope = kotlin.math.sin(kotlin.math.PI * previewHandoffProgress.value)
