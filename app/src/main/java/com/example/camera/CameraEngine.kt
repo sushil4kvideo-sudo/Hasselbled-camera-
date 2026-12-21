@@ -2594,6 +2594,12 @@ class CameraEngine(private val context: Context) {
             yuvVideoPipeline.stop {
                 scope.launch {
                     usingYuvVideoRecording = false
+                    if (latestYuvPreviewState?.isVideoActive == true &&
+                        specialCapture.isNativePhysicalSessionActive() &&
+                        latestYuvPreviewSurface?.isValid == true
+                    ) {
+                        restartYuvPreviewAfterRecording()
+                    }
                 }
             }
         }
@@ -2615,6 +2621,7 @@ class CameraEngine(private val context: Context) {
                 specialCapture.stopNativeYuvVideoSession()
             }
             releaseTempNativeSurface()
+            releaseYuvPreviewSurface()
             if (usingYuvVideoRecording || yuvVideoPipeline.isBusy) {
                 yuvVideoPipeline.abort()
             }
