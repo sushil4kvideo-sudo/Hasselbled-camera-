@@ -160,14 +160,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setZoomRatio(zoom: Float) {
-        val caps = _uiState.value.hardwareCaps
-        val minZ = caps.minZoom.coerceAtLeast(0.4f)
+        val state = _uiState.value
+        val caps = state.hardwareCaps
+        val selectedOpt = caps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+        val minZ = if (selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
+        } else {
+            caps.minZoom.coerceAtLeast(0.4f)
+        }
         val maxZ = caps.maxZoom.coerceAtLeast(minZ.coerceAtLeast(1.0f))
         val clamped = zoom.coerceIn(minZ, maxZ)
         _uiState.update { it.copy(zoomRatio = clamped) }
     }
 
-    fun selectRearLens(index: Int, targetZoom: Float) {
+    fun selectRearLens(index: Int, targetZoom: Float, initialZoomRatio: Float? = null) {
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
         val caps = _uiState.value.hardwareCaps
         val targetOpt = caps.rearLensOptions.getOrNull(index)
@@ -178,7 +184,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 // Standalone and OutputConfiguration.setPhysicalCameraId sensors run at their own native 1.0x FOV
                 isStandaloneOrPhysical -> 1.0f
                 // Logical zoom-ratio switching must NOT clamp against stale minZoom from a different camera ID
-                isLogicalSwitch -> targetZoom.coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
+                isLogicalSwitch -> (initialZoomRatio ?: targetZoom).coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
                 else -> targetZoom.coerceIn(
                     caps.minZoom.coerceAtLeast(0.4f),
                     caps.maxZoom.coerceAtLeast(1.0f)
