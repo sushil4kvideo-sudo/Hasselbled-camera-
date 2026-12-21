@@ -184,6 +184,8 @@ class CameraEngine(private val context: Context) {
     val instantNativePreviewVisible: StateFlow<Boolean> = _instantNativePreviewVisible.asStateFlow()
     private val _instantNativePreviewIsUltraWide = MutableStateFlow(false)
     val instantNativePreviewIsUltraWide: StateFlow<Boolean> = _instantNativePreviewIsUltraWide.asStateFlow()
+    @Volatile private var instantPhotoLensSwitchPending = false
+    @Volatile private var skipNextPhotoNativeLiveControls = false
     private var boundInstantVideoSwitchEnabled: Boolean? = null
     private var activeYuvRecordingFps: Int = 30
     private var activeYuvRecordingOutputWidth: Int = 0
@@ -290,7 +292,8 @@ class CameraEngine(private val context: Context) {
 
             _instantNativePreviewVisible.value = false
             _instantNativePreviewIsUltraWide.value = primaryLens.lensType == LensType.ULTRA_WIDE
-            view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
+            // A new Camera2 session is setup, not a user lens switch: don't animate stale frames.
+            view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value, animate = false)
             view.providePreviewSurfaces(
                 mainSize = mainSize,
                 ultraWideSize = ultraSize,
@@ -732,9 +735,14 @@ class CameraEngine(private val context: Context) {
             usingNativeCam2Session &&
             specialCapture.isInstantYuvInputReady()
 
-    fun switchRearLensInstantly(index: Int, targetZoomRatio: Float): Boolean {
+    fun switchRearLensInstantly(
+        index: Int,
+        targetZoomRatio: Float,
+        onComplete: ((Boolean) -> Unit)? = null
+    ): Boolean {
         val state = latestCameraUiState ?: return false
-        if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
+        if (instantPhotoLensSwitchPending ||
+            !state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
             !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady()
         ) return false
         val target = resolveActiveRearLens(index) ?: return false
@@ -749,30 +757,90 @@ class CameraEngine(private val context: Context) {
             .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
         val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
             (state.isVideoActive && state.flashMode == FlashMode.ON)
-        if (!specialCapture.applyNativeControls(
-                evIndex = evIndex,
-                torchOn = torchOn,
-                zoomRatio = targetZoomRatio.coerceAtLeast(1.0f)
-            )
-        ) {
-            // Do not show a destination TextureView if its active Camera2 request was rejected.
+        val zoom = targetZoomRatio.coerceAtLeast(1.0f)
+
+        fun restorePreviousLens() {
             specialCapture.switchActiveYuvInput(previousLens)
             activeNativeRearLens = previousLens
             latestYuvPreviewLens = previousLens
             setInstantNativePreviewSource(previousLens)
+        }
+
+        fun commitTargetLens() {
+            activeNativeRearLens = target
+            latestYuvPreviewLens = target
+            setInstantNativePreviewSource(target)
+            activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
+            boundLensKey = "rear_${target.identityKey}"
+            boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+            activePhysicalIdVerified = target.physicalId
+            if (!state.isVideoActive) skipNextPhotoNativeLiveControls = true
+            lastLensSwitchError = null
+            lastAppliedZoomRatio = zoom
+        }
+
+        // Photo preview was freezing briefly because Camera2 replaced its repeating request
+        // synchronously from the UI thread. Dispatch this Photo-only request off-main; once the
+        // camera accepts it, reveal the already-streaming destination TextureView. Video keeps
+        // its proven synchronous path so recording handoff timing is unchanged.
+        if (!state.isVideoActive && onComplete != null) {
+            instantPhotoLensSwitchPending = true
+            scope.launch {
+                var requestAccepted = false
+                try {
+                    requestAccepted = withContext(Dispatchers.IO) {
+                        runCatching {
+                            specialCapture.applyNativeControls(
+                                evIndex = evIndex,
+                                torchOn = torchOn,
+                                zoomRatio = zoom
+                            )
+                        }.getOrDefault(false)
+                    }
+                    if (!requestAccepted) {
+                        restorePreviousLens()
+                        runCatching { onComplete(false) }
+                        return@launch
+                    }
+
+                    commitTargetLens()
+                    val caps = runCatching {
+                        withContext(Dispatchers.Default) { queryHardwareCapsNative(target) }
+                    }.getOrNull()
+                    if (caps != null) runCatching { onCapsCallback?.invoke(caps) }
+                    runCatching { onComplete(true) }
+                } catch (error: Throwable) {
+                    if (requestAccepted) {
+                        // The camera accepted its request; keep the valid target stream selected.
+                        commitTargetLens()
+                        runCatching { onComplete(true) }
+                    } else {
+                        restorePreviousLens()
+                        Log.w(lensTag, "Photo instant lens handoff failed before request acceptance", error)
+                        runCatching { onComplete(false) }
+                    }
+                } finally {
+                    instantPhotoLensSwitchPending = false
+                }
+            }
+            return true
+        }
+
+        if (!specialCapture.applyNativeControls(
+                evIndex = evIndex,
+                torchOn = torchOn,
+                zoomRatio = zoom
+            )
+        ) {
+            // Do not show a destination TextureView if its active Camera2 request was rejected.
+            restorePreviousLens()
+            onComplete?.invoke(false)
             return false
         }
 
-        activeNativeRearLens = target
-        latestYuvPreviewLens = target
-        setInstantNativePreviewSource(target)
-        activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
-        boundLensKey = "rear_${target.identityKey}"
-        boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
-        activePhysicalIdVerified = target.physicalId
-        lastLensSwitchError = null
-        lastAppliedZoomRatio = targetZoomRatio
+        commitTargetLens()
         runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(target)) }
+        onComplete?.invoke(true)
         return true
     }
 
@@ -2549,6 +2617,14 @@ class CameraEngine(private val context: Context) {
         }
 
         if (usingNativeCam2Session) {
+            // The Photo handoff already submitted these exact controls on Dispatchers.IO.
+            // Consume this one state-driven callback rather than replacing the same repeating
+            // request again on the UI thread.
+            if (!state.isVideoActive && skipNextPhotoNativeLiveControls) {
+                skipNextPhotoNativeLiveControls = false
+                lastAppliedZoomRatio = state.zoomRatio
+                return
+            }
             val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
             val evIdx = (state.evValue / evStep).roundToInt()
                 .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
