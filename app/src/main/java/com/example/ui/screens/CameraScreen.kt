@@ -885,7 +885,7 @@ private fun CameraMainViewport(
 
         // The alternate lens is already live: swap its warmed Camera2 session/readers directly.
         // This also permits the same handoff while recording; no recorder/session restart occurs.
-        if (cameraEngine.switchRearLensInstantly(index)) {
+        if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal)) {
             // Both native TextureViews already have live frames. Do not snapshot/scale/fade
             // the shared YUV viewfinder: the engine has swapped the visible sensor surface.
             viewModel.selectRearLens(
