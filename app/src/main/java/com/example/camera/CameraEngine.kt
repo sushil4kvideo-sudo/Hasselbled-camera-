@@ -234,8 +234,10 @@ class CameraEngine(private val context: Context) {
                 _instantNativePreviewVisible.value = true
             }
         }
-        view.onPreviewSurfaceDestroyed = {
-            _instantNativePreviewVisible.value = false
+        view.onPreviewSurfaceDestroyed = { isUltraWide ->
+            if (isUltraWide == _instantNativePreviewIsUltraWide.value) {
+                _instantNativePreviewVisible.value = false
+            }
         }
         view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
     }
@@ -475,7 +477,12 @@ class CameraEngine(private val context: Context) {
         val standby = discoveryReport.rearLenses
             .filter { it.lensType == standbyType && it.identityKey != selectedLens.identityKey }
             .sortedByDescending { candidate ->
-                if (candidate.isStandalonePublic) 2 else if (candidate.physicalId != null) 1 else 0
+                when {
+                    candidate.cameraId == selectedLens.cameraId && candidate.physicalId != null -> 4
+                    candidate.physicalId != null -> 3
+                    candidate.isStandalonePublic -> 2
+                    else -> 1
+                }
             }
             .firstOrNull(::canRunTogether) ?: return null
         val standbyConfig = resolveVerifiedVideoConfig(standby, primaryConfig.resolution)
