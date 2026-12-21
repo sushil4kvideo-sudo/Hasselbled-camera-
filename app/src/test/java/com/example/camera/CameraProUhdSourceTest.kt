@@ -47,4 +47,34 @@ class CameraProUhdSourceTest {
 
         assertTrue(coords.contentEquals(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)))
     }
+    @Test
+    fun cropsRotatedFourThreeInputToPortraitNineSixteenWithoutStretching() {
+        val scale = YuvAspectCropCalculator.textureScale(
+            inputWidth = 3264,
+            inputHeight = 2448,
+            outputWidth = 2160,
+            outputHeight = 3840,
+            rotationDegrees = 90
+        )
+
+        // After rotation the source is 3:4; a 9:16 portrait output crops
+        // 25% from the oriented horizontal axis instead of squeezing it.
+        assertEquals(0.75f, scale[0], 0.0001f)
+        assertEquals(1f, scale[1], 0.0001f)
+    }
+
+    @Test
+    fun cropsUnrotatedFourThreeInputToPortraitNineSixteenWithoutStretching() {
+        val scale = YuvAspectCropCalculator.textureScale(
+            inputWidth = 3264,
+            inputHeight = 2448,
+            outputWidth = 2160,
+            outputHeight = 3840,
+            rotationDegrees = 0
+        )
+
+        assertEquals(0.421875f, scale[0], 0.0001f)
+        assertEquals(1f, scale[1], 0.0001f)
+    }
+
 }
