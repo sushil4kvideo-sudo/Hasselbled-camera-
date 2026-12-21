@@ -66,7 +66,21 @@ android {
   androidResources {
     noCompress += "tflite"
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        // Robolectric fetches android-all jars at test runtime, independently of Gradle's
+        // dependency mirrors. Use the Asia-Pacific Google Maven Central mirror to avoid
+        // Maven Central's intermittent CI rate limits.
+        it.systemProperty(
+          "robolectric.dependency.repo.url",
+          "https://maven-central-asia.storage-download.googleapis.com/maven2/"
+        )
+        it.systemProperty("robolectric.dependency.repo.id", "google-maven-central-asia")
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
