@@ -1856,9 +1856,21 @@ class CameraEngine(private val context: Context) {
 
         val needNativePhysicalSession = !state.isFrontCamera &&
             requiresNativeCamera2LensSession(targetLens)
+        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val metaCamId = targetLens?.physicalId ?: targetLens?.cameraId
+        val probeChars = metaCamId?.let { id ->
+            runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
+        }
+        val timingChars = targetLens?.cameraId?.let { id ->
+            runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
+        } ?: probeChars
+        val enableEisPlus = state.settings.videoStabilization &&
+            yuvVideoPipeline.canUseEisPlus(probeChars, timingChars)
+        // EIS+ requires native Camera2 timestamps and per-frame TotalCaptureResult metadata.
+        val useNativeYuvSession = needNativePhysicalSession || enableEisPlus || usingNativeCam2Session
 
-        // On CameraX path, prefer the actual negotiated ImageAnalysis resolution over theoretical config
-        val negotiatedCamXSize = if (!needNativePhysicalSession) {
+        // On the plain CameraX route, prefer the actual negotiated ImageAnalysis resolution.
+        val negotiatedCamXSize = if (!useNativeYuvSession) {
             yuvImageAnalysis?.resolutionInfo?.resolution
         } else null
         val targetW = negotiatedCamXSize?.width ?: matchedConfig.width
@@ -1879,18 +1891,11 @@ class CameraEngine(private val context: Context) {
         }
         val bitrate = matchedConfig.maxBitrateBps
         val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
-        val metaCamId = targetLens?.physicalId ?: targetLens?.cameraId
         val orientationHint = computeOrientationHint(
             cameraId = metaCamId,
             isFront = state.isFrontCamera,
             displayRotDeg = displayRotDeg
         )
-        val probeChars = metaCamId?.let { id ->
-            runCatching {
-                (context.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(id)
-            }.getOrNull()
-        }
-
         usingYuvVideoRecording = true
         lastYuvStageLabel = "Preparing"
         lastVideoPipelineStatus = "Starting YUV_420_888 ${targetW}x${targetH} @ ${targetFps}fps"
@@ -1918,7 +1923,7 @@ class CameraEngine(private val context: Context) {
         Log.i(
             yuvTag,
             "Requesting YUV recording: lens=${targetLens?.identityKey} route=$activeLensRouteLabel " +
-                "nativeLensRoute=$needNativePhysicalSession req=${matchedConfig.width}x${matchedConfig.height} " +
+                "nativeLensRoute=$needNativePhysicalSession nativeYuv=$useNativeYuvSession eisPlus=$enableEisPlus req=${matchedConfig.width}x${matchedConfig.height} " +
                 "negotiated=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
                 "log=${logProfile.shortLabel} prefer10b=$prefer10BitHevc bakedLut=${bakedLutName ?: "none"} " +
                 "encoder=${matchedConfig.encoderName}"
@@ -1958,13 +1963,15 @@ class CameraEngine(private val context: Context) {
             physicalId = targetLens?.physicalId,
             requestedResolutionLabel = requestedResLabel,
             cameraCharacteristics = probeChars,
+            timingCameraCharacteristics = timingChars,
+            enableEisPlus = enableEisPlus,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
                 dispatchCapsUpdate()
             },
             onReady = {
                 scope.launch {
-                    if (needNativePhysicalSession && targetLens != null) {
+                    if (useNativeYuvSession && targetLens != null) {
                         // The lens preview deliberately has no YUV reader. Re-open the session
                         // with YUV only when recording begins.
                         specialCapture.stopNativeYuvVideoSession()
@@ -2033,6 +2040,11 @@ class CameraEngine(private val context: Context) {
                             startNative(previewSurface)
                         }
                     } else {
+                        if (usingNativeCam2Session) {
+                            specialCapture.stopNativeYuvVideoSession()
+                            usingNativeCam2Session = false
+                            activeNativeRearLens = null
+                        }
                         val analysis = yuvImageAnalysis
                         if (analysis == null) {
                             usingYuvVideoRecording = false
@@ -2084,11 +2096,15 @@ class CameraEngine(private val context: Context) {
     fun stopVideoRecording(playSound: Boolean) {
         if (usingYuvVideoRecording || yuvVideoPipeline.isBusy) {
             yuvImageAnalysis?.clearAnalyzer()
-            if (usingNativeCam2Session) {
+            val keepNativeFeedForEisDrain = usingNativeCam2Session && yuvVideoPipeline.isEisPlusActive
+            if (usingNativeCam2Session && !keepNativeFeedForEisDrain) {
                 specialCapture.attachYuvPipelineToActiveSession(null, 0)
             }
-            // Keep usingYuvVideoRecording = true until async muxer finalization finishes
+            // Keep the Camera2 stream alive until EIS+ consumes its final look-ahead frames.
             yuvVideoPipeline.stop {
+                if (keepNativeFeedForEisDrain) {
+                    specialCapture.attachYuvPipelineToActiveSession(null, 0)
+                }
                 scope.launch {
                     usingYuvVideoRecording = false
                 }

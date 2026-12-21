@@ -11,10 +11,17 @@ plugins {
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
+  ndkVersion = "29.0.14206865"
+
 
   defaultConfig {
     applicationId = "com.aistudio.procamera.kxmpzr"
     minSdk = 24
+    externalNativeBuild {
+      cmake {
+        cppFlags += "-std=c++17"
+      }
+    }
     targetSdk = 37
     versionCode = 1
     versionName = "1.0"
@@ -67,6 +74,13 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.22.1"
+    }
   }
 }
 

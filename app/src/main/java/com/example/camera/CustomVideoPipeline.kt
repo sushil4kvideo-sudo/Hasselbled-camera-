@@ -29,8 +29,13 @@ import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.media.MediaMetadataRetriever
 import androidx.camera.core.ImageProxy
+import com.example.camera.stabilization.RealtimeStabilizationCoordinator
+import com.example.camera.stabilization.StabilizationImageReader
+import com.example.camera.stabilization.StabilizationUseCase
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -93,18 +98,20 @@ data class YuvPipelineStats(
     val lastGpuError: String? = null,
     val finalMp4Width: Int = 0,
     val finalMp4Height: Int = 0,
-    val finalMp4DurationMs: Long = 0L
+    val finalMp4DurationMs: Long = 0L,
+    val eisPlusEnabled: Boolean = false
 ) {
     fun toSummaryLine(): String {
         val matchTag = if (nativeResolutionMatch) "native" else "scaled/mismatch"
         val logTag = if (logProfileLabel != "Off") " · $logProfileLabel" else ""
         val lutTag = if (!bakedLutName.isNullOrBlank()) " · LUT:$bakedLutName" else ""
+        val eisTag = if (eisPlusEnabled) " · EIS+" else ""
         val mp4Tag = if (finalMp4Width > 0 && finalMp4Height > 0) {
             " · MP4:${finalMp4Width}x${finalMp4Height}(${finalMp4DurationMs}ms)"
         } else ""
         val errTag = if (gpuErrorCount > 0L) " · glErr=$gpuErrorCount" else ""
         val fpsTag = if (actualFps > 0f) String.format(Locale.US, " %.1ffps", actualFps) else ""
-        return "$colorSpaceLabel ${bitDepth}b ${actualInputWidth}x${actualInputHeight} -> ${encoderWidth}x${encoderHeight} ($matchTag)$fpsTag$logTag$lutTag · $processedFrames gpu / $encodedFrameCount enc / $droppedFrames drop$errTag$mp4Tag · $codecName"
+        return "$colorSpaceLabel ${bitDepth}b ${actualInputWidth}x${actualInputHeight} -> ${encoderWidth}x${encoderHeight} ($matchTag)$fpsTag$eisTag$logTag$lutTag · $processedFrames gpu / $encodedFrameCount enc / $droppedFrames drop$errTag$mp4Tag · $codecName"
     }
 }
 
@@ -318,6 +325,8 @@ class CustomVideoPipeline(private val context: Context) {
         var uPixelStride: Int = 0
         var vRowStride: Int = 0
         var vPixelStride: Int = 0
+        var hasStabilizationTransform: Boolean = false
+        val rowHomographies: FloatArray = FloatArray(EisPlusGlMesh.ROW_COUNT * 9)
 
         fun ensureCapacity(w: Int, h: Int, maxRowSpan: Int) {
             val yCap = w * h
@@ -328,6 +337,80 @@ class CustomVideoPipeline(private val context: Context) {
             if (rowScratch.size < maxRowSpan) rowScratch = ByteArray(maxRowSpan)
             width = w
             height = h
+        }
+    }
+
+    private val eisCoordinator = RealtimeStabilizationCoordinator(context)
+    @Volatile private var eisSession: RealtimeStabilizationCoordinator.Session? = null
+    @Volatile private var eisPlusEnabled = false
+    @Volatile private var eisPlusRuntimeActive = false
+    @Volatile private var eisDraining = false
+    @Volatile private var eisDrainTargetSequence: Long? = null
+    @Volatile private var eisStopCallback: (() -> Unit)? = null
+    private val eisDrainScheduled = AtomicBoolean(false)
+    @Volatile private var eisDrainTimeoutRunnable: Runnable? = null
+    private var eisMesh: EisPlusGlMesh? = null
+
+    val isEisPlusActive: Boolean
+        get() = eisPlusEnabled && eisPlusRuntimeActive && eisSession?.isOperational == true
+
+    fun canUseEisPlus(
+        cameraCharacteristics: CameraCharacteristics?,
+        timingCameraCharacteristics: CameraCharacteristics? = cameraCharacteristics,
+    ): Boolean {
+        val camera = cameraCharacteristics ?: return false
+        val timing = timingCameraCharacteristics ?: camera
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            runCatching { eisCoordinator.isCameraSupported(camera, timing) }.getOrDefault(false)
+    }
+
+    fun submitEisCaptureResult(result: CaptureResult, request: CaptureRequest, outputPhysicalCameraId: String?) {
+        if (!eisPlusEnabled) return
+        runCatching { eisCoordinator.submitCaptureResult(result, request, outputPhysicalCameraId) }
+            .onFailure { error -> Log.w(tag, "EIS+ rejected Camera2 metadata: ${error.message}") }
+    }
+
+    fun submitEisImage(acquired: StabilizationImageReader.AcquiredImage, rotationDegrees: Int) {
+        if (!isRecording.get() || !glReady.get() || (isStopping.get() && !eisDraining)) {
+            acquired.close()
+            return
+        }
+        val session = eisSession
+        if (eisPlusRuntimeActive && session?.isOperational == true) {
+            try {
+                eisCoordinator.submitStabilizationImage(acquired)
+            } catch (error: Throwable) {
+                acquired.close()
+                eisPlusRuntimeActive = false
+                Log.e(tag, "EIS+ image ingress failed; using ordinary YUV for the rest of this clip", error)
+            }
+            return
+        }
+        // If pose coverage/HAL checks disable EIS+, preserve recording rather than failing the clip.
+        val image = acquired.image
+        try {
+            val crop = image.cropRect
+            val evenCrop = YuvCropCalculator.computeEvenCrop(
+                image.width, image.height, crop.left, crop.top, crop.right, crop.bottom,
+            )
+            if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3 ||
+                evenCrop.width < 2 || evenCrop.height < 2
+            ) {
+                droppedFrames.incrementAndGet()
+                return
+            }
+            val y = image.planes[0]; val u = image.planes[1]; val v = image.planes[2]
+            enqueuePackedPlanes(
+                y.buffer,y.rowStride,y.pixelStride,u.buffer,u.rowStride,u.pixelStride,
+                v.buffer,v.rowStride,v.pixelStride,image.width,image.height,
+                evenCrop.left,evenCrop.top,evenCrop.width,evenCrop.height,
+                acquired.timestampNs,rotationDegrees,
+            )
+        } catch (error: Throwable) {
+            droppedFrames.incrementAndGet()
+            Log.e(tag, "EIS+ YUV fallback failed", error)
+        } finally {
+            acquired.close()
         }
     }
 
@@ -579,6 +662,14 @@ class CustomVideoPipeline(private val context: Context) {
         synchronized(slotLock) {
             hasPendingFrame = false
         }
+        eisPlusEnabled = false
+        eisPlusRuntimeActive = false
+        eisDraining = false
+        eisDrainTargetSequence = null
+        eisStopCallback = null
+        eisSession?.let { runCatching { it.stop() } }
+        eisSession = null
+        eisDrainScheduled.set(false)
 
         val thread = HandlerThread("ProCamYuvGpuVideo")
         thread.start()
@@ -633,6 +724,46 @@ class CustomVideoPipeline(private val context: Context) {
                     renderSlot.ensureCapacity(encoderWidth, encoderHeight, encoderWidth * 2)
                 }
 
+                if (enableEisPlus && cameraCharacteristics != null &&
+                    canUseEisPlus(cameraCharacteristics, timingCameraCharacteristics)
+                ) {
+                    val calibrationId = physicalId?.takeIf { it.isNotBlank() } ?: cameraId
+                    runCatching {
+                        eisCoordinator.configureCamera(
+                            cameraId = calibrationId,
+                            characteristics = cameraCharacteristics,
+                            timingCharacteristics = timingCameraCharacteristics ?: cameraCharacteristics,
+                            defaultVideoCropZoom = 1.1111111f,
+                        )
+                        eisCoordinator.beginVideoDiagnostics()
+                        eisCoordinator.onEnhancedStabilizationUnavailable = {
+                            eisPlusRuntimeActive = false
+                            Log.e(tag, "EIS+ disabled because Camera2 HAL EIS conflicts with the app correction")
+                            scheduleEisFrameDrain()
+                        }
+                        val session = eisCoordinator.createSession(
+                            useCase = StabilizationUseCase.VIDEO,
+                            frameWidth = encoderWidth,
+                            frameHeight = encoderHeight,
+                            lookaheadFrames = 7,
+                            onFrameAvailable = { scheduleEisFrameDrain() },
+                        )
+                        check(session.start()) { "Gyroscope/camera timestamp synchronization could not start EIS+" }
+                        eisSession = session
+                        eisPlusEnabled = true
+                        eisPlusRuntimeActive = true
+                        Log.i(tag, "[EIS_PLUS] active camera=$calibrationId input=${encoderWidth}x${encoderHeight} lookahead=7 rows=12")
+                    }.onFailure { error ->
+                        eisPlusEnabled = false
+                        eisPlusRuntimeActive = false
+                        eisSession?.let { runCatching { it.stop() } }
+                        eisSession = null
+                        Log.w(tag, "EIS+ not available; YUV recording continues without EIS+: ${error.message}", error)
+                    }
+                } else if (enableEisPlus) {
+                    Log.w(tag, "EIS+ unsupported: requires realtime Camera2 timestamps, lens calibration and gyroscope")
+                }
+
                 isRecording.set(true)
                 glReady.set(true)
                 if (enableAudio) startAudioPump()
@@ -642,7 +773,7 @@ class CustomVideoPipeline(private val context: Context) {
                     "camId=$activeCameraId physId=${activePhysicalId ?: "none"} " +
                         "requested=${requestedResLabel.ifEmpty { "${encoderWidth}x${encoderHeight}" }} " +
                         "encoder=${encoderWidth}x${encoderHeight}@${targetFps}fps " +
-                        "orientHint=$orientationHintDegrees bitrate=$bitrateBps audio=$enableAudio " +
+                        "orientHint=$orientationHintDegrees bitrate=$bitrateBps audio=$enableAudio eisPlus=$eisPlusEnabled " +
                         "color=$activeColorSpaceLabel/${activeBitDepth}b matrix=${if (activeColorMatrixMode == 0) "BT.709" else "BT.601"} " +
                         "codec=$encoderCodecName"
                 )
@@ -818,6 +949,7 @@ class CustomVideoPipeline(private val context: Context) {
                 padByte = 128.toByte()
             )
 
+            stagingSlot.hasStabilizationTransform = false
             stagingSlot.timestampNs = timestampNs
             stagingSlot.rotationDegrees = rotationDegrees
             stagingSlot.rawWidth = rawW
@@ -845,6 +977,131 @@ class CustomVideoPipeline(private val context: Context) {
         if (needSchedule) {
             glHandler?.post { processPendingFramesOnGlThread() }
         }
+    }
+
+    private fun scheduleEisFrameDrain() {
+        val handler = glHandler ?: return
+        if (!eisDrainScheduled.compareAndSet(false, true)) return
+        handler.post {
+            try {
+                drainEisFramesOnGlThread()
+            } finally {
+                eisDrainScheduled.set(false)
+                val session = eisSession
+                if ((isRecording.get() || eisDraining) && (session?.pendingResultCount() ?: 0) > 0) {
+                    scheduleEisFrameDrain()
+                }
+            }
+        }
+    }
+
+    /** EIS frames are consumed sequentially; never route them through the latest-frame slot. */
+    private fun drainEisFramesOnGlThread() {
+        val session = eisSession ?: return
+        if (!session.isOperational) {
+            if (eisDraining) finishEisDrain(timedOut = false)
+            return
+        }
+        var drained = 0
+        while (drained < 36 && (isRecording.get() || eisDraining)) {
+            val stabilized = session.dequeueFrame() ?: break
+            try {
+                val image = stabilized.image.image
+                if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
+                    droppedFrames.incrementAndGet()
+                    continue
+                }
+                val crop = image.cropRect
+                val evenCrop = YuvCropCalculator.computeEvenCrop(
+                    image.width, image.height, crop.left, crop.top, crop.right, crop.bottom,
+                )
+                if (evenCrop.width < 2 || evenCrop.height < 2) {
+                    droppedFrames.incrementAndGet()
+                    continue
+                }
+                val y = image.planes[0]
+                val u = image.planes[1]
+                val v = image.planes[2]
+                val maxSpan = maxOf(
+                    evenCrop.width * y.pixelStride,
+                    (evenCrop.width / 2) * u.pixelStride,
+                    (evenCrop.width / 2) * v.pixelStride,
+                ).coerceAtLeast(evenCrop.width)
+                val slot = renderSlot
+                slot.ensureCapacity(evenCrop.width, evenCrop.height, maxSpan)
+                YuvPlanePacker.packPlane(
+                    y.buffer, evenCrop.width, evenCrop.height, y.rowStride, y.pixelStride,
+                    evenCrop.left, evenCrop.top, slot.yBuf, slot.rowScratch, 0,
+                )
+                YuvPlanePacker.packPlane(
+                    u.buffer, evenCrop.width / 2, evenCrop.height / 2, u.rowStride, u.pixelStride,
+                    evenCrop.left / 2, evenCrop.top / 2, slot.uBuf, slot.rowScratch, 128.toByte(),
+                )
+                YuvPlanePacker.packPlane(
+                    v.buffer, evenCrop.width / 2, evenCrop.height / 2, v.rowStride, v.pixelStride,
+                    evenCrop.left / 2, evenCrop.top / 2, slot.vBuf, slot.rowScratch, 128.toByte(),
+                )
+                slot.timestampNs = stabilized.timestampNs
+                slot.rotationDegrees = orientationHintDegrees
+                slot.rawWidth = image.width
+                slot.rawHeight = image.height
+                slot.yRowStride = y.rowStride
+                slot.uRowStride = u.rowStride
+                slot.uPixelStride = u.pixelStride
+                slot.vRowStride = v.rowStride
+                slot.vPixelStride = v.pixelStride
+                slot.hasStabilizationTransform = true
+                val rows = stabilized.transform?.rowHomographies
+                if (rows != null && rows.size == slot.rowHomographies.size) {
+                    rows.copyInto(slot.rowHomographies)
+                } else {
+                    EisPlusGlMesh.droppedFrameHomographies().copyInto(slot.rowHomographies)
+                }
+                renderAndEncodeFrame(slot)
+                drained++
+            } catch (error: Throwable) {
+                droppedFrames.incrementAndGet()
+                Log.e(tag, "EIS+ timestamp-matched frame processing failed", error)
+            } finally {
+                stabilized.image.close()
+            }
+        }
+        if (eisDraining) {
+            val target = eisDrainTargetSequence
+            if (target != null && session.consumedResultSequence() >= target) {
+                finishEisDrain(timedOut = false)
+            } else if (!session.isOperational) {
+                finishEisDrain(timedOut = false)
+            }
+        }
+    }
+
+    private fun finishEisDrain(timedOut: Boolean) {
+        if (!eisDraining) return
+        val handler = glHandler
+        if (handler != null && android.os.Looper.myLooper() != handler.looper) {
+            handler.post { finishEisDrain(timedOut) }
+            return
+        }
+        eisDraining = false
+        eisDrainTimeoutRunnable?.let { glHandler?.removeCallbacks(it) }
+        eisDrainTimeoutRunnable = null
+        val target = eisDrainTargetSequence
+        val session = eisSession
+        if (timedOut) {
+            Log.w(tag, "EIS+ drain timed out at ${session?.consumedResultSequence()}/${target}; finalizing queued output")
+        }
+        runCatching {
+            session?.endDrain(target)
+            session?.stop()
+        }.onFailure { Log.w(tag, "EIS+ session release failed", it) }
+        eisSession = null
+        eisPlusEnabled = false
+        eisPlusRuntimeActive = false
+        eisDrainTargetSequence = null
+        val callback = eisStopCallback
+        eisStopCallback = null
+        finalizeStopNow(callback)
     }
 
     private fun processPendingFramesOnGlThread() {
@@ -939,12 +1196,21 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
             GLES20.glUseProgram(processProgram)
 
-            GLES20.glEnableVertexAttribArray(pPosLoc)
-            GLES20.glVertexAttribPointer(pPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-            GLES20.glEnableVertexAttribArray(pYuvTexLoc)
-            GLES20.glVertexAttribPointer(pYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
-            GLES20.glEnableVertexAttribArray(pScreenTexLoc)
-            GLES20.glVertexAttribPointer(pScreenTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+            if (frame.hasStabilizationTransform) {
+                (eisMesh ?: EisPlusGlMesh().also { eisMesh = it }).bind(
+                    positionLocation = pPosLoc,
+                    yuvCoordinateLocation = pYuvTexLoc,
+                    screenCoordinateLocation = pScreenTexLoc,
+                    rowHomographies = frame.rowHomographies,
+                )
+            } else {
+                GLES20.glEnableVertexAttribArray(pPosLoc)
+                GLES20.glVertexAttribPointer(pPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+                GLES20.glEnableVertexAttribArray(pYuvTexLoc)
+                GLES20.glVertexAttribPointer(pYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
+                GLES20.glEnableVertexAttribArray(pScreenTexLoc)
+                GLES20.glVertexAttribPointer(pScreenTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+            }
 
             GLES20.glUniform1i(pYTexUniform, 0)
             GLES20.glUniform1i(pUTexUniform, 1)
@@ -960,7 +1226,12 @@ class CustomVideoPipeline(private val context: Context) {
             if (pColorMatrixModeUniform >= 0) {
                 GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
             }
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            if (frame.hasStabilizationTransform) {
+                eisMesh?.draw()
+                eisMesh?.unbind(pPosLoc, pYuvTexLoc, pScreenTexLoc)
+            } else {
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            }
             checkGlError("pass1_yuv_process")
 
             // Pass 2: Blit clean FBO through BT.709->BT.2020 + O-Log/ProLog + optional baked 3D LUT -> MediaCodec Surface
@@ -1049,7 +1320,8 @@ class CustomVideoPipeline(private val context: Context) {
                 encodedFrameCount = encodedVideoFrames.get(),
                 actualFps = measuredFps,
                 gpuErrorCount = gpuErrorCount.get(),
-                lastGpuError = lastGpuError
+                lastGpuError = lastGpuError,
+                eisPlusEnabled = frame.hasStabilizationTransform
             )
 
             if (totalOk % 90L == 0L) {
@@ -1096,6 +1368,28 @@ class CustomVideoPipeline(private val context: Context) {
             onFinished?.invoke()
             return
         }
+        val activeSession = eisSession?.takeIf { eisPlusRuntimeActive && it.isOperational }
+        if (activeSession != null) {
+            // Freeze audio at the user's stop gesture; only video waits for EIS look-ahead.
+            runCatching { audioRecord?.stop() }
+            val drainTarget = runCatching { activeSession.beginDrain() }.getOrNull()
+            if (drainTarget != null) {
+                eisDraining = true
+                eisDrainTargetSequence = drainTarget
+                eisStopCallback = onFinished
+                val timeout = Runnable { finishEisDrain(timedOut = true) }
+                eisDrainTimeoutRunnable = timeout
+                glHandler?.postDelayed(timeout, 1_800L)
+                Log.i(tag, "[EIS_PLUS] stop requested; waiting for 7-frame look-ahead through sequence $drainTarget")
+                scheduleEisFrameDrain()
+                return
+            }
+            Log.w(tag, "EIS+ could not establish a stop boundary; finalizing the frames already processed")
+        }
+        finalizeStopNow(onFinished)
+    }
+
+    private fun finalizeStopNow(onFinished: (() -> Unit)?) {
         isRecording.set(false)
         glReady.set(false)
         audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
@@ -1662,6 +1956,17 @@ class CustomVideoPipeline(private val context: Context) {
 
     private fun cleanupInternal() {
         glReady.set(false)
+        eisDrainTimeoutRunnable?.let { glHandler?.removeCallbacks(it) }
+        eisDrainTimeoutRunnable = null
+        eisSession?.let { runCatching { it.stop() } }
+        eisSession = null
+        eisCoordinator.onEnhancedStabilizationUnavailable = null
+        eisPlusEnabled = false
+        eisPlusRuntimeActive = false
+        eisDraining = false
+        eisDrainTargetSequence = null
+        eisStopCallback = null
+        eisDrainScheduled.set(false)
         audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
         audioFormatFallbackRunnable = null
         synchronized(muxerLock) {
@@ -1683,6 +1988,7 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glDeleteFramebuffers(2, fboIds, 0)
                 if (processProgram != 0) GLES20.glDeleteProgram(processProgram)
                 if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
+                eisMesh = null
                 processProgram = 0
                 blitProgram = 0
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
