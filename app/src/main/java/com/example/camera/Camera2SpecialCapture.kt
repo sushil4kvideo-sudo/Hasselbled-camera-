@@ -399,7 +399,7 @@ class Camera2SpecialCapture(private val context: Context) {
             onStarted()
             val standby = effectiveStandby
             val standbyYuv = standbyReader
-            if (standby != null && standbyYuv != null) {
+            if (standby != null) {
                 if (standbyUsesSeparateDevice) {
                     openConcurrentStandbySession(
                         lens = standby,
@@ -1066,7 +1066,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                         Log.i(
                                             yuvTag,
                                             "Concurrent standby ready: camera=$openId lens=${lens.identityKey} " +
-                                                "${reader.width}x${reader.height} jpeg=${jpegReader != null} fps=$targetFps"
+                                                "preview=${previewSurface?.isValid == true} yuv=${reader?.width ?: 0}x${reader?.height ?: 0} " +
+                                                "jpeg=${jpegReader != null} fps=$targetFps"
                                         )
                                         onReady()
                                     } catch (t: Throwable) {
