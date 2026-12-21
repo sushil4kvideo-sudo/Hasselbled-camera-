@@ -381,6 +381,21 @@ fun CameraScreen(
         }
     }
 
+    // Video NR and sharpness are real-time GPU shader controls; update them without
+    // rebinding Camera2 or restarting an active MediaCodec/MediaMuxer recording.
+    LaunchedEffect(
+        hasCameraPermission,
+        state.settings.videoNoiseReductionLevel,
+        state.settings.videoSharpnessLevel
+    ) {
+        if (hasCameraPermission) {
+            cameraEngine.updateVideoImageQualitySettings(
+                state.settings.videoNoiseReductionLevel,
+                state.settings.videoSharpnessLevel
+            )
+        }
+    }
+
     // Push live LOG / LUT / Master Style / Portrait Face Beauty & Bokeh updates to GPU preview shader with zero rebind
     LaunchedEffect(
         hasCameraPermission,
