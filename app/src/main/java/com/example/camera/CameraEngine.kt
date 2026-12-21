@@ -1619,6 +1619,9 @@ class CameraEngine(private val context: Context) {
         val orientationHint = computeOrientationHint(cameraId, state.isFrontCamera, displayRot)
         val instantStandbyPair = resolveInstantStandbyPair(lens, state, config)
         val focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+        // The GL shader owns mirroring in the processed YUV path; clear any TextureView
+        // transform left by a previous direct-Surface Slow-Mo/Time-Lapse session.
+        previewView.scaleX = 1f
 
         // This viewfinder is sourced exclusively by the selected camera's YUV_420_888 stream.
         // Stop PRIVATE Preview/CameraX use cases so the viewfinder cannot bypass the GPU pipeline.
