@@ -400,6 +400,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         jpegReader = standbyJpegReader,
                         previewSurface = standbyPreviewSurface,
                         targetFps = targetFps,
+                        initialZoomRatio = initialZoomRatio,
                         onReady = {
                             Log.i(yuvTag, "Concurrent standby session configured; waiting for its first YUV frame")
                         },
@@ -448,8 +449,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                 }
                                 if (!standbyUsesSeparateDevice && standbyPreviewSurface?.isValid == true) {
                                     outputConfigs.add(OutputConfiguration(standbyPreviewSurface).apply {
-                                        effectiveStandby?.physicalId
-                                            ?.let(::setPhysicalCameraId)
+                                        effectiveStandby?.physicalId?.let { physicalId -> setPhysicalCameraId(physicalId) }
                                     })
                                 }
                                 reader?.let { yuvReader ->
@@ -462,14 +462,12 @@ class Camera2SpecialCapture(private val context: Context) {
                                 if (!standbyUsesSeparateDevice) {
                                     standbyReader?.let { secondaryYuvReader ->
                                         outputConfigs.add(OutputConfiguration(secondaryYuvReader.surface).apply {
-                                            effectiveStandby?.physicalId
-                                                ?.let(::setPhysicalCameraId)
+                                            effectiveStandby?.physicalId?.let { physicalId -> setPhysicalCameraId(physicalId) }
                                         })
                                     }
                                     standbyJpegReader?.let { secondaryJpegReader ->
                                         outputConfigs.add(OutputConfiguration(secondaryJpegReader.surface).apply {
-                                            effectiveStandby?.physicalId
-                                                ?.let(::setPhysicalCameraId)
+                                            effectiveStandby?.physicalId?.let { physicalId -> setPhysicalCameraId(physicalId) }
                                         })
                                     }
                                 }
@@ -962,6 +960,7 @@ class Camera2SpecialCapture(private val context: Context) {
         jpegReader: ImageReader?,
         previewSurface: Surface?,
         targetFps: Int,
+        initialZoomRatio: Float,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1016,9 +1015,19 @@ class Camera2SpecialCapture(private val context: Context) {
                                         return
                                     }
                                     try {
+                                        val standbyFpsRange = runCatching {
+                                            cameraManager.getCameraCharacteristics(openId)
+                                                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                                                ?.filter { targetFps in it }
+                                                ?.minByOrNull { it.upper - it.lower }
+                                        }.getOrNull()
                                         val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                             previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                                             addTarget(reader.surface)
+                                            standbyFpsRange?.let {
+                                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                                            }
+                                            applyZoomToRequest(this, lens, initialZoomRatio)
                                             set(
                                                 CaptureRequest.CONTROL_AF_MODE,
                                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
