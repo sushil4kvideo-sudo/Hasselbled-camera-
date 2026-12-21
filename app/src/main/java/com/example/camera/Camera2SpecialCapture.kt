@@ -646,8 +646,10 @@ class Camera2SpecialCapture(private val context: Context) {
                 (if (separateStandbyActive) yuvStandbyReader else yuvReader)
                     ?.surface?.takeIf { it.isValid }
             } else null
+            // Logical multi-camera sessions must keep BOTH physical ImageReaders in the
+            // repeating request after selection changes; only the ingest identity is swapped.
             standbyYuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest &&
-                !yuvStandbyUsesSeparateDevice && !selectedStandby
+                !yuvStandbyUsesSeparateDevice
             ) yuvStandbyReader?.surface?.takeIf { it.isValid } else null
             previewSurface = if (separateStandbyActive) null else yuvPreviewSurface
             if (yuvSurface == null && standbyYuvSurface == null &&
