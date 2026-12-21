@@ -302,6 +302,11 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    /** Apply Video NR and sharpness live to both the preview and active recording shader. */
+    fun updateVideoImageQualitySettings(noiseReductionLevel: Int, sharpnessLevel: Int) {
+        yuvVideoPipeline.updateVideoImageQualitySettings(noiseReductionLevel, sharpnessLevel)
+    }
+
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
     }
@@ -1546,6 +1551,8 @@ class CameraEngine(private val context: Context) {
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
+            videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
+            videoSharpnessLevel = state.settings.videoSharpnessLevel,
             onReady = onReady,
             onError = onError
         )
@@ -3283,6 +3290,8 @@ class CameraEngine(private val context: Context) {
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
+            videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
+            videoSharpnessLevel = state.settings.videoSharpnessLevel,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
                 dispatchCapsUpdate()
