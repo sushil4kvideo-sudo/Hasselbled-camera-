@@ -818,8 +818,8 @@ class CameraEngine(private val context: Context) {
         }
         return CameraHardwareCaps(
             sensorName = when (activeRear.lensType) {
-                LensType.ULTRA_WIDE -> "Ultra-Wide (Phys ${activeRear.physicalId ?: activeRear.cameraId})"
-                LensType.TELEPHOTO -> "Telephoto (Phys ${activeRear.physicalId ?: activeRear.cameraId})"
+                LensType.ULTRA_WIDE -> "Ultra-Wide (ID ${activeRear.physicalId ?: activeRear.cameraId})"
+                LensType.TELEPHOTO -> "Telephoto (ID ${activeRear.physicalId ?: activeRear.cameraId})"
                 else -> "Rear Lens (${activeRear.physicalId ?: activeRear.cameraId})"
             },
             activeCameraId = activeRear.cameraId,
