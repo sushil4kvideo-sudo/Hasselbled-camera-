@@ -1519,6 +1519,7 @@ class CameraEngine(private val context: Context) {
                             displayRotationDegrees = displayRot,
                             pipeline = yuvVideoPipeline,
                             includeYuvOutput = true,
+                            includeStandbyYuvOutput = false,
                             includeJpegOutput = true,
                             includeYuvInRepeatingRequest = true,
                             useRecordTemplate = false,
