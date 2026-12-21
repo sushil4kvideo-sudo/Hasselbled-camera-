@@ -409,6 +409,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         previewSurface = standbyPreviewSurface,
                         targetFps = targetFps,
                         initialZoomRatio = initialZoomRatio,
+                        useRecordTemplate = useRecordTemplate,
                         onReady = {
                             synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
                             onStandbyReady?.invoke()
@@ -975,6 +976,7 @@ class Camera2SpecialCapture(private val context: Context) {
         previewSurface: Surface?,
         targetFps: Int,
         initialZoomRatio: Float,
+        useRecordTemplate: Boolean,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1038,7 +1040,10 @@ class Camera2SpecialCapture(private val context: Context) {
                                                 ?.filter { targetFps in it }
                                                 ?.minByOrNull { it.upper - it.lower }
                                         }.getOrNull()
-                                        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                        val request = device.createCaptureRequest(
+                                            if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD
+                                            else CameraDevice.TEMPLATE_PREVIEW
+                                        ).apply {
                                             previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                                             reader?.let { addTarget(it.surface) }
                                             standbyFpsRange?.let {
@@ -1047,8 +1052,13 @@ class Camera2SpecialCapture(private val context: Context) {
                                             applyZoomToRequest(this, lens, initialZoomRatio)
                                             set(
                                                 CaptureRequest.CONTROL_AF_MODE,
-                                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                                if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                                             )
+                                            if (useRecordTemplate) {
+                                                set(CaptureRequest.CONTROL_CAPTURE_INTENT,
+                                                    CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
+                                            }
                                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                             set(
