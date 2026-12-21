@@ -180,7 +180,7 @@ data class CameraSettings(
     val compositionGrid: CompositionGrid = CompositionGrid.OFF,
     val showLevelIndicator: Boolean = false,
     val shutterSound: Boolean = true,
-    val mirrorSelfie: Boolean = false,
+    val mirrorSelfie: Boolean = true,
     val locationTags: Boolean = true,
     val photoFormat: PhotoFormat = PhotoFormat.JPEG,
     val preserveSettings: Boolean = false,
