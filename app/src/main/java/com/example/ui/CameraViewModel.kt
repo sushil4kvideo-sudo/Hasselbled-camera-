@@ -194,7 +194,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 // Dedicated sensors use their own local zoom space (minimum 1x). During a
                 // handoff, initialZoomRatio preserves the previous field of view, then animates to 1x.
                 isStandaloneOrPhysical -> (initialZoomRatio ?: 1.0f)
-                    .coerceIn(1.0f, caps.maxZoom.coerceAtLeast(1.0f))
+                    .coerceIn(
+                        1.0f,
+                        targetOpt?.maxZoomRatio?.coerceAtLeast(1.0f)
+                            ?: caps.maxZoom.coerceAtLeast(1.0f)
+                    )
                 // Logical zoom-ratio switching must NOT clamp against stale minZoom from a different camera ID
                 isLogicalSwitch -> (initialZoomRatio ?: targetZoom).coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
                 else -> targetZoom.coerceIn(

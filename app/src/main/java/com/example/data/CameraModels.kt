@@ -186,7 +186,9 @@ data class RearLensUiOption(
     val isUltraWide: Boolean,
     val isTelephoto: Boolean,
     val switchMethodLabel: String,
-    val accessNote: String? = null
+    val accessNote: String? = null,
+    /** Upper bound of this sensor's local digital zoom ratio. */
+    val maxZoomRatio: Float = 10f
 )
 
 data class CameraHardwareCaps(

@@ -539,16 +539,12 @@ fun ZoomSelectorRow(
     }
 
     val selectedOpt = rearLensOptions.getOrNull(selectedRearLensIndex)
+    // zoomRatio is the system-equivalent magnification. Select the pill by that value,
+    // not only by the physical camera index, so 1x cannot be relabelled as 2x.
     val activeItem = when {
-        // A dedicated physical sensor remains the selected lens while its own local zoom changes.
-        // Do not falsely highlight the tele lens merely because the main sensor is digitally at 2x.
-        selectedOpt != null && selectedOpt.switchMethodLabel != "LOGICAL_ZOOM_RATIO" -> when {
-            selectedOpt.isUltraWide -> items.firstOrNull { it.isUltraWide }
-            selectedOpt.isTelephoto && teleOpt != null -> items.firstOrNull { it.lensIndex == teleOpt.index }
-            else -> items.firstOrNull { abs(it.zoomValue - 1.0f) < 0.05f }
-        }
         zoomRatio < 0.85f && items.any { it.isUltraWide } -> items.firstOrNull { it.isUltraWide }
-        selectedOpt?.isTelephoto == true && teleOpt != null -> items.firstOrNull { it.lensIndex == teleOpt.index }
+        selectedOpt?.isTelephoto == true && teleOpt != null ->
+            items.firstOrNull { it.lensIndex == teleOpt.index }
         zoomRatio >= 1.65f -> items.lastOrNull()
         else -> items.firstOrNull { abs(it.zoomValue - 1.0f) < 0.05f }
     } ?: items.first()
@@ -618,18 +614,9 @@ fun ZoomSelectorRow(
     ) {
         items.forEach { item ->
             val isSelected = item == activeItem
-            val label = if (isSelected) {
-                val isDedicatedSensor = selectedOpt != null &&
-                    selectedOpt.switchMethodLabel != "LOGICAL_ZOOM_RATIO" &&
-                    selectedOpt.isUltraWide
-                if (isDedicatedSensor && abs(zoomRatio - 1.0f) < 0.08f) {
-                    "${selectedOpt!!.label}×"
-                } else {
-                    formatZoomPill(zoomRatio)
-                }
-            } else {
-                item.idleLabel
-            }
+            // zoomRatio is the system-equivalent magnification supplied by CameraScreen.
+            // Keep inactive preset labels stable; never relabel 1x as 2x.
+            val label = if (isSelected) formatZoomPill(zoomRatio) else item.idleLabel
 
             val sizeDp by animateDpAsState(
                 targetValue = if (isSelected) 33.dp else 28.dp,

@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.animation.core.Spring
@@ -30,6 +31,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -83,12 +85,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import android.view.TextureView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -104,6 +110,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.example.R
 import com.example.camera.CameraEngine
@@ -118,6 +125,7 @@ import com.example.data.AspectRatioOption
 import com.example.data.CameraUiState
 import com.example.data.MoreSubMode
 import com.example.data.PrimaryMode
+import com.example.data.RearLensUiOption
 import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
 import com.example.ui.components.CameraInfoOverlay
@@ -577,17 +585,46 @@ private fun CameraMainViewport(
     val isVideo = state.isVideoActive
     val isPro = state.isProActive
     val isMoreSheet = state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null
-    val selectedZoomLens = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
-    var zoomInputValue by remember { mutableStateOf(state.zoomRatio) }
-    LaunchedEffect(state.zoomRatio, state.selectedRearLensIndex, state.isFrontCamera) {
-        zoomInputValue = state.zoomRatio
+    val rearZoomOptions = state.hardwareCaps.rearLensOptions
+    val selectedZoomLens = rearZoomOptions.getOrNull(state.selectedRearLensIndex)
+    val ultraWideZoomLens = rearZoomOptions.firstOrNull { it.isUltraWide }
+    val mainZoomLens = rearZoomOptions.firstOrNull { !it.isUltraWide && !it.isTelephoto }
+
+    // CameraX/Camera2 report sensor-local zoom. Convert it to system-equivalent
+    // magnification so every zoom control has one consistent 0.6x–10x coordinate space.
+    fun zoomEquivalent(option: RearLensUiOption?): Float =
+        if (option != null && option.switchMethodLabel != "LOGICAL_ZOOM_RATIO") {
+            option.zoomEquivalent.coerceAtLeast(0.4f)
+        } else 1.0f
+
+    val effectiveZoomMin = if (!state.isFrontCamera) {
+        minOf(
+            state.hardwareCaps.minZoom.coerceAtLeast(0.4f),
+            ultraWideZoomLens?.takeIf { it.switchMethodLabel != "LOGICAL_ZOOM_RATIO" }
+                ?.zoomEquivalent?.coerceAtLeast(0.4f)
+                ?: state.hardwareCaps.minZoom.coerceAtLeast(0.4f)
+        )
+    } else state.hardwareCaps.minZoom.coerceAtLeast(0.4f)
+
+    val mainLensMaxZoom = mainZoomLens?.let { option ->
+        if (option.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            maxOf(state.hardwareCaps.maxZoom, option.maxZoomRatio)
+        } else option.maxZoomRatio
+    } ?: state.hardwareCaps.maxZoom
+    val computedZoomMax = if (state.isFrontCamera) {
+        state.hardwareCaps.maxZoom.coerceAtLeast(effectiveZoomMin)
+    } else {
+        maxOf(state.hardwareCaps.maxZoom, mainLensMaxZoom).coerceAtLeast(effectiveZoomMin)
     }
-    val effectiveZoomMin = if (
-        !state.isFrontCamera &&
-        selectedZoomLens != null &&
-        selectedZoomLens.switchMethodLabel != "LOGICAL_ZOOM_RATIO"
-    ) 1.0f else state.hardwareCaps.minZoom.coerceAtLeast(0.4f)
-    val latestZoomBounds = rememberUpdatedState(effectiveZoomMin to state.hardwareCaps.maxZoom)
+    val effectiveZoomMax = computedZoomMax.coerceAtMost(10.0f)
+    val displayZoomRatio = if (state.isFrontCamera) state.zoomRatio
+        else state.zoomRatio * zoomEquivalent(selectedZoomLens)
+
+    var zoomInputValue by remember { mutableStateOf(displayZoomRatio) }
+    LaunchedEffect(displayZoomRatio, state.selectedRearLensIndex, state.isFrontCamera) {
+        zoomInputValue = displayZoomRatio
+    }
+    val latestZoomBounds = rememberUpdatedState(effectiveZoomMin to effectiveZoomMax)
     val isQuickOpen = state.activePanel == ActivePanel.QUICK_SETTINGS
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
@@ -600,18 +637,64 @@ private fun CameraMainViewport(
     var zoomStopJob by remember { mutableStateOf<Job?>(null) }
     var previewHandoffJob by remember { mutableStateOf<Job?>(null) }
 
-    fun applyZoomFrame(zoom: Float) {
-        zoomInputValue = zoom
-        viewModel.setZoomRatio(zoom)
-        cameraEngine.applyLiveZoom(zoom)
+    // TextureView can snapshot the outgoing preview. Keep that frame over the brief
+    // CameraX/Camera2 sensor rebind so the user never sees the black surface gap.
+    var lensHandoffSnapshot by remember { mutableStateOf<ImageBitmap?>(null) }
+    var lensHandoffSnapshotVisible by remember { mutableStateOf(false) }
+    var lensHandoffSnapshotRequestedEpoch by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(cameraReadyEpoch, lensHandoffSnapshot, lensHandoffSnapshotRequestedEpoch) {
+        val requestedEpoch = lensHandoffSnapshotRequestedEpoch ?: return@LaunchedEffect
+        if (lensHandoffSnapshot != null && cameraReadyEpoch > requestedEpoch) {
+            delay(90L)
+            if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+                lensHandoffSnapshotVisible = false
+                delay(180L)
+                if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+                    lensHandoffSnapshot = null
+                    lensHandoffSnapshotRequestedEpoch = null
+                }
+            }
+        }
+    }
+    LaunchedEffect(lensHandoffSnapshotRequestedEpoch) {
+        val requestedEpoch = lensHandoffSnapshotRequestedEpoch ?: return@LaunchedEffect
+        // Release the overlay even if the new sensor fails before reporting CameraReady.
+        delay(2200L)
+        if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+            lensHandoffSnapshotVisible = false
+            delay(180L)
+            if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+                lensHandoffSnapshot = null
+                lensHandoffSnapshotRequestedEpoch = null
+            }
+        }
     }
 
-    fun applyZoomFromUser(zoom: Float) {
-        // Manual touch input takes ownership immediately; do not let a preset/lens animation
-        // continue sending older zoom values over the user's finger.
-        zoomStopJob?.cancel()
-        previewHandoffJob?.cancel()
-        applyZoomFrame(zoom)
+    fun retainCurrentPreviewFrame() {
+        val textureView: TextureView? = when {
+            state.isVideoActive -> yuvPreviewView
+            state.useGlLutPreview -> glLutPreviewView
+            else -> (0 until previewView.childCount)
+                .mapNotNull { index -> previewView.getChildAt(index) as? TextureView }
+                .firstOrNull { it.isAttachedToWindow && it.isAvailable }
+        }
+        val bitmap = runCatching { textureView?.bitmap }.getOrNull()
+        if (bitmap != null) {
+            lensHandoffSnapshot = bitmap.asImageBitmap()
+            lensHandoffSnapshotRequestedEpoch = cameraReadyEpoch
+            lensHandoffSnapshotVisible = true
+        }
+    }
+
+    fun applyZoomFrame(localZoom: Float) {
+        val latestState = viewModel.uiState.value
+        val activeOption = latestState.hardwareCaps.rearLensOptions
+            .getOrNull(latestState.selectedRearLensIndex)
+        zoomInputValue = if (latestState.isFrontCamera) localZoom
+            else localZoom * zoomEquivalent(activeOption)
+        viewModel.setZoomRatio(localZoom)
+        cameraEngine.applyLiveZoom(localZoom)
     }
 
     fun runZoomStopAnimation(startZoom: Float, targetZoom: Float, minZoom: Float, maxZoom: Float) {
@@ -641,79 +724,26 @@ private fun CameraMainViewport(
         }
     }
 
-    fun animateZoomStopTo(targetZoom: Float) {
-        val minZoom = effectiveZoomMin
-        val maxZoom = state.hardwareCaps.maxZoom.coerceAtLeast(minZoom)
-        runZoomStopAnimation(state.zoomRatio, targetZoom, minZoom, maxZoom)
-    }
-
-    var handoffLogZoomDelta by remember { mutableStateOf(0f) }
     var pendingLensZoomTransition by remember { mutableStateOf<PendingLensZoomTransition?>(null) }
 
-    fun selectRearLensWithTransition(index: Int, targetZoom: Float) {
-        val option = state.hardwareCaps.rearLensOptions.getOrNull(index)
-        val currentOption = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
-        // A dedicated sensor's UI zoom is local to that sensor. Convert it to the actual
-        // system-equivalent magnification before changing sensors.
-        val startEquivalentZoom = (
-            if (currentOption != null && currentOption.switchMethodLabel != "LOGICAL_ZOOM_RATIO") {
-                currentOption.zoomEquivalent * state.zoomRatio
-            } else {
-                state.zoomRatio
-            }
-        ).coerceAtLeast(0.4f)
+    fun resolveGlobalZoomLens(globalZoom: Float, currentOption: RearLensUiOption?): RearLensUiOption? {
+        if (viewModel.uiState.value.isFrontCamera) return null
+        // Keep the active logical multi-camera in charge of its own variable optical range.
+        if (currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") return currentOption
 
-        zoomStopJob?.cancel()
-        previewHandoffJob?.cancel()
-        pendingLensZoomTransition = null
-        val maxLocalZoom = state.hardwareCaps.maxZoom.coerceAtLeast(1.0f)
-        val targetLocalStart: Float
-        val animationTarget: Float
-        val animationMin: Float
-        val animationMax: Float
-        if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
-            targetLocalStart = startEquivalentZoom.coerceIn(
-                minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f),
-                state.hardwareCaps.maxZoom.coerceAtLeast(2.0f)
-            )
-            animationTarget = targetZoom
-            animationMin = minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f)
-            animationMax = state.hardwareCaps.maxZoom.coerceAtLeast(animationMin)
-        } else {
-            targetLocalStart = com.example.camera.lensHandoffStartZoom(
-                currentEquivalentZoom = startEquivalentZoom,
-                targetLensEquivalent = targetZoom.coerceAtLeast(0.4f),
-                minLocalZoom = 1.0f,
-                maxLocalZoom = maxLocalZoom
-            )
-            animationTarget = 1.0f
-            animationMin = 1.0f
-            animationMax = maxLocalZoom
-            handoffLogZoomDelta = 0f
+        // A small dead-band around 1x avoids repeated sensor changes while dragging.
+        if (currentOption?.isUltraWide == true && globalZoom <= 1.02f) return currentOption
+        if (currentOption?.isTelephoto == true &&
+            globalZoom >= currentOption.zoomEquivalent * 0.96f
+        ) return currentOption
+
+        return when {
+            globalZoom < 1.0f && ultraWideZoomLens != null -> ultraWideZoomLens
+            else -> mainZoomLens ?: currentOption
         }
+    }
 
-        // If the preset belongs to the already-active sensor there is no lens rebind and
-        // therefore no camera-ready callback to wait for. Animate that digital zoom immediately.
-        if (index == state.selectedRearLensIndex) {
-            if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
-                runZoomStopAnimation(state.zoomRatio, targetZoom, animationMin, animationMax)
-            } else {
-                runZoomStopAnimation(state.zoomRatio, 1.0f, 1.0f, animationMax)
-            }
-            return
-        }
-
-        // Hold the matched field-of-view on the destination sensor until CameraX/Camera2
-        // confirms its repeating preview is live. Only then animate to the final zoom stop.
-        viewModel.selectRearLens(index, targetZoom, initialZoomRatio = targetLocalStart)
-        pendingLensZoomTransition = PendingLensZoomTransition(
-            targetLensIndex = index,
-            requestedAtReadyEpoch = cameraReadyEpoch,
-            startZoom = targetLocalStart,
-            targetZoom = animationTarget,
-            minZoom = animationMin,
-            maxZoom = animationMax
-        )
+    fun startPreviewHandoffPulse() {
         previewHandoffJob = lensTransitionScope.launch {
             previewHandoffProgress.snapTo(0f)
             previewHandoffProgress.animateTo(
@@ -721,6 +751,176 @@ private fun CameraMainViewport(
                 animationSpec = tween(ZoomStopAnimationDurationMillis, easing = ZoomStopAnimationEasing)
             )
         }
+    }
+
+    fun selectRearLensWithTransition(index: Int, targetGlobalZoom: Float) {
+        val latestState = viewModel.uiState.value
+        val options = latestState.hardwareCaps.rearLensOptions
+        val option = options.getOrNull(index) ?: return
+        val currentIndex = latestState.selectedRearLensIndex
+        val currentOption = options.getOrNull(currentIndex)
+        val currentLocalZoom = latestState.zoomRatio
+        val currentEquivalentZoom = currentLocalZoom * zoomEquivalent(currentOption)
+        val isLogicalTarget = option.switchMethodLabel == "LOGICAL_ZOOM_RATIO"
+        val targetEquivalent = zoomEquivalent(option)
+        val maxLocalZoom = if (isLogicalTarget) {
+            maxOf(latestState.hardwareCaps.maxZoom, option.maxZoomRatio)
+        } else {
+            option.maxZoomRatio.coerceAtLeast(1.0f)
+        }
+        val targetLocalFinal = if (isLogicalTarget) targetGlobalZoom
+            else (targetGlobalZoom / targetEquivalent).coerceIn(1.0f, maxLocalZoom)
+        val animationMin = if (isLogicalTarget) effectiveZoomMin else 1.0f
+        val animationMax = maxLocalZoom
+
+        zoomStopJob?.cancel()
+        previewHandoffJob?.cancel()
+        pendingLensZoomTransition = null
+
+        // Same sensor: change only its local digital zoom. Do not rebind the camera.
+        if (index == currentIndex) {
+            runZoomStopAnimation(
+                currentLocalZoom,
+                targetLocalFinal,
+                if (isLogicalTarget) effectiveZoomMin else 1.0f,
+                animationMax
+            )
+            return
+        }
+
+        val sourceMaxZoom = if (currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            latestState.hardwareCaps.maxZoom
+        } else {
+            currentOption?.maxZoomRatio?.coerceAtLeast(1.0f)
+                ?: latestState.hardwareCaps.maxZoom.coerceAtLeast(1.0f)
+        }
+        val sourceTargetLocal = targetGlobalZoom / zoomEquivalent(currentOption)
+        val canPreZoomOnSource =
+            targetGlobalZoom > currentEquivalentZoom + 0.002f &&
+                sourceTargetLocal > currentLocalZoom + 0.002f &&
+                sourceTargetLocal <= sourceMaxZoom
+
+        if (canPreZoomOnSource) {
+            // Tighten the field of view on the current sensor first, then switch at the
+            // same framing. This is especially important for 0.6x -> 1x.
+            zoomStopJob = lensTransitionScope.launch {
+                zoomStopProgress.snapTo(0f)
+                zoomStopProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = ZoomStopAnimationDurationMillis,
+                        easing = ZoomStopAnimationEasing
+                    )
+                ) {
+                    applyZoomFrame(
+                        interpolateZoomRatio(currentLocalZoom, sourceTargetLocal, value)
+                    )
+                }
+                applyZoomFrame(sourceTargetLocal)
+
+                val afterZoomState = viewModel.uiState.value
+                if (afterZoomState.selectedRearLensIndex != currentIndex ||
+                    afterZoomState.isRecording || afterZoomState.isProcessingCapture
+                ) return@launch
+
+                retainCurrentPreviewFrame()
+                viewModel.selectRearLens(index, targetLocalFinal, initialZoomRatio = targetLocalFinal)
+                pendingLensZoomTransition = null
+                startPreviewHandoffPulse()
+            }
+            return
+        }
+
+        // For a move to a wider lens, start the destination at the matched field of view,
+        // then smoothly settle to its native framing after the preview is ready.
+        val targetLocalStart = if (isLogicalTarget) {
+            currentEquivalentZoom.coerceIn(animationMin, animationMax)
+        } else {
+            com.example.camera.lensHandoffStartZoom(
+                currentEquivalentZoom = currentEquivalentZoom,
+                targetLensEquivalent = targetEquivalent,
+                minLocalZoom = 1.0f,
+                maxLocalZoom = maxLocalZoom
+            )
+        }
+        retainCurrentPreviewFrame()
+        viewModel.selectRearLens(index, targetLocalFinal, initialZoomRatio = targetLocalStart)
+        pendingLensZoomTransition = PendingLensZoomTransition(
+            targetLensIndex = index,
+            requestedAtReadyEpoch = cameraReadyEpoch,
+            startZoom = targetLocalStart,
+            targetZoom = targetLocalFinal,
+            minZoom = animationMin,
+            maxZoom = animationMax
+        )
+        startPreviewHandoffPulse()
+    }
+
+    fun applyZoomFromUser(globalZoom: Float) {
+        zoomStopJob?.cancel()
+        previewHandoffJob?.cancel()
+        pendingLensZoomTransition = null
+        val latestState = viewModel.uiState.value
+        val targetGlobal = globalZoom.coerceIn(effectiveZoomMin, effectiveZoomMax)
+        if (latestState.isFrontCamera) {
+            val local = targetGlobal.coerceIn(
+                latestState.hardwareCaps.minZoom,
+                latestState.hardwareCaps.maxZoom.coerceAtLeast(latestState.hardwareCaps.minZoom)
+            )
+            applyZoomFrame(local)
+            return
+        }
+
+        val currentOption = latestState.hardwareCaps.rearLensOptions
+            .getOrNull(latestState.selectedRearLensIndex)
+        val targetOption = resolveGlobalZoomLens(targetGlobal, currentOption)
+        if (targetOption != null && targetOption.index != latestState.selectedRearLensIndex) {
+            selectRearLensWithTransition(targetOption.index, targetGlobal)
+            return
+        }
+
+        val isLogical = currentOption == null ||
+            currentOption.switchMethodLabel == "LOGICAL_ZOOM_RATIO"
+        val localMin = if (isLogical) effectiveZoomMin else 1.0f
+        val localMax = if (isLogical) effectiveZoomMax
+            else (currentOption?.maxZoomRatio ?: effectiveZoomMax).coerceAtLeast(1.0f)
+        val localZoom = targetGlobal / zoomEquivalent(currentOption)
+        applyZoomFrame(localZoom.coerceIn(localMin, localMax.coerceAtLeast(localMin)))
+    }
+
+    fun animateZoomStopTo(targetGlobalZoom: Float) {
+        val latestState = viewModel.uiState.value
+        val targetGlobal = targetGlobalZoom.coerceIn(effectiveZoomMin, effectiveZoomMax)
+        if (latestState.isFrontCamera) {
+            runZoomStopAnimation(
+                latestState.zoomRatio,
+                targetGlobal,
+                latestState.hardwareCaps.minZoom,
+                latestState.hardwareCaps.maxZoom.coerceAtLeast(latestState.hardwareCaps.minZoom)
+            )
+            return
+        }
+
+        val currentOption = latestState.hardwareCaps.rearLensOptions
+            .getOrNull(latestState.selectedRearLensIndex)
+        val targetOption = resolveGlobalZoomLens(targetGlobal, currentOption)
+        if (targetOption != null && targetOption.index != latestState.selectedRearLensIndex) {
+            selectRearLensWithTransition(targetOption.index, targetGlobal)
+            return
+        }
+
+        val isLogical = currentOption == null ||
+            currentOption.switchMethodLabel == "LOGICAL_ZOOM_RATIO"
+        val localMin = if (isLogical) effectiveZoomMin else 1.0f
+        val localMax = if (isLogical) effectiveZoomMax
+            else (currentOption?.maxZoomRatio ?: effectiveZoomMax).coerceAtLeast(1.0f)
+        val targetLocal = targetGlobal / zoomEquivalent(currentOption)
+        runZoomStopAnimation(
+            latestState.zoomRatio,
+            targetLocal.coerceIn(localMin, localMax.coerceAtLeast(localMin)),
+            localMin,
+            localMax
+        )
     }
 
     val latestZoomInput = rememberUpdatedState<(Float) -> Unit> { ratio ->
@@ -946,6 +1146,22 @@ private fun CameraMainViewport(
                         onGrant = onGrantPermission,
                         onOpenSettings = onOpenAppSettings
                     )
+                }
+
+                AnimatedVisibility(
+                    visible = lensHandoffSnapshotVisible,
+                    modifier = Modifier.fillMaxSize(),
+                    enter = EnterTransition.None,
+                    exit = fadeOut(tween(160))
+                ) {
+                    lensHandoffSnapshot?.let { frame ->
+                        Image(
+                            bitmap = frame,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
 
                 // Composition assistance grid
@@ -1253,9 +1469,9 @@ private fun CameraMainViewport(
                                             ?.let { (mainFocalMm * it.zoomEquivalent).toInt().coerceAtLeast(12) }
                                     }
                                     ZoomArcDialPanel(
-                                        zoomRatio = state.zoomRatio,
+                                        zoomRatio = displayZoomRatio,
                                         minZoom = effectiveZoomMin,
-                                        maxZoom = state.hardwareCaps.maxZoom,
+                                        maxZoom = effectiveZoomMax,
                                         backdropState = backdropState,
                                         onZoomChange = ::applyZoomFromUser,
                                         mainFocalMm = mainFocalMm,
@@ -1273,9 +1489,9 @@ private fun CameraMainViewport(
                                     )
                                 } else {
                                     ZoomSelectorRow(
-                                        zoomRatio = state.zoomRatio,
+                                        zoomRatio = displayZoomRatio,
                                         minZoom = effectiveZoomMin,
-                                        maxZoom = state.hardwareCaps.maxZoom,
+                                        maxZoom = effectiveZoomMax,
                                         onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                         onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
                                         onDragZoomChange = ::applyZoomFromUser,
@@ -1389,9 +1605,9 @@ private fun CameraMainViewport(
                                                 ?.let { (mainFocalMm * it.zoomEquivalent).toInt().coerceAtLeast(12) }
                                         }
                                         ZoomArcDialPanel(
-                                            zoomRatio = state.zoomRatio,
+                                            zoomRatio = displayZoomRatio,
                                             minZoom = effectiveZoomMin,
-                                            maxZoom = state.hardwareCaps.maxZoom,
+                                            maxZoom = effectiveZoomMax,
                                             backdropState = backdropState,
                                             onZoomChange = ::applyZoomFromUser,
                                             mainFocalMm = mainFocalMm,
@@ -1440,9 +1656,9 @@ private fun CameraMainViewport(
                                             }
                                             else -> {
                                                 ZoomSelectorRow(
-                                                    zoomRatio = state.zoomRatio,
+                                                    zoomRatio = displayZoomRatio,
                                                     minZoom = effectiveZoomMin,
-                                                    maxZoom = state.hardwareCaps.maxZoom,
+                                                    maxZoom = effectiveZoomMax,
                                                     onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
                                         onDragZoomChange = ::applyZoomFromUser,

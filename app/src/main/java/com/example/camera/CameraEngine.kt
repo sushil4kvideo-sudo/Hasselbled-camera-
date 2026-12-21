@@ -1389,7 +1389,8 @@ class CameraEngine(private val context: Context) {
                 isUltraWide = lens.lensType == LensType.ULTRA_WIDE,
                 isTelephoto = lens.lensType == LensType.TELEPHOTO,
                 switchMethodLabel = lens.switchMethod.name,
-                accessNote = lens.accessNote
+                accessNote = lens.accessNote,
+                maxZoomRatio = lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
             )
         }
 
@@ -1483,7 +1484,8 @@ class CameraEngine(private val context: Context) {
                 isUltraWide = lens.lensType == LensType.ULTRA_WIDE,
                 isTelephoto = lens.lensType == LensType.TELEPHOTO,
                 switchMethodLabel = lens.switchMethod.name,
-                accessNote = lens.accessNote
+                accessNote = lens.accessNote,
+                maxZoomRatio = lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
             )
         }
         val bestMaxJpeg = activeRear.maxResJpegSize ?: activeRear.maxJpegSize
