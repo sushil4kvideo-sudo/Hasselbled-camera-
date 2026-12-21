@@ -805,6 +805,7 @@ class CameraEngine(private val context: Context) {
         ) {
             activeNativeRearLens = activeRearLens
             latestYuvPreviewLens = activeRearLens
+            setInstantNativePreviewSource(activeRearLens)
             activeLensRouteLabel = "Camera2-Instant (${activeRearLens.physicalId ?: activeRearLens.cameraId})"
             boundLensKey = targetLensKey
             boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
@@ -4034,6 +4035,9 @@ class CameraEngine(private val context: Context) {
 
     fun release() {
         _instantPhotoPreviewActive.value = false
+        _instantNativePreviewVisible.value = false
+        _instantNativePreviewIsUltraWide.value = false
+        runCatching { latestInstantLensPreviewView?.releasePreviewSurfaces() }
         runCatching { gyroTracker.stop() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()
