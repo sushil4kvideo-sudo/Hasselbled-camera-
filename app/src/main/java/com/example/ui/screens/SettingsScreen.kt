@@ -90,6 +90,8 @@ private enum class ActiveSettingsDialog {
     PRESERVE_SETTINGS,
     VOLUME_ACTION,
     PHOTO_ORIENTATION,
+    VIDEO_NOISE_REDUCTION,
+    VIDEO_SHARPNESS,
     LENS_DIAGNOSTICS
 }
 
@@ -333,6 +335,34 @@ fun SettingsScreen(
                             onCheckedChange = { v -> onUpdateSettings { it.copy(hapticFeedback = v) } },
                             testTag = "setting_haptics"
                         )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = "Video noise reduction",
+                            value = listOf("Off", "Low", "Standard", "High", "Maximum")
+                                [settings.videoNoiseReductionLevel.coerceIn(0, 4)],
+                            isDropdown = true,
+                            onClick = { activeDialog = ActiveSettingsDialog.VIDEO_NOISE_REDUCTION },
+                            testTag = "setting_video_noise_reduction"
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = "Video sharpness",
+                            value = listOf("Off", "Low", "Standard", "High", "Maximum")
+                                [settings.videoSharpnessLevel.coerceIn(0, 4)],
+                            isDropdown = true,
+                            onClick = { activeDialog = ActiveSettingsDialog.VIDEO_SHARPNESS },
+                            testTag = "setting_video_sharpness"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Instant video lens switching",
+                            subtitle = "Pre-warm the rear main and ultra-wide cameras when simultaneous streaming is supported.",
+                            checked = settings.videoInstantLensSwitchEnabled,
+                            onCheckedChange = { v ->
+                                onUpdateSettings { it.copy(videoInstantLensSwitchEnabled = v) }
+                            },
+                            testTag = "setting_video_instant_lens_switch"
+                        )
                     }
                 }
 
@@ -420,6 +450,35 @@ fun SettingsScreen(
                 onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
             )
         }
+        ActiveSettingsDialog.VIDEO_NOISE_REDUCTION -> {
+            val levels = listOf("Off", "Low", "Standard", "High", "Maximum")
+            SettingsOptionDialog(
+                title = "Video noise reduction",
+                options = levels.mapIndexed { index, label ->
+                    label to (settings.videoNoiseReductionLevel == index)
+                },
+                onSelect = { index ->
+                    onUpdateSettings { it.copy(videoNoiseReductionLevel = index) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.VIDEO_SHARPNESS -> {
+            val levels = listOf("Off", "Low", "Standard", "High", "Maximum")
+            SettingsOptionDialog(
+                title = "Video sharpness",
+                options = levels.mapIndexed { index, label ->
+                    label to (settings.videoSharpnessLevel == index)
+                },
+                onSelect = { index ->
+                    onUpdateSettings { it.copy(videoSharpnessLevel = index) }
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+
         ActiveSettingsDialog.LENS_DIAGNOSTICS -> {
             CameraLensDiagnosticsDialog(
                 report = lensDiagnosticReport?.takeIf { it.isNotBlank() }
