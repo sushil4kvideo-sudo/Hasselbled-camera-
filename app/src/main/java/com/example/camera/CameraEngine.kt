@@ -1443,9 +1443,16 @@ class CameraEngine(private val context: Context) {
                     videoNoiseReductionLevel = 0,
                     videoSharpnessLevel = 0,
                     onReady = {
-                        specialCapture.startNativeYuvVideoSession(
+                        prepareInstantLensPreviewSurfaces(
+                            primaryLens = lens,
+                            standbyLens = standbyPair.first,
+                            state = state,
+                            displayRotationEnum = previewView.display?.rotation ?: Surface.ROTATION_0
+                        ) { primaryPreviewSurface, standbyPreviewSurface ->
+                            specialCapture.startNativeYuvVideoSession(
                             lens = lens,
-                            previewSurface = null,
+                            previewSurface = primaryPreviewSurface,
+                            standbyPreviewSurface = standbyPreviewSurface,
                             yuvWidth = primaryConfig.width,
                             yuvHeight = primaryConfig.height,
                             targetFps = 30,
@@ -1472,6 +1479,7 @@ class CameraEngine(private val context: Context) {
                             onStarted = {
                                 usingNativeCam2Session = true
                                 activeNativeRearLens = lens
+                                setInstantNativePreviewSource(lens)
                                 activeLensRouteLabel = "Camera2-YUV-Photo (${lens.physicalId ?: lens.cameraId})"
                                 lastLensSwitchError = null
                                 boundLensKey = targetLensKey
@@ -1524,6 +1532,7 @@ class CameraEngine(private val context: Context) {
                                 }
                             }
                         )
+                        }
                     },
                     onError = { detail ->
                         Log.e(lensTag, "Instant Photo YUV renderer failed: $detail")
@@ -1623,9 +1632,11 @@ class CameraEngine(private val context: Context) {
                     outHeight = outHeight,
                     onReady = {
                         activeLensRouteLabel = "Camera2-YUV-Preview (${lens.physicalId ?: lens.cameraId})"
-                        specialCapture.startNativeYuvVideoSession(
+                        val startNativeSession: (Surface?, Surface?) -> Unit = { primaryPreviewSurface, standbyPreviewSurface ->
+                            specialCapture.startNativeYuvVideoSession(
                             lens = lens,
-                            previewSurface = null,
+                            previewSurface = primaryPreviewSurface,
+                            standbyPreviewSurface = standbyPreviewSurface,
                             yuvWidth = config.width,
                             yuvHeight = config.height,
                             targetFps = fps,
@@ -1662,6 +1673,7 @@ class CameraEngine(private val context: Context) {
                             onStarted = {
                                 usingNativeCam2Session = true
                                 activeNativeRearLens = lens
+                                setInstantNativePreviewSource(lens)
                                 lastLensSwitchError = null
                                 boundLensKey = targetLensKey
                                 boundIsVideo = true
@@ -1701,6 +1713,19 @@ class CameraEngine(private val context: Context) {
                                 onError(err)
                             }
                         )
+                        }
+                        if (instantStandbyPair != null) {
+                            prepareInstantLensPreviewSurfaces(
+                                primaryLens = lens,
+                                standbyLens = instantStandbyPair.first,
+                                state = state,
+                                displayRotationEnum = previewView.display?.rotation ?: Surface.ROTATION_0
+                            ) { primaryPreviewSurface, standbyPreviewSurface ->
+                                startNativeSession(primaryPreviewSurface, standbyPreviewSurface)
+                            }
+                        } else {
+                            startNativeSession(null, null)
+                        }
                     },
                     onError = { err ->
                         usingNativeCam2Session = false
