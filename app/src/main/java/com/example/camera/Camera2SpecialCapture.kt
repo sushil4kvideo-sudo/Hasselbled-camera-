@@ -76,9 +76,16 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvDevice: CameraDevice? = null
     private var yuvActiveDevice: CameraDevice? = null
     private var yuvSession: CameraCaptureSession? = null
+    private var yuvPrimarySession: CameraCaptureSession? = null
+    private var yuvStandbyDevice: CameraDevice? = null
+    private var yuvStandbySession: CameraCaptureSession? = null
+    private var yuvStandbyThread: HandlerThread? = null
+    private var yuvStandbyHandler: Handler? = null
+    private var yuvStandbyUsesSeparateDevice: Boolean = false
     private var yuvReader: ImageReader? = null
     private var yuvStandbyReader: ImageReader? = null
     private var yuvJpegReader: ImageReader? = null
+    private var yuvStandbyJpegReader: ImageReader? = null
     private var yuvPreviewSurface: Surface? = null
     private var yuvTargetFps: Int = 30
     private var yuvLens: DetectedLensInfo? = null
@@ -99,7 +106,7 @@ class Camera2SpecialCapture(private val context: Context) {
         private set
 
     fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
-        yuvDevice != null && yuvSession != null
+        yuvDevice != null && yuvPrimarySession != null
     }
 
     fun attachYuvPipelineToActiveSession(pipeline: CustomVideoPipeline?, rotationDegrees: Int) {
@@ -107,18 +114,29 @@ class Camera2SpecialCapture(private val context: Context) {
         activeYuvPipeline = pipeline
     }
 
-    /** Select a physical YUV reader which is already streaming in the same logical session. */
+    /**
+     * Selects an already-running main/ultra-wide YUV input. The alternate input can be a
+     * physical output on the same logical Camera2 device or a concurrently opened public camera.
+     * No close/open or capture-session reconfiguration occurs during the handoff.
+     */
     fun switchActiveYuvInput(lens: DetectedLensInfo): Boolean = synchronized(sessionLock) {
-        if (yuvDevice == null || yuvSession == null) return@synchronized false
+        if (yuvDevice == null || yuvPrimarySession == null) return@synchronized false
         val primary = yuvLens ?: return@synchronized false
         val standby = yuvStandbyLens
         when {
             lens.identityKey == primary.identityKey -> {
+                yuvActiveDevice = yuvDevice
+                yuvSession = yuvPrimarySession
                 activeYuvInputIdentity = primary.identityKey
                 activeYuvRotHint = yuvPrimaryRotHint
                 true
             }
-            standby != null && lens.identityKey == standby.identityKey -> {
+            standby != null && lens.identityKey == standby.identityKey &&
+                (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null)) -> {
+                if (yuvStandbyUsesSeparateDevice) {
+                    yuvActiveDevice = yuvStandbyDevice
+                    yuvSession = yuvStandbySession
+                }
                 activeYuvInputIdentity = standby.identityKey
                 activeYuvRotHint = yuvStandbyRotHint
                 true
@@ -128,7 +146,8 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     fun isInstantYuvInputReady(): Boolean = synchronized(sessionLock) {
-        yuvStandbyReader != null && yuvStandbyLens != null && yuvSession != null
+        yuvStandbyReader != null && yuvStandbyLens != null && yuvPrimarySession != null &&
+            (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
     }
 
     private fun getSensorOrientation(lens: DetectedLensInfo): Int {
