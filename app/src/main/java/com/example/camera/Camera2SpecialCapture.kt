@@ -573,9 +573,12 @@ class Camera2SpecialCapture(private val context: Context) {
         flashMode: FlashMode,
         evIndex: Int,
         zoomRatio: Float,
-        displayRotationDegrees: Int
+        displayRotationDegrees: Int,
+        useMaximumResolution: Boolean = true,
+        filePrefix: String = "HIRES_"
     ): Result<HiResCaptureResult> {
-        val useMaxRes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        val useMaxRes = useMaximumResolution &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             lens.supportsUltraHighResSensor &&
             lens.maxResJpegSize != null
         val targetSize = if (useMaxRes) lens.maxResJpegSize!! else lens.maxJpegSize
@@ -726,7 +729,7 @@ class Camera2SpecialCapture(private val context: Context) {
             val mp = (savedW.toLong() * savedH.toLong()) / 1_000_000.0
             val modeLabel = if (useMaxRes) "SENSOR_PIXEL_MODE MAX" else "Normal Max JPEG"
 
-            val uri = saveRawJpegBytes(bytes, prefix = "HIRES_")
+            val uri = saveRawJpegBytes(bytes, prefix = filePrefix)
                 ?: return Result.failure(IllegalStateException("Failed saving Hi-Res JPEG to MediaStore"))
 
             Log.i(

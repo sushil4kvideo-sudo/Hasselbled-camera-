@@ -313,7 +313,7 @@ class CameraEngine(private val context: Context) {
                         displayRotationDegrees = displayRotDeg,
                         pipeline = null,
                         includeYuvOutput = false,
-                        includeJpegOutput = !isVideo,
+                        includeJpegOutput = false,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
                                 activePhysicalIdVerified = physId
@@ -1118,6 +1118,86 @@ class CameraEngine(private val context: Context) {
         runCatching { mediaActionSound?.play(MediaActionSound.SHUTTER_CLICK) }
     }
 
+    /**
+     * Captures a normal still from a hidden/probed Camera2 lens through a dedicated
+     * JPEG-only session. The preview+JPEG stream combination is not supported by every
+     * OEM HAL, so the live preview device is closed before the single-output still session.
+     * The selected lens preview is rebound afterwards, including on capture failure.
+     */
+    private fun captureNativeLensPhoto(
+        state: CameraUiState,
+        onProcessingChanged: (Boolean) -> Unit,
+        onSaved: (Uri, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isCapturingHiRes) return
+        val lens = activeNativeRearLens ?: resolveActiveRearLens(state.selectedRearLensIndex)
+        if (lens == null) {
+            onError("No active native Camera2 lens for still capture")
+            return
+        }
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val evIndex = (state.evValue / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val displayRotation = rotationEnumToDegrees(
+            latestPreviewView?.display?.rotation ?: Surface.ROTATION_0
+        )
+
+        isCapturingHiRes = true
+        onProcessingChanged(true)
+        scope.launch {
+            try {
+                // A camera ID cannot be opened by a second CameraDevice while the preview
+                // device is active. Release preview and configure a one-JPEG-output session.
+                specialCapture.stopNativeYuvVideoSession()
+                releaseTempNativeSurface()
+                usingNativeCam2Session = false
+                activeNativeRearLens = null
+                activePhysicalIdVerified = null
+
+                val result = specialCapture.captureHiResPhoto(
+                    lens = lens,
+                    flashMode = state.flashMode,
+                    evIndex = evIndex,
+                    zoomRatio = state.zoomRatio,
+                    displayRotationDegrees = displayRotation,
+                    useMaximumResolution = false,
+                    filePrefix = "IMG_"
+                )
+                result.onSuccess { photo ->
+                    val width = photo.savedWidth
+                    val height = photo.savedHeight
+                    val mp = (width.toLong() * height.toLong()) / 1_000_000.0
+                    lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${width}×${height} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                    playShutterSuccessSound(state.settings.shutterSound)
+                    onSaved(photo.uri, "Photo saved · ${width}×${height}")
+                }.onFailure { error ->
+                    Log.e(lensTag, "Dedicated JPEG-only still capture failed for ${lens.identityKey}", error)
+                    onError(error.localizedMessage ?: "Native Camera2 photo capture failed")
+                }
+            } finally {
+                isCapturingHiRes = false
+                onProcessingChanged(false)
+                val owner = latestLifecycleOwner
+                val previewView = latestPreviewView
+                val capsCallback = onCapsCallback
+                if (owner != null && previewView != null && capsCallback != null) {
+                    bindCamera(
+                        lifecycleOwner = owner,
+                        previewView = previewView,
+                        state = state,
+                        onCapsDiscovered = capsCallback,
+                        onError = { error ->
+                            Log.e(lensTag, "Failed restoring selected lens after photo capture: $error")
+                        },
+                        glLutPreviewView = latestGlLutPreviewView,
+                        onFacesDetected = onFacesDetectedCallback
+                    )
+                }
+            }
+        }
+    }
+
     fun captureForActiveMode(
         state: CameraUiState,
         onProcessingChanged: (Boolean) -> Unit,
@@ -1140,32 +1220,12 @@ class CameraEngine(private val context: Context) {
         }
 
         if (usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive()) {
-            val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
-            val evIdx = (state.evValue / evStep).roundToInt()
-                .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
-            val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
-            onProcessingChanged(true)
-            specialCapture.capturePhotoFromActiveNativeSession(
-                flashMode = state.flashMode,
-                evIndex = evIdx,
-                displayRotationDegrees = displayRotDeg,
-                zoomRatio = state.zoomRatio
-            ) { result ->
-                scope.launch {
-                    onProcessingChanged(false)
-                    result.onSuccess { uri ->
-                        playShutterSuccessSound(state.settings.shutterSound)
-                        val dims = readSavedJpegBounds(uri)
-                        if (dims != null) {
-                            val mp = (dims.first.toLong() * dims.second.toLong()) / 1_000_000.0
-                            lastPhotoCaptureInfo = "Phys ${activeNativeRearLens?.physicalId ?: "?"} · ${dims.first}×${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
-                        }
-                        onSaved(uri, "Photo saved (phys ${activeNativeRearLens?.physicalId ?: "aux"})")
-                    }.onFailure { err ->
-                        onError(err.localizedMessage ?: "Physical lens photo capture failed")
-                    }
-                }
-            }
+            captureNativeLensPhoto(
+                state = state,
+                onProcessingChanged = onProcessingChanged,
+                onSaved = onSaved,
+                onError = onError
+            )
             return
         }
 
