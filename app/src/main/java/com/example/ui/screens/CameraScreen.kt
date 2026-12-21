@@ -887,11 +887,34 @@ private fun CameraMainViewport(
             return
         }
 
-        // The alternate lens is already live: swap its warmed Camera2 session/readers directly.
-        // This also permits the same handoff while recording; no recorder/session restart occurs.
-        if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal)) {
-            // Both native TextureViews already have live frames. Do not snapshot/scale/fade
-            // the shared YUV viewfinder: the engine has swapped the visible sensor surface.
+        // Photo applies the destination Camera2 request on a worker thread, then updates
+        // the selected-lens state only after the request is accepted. This avoids blocking the
+        // UI during a still-preview handoff. Video retains its existing synchronous fast path.
+        if (!latestState.isVideoActive) {
+            if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal) { switched ->
+                    pendingLensZoomTransition = null
+                    if (switched) {
+                        viewModel.selectRearLens(
+                            index,
+                            targetLocalFinal,
+                            initialZoomRatio = targetLocalFinal,
+                            allowWhileRecording = true
+                        )
+                    } else {
+                        // Rare HAL request rejection: fall back to the normal safe lens bind.
+                        retainCurrentPreviewFrame()
+                        viewModel.selectRearLens(
+                            index,
+                            targetLocalFinal,
+                            initialZoomRatio = targetLocalFinal
+                        )
+                        startPreviewHandoffPulse()
+                    }
+                }
+            ) {
+                return
+            }
+        } else if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal)) {
             viewModel.selectRearLens(
                 index,
                 targetLocalFinal,
