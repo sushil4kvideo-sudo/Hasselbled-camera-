@@ -184,10 +184,15 @@ fun CameraScreen(
         }
     }
     val glLutPreviewView = remember { GlLutPreviewView(context) }
+    val yuvPreviewView = remember { YuvPreviewView(context) }
 
-    LaunchedEffect(previewView, glLutPreviewView, state.useGlLutPreview) {
+    LaunchedEffect(previewView, glLutPreviewView, yuvPreviewView, state.useGlLutPreview, state.isVideoActive) {
         backdropState.previewView = previewView
-        backdropState.directTextureView = if (state.useGlLutPreview) glLutPreviewView else null
+        backdropState.directTextureView = when {
+            state.isVideoActive -> yuvPreviewView
+            state.useGlLutPreview -> glLutPreviewView
+            else -> null
+        }
     }
 
     var hasCameraPermission by remember {
@@ -271,6 +276,7 @@ fun CameraScreen(
                 onCapsDiscovered = viewModel::updateHardwareCaps,
                 onError = viewModel::showToast,
                 glLutPreviewView = glLutPreviewView,
+                yuvPreviewView = yuvPreviewView,
                 onFacesDetected = viewModel::updateTrackedFaces,
                 onLensSwitchFallback = viewModel::onLensSwitchFallback
             )
@@ -756,7 +762,19 @@ private fun CameraMainViewport(
                     }
             ) {
                 if (hasCameraPermission) {
-                    if (state.useGlLutPreview) {
+                    if (state.isVideoActive) {
+                        AndroidView(
+                            factory = {
+                                (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
+                                yuvPreviewView
+                            },
+                            modifier = Modifier.fillMaxSize().graphicsLayer {
+                                scaleX = previewHandoffScale
+                                scaleY = previewHandoffScale
+                                alpha = previewHandoffAlpha
+                            }
+                        )
+                    } else if (state.useGlLutPreview) {
                         AndroidView(
                             factory = {
                                 (glLutPreviewView.parent as? android.view.ViewGroup)?.removeView(glLutPreviewView)
