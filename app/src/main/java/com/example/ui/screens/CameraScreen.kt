@@ -275,6 +275,21 @@ fun CameraScreen(
         }
     }
 
+    // Zoom ratio is a live Camera2 control, not a camera-binding key. Keep it separate so
+    // every animation/pinch frame reaches CameraX or the native hidden-lens repeating request
+    // without tearing down and reopening the preview session.
+    LaunchedEffect(
+        hasCameraPermission,
+        state.zoomRatio,
+        state.selectedRearLensIndex,
+        state.isFrontCamera,
+        state.isRecording
+    ) {
+        if (hasCameraPermission && !state.isRecording) {
+            cameraEngine.applyLiveControls(state)
+        }
+    }
+
     // Push live LOG / LUT / Master Style / Portrait Face Beauty & Bokeh updates to GPU preview shader with zero rebind
     LaunchedEffect(
         hasCameraPermission,
