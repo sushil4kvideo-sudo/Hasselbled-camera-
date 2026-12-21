@@ -1,0 +1,27 @@
+Bundled Pretrained Machine Learning Models — Third-Party License Notice
+=====================================================================
+
+The following model files bundled inside app/src/main/assets/ are redistributed
+verbatim from Google MediaPipe (https://developers.google.com/mediapipe):
+
+1. selfie_segmenter.tflite (FP16, 256x256, 249,537 bytes)
+   Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
+   MD5: 3b2e3e1cfc7d31538caf00ff4e0fba8c
+   Copyright: The MediaPipe Authors
+   License: Apache License, Version 2.0
+
+2. selfie_multiclass_256x256.tflite (FP32, 256x256, 6 classes, 16,371,837 bytes)
+   Classes: 0=background, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=others
+   Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
+   MD5: 6ca6a40d84bcb910420a1a43a295100a
+   Copyright: The MediaPipe Authors
+   License: Apache License, Version 2.0
+
+Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0):
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+these files except in compliance with the License. You may obtain a copy of the
+License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by
+applicable law or agreed to in writing, software distributed under the License
+is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied. See the License for the specific language
+governing permissions and limitations under the License.

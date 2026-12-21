@@ -55,6 +55,10 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     private var lutTexId = 0
     private var lutTexSize = 0
     private var uploadedLutKey: String? = null
+    private var maskTexId = 0
+    private var uploadedMaskSeq = -1L
+    private var maskByteBuffer: ByteBuffer? = null
+    private var hasUploadedMask = false
 
     private var cameraSurfaceTexture: SurfaceTexture? = null
     private var cameraSurface: Surface? = null
@@ -90,6 +94,8 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     private var uFace1Loc = -1           // xy=center, zw=halfSize
     private var uFaceCountLoc = -1
     private var uBokehLevelLoc = -1
+    private var uMaskTexLoc = -1
+    private var uMaskValidLoc = -1
     private var aPosLoc = -1
     private var aTexLoc = -1
 
@@ -115,6 +121,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     )
 
     private val paramsRef = AtomicReference(RenderParams())
+    private val pendingMaskRef = AtomicReference<PortraitMaskFrame?>(null)
     private val hasCameraFrame = AtomicBoolean(false)
     private var onCameraSurfaceReady: ((SurfaceTexture, Int, Int) -> Unit)? = null
 
@@ -187,6 +194,26 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             )
         )
         renderHandler?.post { drawFrameIfReady() }
+    }
+
+    /**
+     * Publishes the latest stabilized AI segmentation mask frame from [PortraitAiEngine]
+     * for zero-stall GPU upload on the next render tick.
+     */
+    fun updatePortraitMask(frame: PortraitMaskFrame) {
+        pendingMaskRef.set(frame)
+        renderHandler?.post { drawFrameIfReady() }
+    }
+
+    /**
+     * Clears the uploaded portrait mask (call on camera switch or exiting Portrait Mode).
+     */
+    fun clearPortraitMask() {
+        pendingMaskRef.set(null)
+        renderHandler?.post {
+            hasUploadedMask = false
+            uploadedMaskSeq = -1L
+        }
     }
 
     /**
@@ -381,11 +408,14 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         uFace1Loc = GLES20.glGetUniformLocation(program, "uFace1")
         uFaceCountLoc = GLES20.glGetUniformLocation(program, "uFaceCount")
         uBokehLevelLoc = GLES20.glGetUniformLocation(program, "uBokehLevel")
+        uMaskTexLoc = GLES20.glGetUniformLocation(program, "uMaskTex")
+        uMaskValidLoc = GLES20.glGetUniformLocation(program, "uMaskValid")
 
-        val ids = IntArray(2)
-        GLES20.glGenTextures(2, ids, 0)
+        val ids = IntArray(3)
+        GLES20.glGenTextures(3, ids, 0)
         oesTexId = ids[0]
         lutTexId = ids[1]
+        maskTexId = ids[2]
 
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -403,6 +433,26 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         val buf = identity.packTo2DAtlasRgba8()
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 4, 2, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         lutTexSize = 2
+
+        // Pre-allocate 256x256 GL_LUMINANCE texture for real-time AI portrait segmentation mask
+        val maskSide = PortraitMaskMath.MODEL_INPUT_SIZE
+        val maskBuf = ByteBuffer.allocateDirect(maskSide * maskSide).apply {
+            for (i in 0 until maskSide * maskSide) put(0xFF.toByte())
+            position(0)
+        }
+        maskByteBuffer = maskBuf
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+            maskSide, maskSide, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, maskBuf
+        )
+        hasUploadedMask = false
+        uploadedMaskSeq = -1L
     }
 
     private fun updateAspectFillMatrix() {
@@ -453,6 +503,27 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 uploadedLutKey = p.lutKey
             }
 
+            // Upload latest stabilized AI portrait mask when sequence advances (zero allocation)
+            val maskFrame = pendingMaskRef.get()
+            if (maskFrame != null && maskFrame.sequence != uploadedMaskSeq && maskTexId != 0) {
+                val expected = maskFrame.width * maskFrame.height
+                val buf = maskByteBuffer?.takeIf { it.capacity() >= expected }
+                    ?: ByteBuffer.allocateDirect(expected).also { maskByteBuffer = it }
+                buf.clear()
+                buf.put(maskFrame.alphaBytes, 0, expected)
+                buf.position(0)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                GLES20.glTexSubImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                    maskFrame.width, maskFrame.height,
+                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buf
+                )
+                uploadedMaskSeq = maskFrame.sequence
+                hasUploadedMask = true
+            }
+
             GLES20.glViewport(0, 0, viewW.coerceAtLeast(1), viewH.coerceAtLeast(1))
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -473,6 +544,11 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
             GLES20.glUniform1i(uLutTexLoc, 1)
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+            GLES20.glUniform1i(uMaskTexLoc, 2)
+            GLES20.glUniform1f(uMaskValidLoc, if (hasUploadedMask) 1f else 0f)
 
             GLES20.glUniform1i(uLogModeLoc, p.logProfile.shaderMode)
             GLES20.glUniform1f(uLutEnabledLoc, if (p.applyLut && p.lutData != null) 1f else 0f)
@@ -531,8 +607,10 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             runCatching {
                 if (oesTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
                 if (lutTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                if (maskTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexId), 0)
                 if (program != 0) GLES20.glDeleteProgram(program)
-                oesTexId = 0; lutTexId = 0; program = 0
+                oesTexId = 0; lutTexId = 0; maskTexId = 0; program = 0
+                hasUploadedMask = false; uploadedMaskSeq = -1L
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
@@ -760,6 +838,9 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             uniform vec3 uStyleHiTint;
             uniform float uBeautyLevel;
             uniform float uBokehLevel;
+            uniform sampler2D uMaskTex;
+            uniform float uMaskValid;
+            uniform mat4 uTexMatrix;
             uniform int uFaceCount;
             uniform vec4 uFace0;
             uniform vec4 uFace1;
@@ -804,21 +885,46 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                     }
                 }
 
-                // Optional subtle live optical bokeh for Portrait Video
-                if (uBokehLevel > 0.05) {
-                    float fFocus = (uFaceCount > 0)
-                        ? faceEllipseWeight(vScreenUv, uFace0)
-                        : (1.0 - smoothstep(0.22, 0.62, length((vScreenUv - vec2(0.5, 0.45)) * vec2(1.15, 0.95))));
-                    float bg = clamp(1.0 - fFocus, 0.0, 1.0);
-                    if (bg > 0.04) {
-                        vec2 br = uTexelSize * (bg * uBokehLevel * 8.0);
-                        vec3 blur = (
-                            texture2D(uCameraTex, vTexCoord + vec2(br.x, br.y)).rgb +
-                            texture2D(uCameraTex, vTexCoord + vec2(-br.x, br.y)).rgb +
-                            texture2D(uCameraTex, vTexCoord + vec2(br.x, -br.y)).rgb +
-                            texture2D(uCameraTex, vTexCoord + vec2(-br.x, -br.y)).rgb
-                        ) * 0.25;
-                        workRgb = mix(workRgb, blur, bg * uBokehLevel * 0.85);
+                // TRUE Two-Layer AI Portrait Bokeh (foreground-excluded 12-tap Golden-Angle disc)
+                // Only activates when a REAL LiteRT AI segmentation mask has been uploaded (zero fake blur!).
+                if (uBokehLevel > 0.05 && uMaskValid > 0.5) {
+                    float fgAlpha = texture2D(uMaskTex, vScreenUv).r;
+                    float bgMask = clamp(1.0 - fgAlpha, 0.0, 1.0);
+                    if (bgMask > 0.03) {
+                        // Subtle upper-background perspective falloff (distant sky/wall blurs softer)
+                        float persp = mix(1.0, 0.78, clamp(vScreenUv.y, 0.0, 1.0));
+                        float radiusUv = (0.008 + uBokehLevel * 0.022) * persp * mix(0.65, 1.0, bgMask);
+                        // Foreground-excluded accumulation prevents color halo bleeding around hair & shoulders
+                        float selfBgW = bgMask * bgMask + 0.015;
+                        vec3 accum = baseRgb * selfBgW;
+                        float wSum = selfBgW;
+
+                        // 12-tap Vogel Golden-Angle disc bokeh kernel
+                        vec2 taps[12];
+                        taps[0]  = vec2( 0.289,  0.000);
+                        taps[1]  = vec2(-0.301,  0.276);
+                        taps[2]  = vec2( 0.044, -0.498);
+                        taps[3]  = vec2( 0.371,  0.448);
+                        taps[4]  = vec2(-0.625, -0.098);
+                        taps[5]  = vec2( 0.517, -0.478);
+                        taps[6]  = vec2(-0.088,  0.752);
+                        taps[7]  = vec2(-0.562, -0.587);
+                        taps[8]  = vec2( 0.858,  0.104);
+                        taps[9]  = vec2(-0.651,  0.655);
+                        taps[10] = vec2( 0.089, -0.955);
+                        taps[11] = vec2( 0.595,  0.804);
+
+                        for (int i = 0; i < 12; i++) {
+                            vec2 tapScr = clamp(vScreenUv + taps[i] * radiusUv, vec2(0.001), vec2(0.999));
+                            vec2 tapCam = (uTexMatrix * vec4(tapScr.x, 1.0 - tapScr.y, 0.0, 1.0)).xy;
+                            float tapFg = texture2D(uMaskTex, tapScr).r;
+                            float tapBg = 1.0 - tapFg;
+                            float w = tapBg * tapBg + 0.004;
+                            accum += texture2D(uCameraTex, tapCam).rgb * w;
+                            wSum += w;
+                        }
+                        vec3 bokehRgb = accum / max(wSum, 0.001);
+                        workRgb = mix(workRgb, bokehRgb, clamp(bgMask * uBokehLevel * 0.96, 0.0, 0.96));
                     }
                 }
 

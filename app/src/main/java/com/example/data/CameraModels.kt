@@ -55,8 +55,45 @@ enum class VideoResolution(val label: String, val shortLabel: String) {
 }
 
 enum class VideoFrameRate(val label: String, val value: Int) {
+    FPS_24("24fps", 24),
     FPS_30("30fps", 30),
-    FPS_60("60fps", 60)
+    FPS_60("60fps", 60),
+    FPS_90("90fps", 90),
+    FPS_120("120fps", 120),
+    FPS_180("180fps", 180),
+    FPS_240("240fps", 240),
+    FPS_480("480fps", 480),
+    FPS_960("960fps", 960);
+
+    companion object {
+        fun fromValue(fps: Int): VideoFrameRate? = entries.firstOrNull { it.value == fps }
+    }
+}
+
+data class SlowMoCapabilityInfo(
+    val width: Int,
+    val height: Int,
+    val resolution: VideoResolution,
+    val captureFps: Int,
+    val playbackFps: Int = 30,
+    val isConstrainedHighSpeed: Boolean,
+    val codecName: String? = null
+) {
+    val slowFactor: Float
+        get() = (captureFps.toFloat() / playbackFps.coerceAtLeast(1).toFloat())
+}
+
+data class TimeLapseIntervalOption(
+    val id: String,
+    val label: String,
+    val intervalSeconds: Double,
+    val defaultOutputFps: Int = 30
+) {
+    val captureFps: Double
+        get() = 1.0 / intervalSeconds.coerceAtLeast(0.05)
+
+    fun speedupFactor(outputFps: Int = defaultOutputFps): Double =
+        intervalSeconds.coerceAtLeast(0.05) * outputFps.coerceAtLeast(1)
 }
 
 enum class TimerOption(val label: String, val seconds: Int) {
@@ -239,7 +276,13 @@ data class CameraHardwareCaps(
     val physicalIdErrors: Map<String, String> = emptyMap(),
     val lastLensSwitchError: String? = null,
     val lastYuvStageLabel: String? = null,
-    val requestedVsActualVideoSummary: String? = null
+    val requestedVsActualVideoSummary: String? = null,
+    val slowMoCapabilities: List<SlowMoCapabilityInfo> = emptyList(),
+    val supportedTimeLapseResolutions: List<VideoResolution> = emptyList(),
+    val supportedTimeLapsePlaybackFps: List<VideoFrameRate> = listOf(VideoFrameRate.FPS_24, VideoFrameRate.FPS_30),
+    val supportedTimeLapseIntervals: List<TimeLapseIntervalOption> = emptyList(),
+    val lastNightCaptureSummary: String? = null,
+    val lastSuperResSummary: String? = null
 )
 
 data class FocusPointUi(
@@ -262,6 +305,7 @@ data class CameraUiState(
     val shootingMethod: ShootingMethod = ShootingMethod.TAP,
     val videoResolution: VideoResolution = VideoResolution.RES_1080P,
     val videoFrameRate: VideoFrameRate = VideoFrameRate.FPS_30,
+    val timeLapseIntervalSec: Double = 1.0,
     val lowLightVideoBoost: Boolean = true,
     val portraitBlurLevel: Float = 0.55f,
     val nightBurstFrames: Int = 5,
@@ -314,6 +358,18 @@ data class CameraUiState(
     val isVideoActive: Boolean
         get() = primaryMode == PrimaryMode.VIDEO || (activeMoreSubMode?.isVideoMode == true)
 
+    val isSlowMoActive: Boolean
+        get() = activeMoreSubMode == MoreSubMode.SLO_MO
+
+    val isTimeLapseActive: Boolean
+        get() = activeMoreSubMode == MoreSubMode.TIME_LAPSE
+
+    val isNativeSurfaceVideoActive: Boolean
+        get() = isSlowMoActive || isTimeLapseActive
+
+    val isYuvVideoActive: Boolean
+        get() = isVideoActive && !isNativeSurfaceVideoActive
+
     val isProActive: Boolean
         get() = primaryMode == PrimaryMode.PRO || activeMoreSubMode == MoreSubMode.PRO_VIDEO
 
@@ -353,5 +409,5 @@ data class CameraUiState(
         get() = (activeMoreSubMode == MoreSubMode.PRO_VIDEO &&
             (activeLogProfile.isLog || (settings.proVideoLutEnabled && (settings.proVideoMonitoringLut || settings.proVideoBakedLut)))) ||
             (isMasterMode && !activeMasterStyle.isIdentityNeutral) ||
-            (isPortraitActive && settings.portraitFaceBeautyLevel > 0.01f)
+            (isPortraitActive && (settings.portraitFaceBeautyLevel > 0.01f || portraitBlurLevel > 0.05f))
 }

@@ -1117,6 +1117,227 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
+    data class NightBurstResult(
+        val frames: List<YuvFrameBuffer>,
+        val highlightBracket: YuvFrameBuffer?,
+        val planUsed: NightScenePlanner.NightCapturePlan
+    )
+
+    /**
+     * Captures an adaptive multi-frame uncompressed `YUV_420_888` Night Mode burst using native
+     * Camera2 manual sensor exposure controls (slowest practical shutter speed balanced against
+     * motion/ISO/highlight protection) plus an optional short-exposure highlight bracket frame
+     * for HDR exposure fusion.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun captureNightBurstYuvFrames(
+        lens: DetectedLensInfo,
+        plan: NightScenePlanner.NightCapturePlan,
+        zoomRatio: Float,
+        displayRotationDegrees: Int,
+        onFrameCaptured: ((Int, Int) -> Unit)? = null
+    ): Result<NightBurstResult> {
+        val targetCount = plan.frameCount.coerceIn(4, 24)
+        val totalExpected = targetCount + if (plan.captureHighlightBracket) 1 else 0
+        val yuvSize = lens.supportedYuvSizes
+            .filter { it.width.toLong() * it.height.toLong() <= 13_000_000L }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: return Result.failure(IllegalStateException("No suitable YUV night capture size on lens ${lens.identityKey}"))
+
+        val usePhysicalRouting = lens.physicalId != null &&
+            !lens.isStandalonePublic &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
+            lens.physicalId
+        } else {
+            lens.cameraId
+        }
+        val metaId = if (usePhysicalRouting) lens.physicalId!! else openCameraId
+
+        val thread = HandlerThread("ProCamCam2NightBurst").apply { start() }
+        val handler = Handler(thread.looper)
+        val executor = Executor { cmd -> handler.post(cmd) }
+        var device: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var reader: ImageReader? = null
+
+        return try {
+            val chars = runCatching { cameraManager.getCameraCharacteristics(metaId) }.getOrNull()
+            val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val rotDeg = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
+            val zoomRange = chars?.let {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    it.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                } else null
+            }
+
+            device = openCameraSuspend(openCameraId, handler)
+                ?: return Result.failure(IllegalStateException("Unable to open Camera2 device '$openCameraId' for Night Mode"))
+
+            val imgReader = ImageReader.newInstance(
+                yuvSize.width,
+                yuvSize.height,
+                ImageFormat.YUV_420_888,
+                6
+            )
+            reader = imgReader
+
+            val captured = suspendCancellableCoroutine<Pair<List<YuvFrameBuffer>, YuvFrameBuffer?>> { cont ->
+                val mainFrames = mutableListOf<YuvFrameBuffer>()
+                var highlightFrame: YuvFrameBuffer? = null
+                val done = AtomicBoolean(false)
+                var receivedCount = 0
+                var lastExpNs = plan.exposureTimeNs
+                var lastIso = plan.iso
+
+                imgReader.setOnImageAvailableListener({ rdr ->
+                    val img = rdr.acquireNextImage() ?: return@setOnImageAvailableListener
+                    try {
+                        val fb = YuvFrameBuffer.fromCamera2Image(
+                            image = img,
+                            rotationDegrees = rotDeg,
+                            exposureTimeNs = lastExpNs,
+                            iso = lastIso
+                        )
+                        if (fb != null) {
+                            receivedCount++
+                            if (plan.captureHighlightBracket && receivedCount == totalExpected) {
+                                highlightFrame = fb
+                            } else {
+                                mainFrames.add(fb)
+                            }
+                            onFrameCaptured?.invoke(receivedCount, totalExpected)
+                        }
+                        if (receivedCount >= totalExpected && done.compareAndSet(false, true) && cont.isActive) {
+                            cont.resume(mainFrames.toList() to highlightFrame)
+                        }
+                    } catch (t: Throwable) {
+                        Log.e("[NIGHT_MODE]", "Failed reading night YUV frame", t)
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+
+                val stateCallback = object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        try {
+                            val requests = mutableListOf<CaptureRequest>()
+                            repeat(targetCount) {
+                                requests.add(
+                                    device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                        addTarget(imgReader.surface)
+                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                        set(CaptureRequest.CONTROL_AWB_LOCK, it > 0)
+                                        set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
+                                        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                                        if (plan.useManualExposure) {
+                                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                                            set(CaptureRequest.SENSOR_EXPOSURE_TIME, plan.exposureTimeNs)
+                                            set(CaptureRequest.SENSOR_SENSITIVITY, plan.iso)
+                                        } else {
+                                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                            set(CaptureRequest.CONTROL_AE_LOCK, it > 0)
+                                        }
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRange != null && !usePhysicalRouting) {
+                                            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio.coerceIn(zoomRange.lower, zoomRange.upper))
+                                        }
+                                    }.build()
+                                )
+                            }
+                            if (plan.captureHighlightBracket) {
+                                requests.add(
+                                    device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                        addTarget(imgReader.surface)
+                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                                        set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
+                                        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                                        if (plan.useManualExposure) {
+                                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                                            set(CaptureRequest.SENSOR_EXPOSURE_TIME, plan.highlightExposureTimeNs)
+                                            set(CaptureRequest.SENSOR_SENSITIVITY, plan.iso)
+                                        } else {
+                                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                            set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, -4)
+                                        }
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRange != null && !usePhysicalRouting) {
+                                            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio.coerceIn(zoomRange.lower, zoomRange.upper))
+                                        }
+                                    }.build()
+                                )
+                            }
+
+                            s.captureBurst(
+                                requests,
+                                object : CameraCaptureSession.CaptureCallback() {
+                                    override fun onCaptureCompleted(
+                                        s2: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        result: TotalCaptureResult
+                                    ) {
+                                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExpNs = it }
+                                        result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+                                    }
+                                },
+                                handler
+                            )
+                        } catch (t: Throwable) {
+                            Log.e("[NIGHT_MODE]", "Night captureBurst failed", t)
+                            if (done.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(mainFrames.toList() to highlightFrame)
+                            }
+                        }
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        Log.e("[NIGHT_MODE]", "Night YUV burst session configure failed")
+                        if (done.compareAndSet(false, true) && cont.isActive) {
+                            cont.resume(emptyList<YuvFrameBuffer>() to null)
+                        }
+                    }
+                }
+
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val outCfg = OutputConfiguration(imgReader.surface).apply {
+                            if (usePhysicalRouting && lens.physicalId != null) {
+                                setPhysicalCameraId(lens.physicalId)
+                            }
+                        }
+                        device!!.createCaptureSession(
+                            SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(outCfg), executor, stateCallback)
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        device!!.createCaptureSession(listOf(imgReader.surface), stateCallback, handler)
+                    }
+                } catch (t: Throwable) {
+                    Log.e("[NIGHT_MODE]", "createCaptureSession failed for Night burst", t)
+                    if (done.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(emptyList<YuvFrameBuffer>() to null)
+                    }
+                }
+            }
+
+            if (captured.first.size < 2) {
+                Result.failure(IllegalStateException("Insufficient night YUV frames captured (${captured.first.size}/$targetCount)"))
+            } else {
+                Result.success(NightBurstResult(captured.first, captured.second, plan))
+            }
+        } catch (t: Throwable) {
+            Log.e("[NIGHT_MODE]", "captureNightBurstYuvFrames failed", t)
+            Result.failure(t)
+        } finally {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            runCatching { reader?.close() }
+            runCatching { thread.quitSafely() }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private suspend fun openCameraSuspend(cameraId: String, handler: Handler): CameraDevice? =
         suspendCancellableCoroutine { cont ->

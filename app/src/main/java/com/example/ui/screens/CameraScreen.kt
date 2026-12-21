@@ -293,7 +293,8 @@ fun CameraScreen(
         state.lowLightVideoBoost,
         state.settings.portraitFaceBeautyLevel,
         state.portraitBlurLevel,
-        state.activeMoreSubMode == MoreSubMode.HI_RES,
+        state.activeMoreSubMode,
+        state.timeLapseIntervalSec,
         state.isPortraitActive,
         state.useGlLutPreview,
         state.isRecording

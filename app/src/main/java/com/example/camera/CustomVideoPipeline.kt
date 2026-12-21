@@ -426,9 +426,20 @@ class CustomVideoPipeline(private val context: Context) {
     private var bBeautyLevelUniform = -1
     private var bBokehLevelUniform = -1
     private var bTexelSizeUniform = -1
+    private var bMaskTexUniform = -1
+    private var bMaskValidUniform = -1
+    private var bMaskRotUniform = -1
+    private var bMaskMirrorUniform = -1
 
     private var lutTexId = 0
     private var lutTexSize = 2
+    private var maskTexId = 0
+    private var uploadedMaskSeq = -1L
+    private var hasUploadedMask = false
+    private var maskByteBuffer: ByteBuffer? = null
+    private val pendingMaskRef = java.util.concurrent.atomic.AtomicReference<PortraitMaskFrame?>(null)
+    @Volatile private var portraitAiEngine: PortraitAiEngine? = null
+    @Volatile private var activeIsFrontCamera: Boolean = false
     private var activeLogProfile: LogProfile = LogProfile.OFF
     private var activeUseBt2020: Boolean = false
     private var activeBitDepth: Int = 8
@@ -534,6 +545,7 @@ class CustomVideoPipeline(private val context: Context) {
         gyroTracker: GyroMotionTracker?,
         enableGyroEis: Boolean,
         focalLengthPx: Float,
+        portraitEngine: PortraitAiEngine? = null,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -558,6 +570,15 @@ class CustomVideoPipeline(private val context: Context) {
         activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+        activeIsFrontCamera = isFrontCamera
+        portraitAiEngine = portraitEngine
+        pendingMaskRef.set(null)
+        uploadedMaskSeq = -1L
+        hasUploadedMask = false
+        if (activeBokehLevel > 0.05f && portraitEngine != null) {
+            portraitEngine.resetTemporalState("video_${cameraId}_${physicalId ?: ""}_$isFrontCamera")
+            portraitEngine.warmUpAsync()
+        }
         activeCameraId = cameraId
         activePhysicalId = physicalId
         requestedResLabel = "Live YUV preview"
@@ -707,6 +728,7 @@ class CustomVideoPipeline(private val context: Context) {
         gyroTracker: GyroMotionTracker? = null,
         enableGyroEis: Boolean = false,
         focalLengthPx: Float = 0f,
+        portraitEngine: PortraitAiEngine? = null,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -739,6 +761,14 @@ class CustomVideoPipeline(private val context: Context) {
         activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+        activeIsFrontCamera = isFrontCamera
+        portraitAiEngine = portraitEngine
+        pendingMaskRef.set(null)
+        uploadedMaskSeq = -1L
+        hasUploadedMask = false
+        if (activeBokehLevel > 0.05f && portraitEngine != null) {
+            portraitEngine.warmUpAsync()
+        }
         activeCameraId = cameraId
         activePhysicalId = physicalId
         requestedResLabel = requestedResolutionLabel
@@ -1091,6 +1121,12 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
         GLES20.glUniform1i(bLutTexUniform, 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+        GLES20.glUniform1i(bMaskTexUniform, 2)
+        GLES20.glUniform1f(bMaskValidUniform, if (hasUploadedMask) 1f else 0f)
+        GLES20.glUniform1i(bMaskRotUniform, orientationHintDegrees)
+        GLES20.glUniform1f(bMaskMirrorUniform, if (activeIsFrontCamera) 1f else 0f)
         GLES20.glUniform1i(bLogModeUniform, activeLogProfile.shaderMode)
         GLES20.glUniform1f(bUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
         GLES20.glUniform1f(bLutEnabledUniform, if (activeBakedLutData != null) 1f else 0f)
@@ -1167,6 +1203,40 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.vBuf
             )
             checkGlError("yuv_upload")
+
+            // Dispatch non-blocking real-time AI portrait segmentation directly from packed YUV planes
+            val aiEngine = portraitAiEngine
+            if (activeBokehLevel > 0.05f && aiEngine != null) {
+                aiEngine.submitPackedYuvFrame(
+                    yBuf = frame.yBuf,
+                    uBuf = frame.uBuf,
+                    vBuf = frame.vBuf,
+                    width = frame.width,
+                    height = frame.height,
+                    rotationDegrees = orientationHintDegrees,
+                    mirrorHorizontal = activeIsFrontCamera,
+                    onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                )
+                val latestMask = pendingMaskRef.get()
+                if (latestMask != null && latestMask.sequence != uploadedMaskSeq && maskTexId != 0) {
+                    val expected = latestMask.width * latestMask.height
+                    val buf = maskByteBuffer?.takeIf { it.capacity() >= expected }
+                        ?: ByteBuffer.allocateDirect(expected).also { maskByteBuffer = it }
+                    buf.clear()
+                    buf.put(latestMask.alphaBytes, 0, expected)
+                    buf.position(0)
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                    GLES20.glTexSubImage2D(
+                        GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                        latestMask.width, latestMask.height,
+                        GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buf
+                    )
+                    uploadedMaskSeq = latestMask.sequence
+                    hasUploadedMask = true
+                }
+            }
 
             // The hardware encoder is drained once after this frame is submitted to its input surface.
             // Pass 1: YUV->RGB (matched matrix) + Bilateral Spatial NR + Motion-aware Temporal NR + Tone Map + Adaptive Sharpen -> FBO
@@ -1796,11 +1866,16 @@ class CustomVideoPipeline(private val context: Context) {
         bBokehLevelUniform = GLES20.glGetUniformLocation(blitProgram, "uBokehLevel")
         bTexelSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uTexelSize")
         bRotationUniform = GLES20.glGetUniformLocation(blitProgram, "uRotationDegrees")
+        bMaskTexUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskTex")
+        bMaskValidUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskValid")
+        bMaskRotUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskRotationDeg")
+        bMaskMirrorUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskMirrorX")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
-        val lutIds = IntArray(1)
-        GLES20.glGenTextures(1, lutIds, 0)
+        val lutIds = IntArray(2)
+        GLES20.glGenTextures(2, lutIds, 0)
         lutTexId = lutIds[0]
+        maskTexId = lutIds[1]
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -1815,6 +1890,25 @@ class CustomVideoPipeline(private val context: Context) {
             0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, atlasBuf
         )
         lutTexSize = lutToUpload.size
+
+        // Pre-allocate 256x256 GL_LUMINANCE texture for real-time AI Portrait Video mask
+        val mSide = PortraitMaskMath.MODEL_INPUT_SIZE
+        val mBuf = ByteBuffer.allocateDirect(mSide * mSide).apply {
+            for (i in 0 until mSide * mSide) put(0xFF.toByte())
+            position(0)
+        }
+        maskByteBuffer = mBuf
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+            mSide, mSide, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, mBuf
+        )
+        hasUploadedMask = false
+        uploadedMaskSeq = -1L
 
         GLES20.glGenTextures(3, yuvTexIds, 0)
         for (tex in yuvTexIds) {
@@ -1940,7 +2034,11 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glDeleteTextures(3, yuvTexIds, 0)
                 GLES20.glDeleteTextures(2, fboTexIds, 0)
                 if (lutTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                if (maskTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexId), 0)
                 lutTexId = 0
+                maskTexId = 0
+                hasUploadedMask = false
+                uploadedMaskSeq = -1L
                 GLES20.glDeleteFramebuffers(2, fboIds, 0)
                 if (processProgram != 0) GLES20.glDeleteProgram(processProgram)
                 if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
@@ -2125,9 +2223,34 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uLutSize;
             uniform float uBeautyLevel;
             uniform float uBokehLevel;
+            uniform sampler2D uMaskTex;
+            uniform float uMaskValid;
+            uniform int uMaskRotationDeg;
+            uniform float uMaskMirrorX;
             uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
         """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + """
+            // Exact inverse of PortraitMaskMath.fillTensorFromPackedYuv coordinate mapping:
+            // maps raw Image FBO UV (origin bottom-left) -> upright AI mask UV (origin top-left).
+            vec2 rawFboUvToMaskUv(vec2 fboUv, int rotDeg, float mirrorX) {
+                float sx = fboUv.x;
+                float sy = 1.0 - fboUv.y;
+                vec2 u;
+                if (rotDeg == 90) {
+                    u = vec2(1.0 - sy, sx);
+                } else if (rotDeg == 180) {
+                    u = vec2(1.0 - sx, 1.0 - sy);
+                } else if (rotDeg == 270) {
+                    u = vec2(sy, 1.0 - sx);
+                } else {
+                    u = vec2(sx, sy);
+                }
+                if (mirrorX > 0.5) {
+                    u.x = 1.0 - u.x;
+                }
+                return clamp(u, vec2(0.001), vec2(0.999));
+            }
+
             void main() {
                 vec3 cleanRgb = texture2D(uTex, vTexCoord).rgb;
                 vec3 workRgb = cleanRgb;
@@ -2156,18 +2279,43 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                 }
 
-                // Portrait Video natural radial bokeh falloff
-                if (uBokehLevel > 0.05) {
-                    float bg = smoothstep(0.24, 0.68, length((vTexCoord - vec2(0.5, 0.46)) * vec2(1.15, 0.95)));
-                    if (bg > 0.04) {
-                        vec2 br = uTexelSize * (bg * uBokehLevel * 8.5);
-                        vec3 blur = (
-                            texture2D(uTex, vTexCoord + vec2(br.x, br.y)).rgb +
-                            texture2D(uTex, vTexCoord + vec2(-br.x, br.y)).rgb +
-                            texture2D(uTex, vTexCoord + vec2(br.x, -br.y)).rgb +
-                            texture2D(uTex, vTexCoord + vec2(-br.x, -br.y)).rgb
-                        ) * 0.25;
-                        workRgb = mix(workRgb, blur, bg * uBokehLevel * 0.85);
+                // TRUE Two-Layer AI Portrait Video Bokeh (foreground-excluded 12-tap Golden-Angle disc)
+                // Only activates once a REAL LiteRT AI segmentation mask is available (zero fake radial blur!).
+                if (uBokehLevel > 0.05 && uMaskValid > 0.5) {
+                    vec2 centerMaskUv = rawFboUvToMaskUv(vTexCoord, uMaskRotationDeg, uMaskMirrorX);
+                    float fgAlpha = texture2D(uMaskTex, centerMaskUv).r;
+                    float bgMask = clamp(1.0 - fgAlpha, 0.0, 1.0);
+                    if (bgMask > 0.03) {
+                        float persp = mix(1.0, 0.78, centerMaskUv.y);
+                        float radiusUv = (0.007 + uBokehLevel * 0.019) * persp * mix(0.65, 1.0, bgMask);
+                        float selfBgW = bgMask * bgMask + 0.015;
+                        vec3 accum = cleanRgb * selfBgW;
+                        float wSum = selfBgW;
+
+                        vec2 taps[12];
+                        taps[0]  = vec2( 0.289,  0.000);
+                        taps[1]  = vec2(-0.301,  0.276);
+                        taps[2]  = vec2( 0.044, -0.498);
+                        taps[3]  = vec2( 0.371,  0.448);
+                        taps[4]  = vec2(-0.625, -0.098);
+                        taps[5]  = vec2( 0.517, -0.478);
+                        taps[6]  = vec2(-0.088,  0.752);
+                        taps[7]  = vec2(-0.562, -0.587);
+                        taps[8]  = vec2( 0.858,  0.104);
+                        taps[9]  = vec2(-0.651,  0.655);
+                        taps[10] = vec2( 0.089, -0.955);
+                        taps[11] = vec2( 0.595,  0.804);
+
+                        for (int i = 0; i < 12; i++) {
+                            vec2 tapFbo = clamp(vTexCoord + taps[i] * radiusUv, vec2(0.001), vec2(0.999));
+                            vec2 tapMaskUv = rawFboUvToMaskUv(tapFbo, uMaskRotationDeg, uMaskMirrorX);
+                            float tapBg = 1.0 - texture2D(uMaskTex, tapMaskUv).r;
+                            float w = tapBg * tapBg + 0.004;
+                            accum += texture2D(uTex, tapFbo).rgb * w;
+                            wSum += w;
+                        }
+                        vec3 bokehRgb = accum / max(wSum, 0.001);
+                        workRgb = mix(workRgb, bokehRgb, clamp(bgMask * uBokehLevel * 0.96, 0.0, 0.96));
                     }
                 }
 
