@@ -1006,6 +1006,7 @@ object SuperResolutionProcessor {
         frames: List<YuvFrameBuffer>,
         gyroTracker: GyroMotionTracker?,
         focalLengthPx: Float,
+        mirrorDisplayHorizontal: Boolean = false,
         onProgress: (String) -> Unit
     ): Result<SuperResResult> = withContext(Dispatchers.Default) {
         runCatching {
@@ -1198,8 +1199,15 @@ object SuperResolutionProcessor {
             val totalDeghosted = outcomes.sumOf { it.deghosted.toLong() }
             val totalCandSamples = (orderedFrames.size - 1).toLong() * outW.toLong() * outH.toLong()
 
-            // 4. Save full-resolution JPEG WITHOUT allocating a duplicate 192MB rotated Bitmap!
-            //    Applies EXIF Orientation directly onto the finalized JPEG file descriptor.
+            // 4. Mirror the live selfie in-place before compression. The mirror axis is
+            //    rotated into sensor space so the EXIF orientation produces a display-horizontal
+            //    reflection without allocating another 50MP bitmap or decoding the JPEG again.
+            if (mirrorDisplayHorizontal) {
+                mirrorBitmapForDisplayHorizontal(outBitmap, ref.rotationDegrees)
+            }
+
+            // Save full-resolution JPEG without allocating a duplicate rotated bitmap.
+            // Orientation remains EXIF metadata; selfie reflection is already baked into pixels.
             onProgress("Saving high-res image…")
             val tEncodeStart = System.currentTimeMillis()
             val uri = saveHighResJpegWithExif(context, outBitmap, ref.rotationDegrees)
@@ -1260,6 +1268,44 @@ object SuperResolutionProcessor {
                 timings = timings,
                 rejectedFrameCount = rejectedCount
             )
+        }
+    }
+
+    /**
+     * Mirrors in display space while the bitmap is still in memory.
+     * Only one scanline buffer is allocated, even for 50MP output.
+     */
+    private fun mirrorBitmapForDisplayHorizontal(bitmap: Bitmap, rotationDegrees: Int) {
+        val (mirrorX, mirrorY) =
+            PreviewTransformMath.encoderMirrorAxesForDisplayHorizontal(rotationDegrees)
+        if (mirrorX) {
+            val row = IntArray(bitmap.width)
+            for (y in 0 until bitmap.height) {
+                bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+                var left = 0
+                var right = row.lastIndex
+                while (left < right) {
+                    val tmp = row[left]
+                    row[left] = row[right]
+                    row[right] = tmp
+                    left++
+                    right--
+                }
+                bitmap.setPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+            }
+        } else if (mirrorY) {
+            val top = IntArray(bitmap.width)
+            val bottom = IntArray(bitmap.width)
+            var yTop = 0
+            var yBottom = bitmap.height - 1
+            while (yTop < yBottom) {
+                bitmap.getPixels(top, 0, bitmap.width, 0, yTop, bitmap.width, 1)
+                bitmap.getPixels(bottom, 0, bitmap.width, 0, yBottom, bitmap.width, 1)
+                bitmap.setPixels(bottom, 0, bitmap.width, 0, yTop, bitmap.width, 1)
+                bitmap.setPixels(top, 0, bitmap.width, 0, yBottom, bitmap.width, 1)
+                yTop++
+                yBottom--
+            }
         }
     }
 
