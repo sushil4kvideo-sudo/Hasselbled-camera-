@@ -492,7 +492,11 @@ class CameraEngine(private val context: Context) {
             // open/configure operation is isolated and may fail without interrupting primary.
             val firstId = openId(selectedLens)
             val secondId = openId(candidate)
-            return firstId != secondId
+            // The separate-device opener can open a public camera ID. A hidden physical child
+            // belonging to a different logical parent needs SessionConfiguration physical routing;
+            // never label that parent-default stream as the requested ultra-wide lens.
+            return firstId != secondId &&
+                (candidate.physicalId == null || candidate.isStandalonePublic)
         }
 
         val standby = discoveryReport.rearLenses
