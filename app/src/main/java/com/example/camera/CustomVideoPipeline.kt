@@ -868,11 +868,17 @@ class CustomVideoPipeline(private val context: Context) {
     private var uploadedMaskMirrorX = false
     private var uploadedMaskLensKey = ""
     private var uploadedMaskTimestampNs = 0L
+    private var uploadedMaskTexW = PortraitMaskMath.MODEL_INPUT_SIZE
+    private var uploadedMaskTexH = PortraitMaskMath.MODEL_INPUT_SIZE
     private var hasUploadedMask = false
     private var currentMaskConfidence = 1.0f
     private var maskByteBuffer: ByteBuffer? = null
     private val pendingMaskRef = java.util.concurrent.atomic.AtomicReference<PortraitMaskFrame?>(null)
     @Volatile private var portraitAiEngine: PortraitAiEngine? = null
+    @Volatile private var depthAnythingV2Engine: DepthAnythingV2Engine? = null
+    private var activePortraitEngineLabel: String = "none"
+    private var portraitDiagFrames = 0L
+    private var loggedFirstPortraitMask = false
     @Volatile private var activeIsFrontCamera: Boolean = false
     @Volatile private var activeMirrorPreview: Boolean = false
     private var activeLogProfile: LogProfile = LogProfile.OFF
@@ -988,6 +994,7 @@ class CustomVideoPipeline(private val context: Context) {
         enableGyroEis: Boolean,
         focalLengthPx: Float,
         portraitEngine: PortraitAiEngine? = null,
+        depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
         videoNoiseReductionLevel: Int = 2,
         videoSharpnessLevel: Int = 1,
@@ -1022,6 +1029,10 @@ class CustomVideoPipeline(private val context: Context) {
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
+        depthAnythingV2Engine = depthEngine
+        activePortraitEngineLabel = "none"
+        portraitDiagFrames = 0L
+        loggedFirstPortraitMask = false
         pendingMaskRef.set(null)
         uploadedMaskSeq = -1L
         uploadedMaskLensKey = ""
@@ -1032,9 +1043,16 @@ class CustomVideoPipeline(private val context: Context) {
         adaptiveBokehMaxSide = PortraitMaskMath.BOKEH_SIDE_HIGH
         activeCameraId = cameraId
         activePhysicalId = physicalId
-        if (activeBokehLevel > 0.05f && portraitEngine != null) {
-            portraitEngine.resetTemporalState(currentLensKey())
-            portraitEngine.warmUpAsync()
+        if (activeBokehLevel > 0.05f) {
+            val lk = currentLensKey()
+            depthEngine?.takeIf { !it.isUnavailable }?.let {
+                it.resetTemporalState(lk)
+                it.warmUpAsync()
+            }
+            portraitEngine?.let {
+                it.resetTemporalState(lk)
+                it.warmUpAsync()
+            }
         }
         activeCameraId = cameraId
         activePhysicalId = physicalId
@@ -1163,7 +1181,8 @@ class CustomVideoPipeline(private val context: Context) {
         beautyLevel: Float,
         bokehLevel: Float,
         bokehStyle: PortraitBokehStyle,
-        portraitEngine: PortraitAiEngine? = portraitAiEngine
+        portraitEngine: PortraitAiEngine? = portraitAiEngine,
+        depthEngine: DepthAnythingV2Engine? = depthAnythingV2Engine
     ) {
         val prevBokeh = activeBokehLevel
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
@@ -1173,13 +1192,24 @@ class CustomVideoPipeline(private val context: Context) {
         if (portraitEngine != null) {
             portraitAiEngine = portraitEngine
         }
-        if (clampedBokeh > 0.05f && portraitAiEngine != null) {
+        if (depthEngine != null) {
+            depthAnythingV2Engine = depthEngine
+        }
+        if (clampedBokeh > 0.05f && (portraitAiEngine != null || depthAnythingV2Engine != null)) {
             if (prevBokeh <= 0.05f) {
                 pendingMaskRef.set(null)
                 uploadedMaskSeq = -1L
                 hasUploadedMask = false
-                portraitAiEngine?.resetTemporalState(currentLensKey())
-                portraitAiEngine?.warmUpAsync()
+                loggedFirstPortraitMask = false
+                val lk = currentLensKey()
+                depthAnythingV2Engine?.takeIf { !it.isUnavailable }?.let {
+                    it.resetTemporalState(lk)
+                    it.warmUpAsync()
+                }
+                portraitAiEngine?.let {
+                    it.resetTemporalState(lk)
+                    it.warmUpAsync()
+                }
             }
         } else {
             pendingMaskRef.set(null)
@@ -1285,6 +1315,7 @@ class CustomVideoPipeline(private val context: Context) {
         enableGyroEis: Boolean = false,
         focalLengthPx: Float = 0f,
         portraitEngine: PortraitAiEngine? = null,
+        depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
         videoNoiseReductionLevel: Int = 2,
         videoSharpnessLevel: Int = 1,
@@ -1327,6 +1358,10 @@ class CustomVideoPipeline(private val context: Context) {
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
+        depthAnythingV2Engine = depthEngine
+        activePortraitEngineLabel = "none"
+        portraitDiagFrames = 0L
+        loggedFirstPortraitMask = false
         pendingMaskRef.set(null)
         uploadedMaskSeq = -1L
         uploadedMaskLensKey = ""
@@ -1337,9 +1372,16 @@ class CustomVideoPipeline(private val context: Context) {
         adaptiveBokehMaxSide = PortraitMaskMath.BOKEH_SIDE_HIGH
         activeCameraId = cameraId
         activePhysicalId = physicalId
-        if (activeBokehLevel > 0.05f && portraitEngine != null) {
-            portraitEngine.resetTemporalState(currentLensKey())
-            portraitEngine.warmUpAsync()
+        if (activeBokehLevel > 0.05f) {
+            val lk = currentLensKey()
+            depthEngine?.takeIf { !it.isUnavailable }?.let {
+                it.resetTemporalState(lk)
+                it.warmUpAsync()
+            }
+            portraitEngine?.let {
+                it.resetTemporalState(lk)
+                it.warmUpAsync()
+            }
         }
         activeCameraId = cameraId
         activePhysicalId = physicalId
@@ -2067,38 +2109,89 @@ class CustomVideoPipeline(private val context: Context) {
             if (checkErr) checkGlError("yuv_upload")
             val uploadNs = System.nanoTime() - uploadStartNs
 
-            // Dispatch non-blocking real-time AI portrait segmentation directly from packed YUV planes.
-            // Supports BOTH semi-planar NV12/NV21 (zero CPU de-interleaving!) and planar U/V.
+            // Dispatch non-blocking real-time AI portrait depth/segmentation directly from packed YUV planes.
+            // Prefers Depth Anything V2 when available; seamlessly falls back to PortraitAiEngine if model missing/unavailable.
             // Mask+Depth (GL_LUMINANCE_ALPHA) stays strictly on VideoTextureUnits.PORTRAIT_MASK (GL_TEXTURE4).
+            val dEngine = depthAnythingV2Engine
             val aiEngine = portraitAiEngine
+            val useDepthV2 = dEngine != null && !dEngine.isUnavailable
+            val selectedLabel = when {
+                useDepthV2 -> "DepthAnythingV2"
+                aiEngine != null -> "PortraitAiFallback"
+                else -> "none"
+            }
             val lensKey = currentLensKey()
-            if (activeBokehLevel > 0.05f && aiEngine != null) {
-                if (useSemiPlanar) {
-                    aiEngine.submitPackedSemiPlanarYuvFrame(
-                        yBuf = frame.yBuf,
-                        uvBuf = frame.uvBuf,
-                        isNv21 = frame.uvLayout == YuvPlanePacker.SemiPlanarLayout.NV21,
-                        width = frame.width,
-                        height = frame.height,
-                        rotationDegrees = transforms.maskRotationDegrees,
-                        mirrorHorizontal = transforms.maskMirrorHorizontal,
-                        frameTimestampNs = frame.timestampNs,
-                        lensKey = lensKey,
-                        onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+            if (activeBokehLevel > 0.05f && (useDepthV2 || aiEngine != null)) {
+                if (selectedLabel != activePortraitEngineLabel) {
+                    activePortraitEngineLabel = selectedLabel
+                    pendingMaskRef.set(null)
+                    uploadedMaskSeq = -1L
+                    hasUploadedMask = false
+                    bokehPyramidReady = false
+                    currentMaskConfidence = 0f
+                    loggedFirstPortraitMask = false
+                    Log.i(
+                        "[PORTRAIT_VIDEO]",
+                        "Selected engine=$selectedLabel front=$activeIsFrontCamera depthUnavailable=${dEngine?.isUnavailable} " +
+                            "lensKey=$lensKey bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} style=${activeBokehStyle.label}"
                     )
-                } else {
-                    aiEngine.submitPackedYuvFrame(
-                        yBuf = frame.yBuf,
-                        uBuf = frame.uBuf,
-                        vBuf = frame.vBuf,
-                        width = frame.width,
-                        height = frame.height,
-                        rotationDegrees = transforms.maskRotationDegrees,
-                        mirrorHorizontal = transforms.maskMirrorHorizontal,
-                        frameTimestampNs = frame.timestampNs,
-                        lensKey = lensKey,
-                        onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
-                    )
+                }
+                if (useDepthV2) {
+                    if (useSemiPlanar) {
+                        dEngine!!.submitPackedSemiPlanarYuvFrame(
+                            yBuf = frame.yBuf,
+                            uvBuf = frame.uvBuf,
+                            isNv21 = frame.uvLayout == YuvPlanePacker.SemiPlanarLayout.NV21,
+                            width = frame.width,
+                            height = frame.height,
+                            rotationDegrees = transforms.maskRotationDegrees,
+                            mirrorHorizontal = transforms.maskMirrorHorizontal,
+                            frameTimestampNs = frame.timestampNs,
+                            lensKey = lensKey,
+                            onDepthReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                        )
+                    } else {
+                        dEngine!!.submitPackedYuvFrame(
+                            yBuf = frame.yBuf,
+                            uBuf = frame.uBuf,
+                            vBuf = frame.vBuf,
+                            width = frame.width,
+                            height = frame.height,
+                            rotationDegrees = transforms.maskRotationDegrees,
+                            mirrorHorizontal = transforms.maskMirrorHorizontal,
+                            frameTimestampNs = frame.timestampNs,
+                            lensKey = lensKey,
+                            onDepthReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                        )
+                    }
+                } else if (aiEngine != null) {
+                    if (useSemiPlanar) {
+                        aiEngine.submitPackedSemiPlanarYuvFrame(
+                            yBuf = frame.yBuf,
+                            uvBuf = frame.uvBuf,
+                            isNv21 = frame.uvLayout == YuvPlanePacker.SemiPlanarLayout.NV21,
+                            width = frame.width,
+                            height = frame.height,
+                            rotationDegrees = transforms.maskRotationDegrees,
+                            mirrorHorizontal = transforms.maskMirrorHorizontal,
+                            frameTimestampNs = frame.timestampNs,
+                            lensKey = lensKey,
+                            onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                        )
+                    } else {
+                        aiEngine.submitPackedYuvFrame(
+                            yBuf = frame.yBuf,
+                            uBuf = frame.uBuf,
+                            vBuf = frame.vBuf,
+                            width = frame.width,
+                            height = frame.height,
+                            rotationDegrees = transforms.maskRotationDegrees,
+                            mirrorHorizontal = transforms.maskMirrorHorizontal,
+                            frameTimestampNs = frame.timestampNs,
+                            lensKey = lensKey,
+                            onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                        )
+                    }
                 }
                 val latestMask = pendingMaskRef.get()
                 if (latestMask != null && maskTexId != 0) {
@@ -2133,23 +2226,65 @@ class CustomVideoPipeline(private val context: Context) {
                         buf.position(0)
                         GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
                         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
-                        GLES20.glTexSubImage2D(
-                            GLES20.GL_TEXTURE_2D, 0, 0, 0,
-                            latestMask.width, latestMask.height,
-                            GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
-                        )
+                        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                        if (uploadedMaskTexW != latestMask.width || uploadedMaskTexH != latestMask.height) {
+                            GLES20.glTexImage2D(
+                                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA,
+                                latestMask.width, latestMask.height, 0,
+                                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
+                            )
+                            uploadedMaskTexW = latestMask.width
+                            uploadedMaskTexH = latestMask.height
+                        } else {
+                            GLES20.glTexSubImage2D(
+                                GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                                latestMask.width, latestMask.height,
+                                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
+                            )
+                        }
                         uploadedMaskSeq = latestMask.sequence
                         uploadedMaskRotDeg = latestMask.rotationDegrees
                         uploadedMaskMirrorX = latestMask.mirrorHorizontal
                         uploadedMaskLensKey = latestMask.lensKey
                         uploadedMaskTimestampNs = latestMask.frameTimestampNs
                         hasUploadedMask = true
+                        if (!loggedFirstPortraitMask) {
+                            loggedFirstPortraitMask = true
+                            Log.i(
+                                "[PORTRAIT_VIDEO]",
+                                "First mask uploaded engine=$selectedLabel accel=${latestMask.acceleratorLabel} " +
+                                    "size=${latestMask.width}x${latestMask.height} rot=${latestMask.rotationDegrees} " +
+                                    "mirror=${latestMask.mirrorHorizontal} infer=${"%.1f".format(Locale.US, latestMask.inferenceMs)}ms " +
+                                    "conf=${"%.2f".format(Locale.US, conf)}"
+                            )
+                        }
                     }
+                }
+                portraitDiagFrames++
+                if (portraitDiagFrames == 1L || portraitDiagFrames % 60L == 0L) {
+                    val ageMs = latestMask?.let {
+                        if (it.frameTimestampNs > 0L && frame.timestampNs > 0L) {
+                            (frame.timestampNs - it.frameTimestampNs) / 1_000_000f
+                        } else 0f
+                    } ?: -1f
+                    Log.i(
+                        "[PORTRAIT_VIDEO]",
+                        "frame=$portraitDiagFrames engine=$selectedLabel recording=${videoEncoder != null} " +
+                            "bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} hasMask=$hasUploadedMask " +
+                            "pyramid=$bokehPyramidReady conf=${"%.2f".format(Locale.US, currentMaskConfidence)} " +
+                            "maskSeq=$uploadedMaskSeq ageMs=${"%.1f".format(Locale.US, ageMs)}"
+                    )
                 }
             } else if (activeBokehLevel <= 0.05f) {
                 hasUploadedMask = false
                 bokehPyramidReady = false
                 currentMaskConfidence = 0f
+            } else if (portraitDiagFrames == 0L) {
+                portraitDiagFrames++
+                Log.w(
+                    "[PORTRAIT_VIDEO]",
+                    "bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} requested but no portrait/depth engine attached!"
+                )
             }
 
             // Select the same GPU pass structure for preview and recording. In particular,
@@ -2991,10 +3126,13 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA,
             mSide, mSide, 0, GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, mBuf
         )
+        uploadedMaskTexW = mSide
+        uploadedMaskTexH = mSide
         hasUploadedMask = false
         uploadedMaskSeq = -1L
         currentMaskConfidence = 0f
@@ -3213,6 +3351,11 @@ class CustomVideoPipeline(private val context: Context) {
                 uploadedMaskSeq = -1L
                 uploadedMaskLensKey = ""
                 uploadedMaskTimestampNs = 0L
+                uploadedMaskTexW = PortraitMaskMath.MODEL_INPUT_SIZE
+                uploadedMaskTexH = PortraitMaskMath.MODEL_INPUT_SIZE
+                portraitDiagFrames = 0L
+                loggedFirstPortraitMask = false
+                activePortraitEngineLabel = "none"
                 GLES20.glDeleteFramebuffers(1, fboIds, 0)
                 if (processProgram != 0) GLES20.glDeleteProgram(processProgram)
                 if (bokehBlurHProgram != 0) GLES20.glDeleteProgram(bokehBlurHProgram)
@@ -3631,10 +3774,10 @@ class CustomVideoPipeline(private val context: Context) {
                 // Linear-light integration keeps specular highlights vibrant instead of milky fog.
                 vec3 lin = srgb * srgb;
                 float lum = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-                float specGain = mix(0.85, 2.35, uBokehStyle);
-                float specT = smoothstep(mix(0.46, 0.32, uBokehStyle), 0.96, lum);
+                float specGain = mix(0.45, 1.15, uBokehStyle);
+                float specT = smoothstep(mix(0.46, 0.30, uBokehStyle), 0.96, lum);
                 float specBoost = 1.0 + specT * specGain;
-                // Normalize weight by max boost so 8-bit RGBA FBO never clips bright highlights!
+                // Keep dark indoor backgrounds well above 8-bit quantization floor while preventing highlight clipping.
                 float wNorm = (bgWeight * specBoost) / (1.0 + specGain);
                 gl_FragColor = vec4(lin * wNorm, wNorm);
             }
@@ -3688,9 +3831,9 @@ class CustomVideoPipeline(private val context: Context) {
                 float cDepth = mCenter.a;
 
                 // Continuous optical Circle of Confusion (CoC) driven by relative background depth.
-                float depthCoc = mix(0.42, 1.0, smoothstep(0.16, 0.86, cDepth));
-                float styleScale = mix(0.84, 1.26, uBokehStyle);
-                float maxRadiusPx = (2.6 + uBokehLevel * 12.2) * styleScale;
+                float depthCoc = mix(0.28, 1.0, smoothstep(0.12, 0.82, cDepth));
+                float styleScale = mix(0.88, 1.28, uBokehStyle);
+                float maxRadiusPx = (4.5 + uBokehLevel * 18.5) * styleScale;
                 float radiusPx = max(1.0, maxRadiusPx * depthCoc);
                 // Square texel units preserve true circular bokeh discs on both 16:9 and 4:3 frames!
                 vec2 rUv = uTexelSize * radiusPx;

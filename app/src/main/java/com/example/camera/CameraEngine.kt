@@ -900,7 +900,10 @@ class CameraEngine(private val context: Context) {
             depthAnythingV2Engine.resetTemporalState(targetLensKey)
         }
         if (isPortraitActive && state.portraitBlurLevel > 0.05f) {
-            if (state.isFrontCamera) {
+            if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
+                depthAnythingV2Engine.warmUpAsync()
+                portraitAiEngine.warmUpAsync()
+            } else if (state.isFrontCamera) {
                 portraitAiEngine.warmUpAsync()
             } else {
                 depthAnythingV2Engine.warmUpAsync()
@@ -2194,6 +2197,7 @@ class CameraEngine(private val context: Context) {
             enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
+            depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
             bokehStyle = state.activePortraitBokehStyle,
@@ -2345,15 +2349,18 @@ class CameraEngine(private val context: Context) {
                 beautyLevel = beauty,
                 bokehLevel = bokeh,
                 bokehStyle = style,
-                portraitEngine = portraitAiEngine
+                portraitEngine = portraitAiEngine,
+                depthEngine = depthAnythingV2Engine
             )
         }
         latestGlLutPreviewView?.let { glView ->
             if (state.isPortraitActive && !isPortraitVideo) {
                 if (bokeh <= 0.05f) {
                     glView.clearPortraitMask()
-                } else {
+                } else if (state.isFrontCamera) {
                     portraitAiEngine.warmUpAsync()
+                } else {
+                    depthAnythingV2Engine.warmUpAsync()
                 }
                 glView.updatePortraitEffects(
                     beautyLevel = beauty,
@@ -3812,23 +3819,82 @@ class CameraEngine(private val context: Context) {
         }
 
     private fun imageProxyToBitmap(image: ImageProxy, mirror: Boolean): Bitmap? {
+        val rot = image.imageInfo.rotationDegrees
         val bytes = when (image.format) {
             ImageFormat.JPEG -> {
-                val buf: ByteBuffer = image.planes[0].buffer
+                val buf: ByteBuffer = image.planes[0].buffer.duplicate()
+                buf.rewind()
+                if (buf.remaining() <= 0) {
+                    Log.e(tag, "imageProxyToBitmap: JPEG buffer empty (${image.width}x${image.height}, rot=$rot)")
+                    return null
+                }
                 ByteArray(buf.remaining()).also { buf.get(it) }
             }
-            else -> null
+            ImageFormat.YUV_420_888 -> {
+                yuvImageProxyToJpegBytes(image)
+            }
+            else -> {
+                Log.e(tag, "imageProxyToBitmap: unsupported image format=${image.format} (${image.width}x${image.height})")
+                null
+            }
         } ?: return null
-        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        val rot = image.imageInfo.rotationDegrees
-        if (rot == 0 && !mirror) return raw
-        val matrix = Matrix().apply {
-            if (rot != 0) postRotate(rot.toFloat())
-            if (mirror) postScale(-1f, 1f)
+        return decodeAndOrientBitmap(bytes, rot, mirror, stageTag = "imageProxyToBitmap")
+    }
+
+    private fun decodeAndOrientBitmap(
+        jpegBytes: ByteArray,
+        rotationDegrees: Int,
+        mirror: Boolean,
+        stageTag: String
+    ): Bitmap? {
+        if (jpegBytes.isEmpty()) {
+            Log.e(tag, "$stageTag: empty JPEG byte array (size=0)")
+            return null
         }
-        val out = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
-        if (out !== raw) raw.recycle()
-        return out
+        val raw = try {
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+        } catch (t: Throwable) {
+            Log.e(tag, "$stageTag: JPEG decode failed (bytes=${jpegBytes.size})", t)
+            return null
+        }
+        if (raw == null) {
+            Log.e(tag, "$stageTag: BitmapFactory.decodeByteArray returned null (bytes=${jpegBytes.size})")
+            return null
+        }
+        if (rotationDegrees == 0 && !mirror) return raw
+        return try {
+            val matrix = Matrix().apply {
+                if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+                if (mirror) postScale(-1f, 1f)
+            }
+            val out = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+            if (out !== raw) raw.recycle()
+            out
+        } catch (t: Throwable) {
+            Log.e(tag, "$stageTag: rotate/mirror bitmap failed (${raw.width}x${raw.height}, rot=$rotationDegrees, mirror=$mirror)", t)
+            raw
+        }
+    }
+
+    private fun yuvImageProxyToJpegBytes(image: ImageProxy): ByteArray? = try {
+        val yBuf = image.planes[0].buffer.duplicate()
+        val uBuf = image.planes[1].buffer.duplicate()
+        val vBuf = image.planes[2].buffer.duplicate()
+        val ySize = yBuf.remaining()
+        val uSize = uBuf.remaining()
+        val vSize = vBuf.remaining()
+        val nv21 = ByteArray(ySize + uSize + vSize)
+        yBuf.get(nv21, 0, ySize)
+        vBuf.get(nv21, ySize, vSize)
+        uBuf.get(nv21, ySize + vSize, uSize)
+        val yuvImage = android.graphics.YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+        java.io.ByteArrayOutputStream().use { out ->
+            yuvImage.compressToJpeg(android.graphics.Rect(0, 0, image.width, image.height), 95, out)
+            out.toByteArray()
+        }
+    } catch (t: Throwable) {
+        Log.e(tag, "yuvImageProxyToJpegBytes failed (${image.width}x${image.height})", t)
+        null
     }
 
     private data class PortraitRunOutcome(
@@ -3846,47 +3912,71 @@ class CameraEngine(private val context: Context) {
         val style = state.activePortraitBokehStyle
         val facesSnapshot = state.trackedFaces
         var current = source
+        var beautyApplied = false
+        var beautyFailed = false
         if (beauty > 0.01f) {
-            val beautyBmp = FaceBeautyProcessor.applyFaceBeauty(
-                source = current,
-                level = beauty,
-                trackedFaces = facesSnapshot
-            )
-            if (beautyBmp !== current && current !== source) current.recycle()
-            current = beautyBmp
+            try {
+                val beautyBmp = FaceBeautyProcessor.applyFaceBeauty(
+                    source = current,
+                    level = beauty,
+                    trackedFaces = facesSnapshot
+                )
+                if (beautyBmp !== current && current !== source) current.recycle()
+                current = beautyBmp
+                beautyApplied = true
+            } catch (t: Throwable) {
+                beautyFailed = true
+                Log.e(
+                    tag,
+                    "Portrait stage=face_beauty failed (${current.width}x${current.height}, level=$beauty) — continuing without beauty",
+                    t
+                )
+            }
         }
         var blurApplied = false
         var blurStatus = ""
         if (blur > 0.05f) {
-            val res = if (state.isFrontCamera) {
-                // Keep Front Camera portrait capture pipeline untouched.
-                portraitAiEngine.processPortraitCaptureWithResult(
-                    source = current,
-                    blurLevel = blur,
-                    bokehStyle = style
-                )
-            } else {
-                // Back Camera uses fresh full-capture Depth Anything V2 Small inference.
-                depthAnythingV2Engine.processBackPortraitCaptureWithResult(
-                    source = current,
-                    blurLevel = blur,
-                    bokehStyle = style
+            try {
+                val res = if (state.isFrontCamera) {
+                    // Keep Front Camera portrait capture pipeline untouched.
+                    portraitAiEngine.processPortraitCaptureWithResult(
+                        source = current,
+                        blurLevel = blur,
+                        bokehStyle = style
+                    )
+                } else {
+                    // Back Camera uses fresh full-capture Depth Anything V2 Small inference.
+                    depthAnythingV2Engine.processBackPortraitCaptureWithResult(
+                        source = current,
+                        blurLevel = blur,
+                        bokehStyle = style
+                    )
+                }
+                blurApplied = res.applied
+                blurStatus = res.statusMessage
+                if (res.bitmap !== current && current !== source) current.recycle()
+                current = res.bitmap
+            } catch (t: Throwable) {
+                blurApplied = false
+                blurStatus = "Portrait blur failed — saved original"
+                Log.e(
+                    tag,
+                    "Portrait stage=bokeh_processing failed (front=${state.isFrontCamera}, ${current.width}x${current.height}, blur=$blur, style=${style.label})",
+                    t
                 )
             }
-            blurApplied = res.applied
-            blurStatus = res.statusMessage
-            if (res.bitmap !== current && current !== source) current.recycle()
-            current = res.bitmap
         }
         val toast = when {
-            blur > 0.05f && !blurApplied && beauty > 0.01f ->
+            blur > 0.05f && !blurApplied && beautyApplied ->
                 "Beauty saved (portrait blur unavailable)"
             blur > 0.05f && !blurApplied ->
                 blurStatus.ifBlank { "Saved original (portrait blur unavailable)" }
+            beautyFailed && blurApplied ->
+                "Portrait saved · ${style.label} (beauty skipped)"
             else -> buildString {
                 append("Portrait saved")
                 if (blurApplied) append(" · ${style.label}")
-                if (beauty > 0.01f) append(" · Beauty ${(beauty * 100f).roundToInt()}%")
+                if (beautyApplied) append(" · Beauty ${(beauty * 100f).roundToInt()}%")
             }
         }
         return PortraitRunOutcome(current, blurApplied, toast)
@@ -3905,44 +3995,114 @@ class CameraEngine(private val context: Context) {
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    val rawJpeg = runCatching {
-                        if (image.format == ImageFormat.JPEG) {
-                            val buf = image.planes[0].buffer
-                            ByteArray(buf.remaining()).also { buf.get(it) }
-                        } else null
-                    }.getOrNull()
+                    val imgW = image.width
+                    val imgH = image.height
+                    val imgFmt = image.format
                     val rotDeg = image.imageInfo.rotationDegrees
-                    val bmp = runCatching { imageProxyToBitmap(image, mirror) }.getOrNull()
-                    image.close()
+                    val rawJpeg: ByteArray? = try {
+                        when (imgFmt) {
+                            ImageFormat.JPEG -> {
+                                // Duplicate buffer so we never drain the ImageProxy buffer before decoding.
+                                val buf = image.planes[0].buffer.duplicate()
+                                buf.rewind()
+                                if (buf.remaining() > 0) {
+                                    ByteArray(buf.remaining()).also { buf.get(it) }
+                                } else {
+                                    Log.e(tag, "Portrait stage=buffer_acquire: JPEG buffer empty (${imgW}x${imgH}, rot=$rotDeg)")
+                                    null
+                                }
+                            }
+                            ImageFormat.YUV_420_888 -> yuvImageProxyToJpegBytes(image)
+                            else -> {
+                                Log.e(tag, "Portrait stage=buffer_acquire: unexpected format=$imgFmt (${imgW}x${imgH})")
+                                null
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Log.e(tag, "Portrait stage=buffer_acquire failed (fmt=$imgFmt, ${imgW}x${imgH}, rot=$rotDeg)", t)
+                        null
+                    } finally {
+                        image.close()
+                    }
+                    Log.i(
+                        tag,
+                        "Portrait capture acquired: fmt=$imgFmt ${imgW}x${imgH} rot=$rotDeg mirror=$mirror bytes=${rawJpeg?.size ?: 0}"
+                    )
 
                     scope.launch {
+                        var bmp: Bitmap? = null
+                        var outcome: PortraitRunOutcome? = null
+                        var exifTags: Map<String, String> = emptyMap()
+                        var stage = "extract_exif"
                         try {
-                            if (bmp == null) {
-                                onError("Portrait capture failed")
+                            if (rawJpeg == null || rawJpeg.isEmpty()) {
+                                Log.e(tag, "Portrait stage=buffer_acquire: no captured bytes available")
+                                onError("Portrait capture failed: empty image buffer")
                                 return@launch
                             }
-                            val exifTags = rawJpeg?.let { extractExifTags(it) }.orEmpty()
-                            val outcome = applyPortraitPostProcessing(bmp, state)
-                            val uri = saveBitmapToMediaStore(outcome.bitmap, prefix = "IMG_")
-                            if (uri != null && exifTags.isNotEmpty()) {
-                                applyExifTagsToUri(uri, exifTags)
+                            exifTags = extractExifTags(rawJpeg)
+
+                            stage = "decode_bitmap"
+                            bmp = withContext(Dispatchers.Default) {
+                                decodeAndOrientBitmap(rawJpeg, rotDeg, mirror, stageTag = "Portrait[decode_bitmap]")
                             }
-                            val w = outcome.bitmap.width
-                            val h = outcome.bitmap.height
-                            if (outcome.bitmap !== bmp) bmp.recycle()
-                            outcome.bitmap.recycle()
+                            if (bmp == null) {
+                                // Safe fallback: preserve original JPEG bytes even if Bitmap decode/OOM fails!
+                                val fallbackUri = saveJpegBytesToMediaStore(rawJpeg, prefix = "IMG_")
+                                if (fallbackUri != null) {
+                                    if (exifTags.isNotEmpty()) applyExifTagsToUri(fallbackUri, exifTags, normalizeOrientation = false)
+                                    playShutterSuccessSound(state.settings.shutterSound)
+                                    onSaved(fallbackUri, "Saved original photo (portrait decode failed)")
+                                } else {
+                                    onError("Portrait capture failed: could not decode or save original photo")
+                                }
+                                return@launch
+                            }
+
+                            stage = "post_process"
+                            outcome = applyPortraitPostProcessing(bmp!!, state)
+
+                            stage = "save_processed"
+                            val finalBmp = outcome!!.bitmap
+                            val w = finalBmp.width
+                            val h = finalBmp.height
+                            val uri = saveBitmapToMediaStore(finalBmp, prefix = "IMG_")
                             if (uri != null) {
+                                if (exifTags.isNotEmpty()) {
+                                    applyExifTagsToUri(uri, exifTags)
+                                }
                                 val mp = (w.toLong() * h.toLong()) / 1_000_000.0
                                 lastPhotoCaptureInfo = "${w}×${h} (${String.format(Locale.US, "%.1f", mp)} MP)"
                                 playShutterSuccessSound(state.settings.shutterSound)
-                                onSaved(uri, outcome.statusToast)
+                                onSaved(uri, outcome!!.statusToast)
                             } else {
-                                onError("Failed to save portrait photo")
+                                Log.e(tag, "Portrait stage=save_processed returned null uri — falling back to original JPEG")
+                                val fallbackUri = saveJpegBytesToMediaStore(rawJpeg, prefix = "IMG_")
+                                if (fallbackUri != null) {
+                                    if (exifTags.isNotEmpty()) applyExifTagsToUri(fallbackUri, exifTags, normalizeOrientation = false)
+                                    playShutterSuccessSound(state.settings.shutterSound)
+                                    onSaved(fallbackUri, "Saved original photo (processed save failed)")
+                                } else {
+                                    onError("Failed to save portrait photo")
+                                }
                             }
                         } catch (t: Throwable) {
-                            Log.e(tag, "Portrait capture processing error (rot=$rotDeg)", t)
-                            onError(t.localizedMessage ?: "Portrait processing error")
+                            Log.e(tag, "Portrait capture failed at stage=$stage (fmt=$imgFmt, ${imgW}x${imgH}, rot=$rotDeg)", t)
+                            // Safe fallback: NEVER lose the user's captured photo if post-processing fails or OOMs.
+                            val fallbackUri = rawJpeg?.takeIf { it.isNotEmpty() }?.let {
+                                saveJpegBytesToMediaStore(it, prefix = "IMG_")
+                            }
+                            if (fallbackUri != null) {
+                                if (exifTags.isNotEmpty()) applyExifTagsToUri(fallbackUri, exifTags, normalizeOrientation = false)
+                                playShutterSuccessSound(state.settings.shutterSound)
+                                onSaved(fallbackUri, "Saved original photo (portrait processing failed)")
+                            } else {
+                                onError("Portrait failed at $stage: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                            }
                         } finally {
+                            val outBmp = outcome?.bitmap
+                            if (outBmp != null && outBmp !== bmp && !outBmp.isRecycled) outBmp.recycle()
+                            if (bmp != null && !bmp!!.isRecycled) bmp!!.recycle()
                             onProcessingChanged(false)
                         }
                     }
@@ -3950,7 +4110,7 @@ class CameraEngine(private val context: Context) {
 
                 override fun onError(exception: ImageCaptureException) {
                     onProcessingChanged(false)
-                    Log.e(tag, "Portrait photo capture failed", exception)
+                    Log.e(tag, "Portrait photo capture failed in CameraX (code=${exception.imageCaptureError})", exception)
                     onError(exception.localizedMessage ?: "Portrait capture failed")
                 }
             }
@@ -3959,9 +4119,16 @@ class CameraEngine(private val context: Context) {
 
     private suspend fun postProcessSavedPortraitUri(uri: Uri, state: CameraUiState): String? =
         withContext(Dispatchers.Default) {
-            runCatching {
+            var stage = "read_saved_jpeg"
+            var decoded: Bitmap? = null
+            var upright: Bitmap? = null
+            var outcome: PortraitRunOutcome? = null
+            try {
                 val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: return@withContext null
+                if (rawBytes == null || rawBytes.isEmpty()) {
+                    Log.e(tag, "Native portrait post-process stage=$stage: empty stream for uri=$uri")
+                    return@withContext "Saved original photo (portrait input empty)"
+                }
                 val exifTags = extractExifTags(rawBytes)
                 val orientation = runCatching {
                     android.media.ExifInterface(java.io.ByteArrayInputStream(rawBytes))
@@ -3970,27 +4137,41 @@ class CameraEngine(private val context: Context) {
                             android.media.ExifInterface.ORIENTATION_NORMAL
                         )
                 }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
-                val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                    ?: return@withContext null
-                val upright = rotateBitmapForExifOrientation(decoded, orientation)
-                if (upright !== decoded) decoded.recycle()
 
-                val outcome = applyPortraitPostProcessing(upright, state)
+                stage = "decode_bitmap"
+                decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                if (decoded == null) {
+                    Log.e(tag, "Native portrait post-process stage=$stage: decode returned null (bytes=${rawBytes.size})")
+                    return@withContext "Saved original photo (portrait decode failed)"
+                }
+                stage = "orient_bitmap"
+                upright = rotateBitmapForExifOrientation(decoded!!, orientation)
+                if (upright !== decoded) decoded!!.recycle()
+
+                stage = "post_process"
+                outcome = applyPortraitPostProcessing(upright!!, state)
                 val beauty = state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f)
-                if (outcome.blurApplied || beauty > 0.01f) {
-                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        outcome.bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
-                    }
-                    if (exifTags.isNotEmpty()) {
+                if (outcome!!.blurApplied || beauty > 0.01f) {
+                    stage = "overwrite_jpeg"
+                    val written = context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        outcome!!.bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                    } ?: false
+                    if (!written) {
+                        Log.e(tag, "Native portrait post-process stage=$stage: compress returned false for uri=$uri")
+                    } else if (exifTags.isNotEmpty()) {
                         applyExifTagsToUri(uri, exifTags)
                     }
                 }
-                if (outcome.bitmap !== upright) upright.recycle()
-                outcome.bitmap.recycle()
-                outcome.statusToast
-            }.onFailure { err ->
-                Log.w(tag, "Native Camera2 portrait post-process failed; keeping original JPEG", err)
-            }.getOrNull()
+                outcome!!.statusToast
+            } catch (t: Throwable) {
+                Log.e(tag, "Native Camera2 portrait post-process failed at stage=$stage; keeping original JPEG", t)
+                "Saved original photo (portrait processing failed)"
+            } finally {
+                val outBmp = outcome?.bitmap
+                if (outBmp != null && outBmp !== upright && !outBmp.isRecycled) outBmp.recycle()
+                if (upright != null && !upright!!.isRecycled) upright!!.recycle()
+                if (decoded != null && decoded !== upright && !decoded!!.isRecycled) decoded!!.recycle()
+            }
         }
 
     private fun extractExifTags(jpegBytes: ByteArray): Map<String, String> = runCatching {
@@ -4005,21 +4186,27 @@ class CameraEngine(private val context: Context) {
         out
     }.getOrDefault(emptyMap())
 
-    private fun applyExifTagsToUri(uri: Uri, tags: Map<String, String>) {
-        runCatching {
+    private fun applyExifTagsToUri(
+        uri: Uri,
+        tags: Map<String, String>,
+        normalizeOrientation: Boolean = true
+    ) {
+        try {
             context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = android.media.ExifInterface(pfd.fileDescriptor)
                 for ((k, v) in tags) {
                     exif.setAttribute(k, v)
                 }
-                exif.setAttribute(
-                    android.media.ExifInterface.TAG_ORIENTATION,
-                    android.media.ExifInterface.ORIENTATION_NORMAL.toString()
-                )
+                if (normalizeOrientation) {
+                    exif.setAttribute(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL.toString()
+                    )
+                }
                 exif.saveAttributes()
             }
-        }.onFailure { err ->
-            Log.w(tag, "Could not preserve EXIF tags on portrait output: ${err.message}")
+        } catch (err: Throwable) {
+            Log.w(tag, "Could not preserve EXIF tags on portrait output uri=$uri", err)
         }
     }
 
@@ -4129,13 +4316,58 @@ class CameraEngine(private val context: Context) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/ProCamera")
                 }
             }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
-                ?: return@withContext null
-            val ok = runCatching {
+            val uri = try {
+                context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+            } catch (t: Throwable) {
+                Log.e(tag, "MediaStore insert failed for bitmap ${bitmap.width}x${bitmap.height}", t)
+                null
+            } ?: return@withContext null
+            val ok = try {
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
-                } ?: false
-            }.getOrDefault(false)
+                } ?: run {
+                    Log.e(tag, "MediaStore openOutputStream returned null for uri=$uri")
+                    false
+                }
+            } catch (t: Throwable) {
+                Log.e(tag, "MediaStore JPEG encode/write failed for uri=$uri (${bitmap.width}x${bitmap.height})", t)
+                false
+            }
+            if (ok) uri else {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+                null
+            }
+        }
+
+    private suspend fun saveJpegBytesToMediaStore(bytes: ByteArray, prefix: String): Uri? =
+        withContext(Dispatchers.IO) {
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "$prefix$timestamp")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/ProCamera")
+                }
+            }
+            val uri = try {
+                context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+            } catch (t: Throwable) {
+                Log.e(tag, "MediaStore insert failed for original JPEG fallback (${bytes.size} bytes)", t)
+                null
+            } ?: return@withContext null
+            val ok = try {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                    true
+                } ?: run {
+                    Log.e(tag, "MediaStore openOutputStream returned null for fallback uri=$uri")
+                    false
+                }
+            } catch (t: Throwable) {
+                Log.e(tag, "MediaStore original JPEG fallback write failed for uri=$uri (${bytes.size} bytes)", t)
+                false
+            }
             if (ok) uri else {
                 runCatching { context.contentResolver.delete(uri, null, null) }
                 null
@@ -4352,6 +4584,7 @@ class CameraEngine(private val context: Context) {
             enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
+            depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
             bokehStyle = state.activePortraitBokehStyle,

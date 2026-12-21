@@ -114,6 +114,10 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
         private set
 
     @Volatile
+    var isUnavailable: Boolean = false
+        private set
+
+    @Volatile
     var latestDepthFrame: PortraitMaskFrame? = null
         private set
 
@@ -238,6 +242,96 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
         } finally {
             image.close()
         }
+    }
+
+    /**
+     * Non-blocking entry point for already-packed planar YUV_420_888 frames inside [CustomVideoPipeline].
+     * Uses a swapped double-buffered slot so the ingest thread never tears an in-flight inference buffer.
+     */
+    fun submitPackedYuvFrame(
+        yBuf: ByteBuffer,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean,
+        frameTimestampNs: Long = 0L,
+        lensKey: String = "",
+        onDepthReady: (PortraitMaskFrame) -> Unit
+    ) {
+        if (isClosed.get() || isUnavailable || width < 16 || height < 16) return
+        val ySize = width * height
+        val cSize = (width / 2) * (height / 2)
+        synchronized(pendingLock) {
+            val dst = writeSlot
+            if (dst.y.size < ySize) dst.y = ByteArray(ySize)
+            if (dst.u.size < cSize) dst.u = ByteArray(cSize)
+            if (dst.v.size < cSize) dst.v = ByteArray(cSize)
+
+            val yDup = yBuf.duplicate().apply { clear() }
+            val uDup = uBuf.duplicate().apply { clear() }
+            val vDup = vBuf.duplicate().apply { clear() }
+            if (yDup.remaining() < ySize || uDup.remaining() < cSize || vDup.remaining() < cSize) return
+
+            yDup.get(dst.y, 0, ySize)
+            uDup.get(dst.u, 0, cSize)
+            vDup.get(dst.v, 0, cSize)
+            dst.isSemiPlanar = false
+            dst.isNv21 = false
+            dst.w = width
+            dst.h = height
+            dst.rot = PreviewTransformMath.normalizeDegrees(rotationDegrees)
+            dst.mirror = mirrorHorizontal
+            dst.timestampNs = frameTimestampNs
+            dst.lensKey = lensKey
+            dst.callback = onDepthReady
+            hasPending = true
+        }
+        scheduleInference()
+    }
+
+    /**
+     * Zero-deinterleave entry point for semi-planar NV12/NV21 frames inside [CustomVideoPipeline].
+     */
+    fun submitPackedSemiPlanarYuvFrame(
+        yBuf: ByteBuffer,
+        uvBuf: ByteBuffer,
+        isNv21: Boolean,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean,
+        frameTimestampNs: Long = 0L,
+        lensKey: String = "",
+        onDepthReady: (PortraitMaskFrame) -> Unit
+    ) {
+        if (isClosed.get() || isUnavailable || width < 16 || height < 16) return
+        val ySize = width * height
+        val uvSize = (width / 2) * (height / 2) * 2
+        synchronized(pendingLock) {
+            val dst = writeSlot
+            if (dst.y.size < ySize) dst.y = ByteArray(ySize)
+            if (dst.uv.size < uvSize) dst.uv = ByteArray(uvSize)
+
+            val yDup = yBuf.duplicate().apply { clear() }
+            val uvDup = uvBuf.duplicate().apply { clear() }
+            if (yDup.remaining() < ySize || uvDup.remaining() < uvSize) return
+
+            yDup.get(dst.y, 0, ySize)
+            uvDup.get(dst.uv, 0, uvSize)
+            dst.isSemiPlanar = true
+            dst.isNv21 = isNv21
+            dst.w = width
+            dst.h = height
+            dst.rot = PreviewTransformMath.normalizeDegrees(rotationDegrees)
+            dst.mirror = mirrorHorizontal
+            dst.timestampNs = frameTimestampNs
+            dst.lensKey = lensKey
+            dst.callback = onDepthReady
+            hasPending = true
+        }
+        scheduleInference()
     }
 
     private fun ingestPlanes(
@@ -482,136 +576,139 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
 
         val srcW = source.width
         val srcH = source.height
-        val srcArgb = IntArray(srcW * srcH)
-        source.getPixels(srcArgb, 0, srcW, 0, 0, srcW, srcH)
+        var stage = "alloc_src_pixels"
+        try {
+            val srcArgb = IntArray(srcW * srcH)
+            source.getPixels(srcArgb, 0, srcW, 0, 0, srcW, srcH)
 
-        val focusX = focusNormX
-        val focusY = focusNormY
-        val capDepth = runCaptureDepthOnExecutor(srcArgb, srcW, srcH, focusX, focusY)
-            ?: return@withContext PortraitCaptureResult(
+            stage = "depth_inference"
+            val focusX = focusNormX
+            val focusY = focusNormY
+            val capDepth = runCaptureDepthOnExecutor(srcArgb, srcW, srcH, focusX, focusY)
+                ?: return@withContext PortraitCaptureResult(
+                    bitmap = source,
+                    applied = false,
+                    statusMessage = "Depth Anything V2 unavailable — saved original"
+                )
+
+            stage = "prepare_bokeh_buffers"
+            // Work at balanced high-quality bokeh resolution (~960px long side) while sharp subject stays 100% full-res
+            val maxBlurDim = 960
+            val blurScale = if (maxOf(srcW, srcH) > maxBlurDim) {
+                maxBlurDim.toFloat() / maxOf(srcW, srcH).toFloat()
+            } else 1f
+            val workW = (srcW * blurScale).roundToInt().coerceAtLeast(32)
+            val workH = (srcH * blurScale).roundToInt().coerceAtLeast(32)
+            val workSrcArgb = if (workW == srcW && workH == srcH) {
+                srcArgb
+            } else {
+                val scaled = Bitmap.createScaledBitmap(source, workW, workH, true)
+                try {
+                    IntArray(workW * workH).also {
+                        scaled.getPixels(it, 0, workW, 0, 0, workW, workH)
+                    }
+                } finally {
+                    if (scaled !== source) scaled.recycle()
+                }
+            }
+
+            // Bilinearly upsample Depth Anything V2 foreground sharpness & CoC to working blur size
+            val dW = capDepth.width
+            val dH = capDepth.height
+            val workAlpha = FloatArray(workW * workH)
+            val invWw = if (workW > 1) 1f / (workW - 1) else 0f
+            val invWh = if (workH > 1) 1f / (workH - 1) else 0f
+            for (y in 0 until workH) {
+                val my = y * invWh * (dH - 1)
+                val row = y * workW
+                for (x in 0 until workW) {
+                    val mx = x * invWw * (dW - 1)
+                    workAlpha[row + x] = PortraitMaskMath.sampleBilinear(capDepth.fgSharpness, dW, dH, mx, my)
+                }
+            }
+
+            stage = "decontaminate_and_bokeh"
+            val decontam = PortraitMaskMath.decontaminateForegroundColor(
+                srcArgb = workSrcArgb,
+                subjectAlpha = workAlpha,
+                w = workW,
+                h = workH,
+                searchRadius = 2
+            )
+
+            val nearRadius = (2f + strength * 5.0f).roundToInt().coerceIn(2, 9)
+            val farRadius = (4f + strength * 13.0f).roundToInt().coerceIn(4, 20)
+            val blurNear = PortraitMaskMath.premultipliedOpticalBokeh(decontam, workAlpha, workW, workH, nearRadius, bokehStyle)
+            val blurFar = PortraitMaskMath.premultipliedOpticalBokeh(decontam, workAlpha, workW, workH, farRadius, bokehStyle)
+
+            stage = "composite_full_res"
+            // Composite in-place into srcArgb to halve peak memory on 12–50 MP portrait captures.
+            val invSw = if (srcW > 1) 1f / (srcW - 1) else 0f
+            val invSh = if (srcH > 1) 1f / (srcH - 1) else 0f
+            val maxNearIdxX = workW - 1
+            val maxNearIdxY = workH - 1
+            val onset = ((strength - 0.05f) / 0.11f).coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
+            for (y in 0 until srcH) {
+                val v = y * invSh
+                val dy = v * (dH - 1)
+                val by = (v * maxNearIdxY).roundToInt().coerceIn(0, maxNearIdxY)
+                val row = y * srcW
+                val bRow = by * workW
+                for (x in 0 until srcW) {
+                    val u = x * invSw
+                    val dx = u * (dW - 1)
+                    val fg = PortraitMaskMath.sampleBilinear(capDepth.fgSharpness, dW, dH, dx, dy)
+                    val coc = PortraitMaskMath.sampleBilinear(capDepth.coc, dW, dH, dx, dy)
+                    val bgMix = (1f - smoothstep(0.12f, 0.88f, fg)) * onset
+                    if (bgMix <= 0.004f) continue
+                    val pSharp = srcArgb[row + x]
+                    val bx = (u * maxNearIdxX).roundToInt().coerceIn(0, maxNearIdxX)
+                    val pNear = blurNear[bRow + bx]
+                    val pFar = blurFar[bRow + bx]
+                    val farT = smoothstep(0.18f, 0.85f, coc)
+                    val sr = ((pSharp ushr 16) and 0xFF).toFloat()
+                    val sg = ((pSharp ushr 8) and 0xFF).toFloat()
+                    val sb = (pSharp and 0xFF).toFloat()
+                    val br = lerp(((pNear ushr 16) and 0xFF).toFloat(), ((pFar ushr 16) and 0xFF).toFloat(), farT)
+                    val bg = lerp(((pNear ushr 8) and 0xFF).toFloat(), ((pFar ushr 8) and 0xFF).toFloat(), farT)
+                    val bb = lerp((pNear and 0xFF).toFloat(), (pFar and 0xFF).toFloat(), farT)
+                    val or = lerp(sr, br, bgMix).roundToInt().coerceIn(0, 255)
+                    val og = lerp(sg, bg, bgMix).roundToInt().coerceIn(0, 255)
+                    val ob = lerp(sb, bb, bgMix).roundToInt().coerceIn(0, 255)
+                    srcArgb[row + x] = (0xFF shl 24) or (or shl 16) or (og shl 8) or ob
+                }
+            }
+
+            Log.i(
+                tag,
+                String.format(
+                    Locale.US,
+                    "Captured DepthV2 portrait %dx%d accel=%s pre=%.1fms inf=%.1fms post=%.1fms blur=%.2f style=%s",
+                    srcW, srcH, capDepth.accelerator, capDepth.preMs, capDepth.infMs, capDepth.postMs,
+                    strength, bokehStyle.label
+                )
+            )
+
+            stage = "create_output_bitmap"
+            val outBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).apply {
+                setPixels(srcArgb, 0, srcW, 0, 0, srcW, srcH)
+            }
+            PortraitCaptureResult(
+                bitmap = outBitmap,
+                applied = true,
+                modelUsed = DepthAnythingV2Math.ASSET_PATH,
+                acceleratorUsed = capDepth.accelerator,
+                inferenceMs = capDepth.preMs + capDepth.infMs + capDepth.postMs,
+                statusMessage = "Portrait saved (Depth Anything V2 · ${bokehStyle.label})"
+            )
+        } catch (t: Throwable) {
+            Log.e(tag, "Back Portrait capture DepthV2 failed at stage=$stage size=${srcW}x${srcH}", t)
+            PortraitCaptureResult(
                 bitmap = source,
                 applied = false,
-                statusMessage = "Depth Anything V2 unavailable — saved original"
+                statusMessage = "Portrait blur failed at $stage — saved original"
             )
-
-        // Work at balanced high-quality bokeh resolution (~960px long side) while sharp subject stays 100% full-res
-        val maxBlurDim = 960
-        val blurScale = if (maxOf(srcW, srcH) > maxBlurDim) {
-            maxBlurDim.toFloat() / maxOf(srcW, srcH).toFloat()
-        } else 1f
-        val workW = (srcW * blurScale).roundToInt().coerceAtLeast(32)
-        val workH = (srcH * blurScale).roundToInt().coerceAtLeast(32)
-        val workSrcArgb = if (workW == srcW && workH == srcH) {
-            srcArgb
-        } else {
-            val scaled = Bitmap.createScaledBitmap(source, workW, workH, true)
-            IntArray(workW * workH).also {
-                scaled.getPixels(it, 0, workW, 0, 0, workW, workH)
-                scaled.recycle()
-            }
         }
-
-        // Bilinearly upsample Depth Anything V2 foreground sharpness & CoC to working blur size
-        val dW = capDepth.width
-        val dH = capDepth.height
-        val workAlpha = FloatArray(workW * workH)
-        val invWw = if (workW > 1) 1f / (workW - 1) else 0f
-        val invWh = if (workH > 1) 1f / (workH - 1) else 0f
-        for (y in 0 until workH) {
-            val my = y * invWh * (dH - 1)
-            val row = y * workW
-            for (x in 0 until workW) {
-                val mx = x * invWw * (dW - 1)
-                workAlpha[row + x] = PortraitMaskMath.sampleBilinear(capDepth.fgSharpness, dW, dH, mx, my)
-            }
-        }
-
-        val decontam = PortraitMaskMath.decontaminateForegroundColor(
-            srcArgb = workSrcArgb,
-            subjectAlpha = workAlpha,
-            w = workW,
-            h = workH,
-            searchRadius = 2
-        )
-
-        val nearRadius = (2f + strength * 5.0f).roundToInt().coerceIn(2, 9)
-        val farRadius = (4f + strength * 13.0f).roundToInt().coerceIn(4, 20)
-        val blurNear = PortraitMaskMath.premultipliedOpticalBokeh(decontam, workAlpha, workW, workH, nearRadius, bokehStyle)
-        val blurFar = PortraitMaskMath.premultipliedOpticalBokeh(decontam, workAlpha, workW, workH, farRadius, bokehStyle)
-
-        val outArgb = IntArray(srcW * srcH)
-        val spec = PortraitMaskMath.LetterboxSpec(
-            srcWidth = dW,
-            srcHeight = dH,
-            dstSize = maxOf(dW, dH),
-            scaledWidth = dW,
-            scaledHeight = dH,
-            padX = 0,
-            padY = 0
-        )
-        // Composite sharp Layer 1 over real Depth Anything V2 CoC-driven Layer 2 at full capture resolution
-        val invSw = if (srcW > 1) 1f / (srcW - 1) else 0f
-        val invSh = if (srcH > 1) 1f / (srcH - 1) else 0f
-        val maxNearIdxX = workW - 1
-        val maxNearIdxY = workH - 1
-        val onset = ((strength - 0.05f) / 0.11f).coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
-        for (y in 0 until srcH) {
-            val v = y * invSh
-            val dy = v * (dH - 1)
-            val by = (v * maxNearIdxY).roundToInt().coerceIn(0, maxNearIdxY)
-            val row = y * srcW
-            val bRow = by * workW
-            for (x in 0 until srcW) {
-                val u = x * invSw
-                val dx = u * (dW - 1)
-                val fg = PortraitMaskMath.sampleBilinear(capDepth.fgSharpness, dW, dH, dx, dy)
-                val coc = PortraitMaskMath.sampleBilinear(capDepth.coc, dW, dH, dx, dy)
-                val bgMix = (1f - smoothstep(0.12f, 0.88f, fg)) * onset
-                val pSharp = srcArgb[row + x]
-                if (bgMix <= 0.004f) {
-                    outArgb[row + x] = pSharp
-                    continue
-                }
-                val bx = (u * maxNearIdxX).roundToInt().coerceIn(0, maxNearIdxX)
-                val pNear = blurNear[bRow + bx]
-                val pFar = blurFar[bRow + bx]
-                val farT = smoothstep(0.18f, 0.85f, coc)
-                val sr = ((pSharp ushr 16) and 0xFF).toFloat()
-                val sg = ((pSharp ushr 8) and 0xFF).toFloat()
-                val sb = (pSharp and 0xFF).toFloat()
-                val br = lerp(((pNear ushr 16) and 0xFF).toFloat(), ((pFar ushr 16) and 0xFF).toFloat(), farT)
-                val bg = lerp(((pNear ushr 8) and 0xFF).toFloat(), ((pFar ushr 8) and 0xFF).toFloat(), farT)
-                val bb = lerp((pNear and 0xFF).toFloat(), (pFar and 0xFF).toFloat(), farT)
-                val or = lerp(sr, br, bgMix).roundToInt().coerceIn(0, 255)
-                val og = lerp(sg, bg, bgMix).roundToInt().coerceIn(0, 255)
-                val ob = lerp(sb, bb, bgMix).roundToInt().coerceIn(0, 255)
-                outArgb[row + x] = (0xFF shl 24) or (or shl 16) or (og shl 8) or ob
-            }
-        }
-        // Keep spec referenced? No — zero unused warnings.
-        @Suppress("UNUSED_VARIABLE") val _unused = spec
-
-        Log.i(
-            tag,
-            String.format(
-                Locale.US,
-                "Captured DepthV2 portrait %dx%d accel=%s pre=%.1fms inf=%.1fms post=%.1fms blur=%.2f style=%s",
-                srcW, srcH, capDepth.accelerator, capDepth.preMs, capDepth.infMs, capDepth.postMs,
-                strength, bokehStyle.label
-            )
-        )
-
-        val outBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outArgb, 0, srcW, 0, 0, srcW, srcH)
-        }
-        PortraitCaptureResult(
-            bitmap = outBitmap,
-            applied = true,
-            modelUsed = DepthAnythingV2Math.ASSET_PATH,
-            acceleratorUsed = capDepth.accelerator,
-            inferenceMs = capDepth.preMs + capDepth.infMs + capDepth.postMs,
-            statusMessage = "Portrait saved (Depth Anything V2 · ${bokehStyle.label})"
-        )
     }
 
     private data class CaptureDepthResult(
@@ -702,6 +799,7 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
         } catch (t: Throwable) {
             Log.e(tag, "Failed creating LiteRT Environment for Depth Anything V2", t)
             initFailed = true
+            isUnavailable = true
             lastAcceleratorLabel = "Unavailable"
             return null
         }
@@ -763,6 +861,7 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
         }
 
         initFailed = true
+        isUnavailable = true
         lastAcceleratorLabel = "Unavailable"
         return null
     }

@@ -606,119 +606,136 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
 
         val srcW = source.width
         val srcH = source.height
-        val srcArgb = IntArray(srcW * srcH)
-        source.getPixels(srcArgb, 0, srcW, 0, 0, srcW, srcH)
+        var stage = "alloc_src_pixels"
+        try {
+            val srcArgb = IntArray(srcW * srcH)
+            source.getPixels(srcArgb, 0, srcW, 0, 0, srcW, srcH)
 
-        // Ensure ARGB mask inference runs on the dedicated LiteRT thread (never concurrent with preview)
-        val spec = PortraitMaskMath.computeLetterbox(srcW, srcH, side)
-        val inferResult = runCaptureSegmentationOnExecutor(srcArgb, srcW, srcH, spec)
-        if (inferResult == null) {
-            Log.e(tag, "AI portrait capture model unavailable — returning unblurred image (no fake ellipse fallback)")
-            return@withContext PortraitCaptureResult(
+            stage = "segmentation_inference"
+            // Ensure ARGB mask inference runs on the dedicated LiteRT thread (never concurrent with preview)
+            val spec = PortraitMaskMath.computeLetterbox(srcW, srcH, side)
+            val inferResult = runCaptureSegmentationOnExecutor(srcArgb, srcW, srcH, spec)
+            if (inferResult == null) {
+                Log.e(tag, "AI portrait capture model unavailable — returning unblurred image (no fake ellipse fallback)")
+                return@withContext PortraitCaptureResult(
+                    bitmap = source,
+                    applied = false,
+                    statusMessage = "Portrait blur unavailable — saved original"
+                )
+            }
+
+            val (refinedAlpha, depthField, modelUsed, accelUsed, inferMs) = inferResult
+
+            stage = "prepare_bokeh_buffers"
+            // Work at balanced bokeh resolution (~1/4 of full image, capped at 960px long side) for smooth
+            // optical blur & fast processing, while Layer 1 (sharp subject) stays 100% ORIGINAL FULL RESOLUTION!
+            val maxBlurDim = 960
+            val blurScale = if (maxOf(srcW, srcH) > maxBlurDim) {
+                maxBlurDim.toFloat() / maxOf(srcW, srcH).toFloat()
+            } else 1f
+            val workW = (srcW * blurScale).roundToInt().coerceAtLeast(32)
+            val workH = (srcH * blurScale).roundToInt().coerceAtLeast(32)
+
+            val workSrcArgb = if (workW == srcW && workH == srcH) {
+                srcArgb
+            } else {
+                val scaled = Bitmap.createScaledBitmap(source, workW, workH, true)
+                try {
+                    IntArray(workW * workH).also { px ->
+                        scaled.getPixels(px, 0, workW, 0, 0, workW, workH)
+                    }
+                } finally {
+                    if (scaled !== source) scaled.recycle()
+                }
+            }
+
+            // Upsample alpha mask to working blur resolution for foreground-excluded (halo-free) blur weights
+            val workAlpha = FloatArray(workW * workH)
+            val invWorkW = if (workW > 1) 1f / (workW - 1) else 0f
+            val invWorkH = if (workH > 1) 1f / (workH - 1) else 0f
+            for (y in 0 until workH) {
+                val my = spec.imageUvToMaskY(y * invWorkH)
+                val row = y * workW
+                for (x in 0 until workW) {
+                    val mx = spec.imageUvToMaskX(x * invWorkW)
+                    workAlpha[row + x] = PortraitMaskMath.sampleBilinear(refinedAlpha, side, side, mx, my)
+                }
+            }
+
+            stage = "decontaminate_and_bokeh"
+            // Decontaminate boundary pixels along the working-resolution band before optical bokeh
+            val decontamWork = PortraitMaskMath.decontaminateForegroundColor(
+                srcArgb = workSrcArgb,
+                subjectAlpha = workAlpha,
+                w = workW,
+                h = workH,
+                searchRadius = 2
+            )
+
+            // Two-level depth-aware halo-free optical bokeh (near-plane gentle blur + far-plane creamy bokeh)
+            val nearRadius = (2f + strength * 4.5f).roundToInt().coerceIn(2, 8)
+            val farRadius = (4f + strength * 12.0f).roundToInt().coerceIn(4, 18)
+            val blurNear = PortraitMaskMath.premultipliedOpticalBokeh(
+                srcArgb = decontamWork,
+                subjectAlpha = workAlpha,
+                w = workW,
+                h = workH,
+                radius = nearRadius,
+                bokehStyle = bokehStyle
+            )
+            val blurFar = PortraitMaskMath.premultipliedOpticalBokeh(
+                srcArgb = decontamWork,
+                subjectAlpha = workAlpha,
+                w = workW,
+                h = workH,
+                radius = farRadius,
+                bokehStyle = bokehStyle
+            )
+
+            stage = "composite_full_res"
+            // Composite in-place into srcArgb to halve peak memory on 12–50 MP captures.
+            PortraitMaskMath.compositeTwoLayerPortraitStyled(
+                sharpSrcArgb = srcArgb,
+                outArgb = srcArgb,
+                srcW = srcW,
+                srcH = srcH,
+                blurNearArgb = blurNear,
+                blurFarArgb = blurFar,
+                blurW = workW,
+                blurH = workH,
+                alphaMask = refinedAlpha,
+                depthField = depthField,
+                spec = spec,
+                strength = strength,
+                bokehStyle = bokehStyle
+            )
+
+            Log.i(
+                tag,
+                "Captured two-layer AI portrait ${srcW}x${srcH} model=$modelUsed accel=$accelUsed " +
+                    "style=${bokehStyle.label} infer=${"%.1f".format(inferMs)}ms blur=${"%.2f".format(strength)}"
+            )
+
+            stage = "create_output_bitmap"
+            val outBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).apply {
+                setPixels(srcArgb, 0, srcW, 0, 0, srcW, srcH)
+            }
+            PortraitCaptureResult(
+                bitmap = outBitmap,
+                applied = true,
+                modelUsed = modelUsed,
+                acceleratorUsed = accelUsed,
+                inferenceMs = inferMs,
+                statusMessage = "Portrait saved (${bokehStyle.label})"
+            )
+        } catch (t: Throwable) {
+            Log.e(tag, "Portrait capture processing failed at stage=$stage size=${srcW}x${srcH}", t)
+            PortraitCaptureResult(
                 bitmap = source,
                 applied = false,
-                statusMessage = "Portrait blur unavailable — saved original"
+                statusMessage = "Portrait blur failed at $stage — saved original"
             )
         }
-
-        val (refinedAlpha, depthField, modelUsed, accelUsed, inferMs) = inferResult
-
-        // Work at balanced bokeh resolution (~1/4 of full image, capped at 960px long side) for smooth
-        // optical blur & fast processing, while Layer 1 (sharp subject) stays 100% ORIGINAL FULL RESOLUTION!
-        val maxBlurDim = 960
-        val blurScale = if (maxOf(srcW, srcH) > maxBlurDim) {
-            maxBlurDim.toFloat() / maxOf(srcW, srcH).toFloat()
-        } else 1f
-        val workW = (srcW * blurScale).roundToInt().coerceAtLeast(32)
-        val workH = (srcH * blurScale).roundToInt().coerceAtLeast(32)
-
-        val workSrcArgb = if (workW == srcW && workH == srcH) {
-            srcArgb
-        } else {
-            val scaled = Bitmap.createScaledBitmap(source, workW, workH, true)
-            val px = IntArray(workW * workH)
-            scaled.getPixels(px, 0, workW, 0, 0, workW, workH)
-            scaled.recycle()
-            px
-        }
-
-        // Upsample alpha mask to working blur resolution for foreground-excluded (halo-free) blur weights
-        val workAlpha = FloatArray(workW * workH)
-        val invWorkW = if (workW > 1) 1f / (workW - 1) else 0f
-        val invWorkH = if (workH > 1) 1f / (workH - 1) else 0f
-        for (y in 0 until workH) {
-            val my = spec.imageUvToMaskY(y * invWorkH)
-            val row = y * workW
-            for (x in 0 until workW) {
-                val mx = spec.imageUvToMaskX(x * invWorkW)
-                workAlpha[row + x] = PortraitMaskMath.sampleBilinear(refinedAlpha, side, side, mx, my)
-            }
-        }
-
-        // Decontaminate boundary pixels along the working-resolution band before optical bokeh
-        val decontamWork = PortraitMaskMath.decontaminateForegroundColor(
-            srcArgb = workSrcArgb,
-            subjectAlpha = workAlpha,
-            w = workW,
-            h = workH,
-            searchRadius = 2
-        )
-
-        // Two-level depth-aware halo-free optical bokeh (near-plane gentle blur + far-plane creamy bokeh)
-        val nearRadius = (2f + strength * 4.5f).roundToInt().coerceIn(2, 8)
-        val farRadius = (4f + strength * 12.0f).roundToInt().coerceIn(4, 18)
-        val blurNear = PortraitMaskMath.premultipliedOpticalBokeh(
-            srcArgb = decontamWork,
-            subjectAlpha = workAlpha,
-            w = workW,
-            h = workH,
-            radius = nearRadius,
-            bokehStyle = bokehStyle
-        )
-        val blurFar = PortraitMaskMath.premultipliedOpticalBokeh(
-            srcArgb = decontamWork,
-            subjectAlpha = workAlpha,
-            w = workW,
-            h = workH,
-            radius = farRadius,
-            bokehStyle = bokehStyle
-        )
-
-        // Final resolution-aware Layer 1 over Layer 2 alpha compositing at EXACT original resolution
-        val outArgb = IntArray(srcW * srcH)
-        PortraitMaskMath.compositeTwoLayerPortraitStyled(
-            sharpSrcArgb = srcArgb,
-            outArgb = outArgb,
-            srcW = srcW,
-            srcH = srcH,
-            blurNearArgb = blurNear,
-            blurFarArgb = blurFar,
-            blurW = workW,
-            blurH = workH,
-            alphaMask = refinedAlpha,
-            depthField = depthField,
-            spec = spec,
-            strength = strength,
-            bokehStyle = bokehStyle
-        )
-
-        Log.i(
-            tag,
-            "Captured two-layer AI portrait ${srcW}x${srcH} model=$modelUsed accel=$accelUsed " +
-                "style=${bokehStyle.label} infer=${"%.1f".format(inferMs)}ms blur=${"%.2f".format(strength)}"
-        )
-
-        val outBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outArgb, 0, srcW, 0, 0, srcW, srcH)
-        }
-        PortraitCaptureResult(
-            bitmap = outBitmap,
-            applied = true,
-            modelUsed = modelUsed,
-            acceleratorUsed = accelUsed,
-            inferenceMs = inferMs,
-            statusMessage = "Portrait saved (${bokehStyle.label})"
-        )
     }
 
     private data class CaptureSegmentationResult(
