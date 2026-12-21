@@ -192,6 +192,8 @@ fun CameraScreen(
 
     val cameraEngine = remember { CameraEngine(context.applicationContext) }
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
+    val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
+    val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
     val previewView = remember {
         PreviewView(context).apply {
@@ -202,7 +204,9 @@ fun CameraScreen(
     }
     val glLutPreviewView = remember { GlLutPreviewView(context) }
     val yuvPreviewView = remember { YuvPreviewView(context) }
+    val instantLensPreviewView = remember { InstantLensPreviewView(context) }
     cameraEngine.setYuvPreviewView(yuvPreviewView)
+    cameraEngine.setInstantLensPreviewView(instantLensPreviewView)
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
@@ -218,11 +222,14 @@ fun CameraScreen(
     }
 
     LaunchedEffect(
-        previewView, glLutPreviewView, yuvPreviewView,
-        state.useGlLutPreview, state.isVideoActive, instantPhotoPreviewActive
+        previewView, glLutPreviewView, yuvPreviewView, instantLensPreviewView,
+        state.useGlLutPreview, state.isVideoActive, instantPhotoPreviewActive,
+        instantNativePreviewVisible, instantNativePreviewIsUltraWide
     ) {
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
+            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+                instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> null
@@ -573,6 +580,9 @@ fun CameraScreen(
                     glLutPreviewView = glLutPreviewView,
                     yuvPreviewView = yuvPreviewView,
                     instantPhotoPreviewActive = instantPhotoPreviewActive,
+                    instantLensPreviewView = instantLensPreviewView,
+                    instantNativePreviewVisible = instantNativePreviewVisible,
+                    instantNativePreviewIsUltraWide = instantNativePreviewIsUltraWide,
                     panoStripBitmap = panoStripBitmap,
                     backdropState = backdropState,
                     viewModel = viewModel,
@@ -648,6 +658,9 @@ private fun CameraMainViewport(
     glLutPreviewView: GlLutPreviewView,
     yuvPreviewView: YuvPreviewView,
     instantPhotoPreviewActive: Boolean,
+    instantLensPreviewView: InstantLensPreviewView,
+    instantNativePreviewVisible: Boolean,
+    instantNativePreviewIsUltraWide: Boolean,
     panoStripBitmap: Bitmap?,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
@@ -752,6 +765,8 @@ private fun CameraMainViewport(
 
     fun retainCurrentPreviewFrame() {
         val textureView: TextureView? = when {
+            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+                instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> (0 until previewView.childCount)
@@ -1203,17 +1218,33 @@ private fun CameraMainViewport(
             ) {
                 if (hasCameraPermission) {
                     if (state.isVideoActive || instantPhotoPreviewActive) {
-                        AndroidView(
-                            factory = {
-                                (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
-                                yuvPreviewView
-                            },
-                            modifier = Modifier.fillMaxSize().graphicsLayer {
-                                scaleX = previewHandoffScale
-                                scaleY = previewHandoffScale
-                                alpha = previewHandoffAlpha
-                            }
-                        )
+                        Box(Modifier.fillMaxSize()) {
+                            AndroidView(
+                                factory = {
+                                    (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
+                                    yuvPreviewView
+                                },
+                                modifier = Modifier.fillMaxSize().graphicsLayer {
+                                    scaleX = previewHandoffScale
+                                    scaleY = previewHandoffScale
+                                    alpha = previewHandoffAlpha
+                                }
+                            )
+                            // Both native sensor TextureViews stay mounted and streaming. The
+                            // inactive one is transparent; a lens tap only flips its alpha/z order.
+                            AndroidView(
+                                factory = {
+                                    (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
+                                    instantLensPreviewView
+                                },
+                                update = {
+                                    it.setActiveUltraWide(instantNativePreviewIsUltraWide)
+                                },
+                                modifier = Modifier.fillMaxSize().graphicsLayer {
+                                    alpha = if (instantNativePreviewVisible) 1f else 0f
+                                }
+                            )
+                        }
                     } else if (state.useGlLutPreview) {
                         AndroidView(
                             factory = {
