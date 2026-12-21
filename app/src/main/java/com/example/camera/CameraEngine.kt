@@ -235,7 +235,7 @@ class CameraEngine(private val context: Context) {
             .getOrElse { listOf("QUERY_FAILED: ${it.javaClass.simpleName}: ${it.message}") }
         val concurrentCameraSets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { manager.concurrentCameraIds.map { it.toList().sorted() } }.getOrDefault(emptyList())
-        } else emptySet()
+        } else emptyList()
         val openedId = if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
         val physicalRouting = lens.physicalId != null && !lens.isStandalonePublic &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
@@ -266,12 +266,12 @@ class CameraEngine(private val context: Context) {
                     appendLine("  JPEG outputs=${jpegSizes?.take(24)?.joinToString { "${it.width}x${it.height}" } ?: "none"}")
                 }
             }.getOrElse { error ->
-                "Camera ID: $id\\n  CHARACTERISTICS QUERY FAILED: ${error.javaClass.name}: ${error.message}\\n${error.stackTraceToString()}"
+                "Camera ID: $id\n  CHARACTERISTICS QUERY FAILED: ${error.javaClass.name}: ${error.message}\n${error.stackTraceToString()}"
             }
         }
 
         val cameraIdsToInspect = listOfNotNull(lens.cameraId, lens.physicalId).distinct()
-        val discovered = discoveryReport.allDiscoveredRearLenses.joinToString("\\n") { candidate ->
+        val discovered = discoveryReport.allDiscoveredRearLenses.joinToString("\n") { candidate ->
             "  ${candidate.identityKey} type=${candidate.lensType} confidence=${candidate.discoveryConfidence} " +
                 "switch=${candidate.switchMethod} focal=${candidate.focalLengthMm}mm eq35=${candidate.focalLength35mmEquiv}mm " +
                 "zoomEquivalent=${candidate.zoomEquivalent} zoomRange=${candidate.zoomRatioRange} " +
