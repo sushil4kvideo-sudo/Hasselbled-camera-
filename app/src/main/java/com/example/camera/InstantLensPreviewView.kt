@@ -6,6 +6,7 @@ import android.util.AttributeSet
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 
 /**
@@ -43,6 +44,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var ultraWideFirstFrame = false
     @Volatile
     private var activeUltraWide = false
+
+    private var lensTransitionRunning = false
+    private var lensTransitionGeneration = 0
+    private val lensTransitionDurationMs = 300L
+    private val lensTransitionInterpolator = PathInterpolator(0.22f, 0f, 0f, 1f)
 
     var onPreviewFrameAvailable: ((isUltraWide: Boolean) -> Unit)? = null
     var onPreviewSurfaceDestroyed: ((isUltraWide: Boolean) -> Unit)? = null
@@ -102,16 +108,93 @@ class InstantLensPreviewView @JvmOverloads constructor(
         deliverSurfacesIfReady()
     }
 
-    fun setActiveUltraWide(enabled: Boolean) {
-        activeUltraWide = enabled
-        // Keep both TextureViews VISIBLE so their SurfaceTexture producers never stop.
-        // Only reveal a sensor after its own SurfaceTexture has delivered a real frame.
+    /**
+     * Crossfades the two continuously streaming sensors instead of swapping their visibility
+     * in one frame. The same 300 ms curve is used in both directions (0.5x <-> 1x).
+     *
+     * animate=false is reserved for initial session setup; live lens changes use the animation.
+     */
+    fun setActiveUltraWide(enabled: Boolean, animate: Boolean = true) {
+        val previous = activeUltraWide
         mainTextureView.visibility = VISIBLE
         ultraWideTextureView.visibility = VISIBLE
-        mainTextureView.alpha = if (!enabled && mainFirstFrame) 1f else 0f
-        ultraWideTextureView.alpha = if (enabled && ultraWideFirstFrame) 1f else 0f
-        mainTextureView.translationZ = if (enabled) 0f else 2f
-        ultraWideTextureView.translationZ = if (enabled) 2f else 0f
+
+        if (previous == enabled) {
+            // Compose may call this again during recomposition. Never restart an in-flight
+            // transition; only reveal the initial sensor once its first real frame arrives.
+            if (!lensTransitionRunning) applyFinalLensLayer(enabled)
+            return
+        }
+
+        activeUltraWide = enabled
+        val source = if (previous) ultraWideTextureView else mainTextureView
+        val target = if (enabled) ultraWideTextureView else mainTextureView
+        source.animate().cancel()
+        target.animate().cancel()
+        val generation = ++lensTransitionGeneration
+        lensTransitionRunning = false
+
+        if (!animate || width <= 0 || height <= 0 ||
+            !isFrameReady(previous) || !isFrameReady(enabled)
+        ) {
+            applyFinalLensLayer(enabled)
+            return
+        }
+
+        // Bring the already-warm destination above the source. Both sensor streams remain
+        // attached and advancing throughout the blend; no SurfaceTexture is recreated.
+        source.translationZ = 0f
+        target.translationZ = 2f
+        source.alpha = 1f
+        target.alpha = 0f
+        source.scaleX = 1f
+        source.scaleY = 1f
+        target.scaleX = 1.025f
+        target.scaleY = 1.025f
+        lensTransitionRunning = true
+
+        target.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(lensTransitionDurationMs)
+            .setInterpolator(lensTransitionInterpolator)
+            .withEndAction {
+                if (generation == lensTransitionGeneration) {
+                    lensTransitionRunning = false
+                    target.alpha = 1f
+                    target.scaleX = 1f
+                    target.scaleY = 1f
+                    source.alpha = 0f
+                    source.scaleX = 1f
+                    source.scaleY = 1f
+                }
+            }
+            .start()
+
+        source.animate()
+            .alpha(0f)
+            .scaleX(0.992f)
+            .scaleY(0.992f)
+            .setDuration(lensTransitionDurationMs)
+            .setInterpolator(lensTransitionInterpolator)
+            .start()
+    }
+
+    private fun applyFinalLensLayer(enabled: Boolean) {
+        val active = if (enabled) ultraWideTextureView else mainTextureView
+        val inactive = if (enabled) mainTextureView else ultraWideTextureView
+        active.animate().cancel()
+        inactive.animate().cancel()
+        active.alpha = if (isFrameReady(enabled)) 1f else 0f
+        inactive.alpha = 0f
+        active.scaleX = 1f
+        active.scaleY = 1f
+        inactive.scaleX = 1f
+        inactive.scaleY = 1f
+        active.translationZ = 2f
+        inactive.translationZ = 0f
+        lensTransitionRunning = false
     }
 
     fun updateDisplayRotation(displayRotation: Int) {
@@ -231,6 +314,14 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
     fun releasePreviewSurfaces() {
         pendingSurfaceCallback = null
+        mainTextureView.animate().cancel()
+        ultraWideTextureView.animate().cancel()
+        lensTransitionGeneration++
+        lensTransitionRunning = false
+        mainTextureView.scaleX = 1f
+        mainTextureView.scaleY = 1f
+        ultraWideTextureView.scaleX = 1f
+        ultraWideTextureView.scaleY = 1f
         runCatching { mainSurface?.release() }
         runCatching { ultraWideSurface?.release() }
         mainSurface = null
