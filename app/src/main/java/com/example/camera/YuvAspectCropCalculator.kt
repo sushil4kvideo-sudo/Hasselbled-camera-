@@ -125,8 +125,10 @@ object YuvAspectCropCalculator {
      * Independent crop and orientation transform computed directly from the true camera input
      * dimensions for a single render target (encoder, preview, or AI mask).
      *
-     * Never derives the preview crop from an already-cropped encoder FBO, and never reuses
-     * preview horizontal mirroring on the recorded video output.
+     * Never derives the preview crop from an already-cropped encoder FBO. Front selfie
+     * mirroring is applied independently to both the preview and the encoded pixels. The
+     * encoder's source axis is selected from the muxer's orientation hint so the displayed
+     * result is mirrored horizontally after the container applies its rotation metadata.
      */
     data class RenderTargetTransform(
         val inputWidth: Int,
@@ -135,6 +137,7 @@ object YuvAspectCropCalculator {
         val outputHeight: Int,
         val rotationDegrees: Int,
         val mirrorHorizontal: Boolean,
+        val mirrorVertical: Boolean,
         val cropScaleX: Float,
         val cropScaleY: Float,
         val visibleSourceWidth: Float,
@@ -161,7 +164,8 @@ object YuvAspectCropCalculator {
         outputWidth: Int,
         outputHeight: Int,
         rotationDegrees: Int,
-        mirrorHorizontal: Boolean
+        mirrorHorizontal: Boolean,
+        mirrorVertical: Boolean = false
     ): RenderTargetTransform {
         val normRot = ((rotationDegrees % 360) + 360) % 360
         val scale = textureScale(inputWidth, inputHeight, outputWidth, outputHeight, normRot)
@@ -174,6 +178,7 @@ object YuvAspectCropCalculator {
             outputHeight = outputHeight,
             rotationDegrees = normRot,
             mirrorHorizontal = mirrorHorizontal,
+            mirrorVertical = mirrorVertical,
             cropScaleX = scale[0],
             cropScaleY = scale[1],
             visibleSourceWidth = orientedW * scale[0],
@@ -185,9 +190,10 @@ object YuvAspectCropCalculator {
      * Computes separate, stretch-free transforms for the encoder and live preview directly
      * from the raw camera sensor buffer (`inputWidth x inputHeight`).
      *
-     * - Encoder ALWAYS keeps `rotationDegrees = 0` and `mirrorHorizontal = false` (MP4 container
-     *   metadata carries `orientationHint` once; encoded video is never selfie-mirrored).
-     * - Preview applies `previewRotationDegrees` and `mirrorPreview` independently.
+     * - Encoder keeps `rotationDegrees = 0`; MP4 metadata carries the orientation hint once.
+     *   For quarter-turn orientation, a vertical source-axis flip becomes a horizontal
+     *   display-space selfie mirror after the muxer/player applies that metadata.
+     * - Preview applies `previewRotationDegrees` and a horizontal display-space mirror.
      * - AI mask stays unmirrored in upright sensor space (`maskMirrorHorizontal = false`) so
      *   both encoder and preview sample it accurately via the exact inverse rotation.
      */
@@ -203,15 +209,21 @@ object YuvAspectCropCalculator {
         mirrorPreview: Boolean
     ): SharedFrameTransforms {
         val normPreviewRot = ((previewRotationDegrees % 360) + 360) % 360
+        val effectivePreviewMirror = isFrontCamera && mirrorPreview
+        val encoderMirrorAxes = if (effectivePreviewMirror) {
+            PreviewTransformMath.encoderMirrorAxesForDisplayHorizontal(normPreviewRot)
+        } else {
+            false to false
+        }
         val encoderTransform = computeTargetTransform(
             inputWidth = inputWidth,
             inputHeight = inputHeight,
             outputWidth = encoderWidth,
             outputHeight = encoderHeight,
             rotationDegrees = 0,
-            mirrorHorizontal = false
+            mirrorHorizontal = encoderMirrorAxes.first,
+            mirrorVertical = encoderMirrorAxes.second
         )
-        val effectivePreviewMirror = isFrontCamera && mirrorPreview
         val previewTransform = computeTargetTransform(
             inputWidth = inputWidth,
             inputHeight = inputHeight,
