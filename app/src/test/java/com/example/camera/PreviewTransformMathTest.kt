@@ -60,6 +60,53 @@ class PreviewTransformMathTest {
     }
 
     @Test
+    fun encodedFrontVideoMirrorsDisplayHorizontallyForEveryOrientation() {
+        for (rotation in listOf(0, 90, 180, 270)) {
+            val transforms = YuvAspectCropCalculator.computeSharedFrameTransforms(
+                inputWidth = 1920,
+                inputHeight = 1080,
+                encoderWidth = 1920,
+                encoderHeight = 1080,
+                previewWidth = 1080,
+                previewHeight = 1920,
+                previewRotationDegrees = rotation,
+                isFrontCamera = true,
+                mirrorPreview = true
+            )
+            val expectedAxes = PreviewTransformMath.encoderMirrorAxesForDisplayHorizontal(rotation)
+            assertEquals("rotation=$rotation encoder mirror X", expectedAxes.first, transforms.encoder.mirrorHorizontal)
+            assertEquals("rotation=$rotation encoder mirror Y", expectedAxes.second, transforms.encoder.mirrorVertical)
+
+            val rearTransforms = YuvAspectCropCalculator.computeSharedFrameTransforms(
+                inputWidth = 1920,
+                inputHeight = 1080,
+                encoderWidth = 1920,
+                encoderHeight = 1080,
+                previewWidth = 1080,
+                previewHeight = 1920,
+                previewRotationDegrees = rotation,
+                isFrontCamera = false,
+                mirrorPreview = true
+            )
+            assertEquals("rotation=$rotation rear mirror X", false, rearTransforms.encoder.mirrorHorizontal)
+            assertEquals("rotation=$rotation rear mirror Y", false, rearTransforms.encoder.mirrorVertical)
+        }
+    }
+
+    @Test
+    fun exifOrientation_preservesDisplayHorizontalMirrorAcrossQuarterTurns() {
+        assertEquals(2, PreviewTransformMath.exifOrientationForDisplayTransform(0, true))
+        assertEquals(5, PreviewTransformMath.exifOrientationForDisplayTransform(90, true))
+        assertEquals(4, PreviewTransformMath.exifOrientationForDisplayTransform(180, true))
+        assertEquals(7, PreviewTransformMath.exifOrientationForDisplayTransform(270, true))
+
+        assertEquals(1, PreviewTransformMath.exifOrientationForDisplayTransform(0, false))
+        assertEquals(6, PreviewTransformMath.exifOrientationForDisplayTransform(90, false))
+        assertEquals(3, PreviewTransformMath.exifOrientationForDisplayTransform(180, false))
+        assertEquals(8, PreviewTransformMath.exifOrientationForDisplayTransform(270, false))
+    }
+
+    @Test
     fun portraitFrontCamera_nonMirrored_mapsTopLeftAndBottomLeftCorrectly() {
         // Front camera (sensor 270) held upright portrait (display 0) -> orientationHint = 270
         val hint = PreviewTransformMath.computeOrientationHint(270, 0, isFront = true)
