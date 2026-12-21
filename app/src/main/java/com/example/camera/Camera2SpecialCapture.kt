@@ -130,15 +130,29 @@ class Camera2SpecialCapture(private val context: Context) {
         Log.w("[MGC_EIS+]", reason)
     }
 
-    fun mgcEisDiagnosticsSnapshot(): String = buildString {
-        appendLine("MGC EIS+ status=$mgcEisStatus")
-        appendLine("requested=$mgcEisRequested")
-        appendLine("sessionOperational=${activeMgcEisSession?.isOperational == true}")
-        appendLine("gyroPoseReady=${activeMgcEisSession?.isPoseSourceReady == true}")
-        appendLine("reason=$mgcEisUnavailableReason")
-        appendLine("camera2SessionActive=${isNativePhysicalSessionActive()}")
-        if (mgcEisRequested) appendLine(mgcEisCoordinator.videoDiagnosticsSnapshot())
-        appendLine(activeYuvPipeline?.mgcDiagnosticsSnapshot() ?: "pipelineMgcDiagnostics=unavailable")
+    fun mgcEisDiagnosticsSnapshot(): String {
+        val session = activeMgcEisSession
+        if (mgcEisRequested && mgcEisStatus.startsWith("ACTIVE")) {
+            if (session == null || !session.isOperational) {
+                mgcEisStatus = "UNAVAILABLE — MGC session is no longer operational"
+                mgcEisUnavailableReason =
+                    "The native MGC session stopped after becoming active. Check the HAL-conflict, capture-result and queue counters below."
+            } else if (!session.isPoseSourceReady) {
+                mgcEisStatus = "DEGRADED — calibrated gyro pose is no longer ready"
+                mgcEisUnavailableReason =
+                    "The coordinator is operational, but the calibrated gyro pose source is not currently ready; the latest frame must not be reported as fully stabilized."
+            }
+        }
+        return buildString {
+            appendLine("MGC EIS+ status=$mgcEisStatus")
+            appendLine("requested=$mgcEisRequested")
+            appendLine("sessionOperational=${activeMgcEisSession?.isOperational == true}")
+            appendLine("gyroPoseReady=${activeMgcEisSession?.isPoseSourceReady == true}")
+            appendLine("reason=$mgcEisUnavailableReason")
+            appendLine("camera2SessionActive=${isNativePhysicalSessionActive()}")
+            if (mgcEisRequested) appendLine(mgcEisCoordinator.videoDiagnosticsSnapshot())
+            appendLine(activeYuvPipeline?.mgcDiagnosticsSnapshot() ?: "pipelineMgcDiagnostics=unavailable")
+        }
     }
 
     private fun drainMgcEisFrames(rotationDegrees: Int) {
