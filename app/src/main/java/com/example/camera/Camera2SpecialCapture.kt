@@ -411,6 +411,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         initialZoomRatio = initialZoomRatio,
                                         previewSurface = previewSurface,
                                         yuvSurface = reader?.surface,
+                                        standbyYuvSurface = standbyReader?.surface,
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
                                         useRecordTemplate = useRecordTemplate,
                                         videoStabilizationEnabled = videoStabilizationEnabled,
@@ -547,6 +548,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val device: CameraDevice
         val session: CameraCaptureSession
         val yuvSurface: Surface?
+        val standbyYuvSurface: Surface?
         val previewSurface: Surface?
         val handler: Handler
         val fps: Int
@@ -563,8 +565,13 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
                 yuvReader?.surface?.takeIf { it.isValid }
             } else null
+            standbyYuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
+                yuvStandbyReader?.surface?.takeIf { it.isValid }
+            } else null
             previewSurface = yuvPreviewSurface
-            if (yuvSurface == null && (previewSurface == null || !previewSurface.isValid)) return false
+            if (yuvSurface == null && standbyYuvSurface == null &&
+                (previewSurface == null || !previewSurface.isValid)
+            ) return false
             handler = yuvHandler ?: return false
             fps = yuvTargetFps
             lens = yuvLens ?: return false
@@ -577,6 +584,7 @@ class Camera2SpecialCapture(private val context: Context) {
             ).apply {
                 if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
                 yuvSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                standbyYuvSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 set(
                     CaptureRequest.CONTROL_AF_MODE,
                     if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -813,6 +821,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val oldSession: CameraCaptureSession?
         val oldDevice: CameraDevice?
         val oldReader: ImageReader?
+        val oldStandbyReader: ImageReader?
         val oldJpegReader: ImageReader?
         val oldThread: HandlerThread?
         val oldImageThread: HandlerThread?
@@ -822,6 +831,7 @@ class Camera2SpecialCapture(private val context: Context) {
             oldSession = yuvSession; yuvSession = null
             oldDevice = yuvDevice; yuvDevice = null; yuvActiveDevice = null
             oldReader = yuvReader; yuvReader = null
+            oldStandbyReader = yuvStandbyReader; yuvStandbyReader = null
             oldJpegReader = yuvJpegReader; yuvJpegReader = null
             oldThread = yuvThread; yuvThread = null
             yuvHandler = null
@@ -829,6 +839,10 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvImageHandler = null
             yuvPreviewSurface = null
             yuvLens = null
+            yuvStandbyLens = null
+            activeYuvInputIdentity = null
+            yuvPrimaryRotHint = 0
+            yuvStandbyRotHint = 0
             yuvFirstFrameNotified = false
             nativeYuvIncludeYuvInRepeatingRequest = true
             nativeYuvUseRecordTemplate = true
@@ -840,6 +854,7 @@ class Camera2SpecialCapture(private val context: Context) {
         runCatching { oldSession?.close() }
         runCatching { oldDevice?.close() }
         runCatching { oldReader?.close() }
+        runCatching { oldStandbyReader?.close() }
         runCatching { oldJpegReader?.close() }
         runCatching { oldImageThread?.quitSafely() }
         runCatching { oldThread?.quitSafely() }
