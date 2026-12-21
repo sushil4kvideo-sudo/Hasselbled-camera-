@@ -3143,8 +3143,32 @@ class CustomVideoPipeline(private val context: Context) {
             setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
             setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
         }
-        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        encoderCodecName = runCatching { vCodec.name }.getOrDefault("video/avc")
+        // Match the encoder to the actual MP4 canvas and cadence. createEncoderByType()
+        // may select a generic AVC codec that only supports 1080p even when another installed
+        // hardware encoder supports UHD surface input.
+        val avcEncoderInfos = runCatching {
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { info ->
+                    info.isEncoder &&
+                        info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
+                        runCatching {
+                            val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                            caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
+                                caps.videoCapabilities.areSizeAndRateSupported(
+                                    encoderWidth, encoderHeight, targetFps.toDouble()
+                                )
+                        }.getOrDefault(false)
+                }
+        }.getOrDefault(emptyList())
+        val selectedAvcEncoder = avcEncoderInfos.firstOrNull {
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                (it.isHardwareAccelerated && !it.isSoftwareOnly)
+        } ?: avcEncoderInfos.firstOrNull()
+            ?: throw IllegalStateException(
+                "No AVC surface encoder supports ${encoderWidth}x${encoderHeight}@${targetFps}fps"
+            )
+        val vCodec = MediaCodec.createByCodecName(selectedAvcEncoder.name)
+        encoderCodecName = vCodec.name
         vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val encSurface = vCodec.createInputSurface()
         vCodec.start()
