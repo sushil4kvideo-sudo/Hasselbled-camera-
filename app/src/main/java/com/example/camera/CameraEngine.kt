@@ -1227,7 +1227,7 @@ class CameraEngine(private val context: Context) {
         val displayRot = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
         val cameraId = lens.physicalId ?: lens.cameraId
         val orientationHint = computeOrientationHint(cameraId, state.isFrontCamera, displayRot)
-        val instantStandbyPair = resolveInstantVideoStandbyPair(lens, state, config)
+        val instantStandbyPair = resolveInstantStandbyPair(lens, state, config)
         val focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
 
         // This viewfinder is sourced exclusively by the selected camera's YUV_420_888 stream.
