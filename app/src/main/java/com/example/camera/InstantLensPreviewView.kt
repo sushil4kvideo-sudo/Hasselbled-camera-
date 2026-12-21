@@ -141,6 +141,21 @@ class InstantLensPreviewView @JvmOverloads constructor(
             return
         }
 
+        // Animate the entire preview container as well as the two TextureViews. TextureView
+        // alpha blending is device/HAL dependent; animating this FrameLayout guarantees a
+        // visible 300 ms lens-settle on both 0.5x -> 1x and 1x -> 0.5x transitions.
+        this.animate().cancel()
+        scaleX = 1.045f
+        scaleY = 1.045f
+        alpha = 0.94f
+        this.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(lensTransitionDurationMs)
+            .setInterpolator(lensTransitionInterpolator)
+            .start()
+
         // Bring the already-warm destination above the source. Both sensor streams remain
         // attached and advancing throughout the blend; no SurfaceTexture is recreated.
         source.translationZ = 0f
@@ -314,8 +329,12 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
     fun releasePreviewSurfaces() {
         pendingSurfaceCallback = null
+        this.animate().cancel()
         mainTextureView.animate().cancel()
         ultraWideTextureView.animate().cancel()
+        alpha = 1f
+        scaleX = 1f
+        scaleY = 1f
         lensTransitionGeneration++
         lensTransitionRunning = false
         mainTextureView.scaleX = 1f
