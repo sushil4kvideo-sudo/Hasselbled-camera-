@@ -316,7 +316,8 @@ fun SettingsScreen(
                     SettingsSectionHeader(stringResource(R.string.settings_section_video))
                     SettingsGroupCard {
                         SettingsRowToggle(
-                            title = "Video stabilization",
+                            title = "MGC EIS+ stabilization",
+                            subtitle = "12-strip gyro correction with rolling-shutter compensation",
                             checked = settings.videoStabilization,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(videoStabilization = v) } },
                             testTag = "setting_video_stab"

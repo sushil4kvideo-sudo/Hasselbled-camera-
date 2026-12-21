@@ -31,6 +31,11 @@ import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
+import com.example.camera.stabilization.MgcEisMesh
+import com.example.camera.stabilization.MgcEisStabilizer
 import android.media.MediaMetadataRetriever
 import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
@@ -613,6 +618,7 @@ class CustomVideoPipeline(private val context: Context) {
         var vPixelStride: Int = 0
         var ingestStartNs: Long = 0L
         var packDurationNs: Long = 0L
+        var mgcRowHomographies: FloatArray? = null
 
         fun ensureCapacity(w: Int, h: Int, maxRowSpan: Int, needSemiPlanar: Boolean = false) {
             val yCap = w * h
@@ -690,6 +696,13 @@ class CustomVideoPipeline(private val context: Context) {
     private var encoderInputSurface: Surface? = null
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
     @Volatile private var gyroEisEnabled: Boolean = false
+    @Volatile private var mgcEisActive: Boolean = false
+    @Volatile private var mgcEisStabilizer: MgcEisStabilizer? = null
+    private val mgcPendingImages = java.util.TreeMap<Long, YuvFrameSlot>()
+    private val mgcPendingTransforms = HashMap<Long, FloatArray>()
+    private val mgcReadyFrames = ArrayDeque<YuvFrameSlot>()
+    private val mgcFreeSlots = ArrayDeque<YuvFrameSlot>()
+    private val maxMgcBufferedFrames = 10
     @Volatile private var eisFocalLengthPx: Float = 0f
     private var lastEisTimestampNs: Long = 0L
     private var cumulativeEisX: Float = 0f
@@ -714,6 +727,21 @@ class CustomVideoPipeline(private val context: Context) {
     private var vertexBuffer: FloatBuffer? = null
     private var yuvTexCoordBuffer: FloatBuffer? = null
     private var screenTexCoordBuffer: FloatBuffer? = null
+    private val mgcPositionBuffer: FloatBuffer =
+        ByteBuffer.allocateDirect(MgcEisMesh.VERTEX_COUNT * 4 * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private val mgcTextureBuffer: FloatBuffer =
+        ByteBuffer.allocateDirect(MgcEisMesh.textureCoordinates.size * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(MgcEisMesh.textureCoordinates)
+                position(0)
+            }
+    private val mgcIndexBuffer: java.nio.ShortBuffer =
+        ByteBuffer.allocateDirect(MgcEisMesh.indices.size * Short.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asShortBuffer().apply {
+                put(MgcEisMesh.indices)
+                position(0)
+            }
 
     // Uniform/attrib locations cached after link
     private var pPosLoc = -1
@@ -904,6 +932,9 @@ class CustomVideoPipeline(private val context: Context) {
         mirrorPreview: Boolean = false,
         videoNoiseReductionLevel: Int = 2,
         videoSharpnessLevel: Int = 1,
+        stabilizationInputWidth: Int = width,
+        stabilizationInputHeight: Int = height,
+        cameraCharacteristics: CameraCharacteristics? = null,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -947,6 +978,15 @@ class CustomVideoPipeline(private val context: Context) {
         gyroEisEnabled = enableGyroEis
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         resetEisState()
+        configureMgcEis(
+            enabled = enableGyroEis,
+            cameraId = cameraId,
+            physicalId = physicalId,
+            isFrontCamera = isFrontCamera,
+            inputWidth = stabilizationInputWidth,
+            inputHeight = stabilizationInputHeight,
+            suppliedCharacteristics = cameraCharacteristics,
+        )
         previewOnly = true
         previewOutputWidth = previewWidth.coerceAtLeast(16)
         previewOutputHeight = previewHeight.coerceAtLeast(16)
@@ -1117,6 +1157,8 @@ class CustomVideoPipeline(private val context: Context) {
         mirrorPreview: Boolean = false,
         videoNoiseReductionLevel: Int = 2,
         videoSharpnessLevel: Int = 1,
+        stabilizationInputWidth: Int = width,
+        stabilizationInputHeight: Int = height,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -1168,6 +1210,15 @@ class CustomVideoPipeline(private val context: Context) {
         gyroEisEnabled = enableGyroEis
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         resetEisState()
+        configureMgcEis(
+            enabled = enableGyroEis,
+            cameraId = cameraId,
+            physicalId = physicalId,
+            isFrontCamera = isFrontCamera,
+            inputWidth = stabilizationInputWidth,
+            inputHeight = stabilizationInputHeight,
+            suppliedCharacteristics = cameraCharacteristics,
+        )
         previewOnly = false
         previewOutputWidth = previewWidth.coerceAtLeast(0)
         previewOutputHeight = previewHeight.coerceAtLeast(0)
@@ -1293,6 +1344,151 @@ class CustomVideoPipeline(private val context: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * MGC EIS+ uses calibrated camera geometry and BOOTTIME sensor timestamps. If a camera
+     * cannot provide those inputs, the existing gyro stabilizer remains the safe fallback.
+     */
+    private fun configureMgcEis(
+        enabled: Boolean,
+        cameraId: String,
+        physicalId: String?,
+        isFrontCamera: Boolean,
+        inputWidth: Int,
+        inputHeight: Int,
+        suppliedCharacteristics: CameraCharacteristics?,
+    ) {
+        mgcEisActive = false
+        runCatching { mgcEisStabilizer?.close() }
+        mgcEisStabilizer = null
+        synchronized(slotLock) {
+            mgcPendingImages.clear()
+            mgcPendingTransforms.clear()
+            mgcReadyFrames.clear()
+            mgcFreeSlots.clear()
+        }
+        if (!enabled) return
+
+        val characteristics = suppliedCharacteristics ?: runCatching {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            listOfNotNull(
+                physicalId?.takeIf { it.isNotBlank() },
+                cameraId.takeIf { it.isNotBlank() },
+            ).firstNotNullOfOrNull { id ->
+                runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
+            }
+        }.getOrNull()
+
+        if (characteristics == null) {
+            Log.w(tag, "MGC EIS+ skipped: camera characteristics unavailable for " + cameraId)
+            return
+        }
+
+        val stabilizer = MgcEisStabilizer(
+            context = context,
+            characteristics = characteristics,
+            frontFacing = isFrontCamera,
+            frameWidth = (inputWidth and -2).coerceAtLeast(16),
+            frameHeight = (inputHeight and -2).coerceAtLeast(16),
+        )
+        if (stabilizer.start()) {
+            mgcEisStabilizer = stabilizer
+            mgcEisActive = true
+            Log.i(
+                tag,
+                "MGC EIS+ active: 12-strip mesh, 7-frame lookahead; input=" +
+                    inputWidth + "x" + inputHeight + " camera=" + cameraId,
+            )
+        } else {
+            runCatching { stabilizer.close() }
+            Log.w(tag, "MGC EIS+ unavailable on this lens; retaining gyro fallback")
+        }
+    }
+
+    val isMgcEisActive: Boolean
+        get() = mgcEisActive
+
+    /** Feed every completed Camera2 result before its matching YUV image is released. */
+    fun submitMgcCaptureResult(
+        result: TotalCaptureResult,
+        request: CaptureRequest,
+        physicalCameraId: String? = activePhysicalId,
+    ) {
+        if (!mgcEisActive || isStopping.get()) return
+        val transform = runCatching {
+            mgcEisStabilizer?.onCaptureResult(result, request, physicalCameraId)
+        }.onFailure {
+            Log.e(tag, "MGC EIS+ capture metadata rejected", it)
+        }.getOrNull() ?: return
+
+        val shouldSchedule: Boolean
+        synchronized(slotLock) {
+            val image = mgcPendingImages.remove(transform.sourceTimestampNs)
+            if (image != null) {
+                image.mgcRowHomographies = transform.rowHomographies
+                if (mgcReadyFrames.size < maxMgcBufferedFrames) {
+                    mgcReadyFrames.addLast(image)
+                } else {
+                    recycleMgcSlotLocked(image)
+                    droppedFrames.incrementAndGet()
+                }
+            } else {
+                mgcPendingTransforms[transform.sourceTimestampNs] = transform.rowHomographies
+                while (mgcPendingTransforms.size > maxMgcBufferedFrames) {
+                    val oldest = mgcPendingTransforms.keys.firstOrNull() ?: break
+                    mgcPendingTransforms.remove(oldest)
+                }
+            }
+            shouldSchedule = mgcReadyFrames.isNotEmpty() &&
+                processScheduled.compareAndSet(false, true)
+        }
+        if (shouldSchedule) glHandler?.post { processPendingFramesOnGlThread() }
+    }
+
+    private fun acquireMgcSlot(): YuvFrameSlot = synchronized(slotLock) {
+        mgcFreeSlots.pollFirst() ?: YuvFrameSlot()
+    }
+
+    /** Exact timestamp match; preserve FIFO for the native temporal-lookahead output. */
+    private fun enqueueMgcImage(slot: YuvFrameSlot): Boolean {
+        synchronized(slotLock) {
+            val duplicate = mgcPendingImages.put(slot.timestampNs, slot)
+            if (duplicate != null && duplicate !== slot) {
+                recycleMgcSlotLocked(duplicate)
+                droppedFrames.incrementAndGet()
+            }
+
+            val transform = mgcPendingTransforms.remove(slot.timestampNs)
+            if (transform != null) {
+                mgcPendingImages.remove(slot.timestampNs)
+                slot.mgcRowHomographies = transform
+                if (mgcReadyFrames.size < maxMgcBufferedFrames) {
+                    mgcReadyFrames.addLast(slot)
+                } else {
+                    recycleMgcSlotLocked(slot)
+                    droppedFrames.incrementAndGet()
+                }
+            }
+
+            while (mgcPendingImages.size > maxMgcBufferedFrames) {
+                val oldest = mgcPendingImages.firstKey()
+                val evicted = mgcPendingImages.remove(oldest) ?: break
+                recycleMgcSlotLocked(evicted)
+                droppedFrames.incrementAndGet()
+            }
+            return mgcReadyFrames.isNotEmpty() &&
+                processScheduled.compareAndSet(false, true)
+        }
+    }
+
+    private fun recycleMgcSlotLocked(slot: YuvFrameSlot) {
+        slot.mgcRowHomographies = null
+        if (mgcFreeSlots.size < maxMgcBufferedFrames) mgcFreeSlots.addLast(slot)
+    }
+
+    private fun recycleMgcSlot(slot: YuvFrameSlot) {
+        synchronized(slotLock) { recycleMgcSlotLocked(slot) }
     }
 
     /**
@@ -1429,7 +1625,7 @@ class CustomVideoPipeline(private val context: Context) {
         val useSemiPlanar = uvLayout != YuvPlanePacker.SemiPlanarLayout.NONE
 
         // Pack completely OUTSIDE slotLock so Camera2 ingest NEVER blocks the GL render thread!
-        val slot = writeSlot
+        val slot = if (mgcEisActive) acquireMgcSlot() else writeSlot
         slot.ensureCapacity(cropW, cropH, maxSpan, needSemiPlanar = useSemiPlanar)
         YuvPlanePacker.packPlane(
             src = yBufSrc,
@@ -1499,26 +1695,30 @@ class CustomVideoPipeline(private val context: Context) {
         slot.ingestStartNs = packStartNs
         slot.packDurationNs = System.nanoTime() - packStartNs
 
-        // O(1) lock-free-style reference swap (~50 ns under lock!)
+        // MGC's lookahead transform names an earlier source timestamp. Preserve images in a
+        // bounded queue until that exact per-frame transform arrives.
         val needSchedule: Boolean
-        synchronized(slotLock) {
-            val evicted = pendingSlot
-            pendingSlot = slot
-            if (evicted != null) {
-                // Bounded latest-frame-wins: reuse overwritten slot immediately, zero allocation
-                writeSlot = evicted
-                droppedFrames.incrementAndGet()
-            } else {
-                val recycled = freeSlotPool
-                if (recycled != null) {
-                    writeSlot = recycled
-                    freeSlotPool = null
+        if (mgcEisActive) {
+            needSchedule = enqueueMgcImage(slot)
+        } else {
+            synchronized(slotLock) {
+                val evicted = pendingSlot
+                pendingSlot = slot
+                if (evicted != null) {
+                    writeSlot = evicted
+                    droppedFrames.incrementAndGet()
                 } else {
-                    writeSlot = spareSlot ?: YuvFrameSlot()
-                    spareSlot = null
+                    val recycled = freeSlotPool
+                    if (recycled != null) {
+                        writeSlot = recycled
+                        freeSlotPool = null
+                    } else {
+                        writeSlot = spareSlot ?: YuvFrameSlot()
+                        spareSlot = null
+                    }
                 }
+                needSchedule = processScheduled.compareAndSet(false, true)
             }
-            needSchedule = processScheduled.compareAndSet(false, true)
         }
 
         if (!loggedFirstReceived) {
@@ -1544,24 +1744,73 @@ class CustomVideoPipeline(private val context: Context) {
     private fun processPendingFramesOnGlThread() {
         try {
             while (isRecording.get() && !isStopping.get()) {
-                val frame: YuvFrameSlot
-                synchronized(slotLock) {
-                    val next = pendingSlot ?: run {
-                        processScheduled.set(false)
-                        return
+                val frame = synchronized(slotLock) {
+                    if (mgcEisActive) {
+                        mgcReadyFrames.pollFirst()
+                    } else {
+                        val next = pendingSlot
+                        if (next == null) null else {
+                            val recycled = renderSlot
+                            renderSlot = next
+                            pendingSlot = null
+                            freeSlotPool = recycled
+                            renderSlot
+                        }
                     }
-                    // Hand previous renderSlot back to ingest pool, take newest pendingSlot!
-                    val recycled = renderSlot
-                    renderSlot = next
-                    pendingSlot = null
-                    freeSlotPool = recycled
-                    frame = renderSlot
+                } ?: break
+
+                if (mgcEisActive) {
+                    try {
+                        renderAndEncodeFrame(frame)
+                    } finally {
+                        recycleMgcSlot(frame)
+                    }
+                } else {
+                    renderAndEncodeFrame(frame)
                 }
-                renderAndEncodeFrame(frame)
             }
         } finally {
             processScheduled.set(false)
+            val hasMore = synchronized(slotLock) {
+                if (mgcEisActive) mgcReadyFrames.isNotEmpty() else pendingSlot != null
+            }
+            if (hasMore && processScheduled.compareAndSet(false, true)) {
+                glHandler?.post { processPendingFramesOnGlThread() }
+            }
         }
+    }
+
+    private fun drawMgcMesh(
+        positionLocation: Int,
+        textureLocation: Int,
+        screenTextureLocation: Int,
+        rowHomographies: FloatArray,
+    ) {
+        val positions = MgcEisMesh.warpedPositions(rowHomographies)
+        mgcPositionBuffer.clear()
+        mgcPositionBuffer.put(positions)
+        mgcPositionBuffer.position(0)
+        mgcTextureBuffer.position(0)
+        mgcIndexBuffer.position(0)
+
+        GLES20.glEnableVertexAttribArray(positionLocation)
+        GLES20.glVertexAttribPointer(positionLocation, 4, GLES20.GL_FLOAT, false, 0, mgcPositionBuffer)
+        GLES20.glEnableVertexAttribArray(textureLocation)
+        GLES20.glVertexAttribPointer(textureLocation, 2, GLES20.GL_FLOAT, false, 0, mgcTextureBuffer)
+        if (screenTextureLocation >= 0) {
+            mgcTextureBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(screenTextureLocation)
+            GLES20.glVertexAttribPointer(screenTextureLocation, 2, GLES20.GL_FLOAT, false, 0, mgcTextureBuffer)
+        }
+        GLES20.glDrawElements(
+            GLES20.GL_TRIANGLES,
+            MgcEisMesh.INDEX_COUNT,
+            GLES20.GL_UNSIGNED_SHORT,
+            mgcIndexBuffer,
+        )
+        GLES20.glDisableVertexAttribArray(positionLocation)
+        GLES20.glDisableVertexAttribArray(textureLocation)
+        if (screenTextureLocation >= 0) GLES20.glDisableVertexAttribArray(screenTextureLocation)
     }
 
     private fun drawBlitPass(
@@ -1625,10 +1874,13 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glViewport(0, 0, outputWidth.coerceAtLeast(1), outputHeight.coerceAtLeast(1))
         GLES20.glUseProgram(fusedProgram)
 
-        GLES20.glEnableVertexAttribArray(fPosLoc)
-        GLES20.glVertexAttribPointer(fPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-        GLES20.glEnableVertexAttribArray(fYuvTexLoc)
-        GLES20.glVertexAttribPointer(fYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
+        val mgcMesh = frame.mgcRowHomographies
+        if (mgcMesh == null) {
+            GLES20.glEnableVertexAttribArray(fPosLoc)
+            GLES20.glVertexAttribPointer(fPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+            GLES20.glEnableVertexAttribArray(fYuvTexLoc)
+            GLES20.glVertexAttribPointer(fYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
+        }
 
         GLES20.glUniform1i(fYTexUniform, 0)
         GLES20.glUniform1i(fUTexUniform, 1)
@@ -1645,7 +1897,7 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1f(fSharpnessUniform, activeVideoSharpness)
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
         GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
+        GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled && mgcMesh == null) (1f / 1.08f) else 1.0f)
         GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(rotationDegrees))
         if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (mirrorX) 1f else 0f)
 
@@ -1659,7 +1911,8 @@ class CustomVideoPipeline(private val context: Context) {
         if (fLutInvSizeUniform >= 0) GLES20.glUniform1f(fLutInvSizeUniform, 1f / fLutSize)
         if (fLutInvAtlasWUniform >= 0) GLES20.glUniform1f(fLutInvAtlasWUniform, 1f / (fLutSize * fLutSize))
 
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        if (mgcMesh != null) drawMgcMesh(fPosLoc, fYuvTexLoc, -1, mgcMesh)
+        else GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("fused_yuv_pass")
     }
 
@@ -1670,7 +1923,7 @@ class CustomVideoPipeline(private val context: Context) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
-            val eisOffset = calculateEisOffset(frame.timestampNs, frame.width, frame.height)
+            val eisOffset = if (frame.mgcRowHomographies != null) 0f to 0f else calculateEisOffset(frame.timestampNs, frame.width, frame.height)
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = SystemClock.elapsedRealtime()
             }
@@ -1817,12 +2070,15 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
                 GLES20.glUseProgram(processProgram)
 
-                GLES20.glEnableVertexAttribArray(pPosLoc)
-                GLES20.glVertexAttribPointer(pPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-                GLES20.glEnableVertexAttribArray(pYuvTexLoc)
-                GLES20.glVertexAttribPointer(pYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
-                GLES20.glEnableVertexAttribArray(pScreenTexLoc)
-                GLES20.glVertexAttribPointer(pScreenTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+                val mgcMesh = frame.mgcRowHomographies
+                if (mgcMesh == null) {
+                    GLES20.glEnableVertexAttribArray(pPosLoc)
+                    GLES20.glVertexAttribPointer(pPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+                    GLES20.glEnableVertexAttribArray(pYuvTexLoc)
+                    GLES20.glVertexAttribPointer(pYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
+                    GLES20.glEnableVertexAttribArray(pScreenTexLoc)
+                    GLES20.glVertexAttribPointer(pScreenTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+                }
 
                 GLES20.glUniform1i(pYTexUniform, 0)
                 GLES20.glUniform1i(pUTexUniform, 1)
@@ -1844,9 +2100,10 @@ class CustomVideoPipeline(private val context: Context) {
                     GLES20.glUniform2f(pEisOffsetUniform, eisOffset.first, eisOffset.second)
                 }
                 if (pEisZoomInvUniform >= 0) {
-                    GLES20.glUniform1f(pEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
+                    GLES20.glUniform1f(pEisZoomInvUniform, if (gyroEisEnabled && mgcMesh == null) (1f / 1.08f) else 1.0f)
                 }
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                if (mgcMesh != null) drawMgcMesh(pPosLoc, pYuvTexLoc, pScreenTexLoc, mgcMesh)
+                else GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 if (checkErr) checkGlError("pass1_yuv_process")
 
                 if (videoEncoder != null) {
@@ -2724,6 +2981,15 @@ class CustomVideoPipeline(private val context: Context) {
         previewOnly = false
         previewOutputWidth = 0
         previewOutputHeight = 0
+        mgcEisActive = false
+        runCatching { mgcEisStabilizer?.close() }
+        mgcEisStabilizer = null
+        synchronized(slotLock) {
+            mgcPendingImages.clear()
+            mgcPendingTransforms.clear()
+            mgcReadyFrames.clear()
+            mgcFreeSlots.clear()
+        }
         gyroTrackerForEis = null
         gyroEisEnabled = false
         eisFocalLengthPx = 0f

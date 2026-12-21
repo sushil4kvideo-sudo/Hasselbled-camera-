@@ -174,6 +174,11 @@ class CameraEngine(private val context: Context) {
     private var activeSensorArrayRect: android.graphics.Rect? = null
     private var activeSensorOrientation: Int = 90
     private var activeNativeRearLens: DetectedLensInfo? = null
+    private var boundInstantVideoSwitchEnabled: Boolean? = null
+    private var activeYuvRecordingFps: Int = 30
+    private var activeYuvRecordingOutputWidth: Int = 0
+    private var activeYuvRecordingOutputHeight: Int = 0
+    private var activeYuvRecordingResolution: VideoResolution? = null
 
     private val panoFrames = mutableListOf<Bitmap>()
 
@@ -325,6 +330,49 @@ class CameraEngine(private val context: Context) {
         return list.getOrNull(selectedIndex)
             ?: list.firstOrNull { it.lensType == LensType.WIDE_MAIN }
             ?: list.firstOrNull()
+    }
+
+    /**
+     * Camera Pro-style instant switching is prepared only for two physical outputs of one
+     * logical Camera2 multi-camera. Other pairs remain eligible for the recording-preserving
+     * re-open fallback, but are not labelled as instant.
+     */
+    private fun resolveInstantVideoStandbyPair(
+        selectedLens: DetectedLensInfo,
+        state: CameraUiState,
+        primaryConfig: SupportedVideoConfig
+    ): Pair<DetectedLensInfo, SupportedVideoConfig>? {
+        if (!state.settings.videoInstantLensSwitchEnabled ||
+            state.isFrontCamera ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+            selectedLens.physicalId == null ||
+            selectedLens.isStandalonePublic
+        ) return null
+
+        val standbyType = when (selectedLens.lensType) {
+            LensType.ULTRA_WIDE -> LensType.WIDE_MAIN
+            LensType.WIDE_MAIN -> LensType.ULTRA_WIDE
+            else -> return null
+        }
+        val standby = discoveryReport.rearLenses.firstOrNull { candidate ->
+            candidate.lensType == standbyType &&
+                candidate.cameraId == selectedLens.cameraId &&
+                candidate.physicalId != null &&
+                !candidate.isStandalonePublic
+        } ?: return null
+        val standbyConfig = resolveVerifiedVideoConfig(standby, state.videoResolution)
+            ?.takeIf { it.verifiedYuvStream } ?: return null
+        if (standbyConfig.outputWidth != primaryConfig.outputWidth ||
+            standbyConfig.outputHeight != primaryConfig.outputHeight
+        ) return null
+
+        val selectedFps = if (primaryConfig.supportedFps.contains(state.videoFrameRate)) {
+            state.videoFrameRate
+        } else {
+            primaryConfig.supportedFps.firstOrNull() ?: return null
+        }
+        if (!standbyConfig.supportedFps.contains(selectedFps)) return null
+        return standby to standbyConfig
     }
 
     /**
@@ -588,7 +636,8 @@ class CameraEngine(private val context: Context) {
             boundUseGlLut == useGlLut &&
             boundPortraitActive == isPortraitActive &&
             boundYuvPreviewProcessingKey == yuvProcessingKey &&
-            boundMirrorSelfie == state.settings.mirrorSelfie
+            boundMirrorSelfie == state.settings.mirrorSelfie &&
+            boundInstantVideoSwitchEnabled == state.settings.videoInstantLensSwitchEnabled
         if (alreadyBound) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
@@ -766,6 +815,7 @@ class CameraEngine(private val context: Context) {
                                 boundTimeLapseIntervalSec = null
                                 boundYuvPreviewProcessingKey = yuvProcessingKey
                                 boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
                                 onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
                                 val liveState = latestCameraUiState ?: state
                                 applyLiveControls(liveState)
@@ -987,11 +1037,29 @@ class CameraEngine(private val context: Context) {
 
         val analysisBuilder = ImageAnalysis.Builder()
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setBackpressureStrategy(
+                if (state.settings.videoStabilization) ImageAnalysis.STRATEGY_BLOCK_PRODUCER
+                else ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+            )
             .setResolutionSelector(yuvResSelector)
-            .setImageQueueDepth(2)
+            .setImageQueueDepth(if (state.settings.videoStabilization) 9 else 2)
 
         Camera2Interop.Extender(analysisBuilder).apply {
+            if (state.settings.videoStabilization) {
+                setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        yuvVideoPipeline.submitMgcCaptureResult(
+                            result,
+                            request,
+                            activeRearLens?.physicalId
+                        )
+                    }
+                })
+            }
             val fps = videoFps.value
             val minFps = if (state.lowLightVideoBoost) fps.coerceAtMost(24) else fps.coerceAtMost(30)
             setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(minFps, fps))
@@ -1084,6 +1152,7 @@ class CameraEngine(private val context: Context) {
             boundTimeLapseIntervalSec = null
             boundYuvPreviewProcessingKey = yuvProcessingKey
             boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
             activeLensRouteLabel = when {
                 state.isFrontCamera -> "CameraX-Front (${discoveryReport.frontLens?.cameraId ?: "1"})"
                 activeRearLens?.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO ->
@@ -1142,6 +1211,7 @@ class CameraEngine(private val context: Context) {
         val displayRot = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
         val cameraId = lens.physicalId ?: lens.cameraId
         val orientationHint = computeOrientationHint(cameraId, state.isFrontCamera, displayRot)
+        val instantStandbyPair = resolveInstantVideoStandbyPair(lens, state, config)
         val focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
 
         // This viewfinder is sourced exclusively by the selected camera's YUV_420_888 stream.
@@ -1201,6 +1271,9 @@ class CameraEngine(private val context: Context) {
                             displayRotationDegrees = displayRot,
                             pipeline = yuvVideoPipeline,
                             initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
+                            standbyLens = instantStandbyPair?.first,
+                            standbyYuvWidth = instantStandbyPair?.second?.width,
+                            standbyYuvHeight = instantStandbyPair?.second?.height,
                             // Digital EIS+ is applied inside the shared GPU shader using gyro motion.
                             // Do not stack HAL EIS crop on top of the software stabilization crop.
                             videoStabilizationEnabled = false,
@@ -1227,9 +1300,14 @@ class CameraEngine(private val context: Context) {
                                 boundNativeSurfaceMode = null
                                 boundTimeLapseIntervalSec = null
                                 boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
                                 lastYuvStageLabel = "YUV GPU viewfinder active"
                                 lastVideoPipelineStatus =
-                                    "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
+                                    if (specialCapture.isInstantYuvInputReady()) {
+                                        "Live YUV instant lens switch ready · input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps"
+                                    } else {
+                                        "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · lens handoff"
+                                    }
                                 // The YUV video route bypasses CameraX's normal bind completion.
                                 // Reapply the latest zoom/EV/torch to the now-active native session
                                 // before notifying Compose that the destination lens is ready.
@@ -1392,6 +1470,7 @@ class CameraEngine(private val context: Context) {
                         boundPortraitActive = false
                         boundYuvPreviewProcessingKey = ""
                         boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
                         lastYuvStageLabel = if (isSlowMo) "Native Surface Slow-Mo (zero YUV/GL)" else "Native Surface Time-Lapse (zero YUV/GL)"
                         lastVideoPipelineStatus = if (isSlowMo && selectedSlowMo != null) {
                             "Slow-Mo ${selectedSlowMo.width}x${selectedSlowMo.height} @ ${selectedSlowMo.captureFps}fps -> ${selectedSlowMo.playbackFps}fps (${String.format(Locale.US, "%.0fx", selectedSlowMo.slowFactor)})"
@@ -1550,6 +1629,8 @@ class CameraEngine(private val context: Context) {
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
+            stabilizationInputWidth = config.width,
+            stabilizationInputHeight = config.height,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
@@ -2022,12 +2103,9 @@ class CameraEngine(private val context: Context) {
         val c2Control = runCatching { Camera2CameraControl.from(cam.cameraControl) }.getOrNull() ?: return
         val builder = CaptureRequestOptions.Builder()
 
-        if (state.isVideoActive && state.settings.videoStabilization && caps.supportsVideoStabilization) {
-            builder.setCaptureRequestOption(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            )
-        } else if (state.isVideoActive) {
+        if (state.isVideoActive) {
+            // Processed YUV output applies app-side MGC EIS+ (or the gyro fallback).
+            // Do not stack hardware EIS with the per-frame mesh correction.
             builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
@@ -3289,6 +3367,8 @@ class CameraEngine(private val context: Context) {
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
+            stabilizationInputWidth = inputW,
+            stabilizationInputHeight = inputH,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
