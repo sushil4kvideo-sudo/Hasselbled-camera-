@@ -717,16 +717,36 @@ class CameraEngine(private val context: Context) {
      * Fast-path main/ultra-wide selection used by both the regular selector and the active
      * recorder. Returns true only after a continuously running standby stream was selected.
      */
-    fun switchRearLensInstantly(index: Int): Boolean {
+    fun switchRearLensInstantly(index: Int, targetZoomRatio: Float): Boolean {
         val state = latestCameraUiState ?: return false
         if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
             !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady()
         ) return false
         val target = resolveActiveRearLens(index) ?: return false
         if (activeNativeRearLens?.identityKey == target.identityKey) return false
+        val previousLens = activeNativeRearLens ?: return false
         val targetIsUltraWide = target.lensType == LensType.ULTRA_WIDE
         if (latestInstantLensPreviewView?.isFrameReady(targetIsUltraWide) != true) return false
         if (!specialCapture.switchActiveYuvInput(target)) return false
+
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val evIndex = (state.evValue / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
+            (state.isVideoActive && state.flashMode == FlashMode.ON)
+        if (!specialCapture.applyNativeControls(
+                evIndex = evIndex,
+                torchOn = torchOn,
+                zoomRatio = targetZoomRatio.coerceAtLeast(1.0f)
+            )
+        ) {
+            // Do not show a destination TextureView if its active Camera2 request was rejected.
+            specialCapture.switchActiveYuvInput(previousLens)
+            activeNativeRearLens = previousLens
+            latestYuvPreviewLens = previousLens
+            setInstantNativePreviewSource(previousLens)
+            return false
+        }
 
         activeNativeRearLens = target
         latestYuvPreviewLens = target
@@ -736,7 +756,7 @@ class CameraEngine(private val context: Context) {
         boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
         activePhysicalIdVerified = target.physicalId
         lastLensSwitchError = null
-        lastAppliedZoomRatio = null
+        lastAppliedZoomRatio = targetZoomRatio
         runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(target)) }
         return true
     }
@@ -826,6 +846,7 @@ class CameraEngine(private val context: Context) {
             usingNativeCam2Session &&
             activeNativeRearLens?.identityKey != activeRearLens?.identityKey &&
             activeRearLens != null &&
+            latestInstantLensPreviewView?.isFrameReady(activeRearLens.lensType == LensType.ULTRA_WIDE) == true &&
             specialCapture.isInstantYuvInputReady() &&
             specialCapture.switchActiveYuvInput(activeRearLens)
         ) {
