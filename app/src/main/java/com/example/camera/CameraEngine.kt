@@ -1042,7 +1042,7 @@ class CameraEngine(private val context: Context) {
                 else ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
             )
             .setResolutionSelector(yuvResSelector)
-            .setImageQueueDepth(if (state.settings.videoStabilization) 9 else 2)
+            .setImageQueueDepth(if (state.settings.videoStabilization) 12 else 2)
 
         Camera2Interop.Extender(analysisBuilder).apply {
             if (state.settings.videoStabilization) {
@@ -1631,6 +1631,8 @@ class CameraEngine(private val context: Context) {
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
             stabilizationInputWidth = config.width,
             stabilizationInputHeight = config.height,
+            mgcEisIntensity = state.settings.mgcEisIntensity,
+            mgcEisAheadFrames = state.settings.mgcEisAheadFrames,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
@@ -1775,7 +1777,9 @@ class CameraEngine(private val context: Context) {
         state.settings.proVideo10BitHevc,
         state.lowLightVideoBoost,
         state.settings.portraitFaceBeautyLevel,
-        state.portraitBlurLevel
+        state.portraitBlurLevel,
+        state.settings.mgcEisIntensity,
+        state.settings.mgcEisAheadFrames
     ).joinToString("|")
 
     private fun resolveVerifiedVideoConfig(
@@ -3369,6 +3373,8 @@ class CameraEngine(private val context: Context) {
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             stabilizationInputWidth = inputW,
             stabilizationInputHeight = inputH,
+            mgcEisIntensity = state.settings.mgcEisIntensity,
+            mgcEisAheadFrames = state.settings.mgcEisAheadFrames,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,

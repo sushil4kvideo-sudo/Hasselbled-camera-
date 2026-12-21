@@ -23,6 +23,8 @@ internal class MgcEisStabilizer(
     private val frontFacing: Boolean,
     private val frameWidth: Int,
     private val frameHeight: Int,
+    private val intensity: Float = MGC_EIS_DEFAULT_INTENSITY,
+    private val aheadFrames: Int = MGC_EIS_DEFAULT_AHEAD_FRAMES,
 ) : SensorEventListener, AutoCloseable {
     data class Transform(
         val sourceTimestampNs: Long,
@@ -52,16 +54,27 @@ internal class MgcEisStabilizer(
     @Synchronized
     fun start(): Boolean {
         if (started) return true
-        if (!MgcEisNativeBridge.isAvailable() || gyro == null || activeArray == null ||
-            activeArray.width() <= 0 || activeArray.height() <= 0 ||
-            staticFocalLength <= 0f || physicalSensorWidthMm <= 0f ||
+        val unavailableReason = when {
+            !MgcEisNativeBridge.isAvailable() -> "native MGC library is unavailable"
+            gyro == null -> "calibrated gyroscope is not present"
+            activeArray == null || activeArray.width() <= 0 || activeArray.height() <= 0 -> "active sensor array is unavailable"
+            staticFocalLength <= 0f -> "lens focal length is unavailable"
+            physicalSensorWidthMm <= 0f -> "physical sensor size is unavailable"
             characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) !=
-                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME ||
-            frameWidth < 16 || frameHeight < 16) {
-            Log.w(TAG, "MGC EIS+ unavailable: native core, calibrated gyro, realtime timestamps, or lens geometry missing")
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME -> "camera timestamps are not in the realtime/BOOTTIME domain"
+            frameWidth < 16 || frameHeight < 16 -> "input YUV frame dimensions are invalid"
+            else -> null
+        }
+        if (unavailableReason != null) {
+            Log.w(TAG, "MGC EIS+ unavailable: $unavailableReason")
             return false
         }
-        if (!native.start(frameWidth, frameHeight, frontFacing, 1f, 7)) return false
+        val selectedIntensity = normalizeMgcEisIntensity(intensity)
+        val selectedAheadFrames = normalizeMgcEisAheadFrames(aheadFrames)
+        if (!native.start(frameWidth, frameHeight, frontFacing, selectedIntensity, selectedAheadFrames)) {
+            Log.e(TAG, "MGC EIS+ native engine failed to start (strength=$selectedIntensity ahead=$selectedAheadFrames)")
+            return false
+        }
         val handlerThread = HandlerThread("MgcEisGyro", Process.THREAD_PRIORITY_URGENT_DISPLAY)
         handlerThread.start()
         val registered = runCatching {
@@ -79,7 +92,9 @@ internal class MgcEisStabilizer(
         }
         sensorThread = handlerThread
         started = true
-        Log.i(TAG, "MGC EIS+ active " + frameWidth + "x" + frameHeight + " · 12 strips · 7-frame lookahead")
+        Log.i(TAG, "MGC EIS+ active " + frameWidth + "x" + frameHeight +
+            " · 12 strips · strength=" + (selectedIntensity * 100f).toInt() +
+            "% · ahead=" + selectedAheadFrames + " frames")
         return true
     }
 

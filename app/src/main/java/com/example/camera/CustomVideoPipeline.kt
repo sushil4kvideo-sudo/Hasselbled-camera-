@@ -36,6 +36,11 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
 import com.example.camera.stabilization.MgcEisMesh
 import com.example.camera.stabilization.MgcEisStabilizer
+import com.example.camera.stabilization.MGC_EIS_DEFAULT_AHEAD_FRAMES
+import com.example.camera.stabilization.MGC_EIS_DEFAULT_INTENSITY
+import com.example.camera.stabilization.MGC_EIS_MAX_AHEAD_FRAMES
+import com.example.camera.stabilization.normalizeMgcEisAheadFrames
+import com.example.camera.stabilization.normalizeMgcEisIntensity
 import android.media.MediaMetadataRetriever
 import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
@@ -697,12 +702,14 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
     @Volatile private var gyroEisEnabled: Boolean = false
     @Volatile private var mgcEisActive: Boolean = false
+    @Volatile private var eisStrengthForFallback: Float = 0f
     @Volatile private var mgcEisStabilizer: MgcEisStabilizer? = null
     private val mgcPendingImages = java.util.TreeMap<Long, YuvFrameSlot>()
     private val mgcPendingTransforms = HashMap<Long, FloatArray>()
     private val mgcReadyFrames = ArrayDeque<YuvFrameSlot>()
     private val mgcFreeSlots = ArrayDeque<YuvFrameSlot>()
-    private val maxMgcBufferedFrames = 10
+    // Keep enough source frames for the largest selectable future-frame window + callback skew.
+    private val maxMgcBufferedFrames = MGC_EIS_MAX_AHEAD_FRAMES + 2
     @Volatile private var eisFocalLengthPx: Float = 0f
     private var lastEisTimestampNs: Long = 0L
     private var cumulativeEisX: Float = 0f
@@ -935,6 +942,8 @@ class CustomVideoPipeline(private val context: Context) {
         stabilizationInputWidth: Int = width,
         stabilizationInputHeight: Int = height,
         cameraCharacteristics: CameraCharacteristics? = null,
+        mgcEisIntensity: Float = MGC_EIS_DEFAULT_INTENSITY,
+        mgcEisAheadFrames: Int = MGC_EIS_DEFAULT_AHEAD_FRAMES,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -975,16 +984,21 @@ class CustomVideoPipeline(private val context: Context) {
         activePhysicalId = physicalId
         requestedResLabel = "Live YUV preview"
         gyroTrackerForEis = gyroTracker
-        gyroEisEnabled = enableGyroEis
+        val selectedEisIntensity = normalizeMgcEisIntensity(mgcEisIntensity)
+        val selectedAheadFrames = normalizeMgcEisAheadFrames(mgcEisAheadFrames)
+        gyroEisEnabled = enableGyroEis && selectedEisIntensity > 0f
+        eisStrengthForFallback = if (gyroEisEnabled) selectedEisIntensity else 0f
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         resetEisState()
         configureMgcEis(
-            enabled = enableGyroEis,
+            enabled = gyroEisEnabled,
             cameraId = cameraId,
             physicalId = physicalId,
             isFrontCamera = isFrontCamera,
             inputWidth = stabilizationInputWidth,
             inputHeight = stabilizationInputHeight,
+            intensity = selectedEisIntensity,
+            aheadFrames = selectedAheadFrames,
             suppliedCharacteristics = cameraCharacteristics,
         )
         previewOnly = true
@@ -1117,13 +1131,16 @@ class CustomVideoPipeline(private val context: Context) {
         smoothedEisY += (cumulativeEisY - smoothedEisY) * 0.06f
         // The shader samples with an inverse 1.08x zoom. Keep every translated sample
         // inside the valid source image so GL_CLAMP_TO_EDGE never stretches the side borders.
-        val sampleScale = 1f / 1.08f
+        val strength = eisStrengthForFallback.coerceIn(0f, 1f)
+        if (strength <= 0f) return 0f to 0f
+        val cropZoom = 1f + (1.1111111f - 1f) * strength
+        val sampleScale = 1f / cropZoom
         val safeMarginX = (((1f - sampleScale) * 0.5f) - (2f / width.toFloat())).coerceAtLeast(0f)
         val safeMarginY = (((1f - sampleScale) * 0.5f) - (2f / height.toFloat())).coerceAtLeast(0f)
-        val maxX = minOf(width * 0.032f, width * safeMarginX)
-        val maxY = minOf(height * 0.032f, height * safeMarginY)
-        val correctionX = (cumulativeEisX - smoothedEisX).coerceIn(-maxX, maxX)
-        val correctionY = (cumulativeEisY - smoothedEisY).coerceIn(-maxY, maxY)
+        val maxX = minOf(width * 0.045f * strength, width * safeMarginX)
+        val maxY = minOf(height * 0.045f * strength, height * safeMarginY)
+        val correctionX = ((cumulativeEisX - smoothedEisX) * strength).coerceIn(-maxX, maxX)
+        val correctionY = ((cumulativeEisY - smoothedEisY) * strength).coerceIn(-maxY, maxY)
         return (-correctionX / width.toFloat()) to (-correctionY / height.toFloat())
     }
 
@@ -1159,6 +1176,8 @@ class CustomVideoPipeline(private val context: Context) {
         videoSharpnessLevel: Int = 1,
         stabilizationInputWidth: Int = width,
         stabilizationInputHeight: Int = height,
+        mgcEisIntensity: Float = MGC_EIS_DEFAULT_INTENSITY,
+        mgcEisAheadFrames: Int = MGC_EIS_DEFAULT_AHEAD_FRAMES,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -1207,16 +1226,21 @@ class CustomVideoPipeline(private val context: Context) {
         requestedResLabel = requestedResolutionLabel
         cameraCharacteristicsForProbe = cameraCharacteristics
         gyroTrackerForEis = gyroTracker
-        gyroEisEnabled = enableGyroEis
+        val selectedEisIntensity = normalizeMgcEisIntensity(mgcEisIntensity)
+        val selectedAheadFrames = normalizeMgcEisAheadFrames(mgcEisAheadFrames)
+        gyroEisEnabled = enableGyroEis && selectedEisIntensity > 0f
+        eisStrengthForFallback = if (gyroEisEnabled) selectedEisIntensity else 0f
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         resetEisState()
         configureMgcEis(
-            enabled = enableGyroEis,
+            enabled = gyroEisEnabled,
             cameraId = cameraId,
             physicalId = physicalId,
             isFrontCamera = isFrontCamera,
             inputWidth = stabilizationInputWidth,
             inputHeight = stabilizationInputHeight,
+            intensity = selectedEisIntensity,
+            aheadFrames = selectedAheadFrames,
             suppliedCharacteristics = cameraCharacteristics,
         )
         previewOnly = false
@@ -1357,6 +1381,8 @@ class CustomVideoPipeline(private val context: Context) {
         isFrontCamera: Boolean,
         inputWidth: Int,
         inputHeight: Int,
+        intensity: Float,
+        aheadFrames: Int,
         suppliedCharacteristics: CameraCharacteristics?,
     ) {
         mgcEisActive = false
@@ -1370,15 +1396,25 @@ class CustomVideoPipeline(private val context: Context) {
         }
         if (!enabled) return
 
-        val characteristics = suppliedCharacteristics ?: runCatching {
-            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            listOfNotNull(
-                physicalId?.takeIf { it.isNotBlank() },
-                cameraId.takeIf { it.isNotBlank() },
-            ).firstNotNullOfOrNull { id ->
-                runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
-            }
-        }.getOrNull()
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val physicalCharacteristics = physicalId?.takeIf { it.isNotBlank() }?.let { id ->
+            runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
+        }
+        val logicalCharacteristics = cameraId.takeIf { it.isNotBlank() }?.let { id ->
+            runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
+        }
+        fun hasRealtimeMgcGeometry(value: CameraCharacteristics): Boolean =
+            value.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME &&
+                value.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
+                    it.width() > 0 && it.height() > 0
+                } == true &&
+                value.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.any { it > 0f } == true &&
+                (value.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f) > 0f
+        // Prefer the selected physical sensor's own calibration, not its logical parent.
+        val candidates = listOfNotNull(physicalCharacteristics, suppliedCharacteristics, logicalCharacteristics)
+        val characteristics = candidates.firstOrNull(::hasRealtimeMgcGeometry) ?: candidates.firstOrNull()
 
         if (characteristics == null) {
             Log.w(tag, "MGC EIS+ skipped: camera characteristics unavailable for " + cameraId)
@@ -1391,18 +1427,21 @@ class CustomVideoPipeline(private val context: Context) {
             frontFacing = isFrontCamera,
             frameWidth = (inputWidth and -2).coerceAtLeast(16),
             frameHeight = (inputHeight and -2).coerceAtLeast(16),
+            intensity = intensity,
+            aheadFrames = aheadFrames,
         )
         if (stabilizer.start()) {
             mgcEisStabilizer = stabilizer
             mgcEisActive = true
             Log.i(
                 tag,
-                "MGC EIS+ active: 12-strip mesh, 7-frame lookahead; input=" +
+                "MGC EIS+ active: 12-strip mesh; strength=" + (normalizeMgcEisIntensity(intensity) * 100f).toInt() +
+                    "% ahead=" + normalizeMgcEisAheadFrames(aheadFrames) + " frames; input=" +
                     inputWidth + "x" + inputHeight + " camera=" + cameraId,
             )
         } else {
             runCatching { stabilizer.close() }
-            Log.w(tag, "MGC EIS+ unavailable on this lens; retaining gyro fallback")
+            Log.w(tag, "MGC EIS+ unavailable on this lens; retaining intensity-scaled gyro fallback")
         }
     }
 
@@ -1897,7 +1936,8 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1f(fSharpnessUniform, activeVideoSharpness)
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
         GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled && mgcMesh == null) (1f / 1.08f) else 1.0f)
+        val fallbackCropZoom = 1f + (1.1111111f - 1f) * eisStrengthForFallback.coerceIn(0f, 1f)
+        GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled && mgcMesh == null) (1f / fallbackCropZoom) else 1.0f)
         GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(rotationDegrees))
         if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (mirrorX) 1f else 0f)
 
@@ -2992,6 +3032,7 @@ class CustomVideoPipeline(private val context: Context) {
         }
         gyroTrackerForEis = null
         gyroEisEnabled = false
+        eisStrengthForFallback = 0f
         eisFocalLengthPx = 0f
         resetEisState()
 

@@ -12,6 +12,8 @@ import com.example.camera.MasterStylePreset
 import com.example.camera.MasterStyleRegistry
 import com.example.camera.NormalizedFaceRect
 import com.example.camera.VideoColorCaps
+import com.example.camera.stabilization.MGC_EIS_DEFAULT_AHEAD_FRAMES
+import com.example.camera.stabilization.MGC_EIS_DEFAULT_INTENSITY
 
 enum class PrimaryMode(@StringRes val labelRes: Int) {
     PRO(R.string.mode_pro),
@@ -191,6 +193,8 @@ data class CameraSettings(
     val touchToCapture: Boolean = false,
     val saveRawInPro: Boolean = false,
     val videoStabilization: Boolean = true,
+    val mgcEisIntensity: Float = MGC_EIS_DEFAULT_INTENSITY,
+    val mgcEisAheadFrames: Int = MGC_EIS_DEFAULT_AHEAD_FRAMES,
     val recordAudio: Boolean = true,
     val hapticFeedback: Boolean = true,
     // Real-time YUV video image quality controls: 0=Off, 1=Low, 2=Standard, 3=High, 4=Maximum.

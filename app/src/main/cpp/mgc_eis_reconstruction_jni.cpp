@@ -29,15 +29,17 @@ constexpr jlong kPendingTimestamp = -1;
 // MGC build.  The factory fixes these values; keeping them here prevents a UI
 // or JNI caller from silently constructing an unrelated profile.
 constexpr int kMgcProfileStripCount = 12;
-constexpr int kMgcProfileLookaheadFrames = 7;
 constexpr double kDefaultVideoCropZoom = 1.1111111111111112;
 
 struct Handle {
-  Handle(EngineConfig config, bool front_camera_coordinate_mode)
+  Handle(EngineConfig config, bool front_camera_coordinate_mode,
+         int lookahead_frames)
       : engine(std::move(config)),
-        front_camera_coordinate_mode(front_camera_coordinate_mode) {}
+        front_camera_coordinate_mode(front_camera_coordinate_mode),
+        lookahead_frames(lookahead_frames) {}
   Engine engine;
   bool front_camera_coordinate_mode = false;
+  int lookahead_frames = 7;
   std::uint64_t submitted_frames = 0;
   std::uint64_t emitted_frames = 0;
   std::uint64_t dropped_frames = 0;
@@ -93,8 +95,9 @@ Java_com_example_camera_stabilization_MgcEisNativeBridge_create(
             : kDefaultVideoCropZoom;
     config.default_video_crop_zoom =
         std::clamp(requested_default_video_crop_zoom, 1.0, 2.0);
-    return toJlong(
-        new Handle(std::move(config), front_facing == JNI_TRUE));
+    const int selected_lookahead_frames = config.lookahead_frames;
+    return toJlong(new Handle(std::move(config), front_facing == JNI_TRUE,
+                              selected_lookahead_frames));
   } catch (const std::exception &error) {
     logFailure("create", error);
     return 0;
@@ -248,11 +251,12 @@ Java_com_example_camera_stabilization_MgcEisNativeBridge_processFrame(
       __android_log_print(
           ANDROID_LOG_INFO, kLogTag,
           "MGC actual cadence updated periodNs=%lld fps=%.3f "
-          "lookaheadDelayMs=%.3f",
+          "lookaheadFrames=%d lookaheadDelayMs=%.3f",
           static_cast<long long>(current_frame_period_ns),
           1.0e9 / static_cast<double>(current_frame_period_ns),
+          state->lookahead_frames,
           static_cast<double>(current_frame_period_ns) *
-              kMgcProfileLookaheadFrames / 1.0e6);
+              state->lookahead_frames / 1.0e6);
     }
     if (!result) {
       return kPendingTimestamp;
