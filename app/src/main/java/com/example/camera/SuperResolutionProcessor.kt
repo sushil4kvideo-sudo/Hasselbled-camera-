@@ -239,6 +239,49 @@ internal object GyroMotionMath {
     private const val MAX_SENSOR_GAP_NS = 50_000_000L
 
     /**
+     * Returns true only when gyro samples bracket the complete camera-frame interval and every
+     * intervening sample gap is small enough to integrate safely. A registered sensor listener
+     * alone is not proof that a frame has a usable stabilization pose.
+     */
+    fun hasContinuousCoverage(
+        samples: List<GyroSample>,
+        fromNs: Long,
+        toNs: Long
+    ): Boolean {
+        if (fromNs <= 0L || toNs <= fromNs || samples.size < 2) return false
+
+        var leftIndex = samples.indexOfLast { it.timestampNs <= fromNs }
+        if (leftIndex < 0 || leftIndex >= samples.lastIndex) return false
+
+        var left = samples[leftIndex]
+        var right = samples[leftIndex + 1]
+        if (left.timestampNs > fromNs || right.timestampNs < fromNs ||
+            right.timestampNs - left.timestampNs > MAX_SENSOR_GAP_NS
+        ) return false
+
+        var cursorNs = fromNs
+        while (cursorNs < toNs) {
+            if (right.timestampNs - left.timestampNs > MAX_SENSOR_GAP_NS) return false
+            val segmentEndNs = minOf(right.timestampNs, toNs)
+            if (segmentEndNs <= cursorNs) {
+                leftIndex++
+                if (leftIndex >= samples.lastIndex) return false
+                left = samples[leftIndex]
+                right = samples[leftIndex + 1]
+                continue
+            }
+            cursorNs = segmentEndNs
+            if (cursorNs < toNs) {
+                leftIndex++
+                if (leftIndex >= samples.lastIndex) return false
+                left = samples[leftIndex]
+                right = samples[leftIndex + 1]
+            }
+        }
+        return cursorNs == toNs
+    }
+
+    /**
      * Integrates angular velocity only across the requested interval, interpolating both ends.
      * Returning zero for incomplete/stale coverage is safer than applying a guessed correction.
      */
@@ -402,18 +445,47 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
      * Converts integrated pitch/yaw into image-pixel displacement. [rotationDegrees] rotates
      * device-axis motion into the upright YUV image coordinate system.
      */
+    fun hasPixelShiftCoverage(fromNs: Long, toNs: Long): Boolean =
+        GyroMotionMath.hasContinuousCoverage(
+            samples = snapshotForInterval(fromNs, toNs),
+            fromNs = fromNs,
+            toNs = toNs
+        )
+
     fun estimatePixelShift(
         fromNs: Long,
         toNs: Long,
         focalLengthPx: Float,
         rotationDegrees: Int = 0
     ): Pair<Float, Float> = GyroMotionMath.estimatePixelShift(
-        samples = synchronized(lock) { samples.toList() },
+        samples = snapshotForInterval(fromNs, toNs),
         fromNs = fromNs,
         toNs = toNs,
         focalLengthPx = focalLengthPx,
         rotationDegrees = rotationDegrees
     )
+
+    /**
+     * Copy only the bracketing samples and samples inside this frame interval. The old
+     * implementation copied the entire six-second gyro history for every video frame.
+     */
+    private fun snapshotForInterval(fromNs: Long, toNs: Long): List<GyroSample> =
+        synchronized(lock) {
+            if (samples.size < 2 || fromNs <= 0L || toNs <= fromNs) {
+                return@synchronized emptyList()
+            }
+            var low = 0
+            var high = samples.size
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (samples[mid].timestampNs <= fromNs) low = mid + 1 else high = mid
+            }
+            val start = (low - 1).coerceAtLeast(0)
+            var end = low
+            while (end < samples.size && samples[end].timestampNs < toNs) end++
+            val last = end.coerceAtMost(samples.lastIndex)
+            samples.subList(start, last + 1).toList()
+        }
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (!active || event == null) return
