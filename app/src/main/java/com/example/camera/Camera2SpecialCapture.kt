@@ -579,9 +579,17 @@ class Camera2SpecialCapture(private val context: Context) {
         synchronized(sessionLock) {
             device = yuvActiveDevice ?: return onResult(Result.failure(IllegalStateException("Native session not open")))
             session = yuvSession ?: return onResult(Result.failure(IllegalStateException("Native session not configured")))
-            jpegReader = yuvJpegReader ?: return onResult(Result.failure(IllegalStateException("JPEG output unavailable on native session")))
-            handler = yuvHandler ?: return onResult(Result.failure(IllegalStateException("Native handler unavailable")))
-            lens = yuvLens ?: return onResult(Result.failure(IllegalStateException("Native lens missing")))
+            val standbyActive = yuvStandbyLens != null &&
+                activeYuvInputIdentity == yuvStandbyLens?.identityKey
+            jpegReader = (if (standbyActive) yuvStandbyJpegReader else yuvJpegReader)
+                ?: return onResult(Result.failure(IllegalStateException("JPEG output unavailable on active native lens")))
+            handler = (if (standbyActive && yuvStandbyUsesSeparateDevice) yuvStandbyHandler else yuvHandler)
+                ?: return onResult(Result.failure(IllegalStateException("Native handler unavailable")))
+            lens = if (standbyActive) {
+                yuvStandbyLens ?: return onResult(Result.failure(IllegalStateException("Standby lens missing")))
+            } else {
+                yuvLens ?: return onResult(Result.failure(IllegalStateException("Native lens missing")))
+            }
         }
 
         val chars = runCatching {
@@ -590,7 +598,6 @@ class Camera2SpecialCapture(private val context: Context) {
         val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val jpegOrient = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
         activeJpegCallback = onResult
-
         runCatching {
             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(jpegReader.surface)
@@ -610,9 +617,9 @@ class Camera2SpecialCapture(private val context: Context) {
                 )
             }
             session.capture(req.build(), null, handler)
-        }.onFailure { err ->
+        }.onFailure { error ->
             activeJpegCallback = null
-            onResult(Result.failure(err))
+            onResult(Result.failure(error))
         }
     }
 
@@ -628,25 +635,28 @@ class Camera2SpecialCapture(private val context: Context) {
         val useRecordTemplate: Boolean
         val videoStabilizationEnabled: Boolean
         synchronized(sessionLock) {
+            val selectedStandby = yuvStandbyLens != null &&
+                activeYuvInputIdentity == yuvStandbyLens?.identityKey
+            val separateStandbyActive = selectedStandby && yuvStandbyUsesSeparateDevice
             device = yuvActiveDevice ?: return false
             session = yuvSession ?: return false
             useRecordTemplate = nativeYuvUseRecordTemplate
             videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
-            // Use a YUV target only when this session was explicitly configured to stream it.
-            // The Photo preview compatibility reader remains attached to the session but idle.
             yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
-                yuvReader?.surface?.takeIf { it.isValid }
+                (if (separateStandbyActive) yuvStandbyReader else yuvReader)
+                    ?.surface?.takeIf { it.isValid }
             } else null
-            standbyYuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
-                yuvStandbyReader?.surface?.takeIf { it.isValid }
-            } else null
-            previewSurface = yuvPreviewSurface
+            standbyYuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest &&
+                !yuvStandbyUsesSeparateDevice && !selectedStandby
+            ) yuvStandbyReader?.surface?.takeIf { it.isValid } else null
+            previewSurface = if (separateStandbyActive) null else yuvPreviewSurface
             if (yuvSurface == null && standbyYuvSurface == null &&
                 (previewSurface == null || !previewSurface.isValid)
             ) return false
-            handler = yuvHandler ?: return false
+            handler = if (separateStandbyActive) yuvStandbyHandler ?: return false
+                else yuvHandler ?: return false
             fps = yuvTargetFps
-            lens = yuvLens ?: return false
+            lens = if (selectedStandby) yuvStandbyLens ?: return false else yuvLens ?: return false
             lastNativeEvIndex = evIndex
             lastNativeTorchOn = torchOn
         }
@@ -1038,28 +1048,42 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     fun stopNativeYuvVideoSession() {
-        val oldSession: CameraCaptureSession?
+        val sessions: List<CameraCaptureSession>
         val oldDevice: CameraDevice?
+        val oldStandbyDevice: CameraDevice?
         val oldReader: ImageReader?
         val oldStandbyReader: ImageReader?
         val oldJpegReader: ImageReader?
+        val oldStandbyJpegReader: ImageReader?
         val oldThread: HandlerThread?
+        val oldStandbyThread: HandlerThread?
         val oldImageThread: HandlerThread?
         synchronized(sessionLock) {
             activeYuvPipeline = null
             activeJpegCallback = null
-            oldSession = yuvSession; yuvSession = null
-            oldDevice = yuvDevice; yuvDevice = null; yuvActiveDevice = null
+            sessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
+            yuvSession = null
+            yuvPrimarySession = null
+            yuvStandbySession = null
+            oldDevice = yuvDevice
+            oldStandbyDevice = yuvStandbyDevice
+            yuvDevice = null
+            yuvActiveDevice = null
+            yuvStandbyDevice = null
             oldReader = yuvReader; yuvReader = null
             oldStandbyReader = yuvStandbyReader; yuvStandbyReader = null
             oldJpegReader = yuvJpegReader; yuvJpegReader = null
+            oldStandbyJpegReader = yuvStandbyJpegReader; yuvStandbyJpegReader = null
             oldThread = yuvThread; yuvThread = null
             yuvHandler = null
+            oldStandbyThread = yuvStandbyThread; yuvStandbyThread = null
+            yuvStandbyHandler = null
             oldImageThread = yuvImageThread; yuvImageThread = null
             yuvImageHandler = null
             yuvPreviewSurface = null
             yuvLens = null
             yuvStandbyLens = null
+            yuvStandbyUsesSeparateDevice = false
             activeYuvInputIdentity = null
             yuvPrimaryRotHint = 0
             yuvStandbyRotHint = 0
@@ -1070,13 +1094,18 @@ class Camera2SpecialCapture(private val context: Context) {
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
         }
-        runCatching { oldSession?.stopRepeating() }
-        runCatching { oldSession?.close() }
+        sessions.forEach { session ->
+            runCatching { session.stopRepeating() }
+            runCatching { session.close() }
+        }
         runCatching { oldDevice?.close() }
+        runCatching { oldStandbyDevice?.close() }
         runCatching { oldReader?.close() }
         runCatching { oldStandbyReader?.close() }
         runCatching { oldJpegReader?.close() }
+        runCatching { oldStandbyJpegReader?.close() }
         runCatching { oldImageThread?.quitSafely() }
+        runCatching { oldStandbyThread?.quitSafely() }
         runCatching { oldThread?.quitSafely() }
     }
 
