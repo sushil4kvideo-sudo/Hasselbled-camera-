@@ -2583,6 +2583,44 @@ class CameraEngine(private val context: Context) {
             onError("No active native Camera2 lens for still capture")
             return
         }
+        if (_instantPhotoPreviewActive.value && specialCapture.isNativePhysicalSessionActive()) {
+            val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+            val evIndex = (state.evValue / evStep).roundToInt()
+                .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+            val displayRotation = rotationEnumToDegrees(
+                latestPreviewView?.display?.rotation ?: Surface.ROTATION_0
+            )
+            isCapturingHiRes = true
+            onProcessingChanged(true)
+            specialCapture.capturePhotoFromActiveNativeSession(
+                flashMode = state.flashMode,
+                evIndex = evIndex,
+                displayRotationDegrees = displayRotation,
+                zoomRatio = state.zoomRatio
+            ) { result ->
+                scope.launch {
+                    result.onSuccess { uri ->
+                        val size = lens.maxJpegSize
+                        val width = size?.width ?: 0
+                        val height = size?.height ?: 0
+                        if (width > 0 && height > 0) {
+                            val mp = (width.toLong() * height.toLong()) / 1_000_000.0
+                            lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${width}×${height} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                        }
+                        playShutterSuccessSound(state.settings.shutterSound)
+                        onSaved(uri, if (width > 0 && height > 0) {
+                            "Photo saved · ${width}×${height}"
+                        } else "Photo saved")
+                    }.onFailure { error ->
+                        Log.e(lensTag, "Warm-session JPEG capture failed for ${lens.identityKey}", error)
+                        onError(error.localizedMessage ?: "Camera2 still capture failed")
+                    }
+                    isCapturingHiRes = false
+                    onProcessingChanged(false)
+                }
+            }
+            return
+        }
         val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
         val evIndex = (state.evValue / evStep).roundToInt()
             .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
