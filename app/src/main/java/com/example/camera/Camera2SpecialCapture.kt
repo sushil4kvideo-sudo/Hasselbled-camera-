@@ -631,6 +631,160 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
+    /**
+     * Native tap-to-focus for the shared Photo/Video YUV preview. Coordinates are normalized
+     * in the visible preview, then rotated into sensor space and clipped to the active zoom crop.
+     */
+    fun focusAt(
+        normalizedX: Float,
+        normalizedY: Float,
+        displayRotationDegrees: Int,
+        zoomRatio: Float = 1.0f
+    ): Boolean {
+        val device: CameraDevice
+        val session: CameraCaptureSession
+        val handler: Handler
+        val lens: DetectedLensInfo
+        val yuvSurface: Surface?
+        val standbyYuvSurface: Surface?
+        val previewSurface: Surface?
+        val useRecordTemplate: Boolean
+        val videoStabilizationEnabled: Boolean
+        val fps: Int
+        synchronized(sessionLock) {
+            val selectedStandby = yuvStandbyLens != null &&
+                activeYuvInputIdentity == yuvStandbyLens?.identityKey
+            val separateStandbyActive = selectedStandby && yuvStandbyUsesSeparateDevice
+            device = yuvActiveDevice ?: return false
+            session = yuvSession ?: return false
+            handler = if (separateStandbyActive) yuvStandbyHandler ?: return false
+                else yuvHandler ?: return false
+            lens = if (selectedStandby) yuvStandbyLens ?: return false else yuvLens ?: return false
+            yuvSurface = (if (separateStandbyActive) yuvStandbyReader else yuvReader)
+                ?.surface?.takeIf { it.isValid }
+            standbyYuvSurface = if (!yuvStandbyUsesSeparateDevice) {
+                yuvStandbyReader?.surface?.takeIf { it.isValid }
+            } else null
+            previewSurface = if (separateStandbyActive) null else yuvPreviewSurface
+            useRecordTemplate = nativeYuvUseRecordTemplate
+            videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
+            fps = yuvTargetFps
+        }
+
+        val characteristics = runCatching {
+            cameraManager.getCameraCharacteristics(lens.physicalId ?: lens.cameraId)
+        }.getOrElse {
+            runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
+        }
+        val activeArray = lens.activeArraySize
+            ?: characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            ?: return false
+        val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION)
+            ?: getSensorOrientation(lens)
+        val rotation = ((sensorOrientation - displayRotationDegrees) % 360 + 360) % 360
+        val x = normalizedX.coerceIn(0f, 1f)
+        val y = normalizedY.coerceIn(0f, 1f)
+        val (sensorX, sensorY) = when (rotation) {
+            90 -> y to (1f - x)
+            180 -> (1f - x) to (1f - y)
+            270 -> (1f - y) to x
+            else -> x to y
+        }
+
+        val zoom = zoomRatio.takeIf { it.isFinite() && it > 1f } ?: 1f
+        val cropWidth = (activeArray.width() / zoom).toInt().coerceAtLeast(1)
+        val cropHeight = (activeArray.height() / zoom).toInt().coerceAtLeast(1)
+        val cropLeft = activeArray.centerX() - cropWidth / 2
+        val cropTop = activeArray.centerY() - cropHeight / 2
+        val crop = Rect(
+            cropLeft.coerceAtLeast(activeArray.left),
+            cropTop.coerceAtLeast(activeArray.top),
+            (cropLeft + cropWidth).coerceAtMost(activeArray.right),
+            (cropTop + cropHeight).coerceAtMost(activeArray.bottom)
+        )
+        val regionWidth = (crop.width() / 10).coerceAtLeast(1)
+        val regionHeight = (crop.height() / 10).coerceAtLeast(1)
+        val centerX = (crop.left + sensorX * crop.width()).toInt()
+        val centerY = (crop.top + sensorY * crop.height()).toInt()
+        val left = (centerX - regionWidth / 2).coerceIn(crop.left, (crop.right - regionWidth).coerceAtLeast(crop.left))
+        val top = (centerY - regionHeight / 2).coerceIn(crop.top, (crop.bottom - regionHeight).coerceAtLeast(crop.top))
+        val rect = Rect(left, top, (left + regionWidth).coerceAtMost(crop.right), (top + regionHeight).coerceAtMost(crop.bottom))
+        val region = android.hardware.camera2.params.MeteringRectangle(
+            rect,
+            android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+        )
+        val maxAfRegions = characteristics?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = characteristics?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val afRegion = region.takeIf { maxAfRegions > 0 }
+        val aeRegion = region.takeIf { maxAeRegions > 0 }
+        synchronized(sessionLock) {
+            if (yuvActiveDevice !== device || yuvSession !== session) return false
+            lastNativeAfRegion = afRegion
+            lastNativeAeRegion = aeRegion
+        }
+
+        return runCatching {
+            val request = device.createCaptureRequest(
+                if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            ).apply {
+                previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                yuvSurface?.let { addTarget(it) }
+                standbyYuvSurface?.let { addTarget(it) }
+                set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+                aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, lastNativeEvIndex)
+                if (useRecordTemplate) {
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
+                }
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    if (videoStabilizationEnabled) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+                set(
+                    CaptureRequest.FLASH_MODE,
+                    if (lastNativeTorchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                )
+                applyZoomToRequest(this, lens, zoomRatio)
+            }.build()
+            session.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    val controls = synchronized(sessionLock) {
+                        lastNativeEvIndex to lastNativeTorchOn
+                    }
+                    applyNativeControls(controls.first, controls.second, zoomRatio)
+                }
+
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CameraCaptureSession.CaptureFailure
+                ) {
+                    Log.w(yuvTag, "Tap-to-focus request failed: ${failure.reason}")
+                    val controls = synchronized(sessionLock) {
+                        lastNativeEvIndex to lastNativeTorchOn
+                    }
+                    applyNativeControls(controls.first, controls.second, zoomRatio)
+                }
+            }, handler)
+            true
+        }.onFailure {
+            Log.w(yuvTag, "Native tap-to-focus failed for ${lens.identityKey}", it)
+        }.getOrDefault(false)
+    }
+
     fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
@@ -642,6 +796,8 @@ class Camera2SpecialCapture(private val context: Context) {
         val lens: DetectedLensInfo
         val useRecordTemplate: Boolean
         val videoStabilizationEnabled: Boolean
+        val afRegion: android.hardware.camera2.params.MeteringRectangle?
+        val aeRegion: android.hardware.camera2.params.MeteringRectangle?
         synchronized(sessionLock) {
             val selectedStandby = yuvStandbyLens != null &&
                 activeYuvInputIdentity == yuvStandbyLens?.identityKey
@@ -669,6 +825,8 @@ class Camera2SpecialCapture(private val context: Context) {
             lens = if (selectedStandby) yuvStandbyLens ?: return false else yuvLens ?: return false
             lastNativeEvIndex = evIndex
             lastNativeTorchOn = torchOn
+            afRegion = lastNativeAfRegion
+            aeRegion = lastNativeAeRegion
         }
         return runCatching {
             val req = device.createCaptureRequest(
@@ -684,6 +842,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 )
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+                aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 if (useRecordTemplate) {
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
                 }
