@@ -1248,9 +1248,9 @@ private fun CameraMainViewport(
                                 update = {
                                     it.setActiveUltraWide(instantNativePreviewIsUltraWide)
                                 },
-                                modifier = Modifier.fillMaxSize().graphicsLayer {
-                                    alpha = if (instantNativePreviewVisible) 1f else 0f
-                                }
+                                // Keep the parent drawn from the first frame. Each child
+                                // TextureView hides itself until its own first real sensor frame.
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
                     } else if (state.useGlLutPreview) {
