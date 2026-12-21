@@ -256,15 +256,12 @@ class CameraEngine(private val context: Context) {
                     appendLine("  JPEG outputs=${jpegSizes?.take(24)?.joinToString { "${it.width}x${it.height}" } ?: "none"}")
                 }
             }.getOrElse { error ->
-                "Camera ID: $id
-  CHARACTERISTICS QUERY FAILED: ${error.javaClass.name}: ${error.message}
-${error.stackTraceToString()}"
+                "Camera ID: $id\\n  CHARACTERISTICS QUERY FAILED: ${error.javaClass.name}: ${error.message}\\n${error.stackTraceToString()}"
             }
         }
 
         val cameraIdsToInspect = listOfNotNull(lens.cameraId, lens.physicalId).distinct()
-        val discovered = discoveryReport.allDiscoveredRearLenses.joinToString("
-") { candidate ->
+        val discovered = discoveryReport.allDiscoveredRearLenses.joinToString("\\n") { candidate ->
             "  ${candidate.identityKey} type=${candidate.lensType} confidence=${candidate.discoveryConfidence} " +
                 "switch=${candidate.switchMethod} focal=${candidate.focalLengthMm}mm eq35=${candidate.focalLength35mmEquiv}mm " +
                 "zoomEquivalent=${candidate.zoomEquivalent} zoomRange=${candidate.zoomRatioRange} " +
