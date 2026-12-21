@@ -708,6 +708,13 @@ class CustomVideoPipeline(private val context: Context) {
     private val mgcPendingTransforms = HashMap<Long, FloatArray>()
     private val mgcReadyFrames = ArrayDeque<YuvFrameSlot>()
     private val mgcFreeSlots = ArrayDeque<YuvFrameSlot>()
+    private val mgcCaptureResultCount = AtomicLong(0L)
+    private val mgcInputImageCount = AtomicLong(0L)
+    private val mgcTransformOutputCount = AtomicLong(0L)
+    private val mgcMatchedFrameCount = AtomicLong(0L)
+    @Volatile private var mgcAheadFramesForWatchdog = MGC_EIS_DEFAULT_AHEAD_FRAMES
+    @Volatile private var mgcStartedAtElapsedNs = 0L
+    @Volatile private var mgcLastMatchedElapsedNs = 0L
     // Keep enough source frames for the largest selectable future-frame window + callback skew.
     private val maxMgcBufferedFrames = MGC_EIS_MAX_AHEAD_FRAMES + 2
     @Volatile private var eisFocalLengthPx: Float = 0f
@@ -1388,6 +1395,13 @@ class CustomVideoPipeline(private val context: Context) {
         mgcEisActive = false
         runCatching { mgcEisStabilizer?.close() }
         mgcEisStabilizer = null
+        mgcCaptureResultCount.set(0L)
+        mgcInputImageCount.set(0L)
+        mgcTransformOutputCount.set(0L)
+        mgcMatchedFrameCount.set(0L)
+        mgcAheadFramesForWatchdog = normalizeMgcEisAheadFrames(aheadFrames)
+        mgcStartedAtElapsedNs = SystemClock.elapsedRealtimeNanos()
+        mgcLastMatchedElapsedNs = 0L
         synchronized(slotLock) {
             mgcPendingImages.clear()
             mgcPendingTransforms.clear()
@@ -1455,16 +1469,23 @@ class CustomVideoPipeline(private val context: Context) {
         physicalCameraId: String? = activePhysicalId,
     ) {
         if (!mgcEisActive || isStopping.get()) return
+        mgcCaptureResultCount.incrementAndGet()
         val transform = runCatching {
             mgcEisStabilizer?.onCaptureResult(result, request, physicalCameraId)
         }.onFailure {
             Log.e(tag, "MGC EIS+ capture metadata rejected", it)
-        }.getOrNull() ?: return
+        }.getOrNull()
+        if (transform == null) {
+            checkMgcEisHealth("capture-result")
+            return
+        }
+        mgcTransformOutputCount.incrementAndGet()
 
         val shouldSchedule: Boolean
         synchronized(slotLock) {
             val image = mgcPendingImages.remove(transform.sourceTimestampNs)
             if (image != null) {
+                markMgcFrameMatched()
                 image.mgcRowHomographies = transform.rowHomographies
                 if (mgcReadyFrames.size < maxMgcBufferedFrames) {
                     mgcReadyFrames.addLast(image)
@@ -1483,6 +1504,71 @@ class CustomVideoPipeline(private val context: Context) {
                 processScheduled.compareAndSet(false, true)
         }
         if (shouldSchedule) glHandler?.post { processPendingFramesOnGlThread() }
+        checkMgcEisHealth("capture-result")
+    }
+
+    private fun markMgcFrameMatched() {
+        mgcMatchedFrameCount.incrementAndGet()
+        mgcLastMatchedElapsedNs = SystemClock.elapsedRealtimeNanos()
+    }
+
+    /**
+     * A native engine can initialize successfully yet fail to produce a transform that matches
+     * any incoming YUV timestamp. Do not leave the video pipeline buffering forever in that case.
+     * Keep native MGC as the preferred path, but use the configured gyro path if exact timestamp
+     * pairing never starts or later stalls for a sustained interval.
+     */
+    private fun checkMgcEisHealth(source: String) {
+        if (!mgcEisActive || isStopping.get()) return
+        val inputEvents = maxOf(mgcCaptureResultCount.get(), mgcInputImageCount.get())
+        val requiredWarmupEvents = mgcAheadFramesForWatchdog.toLong() + 24L
+        if (inputEvents < requiredWarmupEvents) return
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val lastHealthyNs = mgcLastMatchedElapsedNs.takeIf { it > 0L } ?: mgcStartedAtElapsedNs
+        if (lastHealthyNs <= 0L || nowNs - lastHealthyNs < 1_500_000_000L) return
+        disableMgcEisAndEnableFallback(
+            reason = "no exact YUV/Camera2 transform match for 1.5s after $inputEvents input events ($source)"
+        )
+    }
+
+    @Synchronized
+    private fun disableMgcEisAndEnableFallback(reason: String) {
+        if (!mgcEisActive || isStopping.get()) return
+        mgcEisActive = false
+        runCatching { mgcEisStabilizer?.close() }
+        mgcEisStabilizer = null
+
+        var shouldSchedule = false
+        var recoveredTimestampNs = 0L
+        synchronized(slotLock) {
+            var newest: YuvFrameSlot? = pendingSlot
+            fun consider(candidate: YuvFrameSlot) {
+                if (candidate.timestampNs > (newest?.timestampNs ?: Long.MIN_VALUE)) {
+                    newest = candidate
+                }
+            }
+            mgcPendingImages.values.forEach { consider(it) }
+            mgcReadyFrames.forEach { consider(it) }
+            mgcPendingImages.clear()
+            mgcPendingTransforms.clear()
+            mgcReadyFrames.clear()
+            mgcFreeSlots.clear()
+            newest?.let {
+                it.mgcRowHomographies = null
+                pendingSlot = it
+                recoveredTimestampNs = it.timestampNs
+            }
+            shouldSchedule = pendingSlot != null && processScheduled.compareAndSet(false, true)
+        }
+
+        Log.w(
+            tag,
+            "MGC EIS+ transform pairing stalled; switching to intensity-scaled gyro fallback. " +
+                "reason=$reason results=${mgcCaptureResultCount.get()} images=${mgcInputImageCount.get()} " +
+                "nativeOutputs=${mgcTransformOutputCount.get()} matches=${mgcMatchedFrameCount.get()} " +
+                "recoveredTs=$recoveredTimestampNs"
+        )
+        if (shouldSchedule) glHandler?.post { processPendingFramesOnGlThread() }
     }
 
     private fun acquireMgcSlot(): YuvFrameSlot = synchronized(slotLock) {
@@ -1491,6 +1577,7 @@ class CustomVideoPipeline(private val context: Context) {
 
     /** Exact timestamp match; preserve FIFO for the native temporal-lookahead output. */
     private fun enqueueMgcImage(slot: YuvFrameSlot): Boolean {
+        mgcInputImageCount.incrementAndGet()
         synchronized(slotLock) {
             val duplicate = mgcPendingImages.put(slot.timestampNs, slot)
             if (duplicate != null && duplicate !== slot) {
@@ -1501,6 +1588,7 @@ class CustomVideoPipeline(private val context: Context) {
             val transform = mgcPendingTransforms.remove(slot.timestampNs)
             if (transform != null) {
                 mgcPendingImages.remove(slot.timestampNs)
+                markMgcFrameMatched()
                 slot.mgcRowHomographies = transform
                 if (mgcReadyFrames.size < maxMgcBufferedFrames) {
                     mgcReadyFrames.addLast(slot)
@@ -1774,6 +1862,7 @@ class CustomVideoPipeline(private val context: Context) {
         if (needSchedule) {
             glHandler?.post { processPendingFramesOnGlThread() }
         }
+        if (mgcEisActive) checkMgcEisHealth("yuv-image")
     }
 
     // Holds the 3rd slot of our bounded 3-slot ring so zero allocations happen after warmup.
