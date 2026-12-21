@@ -81,4 +81,44 @@ object YuvAspectCropCalculator {
             )
         }
     }
+    /**
+     * Scale of the oriented source UV rectangle needed to fill the output without
+     * stretching. Values below 1 crop the corresponding axis around its centre.
+     *
+     * The crop is expressed in display/output coordinates (before the source
+     * rotation is mapped), so portrait and landscape frames use the same rule.
+     */
+    fun textureScale(
+        inputWidth: Int,
+        inputHeight: Int,
+        outputWidth: Int,
+        outputHeight: Int,
+        rotationDegrees: Int
+    ): FloatArray {
+        if (inputWidth <= 0 || inputHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) {
+            return floatArrayOf(1f, 1f)
+        }
+
+        val rotation = ((rotationDegrees % 360) + 360) % 360
+        val quarterTurn = rotation == 90 || rotation == 270
+        val orientedWidth = if (quarterTurn) inputHeight else inputWidth
+        val orientedHeight = if (quarterTurn) inputWidth else inputHeight
+        val inputAspect = orientedWidth.toDouble() / orientedHeight.toDouble()
+        val outputAspect = outputWidth.toDouble() / outputHeight.toDouble()
+
+        if (!inputAspect.isFinite() || !outputAspect.isFinite() ||
+            inputAspect <= 0.0 || outputAspect <= 0.0
+        ) {
+            return floatArrayOf(1f, 1f)
+        }
+
+        return if (inputAspect > outputAspect) {
+            floatArrayOf((outputAspect / inputAspect).toFloat().coerceIn(0f, 1f), 1f)
+        } else if (inputAspect < outputAspect) {
+            floatArrayOf(1f, (inputAspect / outputAspect).toFloat().coerceIn(0f, 1f))
+        } else {
+            floatArrayOf(1f, 1f)
+        }
+    }
+
 }
