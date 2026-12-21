@@ -1184,7 +1184,8 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glUniform1i(pPrevTexUniform, 3)
 
             GLES20.glUniform2f(pTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
-            GLES20.glUniform1f(pHasPrevUniform, if (hasPrevFrame) 1f else 0f)
+            // Temporal history is deliberately disabled to prevent scene-colour ghosting.
+            GLES20.glUniform1f(pHasPrevUniform, 0f)
             GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
             if (pAdvancedDenoiseUniform >= 0) {
                 // The 5-tap bilateral + temporal filter is reserved for explicit Low Light Boost.
@@ -1236,7 +1237,8 @@ class CustomVideoPipeline(private val context: Context) {
                 check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
             }
 
-            hasPrevFrame = true
+            // Keep ping-pong FBOs for safe render targets; never use the prior frame as colour input.
+            hasPrevFrame = false
             writeFboIndex = 1 - writeFboIndex
             val totalOk = processedFrames.incrementAndGet()
             if (!loggedFirstGpuProcessed) {
@@ -2057,14 +2059,11 @@ class CustomVideoPipeline(private val context: Context) {
                     float wSum = 1.0 + w1 + w2 + w3 + w4;
                     denoised = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / wSum;
 
-                    // Motion-aware temporal filtering is only needed in the low-light path.
+                    // Do not blend pixels from the previous frame into the current scene.
+                    // Camera pans / hard scene cuts otherwise leave coloured after-images,
+                    // especially when exposure or white balance changes between frames.
+                    // Keep low-light filtering spatial-only; the current YUV frame is authoritative.
                     temporal = denoised;
-                    if (uHasPrev > 0.5) {
-                        vec3 prev = texture2D(uPrevTex, vScreenCoord).rgb;
-                        float diff = abs(luma(denoised) - luma(prev));
-                        float motionAlpha = clamp((diff - 0.012) * 16.0, mix(0.32, 0.58, smoothstep(0.05, 0.40, cL)), 1.0);
-                        temporal = mix(prev, denoised, motionAlpha);
-                    }
                 }
 
                 // 3. Adaptive low-light shadow lift + soft-knee highlight protection
