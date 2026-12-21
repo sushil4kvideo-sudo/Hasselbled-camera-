@@ -97,6 +97,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     private var uBokehStyleLoc = -1
     private var uMaskTexLoc = -1
     private var uMaskValidLoc = -1
+    private var uMaskConfidenceLoc = -1
     private var aPosLoc = -1
     private var aTexLoc = -1
 
@@ -124,6 +125,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
 
     private val paramsRef = AtomicReference(RenderParams())
     private val pendingMaskRef = AtomicReference<PortraitMaskFrame?>(null)
+    @Volatile private var currentMaskConfidence = 0f
     private val hasCameraFrame = AtomicBoolean(false)
     private var onCameraSurfaceReady: ((SurfaceTexture, Int, Int) -> Unit)? = null
 
@@ -214,6 +216,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
      */
     fun clearPortraitMask() {
         pendingMaskRef.set(null)
+        currentMaskConfidence = 0f
         renderHandler?.post {
             hasUploadedMask = false
             uploadedMaskSeq = -1L
@@ -415,6 +418,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         uBokehStyleLoc = GLES20.glGetUniformLocation(program, "uBokehStyle")
         uMaskTexLoc = GLES20.glGetUniformLocation(program, "uMaskTex")
         uMaskValidLoc = GLES20.glGetUniformLocation(program, "uMaskValid")
+        uMaskConfidenceLoc = GLES20.glGetUniformLocation(program, "uMaskConfidence")
 
         val ids = IntArray(3)
         GLES20.glGenTextures(3, ids, 0)
@@ -439,10 +443,13 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 4, 2, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         lutTexSize = 2
 
-        // Pre-allocate 256x256 GL_LUMINANCE texture for real-time AI portrait segmentation mask
+        // Pre-allocate 256x256 GL_LUMINANCE_ALPHA texture (L=foreground sharpness, A=relative CoC/depth)
         val maskSide = PortraitMaskMath.MODEL_INPUT_SIZE
-        val maskBuf = ByteBuffer.allocateDirect(maskSide * maskSide).apply {
-            for (i in 0 until maskSide * maskSide) put(0xFF.toByte())
+        val maskBuf = ByteBuffer.allocateDirect(maskSide * maskSide * 2).apply {
+            for (i in 0 until maskSide * maskSide) {
+                put(0xFF.toByte())
+                put(0x00.toByte())
+            }
             position(0)
         }
         maskByteBuffer = maskBuf
@@ -453,11 +460,12 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
         GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-            maskSide, maskSide, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, maskBuf
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA,
+            maskSide, maskSide, 0, GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, maskBuf
         )
         hasUploadedMask = false
         uploadedMaskSeq = -1L
+        currentMaskConfidence = 0f
     }
 
     private fun updateAspectFillMatrix() {
@@ -508,14 +516,25 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 uploadedLutKey = p.lutKey
             }
 
-            // Upload latest stabilized AI portrait mask when sequence advances (zero allocation)
+            // Upload latest stabilized AI portrait mask/depth frame (GL_LUMINANCE_ALPHA: L=fg, A=CoC)
             val maskFrame = pendingMaskRef.get()
             if (maskFrame != null && maskFrame.sequence != uploadedMaskSeq && maskTexId != 0) {
-                val expected = maskFrame.width * maskFrame.height
-                val buf = maskByteBuffer?.takeIf { it.capacity() >= expected }
-                    ?: ByteBuffer.allocateDirect(expected).also { maskByteBuffer = it }
+                val pixelCount = maskFrame.width * maskFrame.height
+                val expectedLa = pixelCount * 2
+                val buf = maskByteBuffer?.takeIf { it.capacity() >= expectedLa }
+                    ?: ByteBuffer.allocateDirect(expectedLa).also { maskByteBuffer = it }
                 buf.clear()
-                buf.put(maskFrame.alphaBytes, 0, expected)
+                val laSrc = maskFrame.maskDepthLaBytes
+                if (laSrc != null && laSrc.size >= expectedLa) {
+                    buf.put(laSrc, 0, expectedLa)
+                } else {
+                    val alphaSrc = maskFrame.alphaBytes
+                    for (i in 0 until pixelCount) {
+                        val a = alphaSrc[i]
+                        buf.put(a)
+                        buf.put((255 - (a.toInt() and 0xFF)).toByte())
+                    }
+                }
                 buf.position(0)
                 GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
@@ -523,10 +542,11 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 GLES20.glTexSubImage2D(
                     GLES20.GL_TEXTURE_2D, 0, 0, 0,
                     maskFrame.width, maskFrame.height,
-                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buf
+                    GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
                 )
                 uploadedMaskSeq = maskFrame.sequence
                 hasUploadedMask = true
+                currentMaskConfidence = 1f
             }
 
             GLES20.glViewport(0, 0, viewW.coerceAtLeast(1), viewH.coerceAtLeast(1))
@@ -554,6 +574,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
             GLES20.glUniform1i(uMaskTexLoc, VideoTextureUnits.PORTRAIT_MASK)
             GLES20.glUniform1f(uMaskValidLoc, if (hasUploadedMask) 1f else 0f)
+            if (uMaskConfidenceLoc >= 0) GLES20.glUniform1f(uMaskConfidenceLoc, currentMaskConfidence)
 
             GLES20.glUniform1i(uLogModeLoc, p.logProfile.shaderMode)
             GLES20.glUniform1f(uLutEnabledLoc, if (p.applyLut && p.lutData != null) 1f else 0f)
@@ -847,6 +868,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             uniform float uBokehStyle;
             uniform sampler2D uMaskTex;
             uniform float uMaskValid;
+            uniform float uMaskConfidence;
             uniform mat4 uTexMatrix;
             uniform int uFaceCount;
             uniform vec4 uFace0;
@@ -892,53 +914,225 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                     }
                 }
 
-                // TRUE Two-Layer AI Portrait Bokeh (foreground-excluded 12-tap Golden-Angle disc with optical highlight shaping)
-                // Only activates when a REAL LiteRT AI segmentation mask has been uploaded (zero fake blur!).
-                if (uBokehLevel > 0.05 && uMaskValid > 0.5) {
-                    float fgAlpha = texture2D(uMaskTex, vScreenUv).r;
-                    float bgMask = smoothstep(0.04, 0.96, clamp(1.0 - fgAlpha, 0.0, 1.0));
-                    if (bgMask > 0.02) {
-                        // Subtle upper-background perspective falloff (distant sky/wall blurs softer)
-                        float persp = mix(1.0, 0.78, clamp(vScreenUv.y, 0.0, 1.0));
-                        float styleRadius = mix(0.88, 1.24, uBokehStyle);
-                        float radiusUv = (0.008 + uBokehLevel * 0.022) * persp * styleRadius * mix(0.65, 1.0, bgMask);
-                        float specGain = mix(0.35, 1.25, uBokehStyle);
-                        // Foreground-excluded accumulation prevents color halo bleeding around hair & shoulders
-                        float selfBgW = bgMask * bgMask + 0.015;
-                        vec3 accum = baseRgb * selfBgW;
-                        float wSum = selfBgW;
+                // TRUE Zero-Fog Depth-Driven Optical Bokeh (unrolled 16-tap Vogel disc, linear light,
+                // strict foreground exclusion, and 5-tap joint-bilateral edge snap).
+                // Works seamlessly with BOTH Back Camera Depth Anything V2 AND Front Camera selfie_segmenter!
+                if (uBokehLevel > 0.05 && uMaskValid > 0.5 && uMaskConfidence > 0.001) {
+                    vec4 maskC = texture2D(uMaskTex, vScreenUv);
+                    float rawFg = maskC.r;
+                    float depthCoc = maskC.a;
 
-                        // 12-tap Vogel Golden-Angle disc bokeh kernel
-                        vec2 taps[12];
-                        taps[0]  = vec2( 0.289,  0.000);
-                        taps[1]  = vec2(-0.301,  0.276);
-                        taps[2]  = vec2( 0.044, -0.498);
-                        taps[3]  = vec2( 0.371,  0.448);
-                        taps[4]  = vec2(-0.625, -0.098);
-                        taps[5]  = vec2( 0.517, -0.478);
-                        taps[6]  = vec2(-0.088,  0.752);
-                        taps[7]  = vec2(-0.562, -0.587);
-                        taps[8]  = vec2( 0.858,  0.104);
-                        taps[9]  = vec2(-0.651,  0.655);
-                        taps[10] = vec2( 0.089, -0.955);
-                        taps[11] = vec2( 0.595,  0.804);
+                    // 4-tap unrolled joint-bilateral edge refinement on boundary band only
+                    float refinedFg = rawFg;
+                    if (rawFg > 0.06 && rawFg < 0.94) {
+                        vec2 eStep = vec2(0.006, 0.006);
+                        float wSum = 1.0;
+                        float aSum = rawFg;
+                        vec2 nScr;
+                        vec2 nCam;
+                        vec3 diff;
+                        float ew;
+                        float na;
 
-                        for (int i = 0; i < 12; i++) {
-                            vec2 tapScr = clamp(vScreenUv + taps[i] * radiusUv, vec2(0.001), vec2(0.999));
-                            vec2 tapCam = (uTexMatrix * vec4(tapScr.x, 1.0 - tapScr.y, 0.0, 1.0)).xy;
-                            float tapFg = texture2D(uMaskTex, tapScr).r;
-                            float tapBg = 1.0 - tapFg;
-                            vec3 tapCol = texture2D(uCameraTex, tapCam).rgb;
-                            float lum = dot(tapCol, vec3(0.2126, 0.7152, 0.0722));
-                            float specT = clamp((lum - 0.70) / 0.30, 0.0, 1.0);
-                            float specBoost = 1.0 + specT * specT * specGain;
-                            float w = (tapBg * tapBg + 0.004) * specBoost;
-                            accum += tapCol * w;
-                            wSum += w;
+                        nScr = clamp(vScreenUv + vec2(eStep.x, eStep.y), vec2(0.001), vec2(0.999));
+                        nCam = (uTexMatrix * vec4(nScr.x, 1.0 - nScr.y, 0.0, 1.0)).xy;
+                        diff = texture2D(uCameraTex, nCam).rgb - baseRgb;
+                        ew = exp(-dot(diff, diff) * 36.0);
+                        na = texture2D(uMaskTex, nScr).r;
+                        aSum += na * ew; wSum += ew;
+
+                        nScr = clamp(vScreenUv + vec2(-eStep.x, eStep.y), vec2(0.001), vec2(0.999));
+                        nCam = (uTexMatrix * vec4(nScr.x, 1.0 - nScr.y, 0.0, 1.0)).xy;
+                        diff = texture2D(uCameraTex, nCam).rgb - baseRgb;
+                        ew = exp(-dot(diff, diff) * 36.0);
+                        na = texture2D(uMaskTex, nScr).r;
+                        aSum += na * ew; wSum += ew;
+
+                        nScr = clamp(vScreenUv + vec2(eStep.x, -eStep.y), vec2(0.001), vec2(0.999));
+                        nCam = (uTexMatrix * vec4(nScr.x, 1.0 - nScr.y, 0.0, 1.0)).xy;
+                        diff = texture2D(uCameraTex, nCam).rgb - baseRgb;
+                        ew = exp(-dot(diff, diff) * 36.0);
+                        na = texture2D(uMaskTex, nScr).r;
+                        aSum += na * ew; wSum += ew;
+
+                        nScr = clamp(vScreenUv + vec2(-eStep.x, -eStep.y), vec2(0.001), vec2(0.999));
+                        nCam = (uTexMatrix * vec4(nScr.x, 1.0 - nScr.y, 0.0, 1.0)).xy;
+                        diff = texture2D(uCameraTex, nCam).rgb - baseRgb;
+                        ew = exp(-dot(diff, diff) * 36.0);
+                        na = texture2D(uMaskTex, nScr).r;
+                        aSum += na * ew; wSum += ew;
+
+                        refinedFg = clamp(aSum / wSum, 0.0, 1.0);
+                    }
+
+                    float bgMask = 1.0 - smoothstep(0.12, 0.88, refinedFg);
+                    if (bgMask > 0.008) {
+                        float cocScale = mix(0.32, 1.0, smoothstep(0.08, 0.88, depthCoc));
+                        float styleScale = mix(0.84, 1.24, uBokehStyle);
+                        float aspectCorr = clamp(uTexelSize.y / max(uTexelSize.x, 0.0001), 0.5, 2.0);
+                        vec2 rUv = vec2(1.0, aspectCorr) * ((0.0045 + uBokehLevel * 0.022) * styleScale * cocScale);
+                        float specGain = mix(0.55, 1.85, uBokehStyle);
+                        float specThr = mix(0.46, 0.30, uBokehStyle);
+                        float rimBias = mix(-0.10, 0.22, uBokehStyle);
+
+                        float selfBg = smoothstep(0.08, 0.56, 1.0 - rawFg);
+                        float selfW = selfBg * selfBg;
+                        vec3 linSelf = baseRgb * baseRgb;
+                        vec3 accum = linSelf * selfW;
+                        float wSum = selfW;
+
+                        vec2 tScr; vec2 tCam; float tBg; vec3 tLin; float tLum; float tSpec; float tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.1768,  0.0000) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.031, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.2259,  0.2070) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.094, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.0346, -0.3937) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.156, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.2981,  0.3596) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.219, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.5227, -0.0819) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.281, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.4293, -0.3970) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.344, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.0742,  0.6331) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.406, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.4712, -0.4922) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.469, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.7224,  0.0875) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.531, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.5435,  0.5469) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.594, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.0752, -0.8087) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.656, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.5060,  0.6844) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.719, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.8404, -0.2738) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.781, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2( 0.7429, -0.5567) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.844, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.2699,  0.9163) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.906, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        tScr = clamp(vScreenUv + vec2(-0.3712, -0.9039) * rUv, vec2(0.001), vec2(0.999));
+                        tCam = (uTexMatrix * vec4(tScr.x, 1.0 - tScr.y, 0.0, 1.0)).xy;
+                        tBg = smoothstep(0.08, 0.56, 1.0 - texture2D(uMaskTex, tScr).r);
+                        tLin = texture2D(uCameraTex, tCam).rgb; tLin *= tLin;
+                        tLum = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+                        tSpec = 1.0 + smoothstep(specThr, 0.96, tLum) * specGain;
+                        tw = (tBg * tBg) * tSpec * clamp(1.0 + rimBias * 0.969, 0.65, 1.35);
+                        accum += tLin * tw; wSum += tw;
+
+                        if (wSum > 0.001) {
+                            vec3 bokehSrgb = sqrt(clamp(accum / wSum, 0.0, 1.0));
+                            float onset = smoothstep(0.05, 0.16, uBokehLevel);
+                            float finalMix = clamp(bgMask * onset * uMaskConfidence, 0.0, 1.0);
+                            workRgb = mix(workRgb, bokehSrgb, finalMix);
                         }
-                        vec3 bokehRgb = accum / max(wSum, 0.001);
-                        float styleMax = mix(0.90, 0.98, uBokehStyle);
-                        workRgb = mix(workRgb, bokehRgb, clamp(bgMask * uBokehLevel * styleMax, 0.0, styleMax));
                     }
                 }
 

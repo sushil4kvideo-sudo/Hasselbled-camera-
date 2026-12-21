@@ -2,20 +2,33 @@ Bundled Pretrained Machine Learning Models — Third-Party License Notice
 =====================================================================
 
 The following model files bundled inside app/src/main/assets/ are redistributed
-verbatim from Google MediaPipe (https://developers.google.com/mediapipe):
+verbatim under the Apache License, Version 2.0 (offline, no runtime download):
 
 1. selfie_segmenter.tflite (FP16, 256x256, 249,537 bytes)
    Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
    MD5: 3b2e3e1cfc7d31538caf00ff4e0fba8c
-   Copyright: The MediaPipe Authors
+   Copyright: The MediaPipe Authors (Google MediaPipe)
+   Usage: Front Camera Portrait preview & Portrait Video segmentation
    License: Apache License, Version 2.0
 
-2. selfie_multiclass_256x256.tflite (FP32, 256x256, 6 classes, 16,371,837 bytes)
+2. selfie_multiclass_256x256.tflite (optional, FP32, 256x256, 6 classes, 16,371,837 bytes)
    Classes: 0=background, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=others
    Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
    MD5: 6ca6a40d84bcb910420a1a43a295100a
-   Copyright: The MediaPipe Authors
+   Copyright: The MediaPipe Authors (Google MediaPipe)
    License: Apache License, Version 2.0
+
+3. models/depth_anything_v2_small_wi8.tflite (weight-only INT8 / FP32 I/O, 27,678,560 bytes)
+   Base Model: Depth Anything V2 Small (DINOv2 Small backbone + DPT decoder, ~24.8M params)
+   Upstream Checkpoint: https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf
+   Upstream Revision: 5426e4f0f36572d16453bbda7a8389317b1bef99
+   LiteRT Conversion Source: https://huggingface.co/Luken58/depth-anything-v2-small-litert
+   SHA256: 1aacd3b5ce1bcc31a4327df4785166f883e8a5b506d20774c61b0d47a69c1f62
+   Input Tensor:  [1, 392, 518, 3] FLOAT32 RGB in [0.0, 1.0] (ImageNet norm inside graph)
+   Output Tensor: [1, 392, 518] FLOAT32 relative disparity (larger value = closer to camera)
+   Authors: Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao (Depth Anything V2, 2024)
+   Usage: Back Camera on-device monocular depth estimation for Portrait Mode preview & capture
+   License: Apache License, Version 2.0 (Note: Base/Large/Giant variants are CC-BY-NC-4.0 and are NOT used here.)
 
 Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0):
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use

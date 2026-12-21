@@ -15,6 +15,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
 import android.os.Build
@@ -67,6 +68,7 @@ class Camera2SpecialCapture(private val context: Context) {
     // Active native Camera2 physical session (shared by preview + YUV video + still JPEG)
     private val sessionLock = Any()
     @Volatile private var activeYuvPipeline: CustomVideoPipeline? = null
+    @Volatile private var activeYuvFrameConsumer: ((Image, Int) -> Unit)? = null
     @Volatile private var activeYuvRotHint: Int = 0
     @Volatile private var activeJpegCallback: ((Result<Uri>) -> Unit)? = null
     private var yuvThread: HandlerThread? = null
@@ -204,6 +206,7 @@ class Camera2SpecialCapture(private val context: Context) {
         onStandbyError: ((String) -> Unit)? = null,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: (() -> Unit)? = null,
+        onYuvImage: ((Image, Int) -> Unit)? = null,
         onStarted: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -333,6 +336,7 @@ class Camera2SpecialCapture(private val context: Context) {
             lastNativeTorchOn = false
             activeYuvRotHint = rotHint
             activeYuvPipeline = pipeline
+            activeYuvFrameConsumer = onYuvImage
         }
 
         reader?.setOnImageAvailableListener({ rdr ->
@@ -348,8 +352,11 @@ class Camera2SpecialCapture(private val context: Context) {
                 }
                 if (notifyFirst) onFirstFrame?.invoke()
             }
+            val yuvConsumer = activeYuvFrameConsumer
             if (selected && pipe != null) {
                 pipe.submitYuvImage(img, rotHint)
+            } else if (selected && yuvConsumer != null) {
+                yuvConsumer(img, rotHint)
             } else {
                 img.close()
             }
@@ -1329,6 +1336,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val oldImageThread: HandlerThread?
         synchronized(sessionLock) {
             activeYuvPipeline = null
+            activeYuvFrameConsumer = null
             activeJpegCallback = null
             sessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
             yuvSession = null

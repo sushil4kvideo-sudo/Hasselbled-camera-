@@ -114,6 +114,7 @@ class CameraEngine(private val context: Context) {
         HighSpeedCapabilityDetector(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager)
     }
     private val portraitAiEngine = PortraitAiEngine(context)
+    private val depthAnythingV2Engine = DepthAnythingV2Engine(context)
     private val specialCapture = Camera2SpecialCapture(context)
     private val masterRawCapture = MasterRawCapture(context)
     private val lutRepository = LutRepository(context)
@@ -896,9 +897,14 @@ class CameraEngine(private val context: Context) {
         if (!isPortraitActive || boundLensKey != targetLensKey) {
             glLutPreviewView?.clearPortraitMask()
             portraitAiEngine.resetTemporalState(targetLensKey)
+            depthAnythingV2Engine.resetTemporalState(targetLensKey)
         }
         if (isPortraitActive && state.portraitBlurLevel > 0.05f) {
-            portraitAiEngine.warmUpAsync()
+            if (state.isFrontCamera) {
+                portraitAiEngine.warmUpAsync()
+            } else {
+                depthAnythingV2Engine.warmUpAsync()
+            }
         }
 
         val alreadyBound = (camera != null || usingNativeCam2Session || nativeVideoRecorder.isActive) &&
@@ -1108,12 +1114,12 @@ class CameraEngine(private val context: Context) {
                     activePhysicalIdVerified = null
                     // Publish the selected route only after Camera2 has a valid repeating request.
                     // This prevents UI state from claiming a successful switch before preview starts.
+                    val enableNativePortraitDepth = !isVideo && isPortraitActive && useGlLut && glLutPreviewView != null
                     specialCapture.startNativeYuvVideoSession(
                         lens = activeRearLens,
                         previewSurface = previewSurface,
                         // Match Camera Pro's Photo session: register a supported YUV output
-                        // next to preview, but do not target it in the repeating request.
-                        // Still JPEG capture remains in the dedicated JPEG-only session.
+                        // next to preview, and enable repeating YUV when Back Camera Portrait Depth is active.
                         yuvWidth = if (!isVideo) previewSize.width else streamW,
                         yuvHeight = if (!isVideo) previewSize.height else streamH,
                         targetFps = targetFps,
@@ -1125,8 +1131,26 @@ class CameraEngine(private val context: Context) {
                         initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
-                        includeYuvInRepeatingRequest = false,
+                        includeYuvInRepeatingRequest = enableNativePortraitDepth,
                         useRecordTemplate = isVideo,
+                        onYuvImage = if (enableNativePortraitDepth) { img, rotDeg ->
+                            val liveState = latestCameraUiState ?: state
+                            val activeBlur = liveState.portraitBlurLevel
+                            if (activeBlur <= 0.05f || liveState.isFrontCamera || boundLensKey != targetLensKey) {
+                                img.close()
+                            } else {
+                                depthAnythingV2Engine.submitYuvImage(
+                                    image = img,
+                                    rotationDegrees = rotDeg,
+                                    mirrorHorizontal = false,
+                                    lensKey = targetLensKey
+                                ) { depthFrame ->
+                                    if (boundLensKey == targetLensKey && depthFrame.lensKey == targetLensKey) {
+                                        glLutPreviewView?.updatePortraitMask(depthFrame)
+                                    }
+                                }
+                            }
+                        } else null,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
                                 activePhysicalIdVerified = physId
@@ -1421,17 +1445,34 @@ class CameraEngine(private val context: Context) {
                 .build()
                 .also { pa ->
                     pa.setAnalyzer(portraitAnalyzerExecutor) { image ->
-                        val activeBlur = latestCameraUiState?.portraitBlurLevel ?: state.portraitBlurLevel
-                        if (activeBlur <= 0.05f) {
+                        val liveState = latestCameraUiState ?: state
+                        val activeBlur = liveState.portraitBlurLevel
+                        if (activeBlur <= 0.05f || boundLensKey != targetLensKey) {
                             image.close()
                             return@setAnalyzer
                         }
-                        portraitAiEngine.submitPreviewImageProxy(
-                            image = image,
-                            mirrorHorizontal = state.isFrontCamera && state.settings.mirrorSelfie,
-                            lensKey = targetLensKey
-                        ) { maskFrame ->
-                            glLutPreviewView?.updatePortraitMask(maskFrame)
+                        if (state.isFrontCamera) {
+                            // Preserve existing working Front Camera portrait pipeline unchanged.
+                            portraitAiEngine.submitPreviewImageProxy(
+                                image = image,
+                                mirrorHorizontal = state.isFrontCamera && state.settings.mirrorSelfie,
+                                lensKey = targetLensKey
+                            ) { maskFrame ->
+                                if (boundLensKey == targetLensKey && maskFrame.lensKey == targetLensKey) {
+                                    glLutPreviewView?.updatePortraitMask(maskFrame)
+                                }
+                            }
+                        } else {
+                            // Back Camera Portrait Mode uses real on-device Depth Anything V2 Small.
+                            depthAnythingV2Engine.submitPreviewImageProxy(
+                                image = image,
+                                mirrorHorizontal = false,
+                                lensKey = targetLensKey
+                            ) { depthFrame ->
+                                if (boundLensKey == targetLensKey && depthFrame.lensKey == targetLensKey) {
+                                    glLutPreviewView?.updatePortraitMask(depthFrame)
+                                }
+                            }
                         }
                     }
                 }
@@ -2239,8 +2280,10 @@ class CameraEngine(private val context: Context) {
         if (state.isPortraitActive) {
             if (state.portraitBlurLevel <= 0.05f) {
                 glLutPreviewView.clearPortraitMask()
-            } else {
+            } else if (state.isFrontCamera) {
                 portraitAiEngine.warmUpAsync()
+            } else {
+                depthAnythingV2Engine.warmUpAsync()
             }
             glLutPreviewView.updatePortraitEffects(
                 beautyLevel = state.settings.portraitFaceBeautyLevel,
@@ -2832,6 +2875,17 @@ class CameraEngine(private val context: Context) {
     }
 
     fun focusAt(previewView: PreviewView, x: Float, y: Float, activeView: android.view.View? = null) {
+        val currentState = latestCameraUiState
+        if (currentState != null && currentState.isPortraitActive && !currentState.isFrontCamera) {
+            val fw = activeView?.width?.takeIf { it > 0 } ?: previewView.width
+            val fh = activeView?.height?.takeIf { it > 0 } ?: previewView.height
+            if (fw > 0 && fh > 0) {
+                depthAnythingV2Engine.setFocusPoint(
+                    (x / fw.toFloat()).coerceIn(0f, 1f),
+                    (y / fh.toFloat()).coerceIn(0f, 1f)
+                )
+            }
+        }
         if (usingNativeCam2Session) {
             val yuvView = latestYuvPreviewView
             val width = yuvView?.width?.takeIf { it > 0 }
@@ -3781,11 +3835,21 @@ class CameraEngine(private val context: Context) {
         var blurApplied = false
         var blurStatus = ""
         if (blur > 0.05f) {
-            val res = portraitAiEngine.processPortraitCaptureWithResult(
-                source = current,
-                blurLevel = blur,
-                bokehStyle = style
-            )
+            val res = if (state.isFrontCamera) {
+                // Keep Front Camera portrait capture pipeline untouched.
+                portraitAiEngine.processPortraitCaptureWithResult(
+                    source = current,
+                    blurLevel = blur,
+                    bokehStyle = style
+                )
+            } else {
+                // Back Camera uses fresh full-capture Depth Anything V2 Small inference.
+                depthAnythingV2Engine.processBackPortraitCaptureWithResult(
+                    source = current,
+                    blurLevel = blur,
+                    bokehStyle = style
+                )
+            }
             blurApplied = res.applied
             blurStatus = res.statusMessage
             if (res.bitmap !== current && current !== source) current.recycle()
@@ -4423,6 +4487,7 @@ class CameraEngine(private val context: Context) {
         runCatching { yuvAnalyzerExecutor.shutdown() }
         runCatching { portraitAnalyzerExecutor.shutdown() }
         runCatching { portraitAiEngine.close() }
+        runCatching { depthAnythingV2Engine.close() }
         runCatching { mediaActionSound?.release() }
         runCatching { cameraProvider?.unbindAll() }
     }
