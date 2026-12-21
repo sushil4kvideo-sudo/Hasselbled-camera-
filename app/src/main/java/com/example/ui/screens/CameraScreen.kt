@@ -121,6 +121,7 @@ import kotlinx.coroutines.launch
 import com.example.R
 import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
+import com.example.camera.InstantLensPreviewView
 import com.example.camera.LogProfile
 import com.example.camera.YuvPreviewView
 import com.example.camera.MasterControlMode
@@ -192,6 +193,8 @@ fun CameraScreen(
 
     val cameraEngine = remember { CameraEngine(context.applicationContext) }
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
+    val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
+    val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
     val previewView = remember {
         PreviewView(context).apply {
@@ -202,7 +205,9 @@ fun CameraScreen(
     }
     val glLutPreviewView = remember { GlLutPreviewView(context) }
     val yuvPreviewView = remember { YuvPreviewView(context) }
+    val instantLensPreviewView = remember { InstantLensPreviewView(context) }
     cameraEngine.setYuvPreviewView(yuvPreviewView)
+    cameraEngine.setInstantLensPreviewView(instantLensPreviewView)
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
@@ -218,11 +223,14 @@ fun CameraScreen(
     }
 
     LaunchedEffect(
-        previewView, glLutPreviewView, yuvPreviewView,
-        state.useGlLutPreview, state.isVideoActive, instantPhotoPreviewActive
+        previewView, glLutPreviewView, yuvPreviewView, instantLensPreviewView,
+        state.useGlLutPreview, state.isVideoActive, instantPhotoPreviewActive,
+        instantNativePreviewVisible, instantNativePreviewIsUltraWide
     ) {
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
+            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+                instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> null
@@ -573,6 +581,9 @@ fun CameraScreen(
                     glLutPreviewView = glLutPreviewView,
                     yuvPreviewView = yuvPreviewView,
                     instantPhotoPreviewActive = instantPhotoPreviewActive,
+                    instantLensPreviewView = instantLensPreviewView,
+                    instantNativePreviewVisible = instantNativePreviewVisible,
+                    instantNativePreviewIsUltraWide = instantNativePreviewIsUltraWide,
                     panoStripBitmap = panoStripBitmap,
                     backdropState = backdropState,
                     viewModel = viewModel,
@@ -648,6 +659,9 @@ private fun CameraMainViewport(
     glLutPreviewView: GlLutPreviewView,
     yuvPreviewView: YuvPreviewView,
     instantPhotoPreviewActive: Boolean,
+    instantLensPreviewView: InstantLensPreviewView,
+    instantNativePreviewVisible: Boolean,
+    instantNativePreviewIsUltraWide: Boolean,
     panoStripBitmap: Bitmap?,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
@@ -752,6 +766,8 @@ private fun CameraMainViewport(
 
     fun retainCurrentPreviewFrame() {
         val textureView: TextureView? = when {
+            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+                instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> (0 until previewView.childCount)
@@ -869,8 +885,9 @@ private fun CameraMainViewport(
 
         // The alternate lens is already live: swap its warmed Camera2 session/readers directly.
         // This also permits the same handoff while recording; no recorder/session restart occurs.
-        if (cameraEngine.switchRearLensInstantly(index)) {
-            retainCurrentPreviewFrame()
+        if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal)) {
+            // Both native TextureViews already have live frames. Do not snapshot/scale/fade
+            // the shared YUV viewfinder: the engine has swapped the visible sensor surface.
             viewModel.selectRearLens(
                 index,
                 targetLocalFinal,
@@ -878,9 +895,15 @@ private fun CameraMainViewport(
                 allowWhileRecording = true
             )
             pendingLensZoomTransition = null
-            startPreviewHandoffPulse()
             return
         }
+        // If Camera2 has both sessions running but the destination TextureView is waiting
+        // for its first SurfaceTexture update, do not fall through to a close/reopen lens bind.
+        // The same tap becomes a true instantaneous handoff as soon as that already-running
+        // preview surface delivers its first frame.
+        if (latestState.settings.instantLensSwitchEnabled &&
+            cameraEngine.isInstantLensSessionReady()
+        ) return
         // Never mutate the selected sensor if the camera HAL did not provide a ready standby
         // stream during recording. The recorder must keep its current valid input.
         if (latestState.isRecording) return
@@ -1203,17 +1226,33 @@ private fun CameraMainViewport(
             ) {
                 if (hasCameraPermission) {
                     if (state.isVideoActive || instantPhotoPreviewActive) {
-                        AndroidView(
-                            factory = {
-                                (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
-                                yuvPreviewView
-                            },
-                            modifier = Modifier.fillMaxSize().graphicsLayer {
-                                scaleX = previewHandoffScale
-                                scaleY = previewHandoffScale
-                                alpha = previewHandoffAlpha
-                            }
-                        )
+                        Box(Modifier.fillMaxSize()) {
+                            AndroidView(
+                                factory = {
+                                    (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
+                                    yuvPreviewView
+                                },
+                                modifier = Modifier.fillMaxSize().graphicsLayer {
+                                    scaleX = previewHandoffScale
+                                    scaleY = previewHandoffScale
+                                    alpha = previewHandoffAlpha
+                                }
+                            )
+                            // Both native sensor TextureViews stay mounted and streaming. The
+                            // inactive one is transparent; a lens tap only flips its alpha/z order.
+                            AndroidView(
+                                factory = {
+                                    (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
+                                    instantLensPreviewView
+                                },
+                                update = {
+                                    it.setActiveUltraWide(instantNativePreviewIsUltraWide)
+                                },
+                                // Keep the parent drawn from the first frame. Each child
+                                // TextureView hides itself until its own first real sensor frame.
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     } else if (state.useGlLutPreview) {
                         AndroidView(
                             factory = {

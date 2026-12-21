@@ -87,6 +87,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvJpegReader: ImageReader? = null
     private var yuvStandbyJpegReader: ImageReader? = null
     private var yuvPreviewSurface: Surface? = null
+    private var yuvStandbyPreviewSurface: Surface? = null
     private var yuvTargetFps: Int = 30
     private var yuvLens: DetectedLensInfo? = null
     private var yuvStandbyLens: DetectedLensInfo? = null
@@ -137,6 +138,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 true
             }
             standby != null && lens.identityKey == standby.identityKey &&
+                yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+                (yuvStandbyReader == null || yuvStandbyFirstFrameReceived) &&
                 (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null)) -> {
                 if (yuvStandbyUsesSeparateDevice) {
                     yuvActiveDevice = yuvStandbyDevice
@@ -153,9 +156,15 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     fun isInstantYuvInputReady(): Boolean = synchronized(sessionLock) {
-        yuvStandbyReader != null && yuvStandbyLens != null && yuvPrimarySession != null &&
+        val standbyStreamReady = if (yuvStandbyReader != null) {
+            yuvStandbyFirstFrameReceived
+        } else {
             yuvStandbyFirstFrameReceived &&
-            (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
+                (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
+        }
+        yuvStandbyLens != null && yuvPrimarySession != null &&
+            yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+            standbyStreamReady
     }
 
     private fun getSensorOrientation(lens: DetectedLensInfo): Int {
@@ -175,12 +184,14 @@ class Camera2SpecialCapture(private val context: Context) {
     fun startNativeYuvVideoSession(
         lens: DetectedLensInfo,
         previewSurface: Surface?,
+        standbyPreviewSurface: Surface? = null,
         yuvWidth: Int,
         yuvHeight: Int,
         targetFps: Int,
         displayRotationDegrees: Int,
         pipeline: CustomVideoPipeline?,
         includeYuvOutput: Boolean = true,
+        includeStandbyYuvOutput: Boolean = includeYuvOutput,
         includeJpegOutput: Boolean = true,
         includeYuvInRepeatingRequest: Boolean = true,
         useRecordTemplate: Boolean = true,
@@ -199,44 +210,45 @@ class Camera2SpecialCapture(private val context: Context) {
         stopNativeYuvVideoSession()
         lastNativeSessionFailureDetails = null
 
-        val usePhysicalRouting = lens.physicalId != null &&
-            !lens.isStandalonePublic &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
-            lens.physicalId
-        } else {
-            lens.cameraId
-        }
         val standbyOpenId = standbyLens?.let { candidate ->
             if (candidate.physicalId != null && candidate.isStandalonePublic) candidate.physicalId
             else candidate.cameraId
         }
         val sameLogicalPhysicalPair = standbyLens?.let { candidate ->
-            (usePhysicalRouting || lens.isLogicalMultiCamera) &&
-                candidate.physicalId != null &&
-                candidate.cameraId == lens.cameraId &&
+            candidate.cameraId == lens.cameraId &&
+                (lens.physicalId != null || candidate.physicalId != null) &&
                 candidate.identityKey != lens.identityKey &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                 runCatching {
-                    val parent = cameraManager.getCameraCharacteristics(openCameraId)
+                    val parent = cameraManager.getCameraCharacteristics(lens.cameraId)
                     val physicalIds = parent.physicalCameraIds
                     parent.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                         ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true &&
                         (lens.physicalId == null || lens.physicalId in physicalIds) &&
-                        candidate.physicalId in physicalIds
+                        (candidate.physicalId == null || candidate.physicalId in physicalIds)
                 }.getOrDefault(false)
         } == true
-        val concurrentPublicPair = standbyLens != null && standbyOpenId != null &&
-            standbyOpenId != openCameraId && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            runCatching {
-                cameraManager.concurrentCameraIds.any { ids ->
-                    openCameraId in ids && standbyOpenId in ids
-                }
-            }.getOrDefault(false)
+        // When both sensors are children of the same logical camera, keep the logical parent
+        // device open and route each preview/YUV/JPEG output to its physical camera ID.
+        val openCameraId = if (sameLogicalPhysicalPair) lens.cameraId
+            else if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId
+            else lens.cameraId
+        val usePhysicalRouting = lens.physicalId != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            (!lens.isStandalonePublic || sameLogicalPhysicalPair)
+        // Oppo-style persistent dual-device mode: try any independently addressable rear
+        // camera pair. CameraManager's concurrent list is advisory; vendor HALs may still
+        // support a pair omitted from that list. A rejected standby open never tears down primary.
+        val distinctPublicPair = standbyLens != null && standbyOpenId != null &&
+            standbyOpenId != openCameraId && !sameLogicalPhysicalPair
         val requestedStandby = standbyLens?.takeIf { candidate ->
-            (sameLogicalPhysicalPair || concurrentPublicPair) &&
+            (sameLogicalPhysicalPair ||
+                (distinctPublicPair && (candidate.physicalId == null || candidate.isStandalonePublic))) &&
                 candidate.identityKey != lens.identityKey &&
-                (standbyYuvWidth ?: 0) >= 2 && (standbyYuvHeight ?: 0) >= 2
+                !candidate.isFront &&
+                (standbyYuvWidth ?: 0) >= 2 &&
+                (standbyYuvHeight ?: 0) >= 2 &&
+                standbyPreviewSurface?.isValid == true
         }
         val standbyUsesSeparateDevice = requestedStandby != null && !sameLogicalPhysicalPair
         if (standbyLens != null && requestedStandby == null) {
@@ -258,17 +270,14 @@ class Camera2SpecialCapture(private val context: Context) {
         val standbyRotation = standbyOrientation?.let { orientation ->
             computeJpegOrientation(orientation, displayRotationDegrees, requireNotNull(requestedStandby).isFront)
         } ?: 0
-        val effectiveStandby = requestedStandby?.takeIf {
-            standbyUsesSeparateDevice || standbyOrientation == sensorOrientation
-        }
-        if (requestedStandby != null && effectiveStandby == null) {
-            Log.w(yuvTag, "Instant YUV input disabled because paired physical outputs have different orientations")
-        }
+        // Each native preview surface has its own sensor transform; YUV frames keep their
+        // own rotation hint. Different rear sensor mounting orientations are supported.
+        val effectiveStandby = requestedStandby
 
         val reader = if (includeYuvOutput) {
             ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
         } else null
-        val standbyReader = if (includeYuvOutput && effectiveStandby != null) {
+        val standbyReader = if (includeYuvOutput && includeStandbyYuvOutput && effectiveStandby != null) {
             ImageReader.newInstance(
                 requireNotNull(standbyYuvWidth),
                 requireNotNull(standbyYuvHeight),
@@ -309,6 +318,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvStandbySession = null
             yuvPrimarySession = null
             yuvPreviewSurface = previewSurface
+            yuvStandbyPreviewSurface = standbyPreviewSurface?.takeIf { it.isValid }
             yuvTargetFps = targetFps
             yuvLens = lens
             yuvStandbyLens = effectiveStandby
@@ -390,21 +400,30 @@ class Camera2SpecialCapture(private val context: Context) {
             onStarted()
             val standby = effectiveStandby
             val standbyYuv = standbyReader
-            if (standby != null && standbyYuv != null) {
+            if (standby != null) {
                 if (standbyUsesSeparateDevice) {
                     openConcurrentStandbySession(
                         lens = standby,
                         reader = standbyYuv,
                         jpegReader = standbyJpegReader,
+                        previewSurface = standbyPreviewSurface,
                         targetFps = targetFps,
+                        initialZoomRatio = initialZoomRatio,
+                        useRecordTemplate = useRecordTemplate,
                         onReady = {
-                            Log.i(yuvTag, "Concurrent standby session configured; waiting for its first YUV frame")
+                            synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
+                            onStandbyReady?.invoke()
+                            Log.i(yuvTag, "Concurrent standby preview session is continuously streaming")
                         },
                         onError = { detail ->
                             Log.w(yuvTag, "Concurrent standby ${standby.identityKey} unavailable: $detail")
                             onStandbyError?.invoke(detail)
                         }
                     )
+                } else if (standbyReader == null) {
+                    synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
+                    onStandbyReady?.invoke()
+                    Log.i(yuvTag, "Logical dual TextureView standby preview configured")
                 } else {
                     Log.i(yuvTag, "Logical standby output configured; waiting for its first YUV frame")
                 }
@@ -443,6 +462,11 @@ class Camera2SpecialCapture(private val context: Context) {
                                         }
                                     })
                                 }
+                                if (!standbyUsesSeparateDevice && standbyPreviewSurface?.isValid == true) {
+                                    outputConfigs.add(OutputConfiguration(standbyPreviewSurface).apply {
+                                        effectiveStandby?.physicalId?.let { physicalId -> setPhysicalCameraId(physicalId) }
+                                    })
+                                }
                                 reader?.let { yuvReader ->
                                     outputConfigs.add(OutputConfiguration(yuvReader.surface).apply {
                                         if (usePhysicalRouting && lens.physicalId != null) {
@@ -453,12 +477,12 @@ class Camera2SpecialCapture(private val context: Context) {
                                 if (!standbyUsesSeparateDevice) {
                                     standbyReader?.let { secondaryYuvReader ->
                                         outputConfigs.add(OutputConfiguration(secondaryYuvReader.surface).apply {
-                                            setPhysicalCameraId(requireNotNull(effectiveStandby?.physicalId))
+                                            effectiveStandby?.physicalId?.let { physicalId -> setPhysicalCameraId(physicalId) }
                                         })
                                     }
                                     standbyJpegReader?.let { secondaryJpegReader ->
                                         outputConfigs.add(OutputConfiguration(secondaryJpegReader.surface).apply {
-                                            setPhysicalCameraId(requireNotNull(effectiveStandby?.physicalId))
+                                            effectiveStandby?.physicalId?.let { physicalId -> setPhysicalCameraId(physicalId) }
                                         })
                                     }
                                 }
@@ -478,6 +502,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         lens = lens,
                                         initialZoomRatio = initialZoomRatio,
                                         previewSurface = previewSurface,
+                                        standbyPreviewSurface = standbyPreviewSurface?.takeUnless { standbyUsesSeparateDevice },
                                         yuvSurface = reader?.surface,
                                         standbyYuvSurface = standbyReader?.surface?.takeUnless { standbyUsesSeparateDevice },
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
@@ -495,6 +520,7 @@ class Camera2SpecialCapture(private val context: Context) {
                             } else {
                                 val surfaces = buildList {
                                     if (previewSurface != null && previewSurface.isValid) add(previewSurface)
+                                    if (!standbyUsesSeparateDevice) standbyPreviewSurface?.takeIf { it.isValid }?.let { add(it) }
                                     reader?.let { add(it.surface) }
                                     if (!standbyUsesSeparateDevice) standbyReader?.let { add(it.surface) }
                                     if (!standbyUsesSeparateDevice) standbyJpegReader?.let { add(it.surface) }
@@ -508,6 +534,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         lens = lens,
                                         initialZoomRatio = initialZoomRatio,
                                         previewSurface = previewSurface,
+                                        standbyPreviewSurface = standbyPreviewSurface?.takeUnless { standbyUsesSeparateDevice },
                                         yuvSurface = reader?.surface,
                                         standbyYuvSurface = standbyReader?.surface?.takeUnless { standbyUsesSeparateDevice },
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
@@ -672,6 +699,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val yuvSurface: Surface?
         val standbyYuvSurface: Surface?
         val previewSurface: Surface?
+        val standbyPreviewSurface: Surface?
         val useRecordTemplate: Boolean
         val videoStabilizationEnabled: Boolean
         val fps: Int
@@ -689,7 +717,8 @@ class Camera2SpecialCapture(private val context: Context) {
             standbyYuvSurface = if (!yuvStandbyUsesSeparateDevice) {
                 yuvStandbyReader?.surface?.takeIf { it.isValid }
             } else null
-            previewSurface = if (separateStandbyActive) null else yuvPreviewSurface
+            previewSurface = if (separateStandbyActive) yuvStandbyPreviewSurface else yuvPreviewSurface
+            standbyPreviewSurface = yuvStandbyPreviewSurface?.takeUnless { yuvStandbyUsesSeparateDevice }
             useRecordTemplate = nativeYuvUseRecordTemplate
             videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
             fps = yuvTargetFps
@@ -752,6 +781,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             ).apply {
                 previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                standbyPreviewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 yuvSurface?.let { addTarget(it) }
                 standbyYuvSurface?.let { addTarget(it) }
                 set(
@@ -804,6 +834,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val yuvSurface: Surface?
         val standbyYuvSurface: Surface?
         val previewSurface: Surface?
+        val standbyPreviewSurface: Surface?
         val handler: Handler
         val fps: Int
         val lens: DetectedLensInfo
@@ -828,7 +859,8 @@ class Camera2SpecialCapture(private val context: Context) {
             standbyYuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest &&
                 !yuvStandbyUsesSeparateDevice
             ) yuvStandbyReader?.surface?.takeIf { it.isValid } else null
-            previewSurface = if (separateStandbyActive) null else yuvPreviewSurface
+            previewSurface = if (separateStandbyActive) yuvStandbyPreviewSurface else yuvPreviewSurface
+            standbyPreviewSurface = yuvStandbyPreviewSurface?.takeUnless { yuvStandbyUsesSeparateDevice }
             if (yuvSurface == null && standbyYuvSurface == null &&
                 (previewSurface == null || !previewSurface.isValid)
             ) return false
@@ -846,6 +878,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             ).apply {
                 if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
+                standbyPreviewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 yuvSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 standbyYuvSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 set(
@@ -938,9 +971,12 @@ class Camera2SpecialCapture(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun openConcurrentStandbySession(
         lens: DetectedLensInfo,
-        reader: ImageReader,
+        reader: ImageReader?,
         jpegReader: ImageReader?,
+        previewSurface: Surface?,
         targetFps: Int,
+        initialZoomRatio: Float,
+        useRecordTemplate: Boolean,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -972,8 +1008,12 @@ class Camera2SpecialCapture(private val context: Context) {
                     synchronized(sessionLock) { yuvStandbyDevice = device }
                     try {
                         val surfaces = buildList {
-                            add(reader.surface)
+                            previewSurface?.takeIf { it.isValid }?.let { add(it) }
+                            reader?.let { add(it.surface) }
                             jpegReader?.let { add(it.surface) }
+                        }
+                        if (surfaces.isEmpty()) {
+                            throw IllegalStateException("Concurrent standby has no valid output surface")
                         }
                         @Suppress("DEPRECATION")
                         device.createCaptureSession(
@@ -994,12 +1034,31 @@ class Camera2SpecialCapture(private val context: Context) {
                                         return
                                     }
                                     try {
-                                        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                            addTarget(reader.surface)
+                                        val standbyFpsRange = runCatching {
+                                            cameraManager.getCameraCharacteristics(openId)
+                                                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                                                ?.filter { targetFps in it }
+                                                ?.minByOrNull { it.upper - it.lower }
+                                        }.getOrNull()
+                                        val request = device.createCaptureRequest(
+                                            if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD
+                                            else CameraDevice.TEMPLATE_PREVIEW
+                                        ).apply {
+                                            previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                                            reader?.let { addTarget(it.surface) }
+                                            standbyFpsRange?.let {
+                                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                                            }
+                                            applyZoomToRequest(this, lens, initialZoomRatio)
                                             set(
                                                 CaptureRequest.CONTROL_AF_MODE,
-                                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                                if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                                             )
+                                            if (useRecordTemplate) {
+                                                set(CaptureRequest.CONTROL_CAPTURE_INTENT,
+                                                    CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
+                                            }
                                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                             set(
@@ -1008,10 +1067,18 @@ class Camera2SpecialCapture(private val context: Context) {
                                             )
                                         }.build()
                                         session.setRepeatingRequest(request, null, handler)
+                                        if (reader == null) {
+                                            synchronized(sessionLock) {
+                                                if (yuvStandbyDevice === device && yuvStandbySession === session) {
+                                                    yuvStandbyFirstFrameReceived = true
+                                                }
+                                            }
+                                        }
                                         Log.i(
                                             yuvTag,
                                             "Concurrent standby ready: camera=$openId lens=${lens.identityKey} " +
-                                                "${reader.width}x${reader.height} jpeg=${jpegReader != null} fps=$targetFps"
+                                                "preview=${previewSurface?.isValid == true} yuv=${reader?.width ?: 0}x${reader?.height ?: 0} " +
+                                                "jpeg=${jpegReader != null} fps=$targetFps"
                                         )
                                         onReady()
                                     } catch (t: Throwable) {
@@ -1095,6 +1162,7 @@ class Camera2SpecialCapture(private val context: Context) {
         lens: DetectedLensInfo,
         initialZoomRatio: Float,
         previewSurface: Surface?,
+        standbyPreviewSurface: Surface?,
         yuvSurface: Surface?,
         standbyYuvSurface: Surface?,
         includeYuvInRepeatingRequest: Boolean,
@@ -1124,13 +1192,16 @@ class Camera2SpecialCapture(private val context: Context) {
                 // TextureView surface is the sole repeating target. Re-check it here because
                 // PreviewView can invalidate its TextureView while CameraX is being unbound.
                 val validPreviewTarget = previewSurface?.takeIf { it.isValid }
+                val validStandbyPreviewTarget = standbyPreviewSurface?.takeIf { it.isValid }
                 val validYuvTarget = if (includeYuvInRepeatingRequest) {
                     yuvSurface?.takeIf { it.isValid }
                 } else null
                 val validStandbyYuvTarget = if (includeYuvInRepeatingRequest) {
                     standbyYuvSurface?.takeIf { it.isValid }
                 } else null
-                if (validPreviewTarget == null && validYuvTarget == null && validStandbyYuvTarget == null) {
+                if (validPreviewTarget == null && validStandbyPreviewTarget == null &&
+                    validYuvTarget == null && validStandbyYuvTarget == null
+                ) {
                     lastNativeSessionFailureDetails = buildString {
                         appendLine("Failure stage: CameraCaptureSession.onConfigured/no-valid-repeating-target")
                         appendLine("previewSurfacePresent=${previewSurface != null}")
@@ -1149,6 +1220,7 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
                 ).apply {
                     validPreviewTarget?.let { addTarget(it) }
+                    validStandbyPreviewTarget?.let { addTarget(it) }
                     validYuvTarget?.let { addTarget(it) }
                     validStandbyYuvTarget?.let { addTarget(it) }
                     set(
@@ -1278,6 +1350,7 @@ class Camera2SpecialCapture(private val context: Context) {
             oldImageThread = yuvImageThread; yuvImageThread = null
             yuvImageHandler = null
             yuvPreviewSurface = null
+            yuvStandbyPreviewSurface = null
             yuvLens = null
             yuvStandbyLens = null
             yuvStandbyUsesSeparateDevice = false
