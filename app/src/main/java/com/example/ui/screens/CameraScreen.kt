@@ -1326,7 +1326,7 @@ private fun CameraMainViewport(
                                             minZoom = effectiveZoomMin,
                                             maxZoom = state.hardwareCaps.maxZoom,
                                             backdropState = backdropState,
-                                            onZoomChange = viewModel::setZoomRatio,
+                                            onZoomChange = ::applyZoomFromUser,
                                             mainFocalMm = mainFocalMm,
                                             ultraWideFocalMm = uwFocalMm,
                                             onSwipeDownDismiss = viewModel::closePanel
@@ -1378,7 +1378,7 @@ private fun CameraMainViewport(
                                                     maxZoom = state.hardwareCaps.maxZoom,
                                                     onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
-                                        onDragZoomChange = viewModel::setZoomRatio,
+                                        onDragZoomChange = ::applyZoomFromUser,
                                                     rearLensOptions = state.hardwareCaps.rearLensOptions,
                                                     selectedRearLensIndex = state.selectedRearLensIndex,
                                                     onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
