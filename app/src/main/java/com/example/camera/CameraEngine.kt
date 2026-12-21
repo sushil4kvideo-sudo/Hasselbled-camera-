@@ -852,6 +852,8 @@ class CameraEngine(private val context: Context) {
         // Strict architecture split: Slow Motion & Time-Lapse ALWAYS use native Camera2 Surface -> MediaRecorder.
         // Zero YUV ImageReader, zero OpenGL frame processing, zero YUV-to-RGB conversion!
         if (nativeSurfaceMode != null) {
+            _instantPhotoPreviewActive.value = false
+            _instantNativePreviewVisible.value = false
             if (yuvPreviewView == null) {
                 onError("Native video preview surface is unavailable")
                 return
