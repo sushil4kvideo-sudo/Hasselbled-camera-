@@ -245,11 +245,12 @@ class CameraEngine(private val context: Context) {
         standbyLens: DetectedLensInfo,
         state: CameraUiState,
         displayRotationEnum: Int,
-        onReady: (primarySurface: Surface, standbySurface: Surface) -> Unit
+        onReady: (primarySurface: Surface?, standbySurface: Surface?) -> Unit
     ) {
         val view = latestInstantLensPreviewView ?: run {
             Log.w(lensTag, "Dual native preview view is not attached; using YUV-only preview fallback")
             _instantNativePreviewVisible.value = false
+            onReady(null, null)
             return
         }
         val mainLens: DetectedLensInfo
@@ -264,8 +265,9 @@ class CameraEngine(private val context: Context) {
                 ultraWideLens = standbyLens
             }
             else -> {
-                Log.w(lensTag, "Instant preview pair does not contain a verified ultra-wide lens")
+                Log.w(lensTag, "Instant preview pair does not contain a verified ultra-wide lens; YUV-only fallback")
                 _instantNativePreviewVisible.value = false
+                onReady(null, null)
                 return
             }
         }
@@ -292,6 +294,8 @@ class CameraEngine(private val context: Context) {
             val standbySurface = if (standbyLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
             if (!primarySurface.isValid || !standbySurface.isValid) {
                 Log.w(lensTag, "Dual native preview supplied an invalid Surface; keep YUV preview fallback")
+                _instantNativePreviewVisible.value = false
+                onReady(null, null)
                 return@providePreviewSurfaces
             }
             onReady(primarySurface, standbySurface)
@@ -867,6 +871,8 @@ class CameraEngine(private val context: Context) {
         }
 
         if (isVideo) {
+            _instantPhotoPreviewActive.value = false
+            _instantNativePreviewVisible.value = false
             if (yuvPreviewView == null) {
                 onError("Processed YUV preview view is unavailable")
                 return
@@ -918,6 +924,7 @@ class CameraEngine(private val context: Context) {
             }
         }
         _instantPhotoPreviewActive.value = false
+        _instantNativePreviewVisible.value = false
 
         val myGen = ++lensSwitchGen
 
@@ -1385,6 +1392,7 @@ class CameraEngine(private val context: Context) {
         onCameraReady: (() -> Unit)? = null
     ) {
         _instantPhotoPreviewActive.value = true
+        _instantNativePreviewVisible.value = false
         scope.launch {
             runCatching { unbindCameraXAndAwaitRelease(provider) }
                 .onFailure { Log.w(lensTag, "CameraX release before shared Photo YUV preview: ${it.message}") }
@@ -1558,6 +1566,7 @@ class CameraEngine(private val context: Context) {
         onCameraReady: (() -> Unit)? = null
     ) {
         val lens = activeLens
+        _instantNativePreviewVisible.value = false
         if (lens == null) {
             onError("No camera lens is available for processed YUV video preview")
             return
@@ -4037,6 +4046,7 @@ class CameraEngine(private val context: Context) {
         _instantPhotoPreviewActive.value = false
         _instantNativePreviewVisible.value = false
         _instantNativePreviewIsUltraWide.value = false
+        latestInstantLensPreviewView?.setActiveUltraWide(false)
         runCatching { latestInstantLensPreviewView?.releasePreviewSurfaces() }
         runCatching { gyroTracker.stop() }
         runCatching {
@@ -4083,6 +4093,7 @@ class CameraEngine(private val context: Context) {
         preview?.targetRotation = displayRotEnum
         imageCapture?.targetRotation = displayRotEnum
         val displayRotDeg = rotationEnumToDegrees(displayRotEnum)
+        latestInstantLensPreviewView?.updateDisplayRotation(displayRotEnum)
         val activeLens = if (state.isFrontCamera) {
             discoveryReport.frontLens
         } else {
