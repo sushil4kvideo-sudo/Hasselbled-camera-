@@ -184,6 +184,7 @@ class CameraEngine(private val context: Context) {
     val instantNativePreviewVisible: StateFlow<Boolean> = _instantNativePreviewVisible.asStateFlow()
     private val _instantNativePreviewIsUltraWide = MutableStateFlow(false)
     val instantNativePreviewIsUltraWide: StateFlow<Boolean> = _instantNativePreviewIsUltraWide.asStateFlow()
+    @Volatile private var instantPhotoLensSwitchPending = false
     private var boundInstantVideoSwitchEnabled: Boolean? = null
     private var activeYuvRecordingFps: Int = 30
     private var activeYuvRecordingOutputWidth: Int = 0
@@ -732,9 +733,14 @@ class CameraEngine(private val context: Context) {
             usingNativeCam2Session &&
             specialCapture.isInstantYuvInputReady()
 
-    fun switchRearLensInstantly(index: Int, targetZoomRatio: Float): Boolean {
+    fun switchRearLensInstantly(
+        index: Int,
+        targetZoomRatio: Float,
+        onComplete: ((Boolean) -> Unit)? = null
+    ): Boolean {
         val state = latestCameraUiState ?: return false
-        if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
+        if (instantPhotoLensSwitchPending ||
+            !state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
             !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady()
         ) return false
         val target = resolveActiveRearLens(index) ?: return false
@@ -749,30 +755,89 @@ class CameraEngine(private val context: Context) {
             .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
         val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
             (state.isVideoActive && state.flashMode == FlashMode.ON)
-        if (!specialCapture.applyNativeControls(
-                evIndex = evIndex,
-                torchOn = torchOn,
-                zoomRatio = targetZoomRatio.coerceAtLeast(1.0f)
-            )
-        ) {
-            // Do not show a destination TextureView if its active Camera2 request was rejected.
+        val zoom = targetZoomRatio.coerceAtLeast(1.0f)
+
+        fun restorePreviousLens() {
             specialCapture.switchActiveYuvInput(previousLens)
             activeNativeRearLens = previousLens
             latestYuvPreviewLens = previousLens
             setInstantNativePreviewSource(previousLens)
+        }
+
+        fun commitTargetLens() {
+            activeNativeRearLens = target
+            latestYuvPreviewLens = target
+            setInstantNativePreviewSource(target)
+            activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
+            boundLensKey = "rear_${target.identityKey}"
+            boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+            activePhysicalIdVerified = target.physicalId
+            lastLensSwitchError = null
+            lastAppliedZoomRatio = zoom
+        }
+
+        // Photo preview was freezing briefly because Camera2 replaced its repeating request
+        // synchronously from the UI thread. Dispatch this Photo-only request off-main; once the
+        // camera accepts it, reveal the already-streaming destination TextureView. Video keeps
+        // its proven synchronous path so recording handoff timing is unchanged.
+        if (!state.isVideoActive && onComplete != null) {
+            instantPhotoLensSwitchPending = true
+            scope.launch {
+                var requestAccepted = false
+                try {
+                    requestAccepted = withContext(Dispatchers.IO) {
+                        runCatching {
+                            specialCapture.applyNativeControls(
+                                evIndex = evIndex,
+                                torchOn = torchOn,
+                                zoomRatio = zoom
+                            )
+                        }.getOrDefault(false)
+                    }
+                    if (!requestAccepted) {
+                        restorePreviousLens()
+                        onComplete(false)
+                        return@launch
+                    }
+
+                    commitTargetLens()
+                    val caps = runCatching {
+                        withContext(Dispatchers.Default) { queryHardwareCapsNative(target) }
+                    }.getOrNull()
+                    if (caps != null) runCatching { onCapsCallback?.invoke(caps) }
+                    onComplete(true)
+                } catch (error: Throwable) {
+                    if (requestAccepted) {
+                        // The camera accepted its request; keep the valid target stream selected.
+                        commitTargetLens()
+                        onComplete(true)
+                    } else {
+                        restorePreviousLens()
+                        Log.w(lensTag, "Photo instant lens handoff failed before request acceptance", error)
+                        onComplete(false)
+                    }
+                } finally {
+                    instantPhotoLensSwitchPending = false
+                }
+            }
+            return true
+        }
+
+        if (!specialCapture.applyNativeControls(
+                evIndex = evIndex,
+                torchOn = torchOn,
+                zoomRatio = zoom
+            )
+        ) {
+            // Do not show a destination TextureView if its active Camera2 request was rejected.
+            restorePreviousLens()
+            onComplete?.invoke(false)
             return false
         }
 
-        activeNativeRearLens = target
-        latestYuvPreviewLens = target
-        setInstantNativePreviewSource(target)
-        activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
-        boundLensKey = "rear_${target.identityKey}"
-        boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
-        activePhysicalIdVerified = target.physicalId
-        lastLensSwitchError = null
-        lastAppliedZoomRatio = targetZoomRatio
+        commitTargetLens()
         runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(target)) }
+        onComplete?.invoke(true)
         return true
     }
 
