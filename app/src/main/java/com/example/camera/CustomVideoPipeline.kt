@@ -214,6 +214,48 @@ object YuvCropCalculator {
 }
 
 /**
+ * Center-crop the YUV texture to the encoder canvas aspect without stretching.
+ * Coordinates preserve the existing top-left image-row orientation used by the YUV shader.
+ */
+internal object YuvAspectCropCalculator {
+    fun textureCoordinates(
+        inputWidth: Int,
+        inputHeight: Int,
+        outputWidth: Int,
+        outputHeight: Int
+    ): FloatArray {
+        val fullFrame = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+        if (inputWidth <= 0 || inputHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) {
+            return fullFrame
+        }
+
+        val inputAspect = inputWidth.toFloat() / inputHeight
+        val outputAspect = outputWidth.toFloat() / outputHeight
+        if (kotlin.math.abs(inputAspect - outputAspect) < 0.0001f) return fullFrame
+
+        var left = 0f
+        var right = 1f
+        var top = 0f
+        var bottom = 1f
+        if (inputAspect > outputAspect) {
+            // Source is wider: crop equal portions from the left and right.
+            val visibleFraction = (outputAspect / inputAspect).coerceIn(0.01f, 1f)
+            val crop = (1f - visibleFraction) / 2f
+            left = crop
+            right = 1f - crop
+        } else {
+            // Source is taller: crop equal portions from the top and bottom.
+            val visibleFraction = (inputAspect / outputAspect).coerceIn(0.01f, 1f)
+            val crop = (1f - visibleFraction) / 2f
+            top = crop
+            bottom = 1f - crop
+        }
+
+        return floatArrayOf(left, bottom, right, bottom, left, top, right, top)
+    }
+}
+
+/**
  * Pure, testable helper enforcing strictly monotonic relative presentation timestamps.
  */
 class MonotonicPtsTracker(private val minStepNs: Long = 1_000_000L) {
@@ -1559,6 +1601,16 @@ class CustomVideoPipeline(private val context: Context) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
+            // Crop the real sensor texture to the MP4 canvas aspect. This is required for
+            // UHD made from 8 MP 4:3 input and also prevents any stretch distortion.
+            yuvTexCoordBuffer?.let { buffer ->
+                val cropCoords = YuvAspectCropCalculator.textureCoordinates(
+                    frame.width, frame.height, encoderWidth, encoderHeight
+                )
+                buffer.position(0)
+                buffer.put(cropCoords)
+                buffer.position(0)
+            }
             val eisOffset = calculateEisOffset(frame.timestampNs, frame.width, frame.height)
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = SystemClock.elapsedRealtime()
@@ -1566,8 +1618,8 @@ class CustomVideoPipeline(private val context: Context) {
             if (!nativeMatch && !loggedFirstGpuProcessed) {
                 Log.w(
                     tag,
-                    "RESOLUTION MISMATCH: camera supplied ${frame.width}x${frame.height} while encoder is ${encoderWidth}x${encoderHeight}. " +
-                        "Do NOT report this clip as native ${encoderWidth}x${encoderHeight} sensor input!"
+                    "Sensor YUV input ${frame.width}x${frame.height} differs from encoded MP4 canvas " +
+                        "${encoderWidth}x${encoderHeight}; GPU crop/scale is active. This is not native 4K sensor capture."
                 )
             }
 
