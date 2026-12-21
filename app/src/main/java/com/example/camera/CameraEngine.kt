@@ -18,6 +18,8 @@ import android.media.AudioManager
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
@@ -350,7 +352,7 @@ class CameraEngine(private val context: Context) {
                 if (cameraId == previousId) released.complete(Unit)
             }
         }
-        manager.registerAvailabilityCallback(ContextCompat.getMainExecutor(context), callback)
+        manager.registerAvailabilityCallback(callback, Handler(Looper.getMainLooper()))
         return try {
             provider.unbindAll()
             val confirmed = withTimeoutOrNull(1500L) {
