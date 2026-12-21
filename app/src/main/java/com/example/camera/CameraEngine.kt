@@ -154,6 +154,7 @@ class CameraEngine(private val context: Context) {
     private var boundAspectRatio: AspectRatioOption? = null
     private var boundVideoRes: VideoResolution? = null
     private var boundVideoFps: VideoFrameRate? = null
+    private var boundVideoStabilization: Boolean? = null
     private var boundHiRes: Boolean? = null
     private var boundUseGlLut: Boolean? = null
     private var boundPortraitActive: Boolean? = null
@@ -410,6 +411,7 @@ class CameraEngine(private val context: Context) {
             boundAspectRatio == ratio &&
             boundVideoRes == videoRes &&
             boundVideoFps == videoFps &&
+            boundVideoStabilization == state.settings.videoStabilization &&
             boundHiRes == isHiRes &&
             boundUseGlLut == useGlLut &&
             boundPortraitActive == isPortraitActive
@@ -471,6 +473,9 @@ class CameraEngine(private val context: Context) {
                         targetFps = targetFps,
                         displayRotationDegrees = displayRotDeg,
                         pipeline = null,
+                        videoStabilizationEnabled = isVideo &&
+                            state.settings.videoStabilization &&
+                            activeRearLens.supportsVideoStabilization,
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
                         includeYuvInRepeatingRequest = false,
@@ -493,6 +498,7 @@ class CameraEngine(private val context: Context) {
                                 boundAspectRatio = ratio
                                 boundVideoRes = videoRes
                                 boundVideoFps = videoFps
+                                boundVideoStabilization = state.settings.videoStabilization
                                 boundHiRes = isHiRes
                                 boundUseGlLut = useGlLut
                                 boundPortraitActive = isPortraitActive
@@ -690,6 +696,11 @@ class CameraEngine(private val context: Context) {
         val matchedVideoCfg = resolveVerifiedVideoConfig(targetLens, videoRes)
         val targetYuvSize = matchedVideoCfg?.let { Size(it.width, it.height) } ?: Size(1920, 1080)
         val yuvResSelector = ResolutionSelector.Builder()
+            // Keep the actual video input at 16:9. Without this constraint CameraX can
+            // negotiate a 4:3 YUV ImageAnalysis stream even while the UI says 16:9 video.
+            .setAspectRatioStrategy(
+                AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_NONE)
+            )
             .setResolutionStrategy(
                 ResolutionStrategy(targetYuvSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
             )
@@ -735,6 +746,7 @@ class CameraEngine(private val context: Context) {
             boundAspectRatio = ratio
             boundVideoRes = videoRes
             boundVideoFps = videoFps
+            boundVideoStabilization = state.settings.videoStabilization
             boundHiRes = isHiRes
             boundUseGlLut = useGlLut
             boundPortraitActive = isPortraitActive
@@ -820,8 +832,10 @@ class CameraEngine(private val context: Context) {
         requestedRes: VideoResolution
     ): SupportedVideoConfig? {
         val configs = lens?.supportedVideoConfigs.orEmpty()
-        return configs.firstOrNull { it.resolution == requestedRes }
-            ?: configs.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        // Never silently substitute a smaller/larger mode for the resolution explicitly selected.
+        return configs.firstOrNull {
+            it.resolution == requestedRes && it.verifiedYuvStream
+        }
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -2025,22 +2039,44 @@ class CameraEngine(private val context: Context) {
             return
         }
 
-        val needNativePhysicalSession = !state.isFrontCamera &&
+        val requiresPhysicalIdSession = !state.isFrontCamera &&
             requiresNativeCamera2LensSession(targetLens)
 
-        // On CameraX path, prefer the actual negotiated ImageAnalysis resolution over theoretical config
-        val negotiatedCamXSize = if (!needNativePhysicalSession) {
+        // CameraX may silently negotiate a smaller YUV stream than the one requested by its
+        // ResolutionSelector. Never use that smaller size as the encoder size for a selected 4K mode.
+        val cameraXAnalysisSize = if (!requiresPhysicalIdSession) {
             yuvImageAnalysis?.resolutionInfo?.resolution
         } else null
-        val targetW = negotiatedCamXSize?.width ?: matchedConfig.width
-        val targetH = negotiatedCamXSize?.height ?: matchedConfig.height
+        val cameraXMatchesRequested = cameraXAnalysisSize?.let {
+            it.width == matchedConfig.width && it.height == matchedConfig.height
+        } == true
+
+        // If CameraX cannot deliver the exact YUV dimensions, reopen the rear sensor through
+        // Camera2 ImageReader at the exact verified stream size instead of exporting 1080p/4:3.
+        val needNativePhysicalSession = requiresPhysicalIdSession ||
+            (!state.isFrontCamera && targetLens != null && !cameraXMatchesRequested)
+
+        if (state.isFrontCamera && !cameraXMatchesRequested) {
+            val actual = cameraXAnalysisSize?.let { "${it.width}x${it.height}" } ?: "unavailable"
+            val msg = "Front camera YUV stream is ${actual}; exact ${matchedConfig.width}x${matchedConfig.height} is required. No lower-resolution MP4 was created."
+            Log.e(yuvTag, msg)
+            onError(msg)
+            return
+        }
+
+        val negotiatedCamXSize = if (!needNativePhysicalSession) cameraXAnalysisSize else null
+        val targetW = if (needNativePhysicalSession) matchedConfig.width
+            else negotiatedCamXSize?.width ?: matchedConfig.width
+        val targetH = if (needNativePhysicalSession) matchedConfig.height
+            else negotiatedCamXSize?.height ?: matchedConfig.height
         val requestedResLabel = "${state.videoResolution.label} (${matchedConfig.width}x${matchedConfig.height})"
-        requestedVsActualVideoSummary = if (negotiatedCamXSize != null &&
-            (negotiatedCamXSize.width != matchedConfig.width || negotiatedCamXSize.height != matchedConfig.height)
-        ) {
-            "req=${matchedConfig.width}x${matchedConfig.height} -> camx=${negotiatedCamXSize.width}x${negotiatedCamXSize.height}"
-        } else {
-            "req=${matchedConfig.width}x${matchedConfig.height} -> enc=${targetW}x${targetH}"
+        requestedVsActualVideoSummary = when {
+            needNativePhysicalSession ->
+                "req=${matchedConfig.width}x${matchedConfig.height} -> Camera2-YUV-exact=${targetW}x${targetH}"
+            negotiatedCamXSize != null &&
+                (negotiatedCamXSize.width != matchedConfig.width || negotiatedCamXSize.height != matchedConfig.height) ->
+                "req=${matchedConfig.width}x${matchedConfig.height} -> camx=${negotiatedCamXSize.width}x${negotiatedCamXSize.height}"
+            else -> "req=${matchedConfig.width}x${matchedConfig.height} -> enc=${targetW}x${targetH}"
         }
 
         val targetFps = if (matchedConfig.supportedFps.contains(state.videoFrameRate)) {
@@ -2170,6 +2206,8 @@ class CameraEngine(private val context: Context) {
                                 targetFps = targetFps,
                                 displayRotationDegrees = displayRotDeg,
                                 pipeline = yuvVideoPipeline,
+                                videoStabilizationEnabled = state.settings.videoStabilization &&
+                                    targetLens.supportsVideoStabilization,
                                 includeYuvOutput = true,
                                 includeJpegOutput = false,
                                 onActivePhysicalId = { physId ->
