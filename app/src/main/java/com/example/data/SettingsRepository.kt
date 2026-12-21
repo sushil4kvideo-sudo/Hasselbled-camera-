@@ -42,6 +42,9 @@ class SettingsRepository(private val context: Context) {
         val VIDEO_STABILIZATION = booleanPreferencesKey("video_stabilization")
         val RECORD_AUDIO = booleanPreferencesKey("record_audio")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
+        val VIDEO_NOISE_REDUCTION_LEVEL = intPreferencesKey("video_noise_reduction_level")
+        val VIDEO_SHARPNESS_LEVEL = intPreferencesKey("video_sharpness_level")
+        val VIDEO_INSTANT_LENS_SWITCH = booleanPreferencesKey("video_instant_lens_switch")
         val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
         val PRO_VIDEO_LOG_PROFILE = stringPreferencesKey("pro_video_log_profile")
         val PRO_VIDEO_10BIT_HEVC = booleanPreferencesKey("pro_video_10bit_hevc")
@@ -86,6 +89,9 @@ class SettingsRepository(private val context: Context) {
             videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
             recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+            videoNoiseReductionLevel = (prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] ?: 2).coerceIn(0, 4),
+            videoSharpnessLevel = (prefs[Keys.VIDEO_SHARPNESS_LEVEL] ?: 1).coerceIn(0, 4),
+            videoInstantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: false,
             uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
             proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
             proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
@@ -132,6 +138,9 @@ class SettingsRepository(private val context: Context) {
                 videoStabilization = prefs[Keys.VIDEO_STABILIZATION] ?: true,
                 recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
                 hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+            videoNoiseReductionLevel = (prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] ?: 2).coerceIn(0, 4),
+            videoSharpnessLevel = (prefs[Keys.VIDEO_SHARPNESS_LEVEL] ?: 1).coerceIn(0, 4),
+            videoInstantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: false,
                 uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
                 proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
                 proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
@@ -166,6 +175,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.VIDEO_STABILIZATION] = next.videoStabilization
             prefs[Keys.RECORD_AUDIO] = next.recordAudio
             prefs[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
+            prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] = next.videoNoiseReductionLevel.coerceIn(0, 4)
+            prefs[Keys.VIDEO_SHARPNESS_LEVEL] = next.videoSharpnessLevel.coerceIn(0, 4)
+            prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] = next.videoInstantLensSwitchEnabled
             prefs[Keys.UI_SCALE_PERCENT] = next.uiScalePercent.coerceIn(50, 150)
             prefs[Keys.PRO_VIDEO_LOG_PROFILE] = next.proVideoLogProfile
             prefs[Keys.PRO_VIDEO_10BIT_HEVC] = next.proVideo10BitHevc
