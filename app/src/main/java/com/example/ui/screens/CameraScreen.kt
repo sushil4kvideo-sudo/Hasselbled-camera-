@@ -946,7 +946,8 @@ private fun CameraMainViewport(
 
     val handoffEnvelope = kotlin.math.sin(kotlin.math.PI * previewHandoffProgress.value)
         .toFloat().coerceIn(0f, 1f)
-    val previewHandoffScale = kotlin.math.exp(handoffLogZoomDelta * 0.34f * handoffEnvelope)
+    // Keep the preview at native scale during sensor handoff; the retained frame handles continuity.
+    val previewHandoffScale = 1f
     val previewHandoffAlpha = 1f - (0.12f * handoffEnvelope)
 
     // Measured root bounds for continuous liquid-glass pill-to-menu morph animations
@@ -1148,7 +1149,7 @@ private fun CameraMainViewport(
                     )
                 }
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = lensHandoffSnapshotVisible,
                     modifier = Modifier.fillMaxSize(),
                     enter = EnterTransition.None,
