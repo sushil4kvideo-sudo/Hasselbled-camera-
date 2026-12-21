@@ -1556,12 +1556,25 @@ class CustomVideoPipeline(private val context: Context) {
         // SENSOR_INFO_TIMESTAMP_SOURCE can be UNKNOWN. Calibrate one stable epoch offset from
         // the first image callback instead of comparing unrelated absolute nanosecond clocks.
         val mappedMotionTimestampNs = synchronized(eisClockLock) {
-            val offset = cameraToElapsedRealtimeOffsetNs
-                ?: (realtimeAtIngestNs - timestampNs).also {
-                    cameraToElapsedRealtimeOffsetNs = it
-                    Log.i(tag, "EIS clock bridge calibrated camera->elapsedRealtime offset=${it / 1_000_000L}ms")
-                }
-            timestampNs + offset
+            val candidateOffset = realtimeAtIngestNs - timestampNs
+            val currentOffset = cameraToElapsedRealtimeOffsetNs
+            val currentMapped = currentOffset?.let { timestampNs + it }
+            // A camera device / physical sensor can reset its timestamp epoch during lens
+            // handoff. Rebase only on a large discontinuity; normal callback jitter is ignored.
+            val needsRebase = currentMapped == null ||
+                kotlin.math.abs(currentMapped - realtimeAtIngestNs) > 250_000_000L
+            val offset = if (needsRebase) {
+                cameraToElapsedRealtimeOffsetNs = candidateOffset
+                Log.i(
+                    tag,
+                    "EIS camera clock bridge ${if (currentOffset == null) "calibrated" else "re-based"} " +
+                        "offset=${candidateOffset / 1_000_000L}ms"
+                )
+                candidateOffset
+            } else {
+                currentOffset
+            }
+            timestampNs + offset!!
         }
         val uvW = cropW / 2
         val uvH = cropH / 2
