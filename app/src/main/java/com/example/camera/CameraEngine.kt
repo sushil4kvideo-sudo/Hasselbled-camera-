@@ -56,12 +56,14 @@ import com.example.data.PrimaryMode
 import com.example.data.RearLensUiOption
 import com.example.data.VideoFrameRate
 import com.example.data.VideoResolution
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -296,7 +298,7 @@ class CameraEngine(private val context: Context) {
             appendLine("mode=${state.primaryMode} moreMode=${state.activeMoreSubMode}")
             appendLine("aspectRatio=${state.effectiveAspectRatio} PRIVATE preview target=${previewSize.width}x${previewSize.height}")
             appendLine("previewSurface=${if (useGlPreview) "GL-provided Surface" else "TextureView SurfaceTexture"}")
-            appendLine("YUV output=OFF in preview; recording target would be ${yuvWidth}x${yuvHeight} @ ${targetFps}fps")
+            appendLine("YUV session output=${if (!state.isVideoActive) "registered beside preview at ${previewSize.width}x${previewSize.height}; not a repeating target" else "OFF in idle preview; recording target ${yuvWidth}x${yuvHeight} @ ${targetFps}fps"}")
             appendLine("JPEG output=OFF in preview")
             appendLine("physical OutputConfiguration ID=${if (physicalRouting) lens.physicalId else "not set"}")
             appendLine("--------------------------------------------------")
@@ -316,6 +318,44 @@ class CameraEngine(private val context: Context) {
             appendLine("- onConfigureFailed does not expose the HAL vendor error code or Throwable cause.")
             appendLine("- Compare logical and physical SurfaceTexture/YUV/JPEG output maps above.")
             appendLine("- A physical ID listed by a logical camera does not prove third-party physical OutputConfiguration is allowed.")
+        }
+    }
+
+    /**
+     * CameraX unbindAll() returns before CameraService necessarily releases its device.
+     * Wait for the prior public Camera2 ID to become available before opening a probed
+     * hidden camera, avoiding an overlapping CameraX/native Camera2 session handoff.
+     */
+    private suspend fun unbindCameraXAndAwaitRelease(provider: ProcessCameraProvider): String {
+        val previousId = camera?.let { cam ->
+            runCatching { Camera2CameraInfo.from(cam.cameraInfo).cameraId }.getOrNull()
+        }
+        if (previousId.isNullOrBlank()) {
+            provider.unbindAll()
+            return "No active CameraX Camera instance to await"
+        }
+
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val released = CompletableDeferred<Unit>()
+        val callback = object : CameraManager.AvailabilityCallback() {
+            override fun onCameraAvailable(cameraId: String) {
+                if (cameraId == previousId) released.complete(Unit)
+            }
+        }
+        manager.registerAvailabilityCallback(ContextCompat.getMainExecutor(context), callback)
+        return try {
+            provider.unbindAll()
+            val confirmed = withTimeoutOrNull(1500L) {
+                released.await()
+                true
+            } ?: false
+            if (confirmed) {
+                "CameraX camera $previousId reported available after unbind"
+            } else {
+                "CameraX camera $previousId release was not confirmed within 1500ms"
+            }
+        } finally {
+            manager.unregisterAvailabilityCallback(callback)
         }
     }
 
@@ -378,7 +418,8 @@ class CameraEngine(private val context: Context) {
             // Route preview + YUV to the exact same physical sub-camera. In video mode,
             // omit the unused full-resolution JPEG output: some OEM HALs reject that 3-stream
             // physical-camera combination. Photo mode retains JPEG for native still capture.
-            provider.unbindAll()
+            val cameraReleaseSummary = unbindCameraXAndAwaitRelease(provider)
+            Log.i(lensTag, "Native hidden-lens handoff: $cameraReleaseSummary")
             camera = null
             preview = null
             imageCapture = null
@@ -411,13 +452,18 @@ class CameraEngine(private val context: Context) {
                     specialCapture.startNativeYuvVideoSession(
                         lens = activeRearLens,
                         previewSurface = previewSurface,
-                        yuvWidth = streamW,
-                        yuvHeight = streamH,
+                        // Match Camera Pro's Photo session: register a supported YUV output
+                        // next to preview, but do not target it in the repeating request.
+                        // Still JPEG capture remains in the dedicated JPEG-only session.
+                        yuvWidth = if (!isVideo) previewSize.width else streamW,
+                        yuvHeight = if (!isVideo) previewSize.height else streamH,
                         targetFps = targetFps,
                         displayRotationDegrees = displayRotDeg,
                         pipeline = null,
-                        includeYuvOutput = false,
+                        includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
+                        includeYuvInRepeatingRequest = isVideo,
+                        useRecordTemplate = isVideo,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
                                 activePhysicalIdVerified = physId

@@ -108,6 +108,8 @@ class Camera2SpecialCapture(private val context: Context) {
         pipeline: CustomVideoPipeline?,
         includeYuvOutput: Boolean = true,
         includeJpegOutput: Boolean = true,
+        includeYuvInRepeatingRequest: Boolean = true,
+        useRecordTemplate: Boolean = true,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: (() -> Unit)? = null,
         onStarted: () -> Unit,
@@ -202,7 +204,9 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvTag,
             "Opening native Camera2 session: openId=$openCameraId physicalId=${lens.physicalId} " +
                 "physicalRouting=$usePhysicalRouting preview=${previewSurface != null && previewSurface.isValid} " +
-                "yuvEnabled=$includeYuvOutput yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps jpeg=${jpegReader != null} rotHint=$rotHint"
+                "yuvEnabled=$includeYuvOutput yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps " +
+                "yuvRepeating=$includeYuvInRepeatingRequest recordTemplate=$useRecordTemplate " +
+                "jpeg=${jpegReader != null} rotHint=$rotHint"
         )
 
         try {
@@ -250,6 +254,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                         device = device,
                                         previewSurface = previewSurface,
                                         yuvSurface = reader?.surface,
+                                        includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
+                                        useRecordTemplate = useRecordTemplate,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
@@ -272,6 +278,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                         device = device,
                                         previewSurface = previewSurface,
                                         yuvSurface = reader?.surface,
+                                        includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
+                                        useRecordTemplate = useRecordTemplate,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = null,
@@ -490,6 +498,8 @@ class Camera2SpecialCapture(private val context: Context) {
         device: CameraDevice,
         previewSurface: Surface?,
         yuvSurface: Surface?,
+        includeYuvInRepeatingRequest: Boolean,
+        useRecordTemplate: Boolean,
         targetFps: Int,
         handler: Handler,
         requestedPhysicalId: String?,
@@ -508,17 +518,17 @@ class Camera2SpecialCapture(private val context: Context) {
             try {
                 var lastPhysReported: String? = null
                 val req = device.createCaptureRequest(
-                    if (yuvSurface != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                    if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
                 ).apply {
                     if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
-                    yuvSurface?.let { addTarget(it) }
+                    if (includeYuvInRepeatingRequest) yuvSurface?.let { addTarget(it) }
                     set(
                         CaptureRequest.CONTROL_AF_MODE,
-                        if (yuvSurface != null) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                        if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                         else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                     )
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    if (yuvSurface != null) {
+                    if (useRecordTemplate && yuvSurface != null) {
                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
@@ -571,7 +581,9 @@ class Camera2SpecialCapture(private val context: Context) {
                 appendLine("requestedPhysicalId=${requestedPhysicalId ?: "none"}")
                 appendLine("preview=$previewState")
                 appendLine("previewSurfaceValid=${previewSurface?.isValid == true}")
-                appendLine("YUV=$yuvState; YUV surface attached=${yuvSurface != null}")
+                appendLine("YUV=$yuvState; YUV output attached=${yuvSurface != null}")
+                appendLine("YUV in repeating request=$includeYuvInRepeatingRequest")
+                appendLine("record template=$useRecordTemplate")
                 appendLine("JPEG=$jpegState")
                 appendLine("Android API=${Build.VERSION.SDK_INT}")
                 appendLine("sessionClass=${session.javaClass.name}")
