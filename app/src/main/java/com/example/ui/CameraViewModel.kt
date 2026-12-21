@@ -222,7 +222,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 lastLensSwitchDiagnostic = diagnosticReport
             )
         }
-        showToast("Lens switch failed — detailed Camera2 diagnostics opened")
+        showToast("Lens switch diagnostic saved in Settings → Diagnostics")
     }
 
     fun dismissLensSwitchDiagnostics() {
