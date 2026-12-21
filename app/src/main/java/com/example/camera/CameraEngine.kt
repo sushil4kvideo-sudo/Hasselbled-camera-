@@ -350,7 +350,7 @@ class CameraEngine(private val context: Context) {
         if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera) return null
         val standbyType = when (selectedLens.lensType) {
             LensType.ULTRA_WIDE -> LensType.WIDE_MAIN
-            LensType.WIDE_MAIN, LensType.WIDE -> LensType.ULTRA_WIDE
+            LensType.WIDE_MAIN -> LensType.ULTRA_WIDE
             else -> return null
         }
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
