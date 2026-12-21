@@ -1093,8 +1093,8 @@ private fun CameraMainViewport(
                                         state = state,
                                         onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
                                         onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
-                                        onSelectZoom = ::animateZoomStopTo,
-                                        onSelectRearLens = ::selectRearLensWithTransition,
+                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                         onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
                                     )
                                 } else {
@@ -1102,11 +1102,11 @@ private fun CameraMainViewport(
                                         zoomRatio = state.zoomRatio,
                                         minZoom = state.hardwareCaps.minZoom,
                                         maxZoom = state.hardwareCaps.maxZoom,
-                                        onSelectZoom = ::animateZoomStopTo,
+                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                         onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
                                         rearLensOptions = state.hardwareCaps.rearLensOptions,
                                         selectedRearLensIndex = state.selectedRearLensIndex,
-                                        onSelectRearLens = ::selectRearLensWithTransition
+                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
                                     )
                                 }
                             }
@@ -1247,8 +1247,8 @@ private fun CameraMainViewport(
                                                     state = state,
                                                     onSelectControlMode = viewModel::setMasterControlMode,
                                                     onToggleAutoNight = viewModel::toggleMasterAutoNight,
-                                                    onSelectZoom = ::animateZoomStopTo,
-                                                    onSelectRearLens = ::selectRearLensWithTransition,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                                     onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
                                                     onOpenStylePicker = { viewModel.togglePanel(ActivePanel.MASTER_STYLE_PICKER) }
                                                 )
@@ -1258,8 +1258,8 @@ private fun CameraMainViewport(
                                                     state = state,
                                                     onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
                                                     onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
-                                                    onSelectZoom = ::animateZoomStopTo,
-                                                    onSelectRearLens = ::selectRearLensWithTransition,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                                     onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
                                                 )
                                             }
@@ -1268,11 +1268,11 @@ private fun CameraMainViewport(
                                                     zoomRatio = state.zoomRatio,
                                                     minZoom = state.hardwareCaps.minZoom,
                                                     maxZoom = state.hardwareCaps.maxZoom,
-                                                    onSelectZoom = ::animateZoomStopTo,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
                                                     rearLensOptions = state.hardwareCaps.rearLensOptions,
                                                     selectedRearLensIndex = state.selectedRearLensIndex,
-                                                    onSelectRearLens = ::selectRearLensWithTransition,
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                                     bottomAligned = !isPro,
                                                     modifier = Modifier.padding(bottom = if (isPro) 2.dp else 0.dp)
                                                 )
