@@ -94,6 +94,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     private var uFace1Loc = -1           // xy=center, zw=halfSize
     private var uFaceCountLoc = -1
     private var uBokehLevelLoc = -1
+    private var uBokehStyleLoc = -1
     private var uMaskTexLoc = -1
     private var uMaskValidLoc = -1
     private var aPosLoc = -1
@@ -117,6 +118,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         val masterStyle: MasterStylePreset? = null,
         val faceBeautyLevel: Float = 0.0f,
         val bokehLevel: Float = 0.0f,
+        val bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
         val trackedFaces: List<NormalizedFaceRect> = emptyList()
     )
 
@@ -180,7 +182,8 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     fun updatePortraitEffects(
         beautyLevel: Float,
         bokehLevel: Float,
-        trackedFaces: List<NormalizedFaceRect>
+        trackedFaces: List<NormalizedFaceRect>,
+        bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL
     ) {
         val prev = paramsRef.get()
         paramsRef.set(
@@ -190,6 +193,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 masterStyle = null,
                 faceBeautyLevel = beautyLevel.coerceIn(0f, 1f),
                 bokehLevel = bokehLevel.coerceIn(0f, 1f),
+                bokehStyle = bokehStyle,
                 trackedFaces = trackedFaces
             )
         )
@@ -408,6 +412,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
         uFace1Loc = GLES20.glGetUniformLocation(program, "uFace1")
         uFaceCountLoc = GLES20.glGetUniformLocation(program, "uFaceCount")
         uBokehLevelLoc = GLES20.glGetUniformLocation(program, "uBokehLevel")
+        uBokehStyleLoc = GLES20.glGetUniformLocation(program, "uBokehStyle")
         uMaskTexLoc = GLES20.glGetUniformLocation(program, "uMaskTex")
         uMaskValidLoc = GLES20.glGetUniformLocation(program, "uMaskValid")
 
@@ -491,7 +496,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             val p = paramsRef.get()
             if (p.applyLut && p.lutData != null && p.lutKey != uploadedLutKey) {
                 val atlas = p.lutData.packTo2DAtlasRgba8()
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.LUT_3D))
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
                 GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
                 GLES20.glTexImage2D(
@@ -512,7 +517,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 buf.clear()
                 buf.put(maskFrame.alphaBytes, 0, expected)
                 buf.position(0)
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+                GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
                 GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
                 GLES20.glTexSubImage2D(
@@ -537,17 +542,17 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
             GLES20.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
 
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.OES_CAMERA))
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
-            GLES20.glUniform1i(uCameraTexLoc, 0)
+            GLES20.glUniform1i(uCameraTexLoc, VideoTextureUnits.OES_CAMERA)
 
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.LUT_3D))
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
-            GLES20.glUniform1i(uLutTexLoc, 1)
+            GLES20.glUniform1i(uLutTexLoc, VideoTextureUnits.LUT_3D)
 
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
-            GLES20.glUniform1i(uMaskTexLoc, 2)
+            GLES20.glUniform1i(uMaskTexLoc, VideoTextureUnits.PORTRAIT_MASK)
             GLES20.glUniform1f(uMaskValidLoc, if (hasUploadedMask) 1f else 0f)
 
             GLES20.glUniform1i(uLogModeLoc, p.logProfile.shaderMode)
@@ -576,6 +581,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
 
             GLES20.glUniform1f(uBeautyLevelLoc, p.faceBeautyLevel)
             GLES20.glUniform1f(uBokehLevelLoc, p.bokehLevel)
+            if (uBokehStyleLoc >= 0) GLES20.glUniform1f(uBokehStyleLoc, p.bokehStyle.shaderFactor)
             val fCount = p.trackedFaces.size.coerceAtMost(2)
             GLES20.glUniform1i(uFaceCountLoc, fCount)
             if (fCount >= 1) {
@@ -838,6 +844,7 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             uniform vec3 uStyleHiTint;
             uniform float uBeautyLevel;
             uniform float uBokehLevel;
+            uniform float uBokehStyle;
             uniform sampler2D uMaskTex;
             uniform float uMaskValid;
             uniform mat4 uTexMatrix;
@@ -885,15 +892,17 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                     }
                 }
 
-                // TRUE Two-Layer AI Portrait Bokeh (foreground-excluded 12-tap Golden-Angle disc)
+                // TRUE Two-Layer AI Portrait Bokeh (foreground-excluded 12-tap Golden-Angle disc with optical highlight shaping)
                 // Only activates when a REAL LiteRT AI segmentation mask has been uploaded (zero fake blur!).
                 if (uBokehLevel > 0.05 && uMaskValid > 0.5) {
                     float fgAlpha = texture2D(uMaskTex, vScreenUv).r;
-                    float bgMask = clamp(1.0 - fgAlpha, 0.0, 1.0);
-                    if (bgMask > 0.03) {
+                    float bgMask = smoothstep(0.04, 0.96, clamp(1.0 - fgAlpha, 0.0, 1.0));
+                    if (bgMask > 0.02) {
                         // Subtle upper-background perspective falloff (distant sky/wall blurs softer)
                         float persp = mix(1.0, 0.78, clamp(vScreenUv.y, 0.0, 1.0));
-                        float radiusUv = (0.008 + uBokehLevel * 0.022) * persp * mix(0.65, 1.0, bgMask);
+                        float styleRadius = mix(0.88, 1.24, uBokehStyle);
+                        float radiusUv = (0.008 + uBokehLevel * 0.022) * persp * styleRadius * mix(0.65, 1.0, bgMask);
+                        float specGain = mix(0.35, 1.25, uBokehStyle);
                         // Foreground-excluded accumulation prevents color halo bleeding around hair & shoulders
                         float selfBgW = bgMask * bgMask + 0.015;
                         vec3 accum = baseRgb * selfBgW;
@@ -919,12 +928,17 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                             vec2 tapCam = (uTexMatrix * vec4(tapScr.x, 1.0 - tapScr.y, 0.0, 1.0)).xy;
                             float tapFg = texture2D(uMaskTex, tapScr).r;
                             float tapBg = 1.0 - tapFg;
-                            float w = tapBg * tapBg + 0.004;
-                            accum += texture2D(uCameraTex, tapCam).rgb * w;
+                            vec3 tapCol = texture2D(uCameraTex, tapCam).rgb;
+                            float lum = dot(tapCol, vec3(0.2126, 0.7152, 0.0722));
+                            float specT = clamp((lum - 0.70) / 0.30, 0.0, 1.0);
+                            float specBoost = 1.0 + specT * specT * specGain;
+                            float w = (tapBg * tapBg + 0.004) * specBoost;
+                            accum += tapCol * w;
                             wSum += w;
                         }
                         vec3 bokehRgb = accum / max(wSum, 0.001);
-                        workRgb = mix(workRgb, bokehRgb, clamp(bgMask * uBokehLevel * 0.96, 0.0, 0.96));
+                        float styleMax = mix(0.90, 0.98, uBokehStyle);
+                        workRgb = mix(workRgb, bokehRgb, clamp(bgMask * uBokehLevel * styleMax, 0.0, styleMax));
                     }
                 }
 

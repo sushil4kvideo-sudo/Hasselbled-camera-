@@ -638,7 +638,9 @@ fun PortraitAperturePanel(
     onSwitchToPhoto: () -> Unit,
     onSwitchToVideo: () -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bokehStyle: com.example.camera.PortraitBokehStyle = com.example.camera.PortraitBokehStyle.NATURAL,
+    onBokehStyleChange: (com.example.camera.PortraitBokehStyle) -> Unit = {}
 ) {
     val fStop = portraitBlurToFStop(blurLevel)
 
@@ -659,13 +661,22 @@ fun PortraitAperturePanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "${stringResource(R.string.portrait_aperture_title)} · ƒ $fStop",
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    color = PrimaryWhite
-                )
+                Column {
+                    Text(
+                        text = stringResource(R.string.portrait_aperture_title),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = PrimaryWhite
+                    )
+                    Text(
+                        text = stringResource(R.string.portrait_aperture_simulated, fStop),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 11.5.sp,
+                        color = SubtleWhite
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
@@ -692,6 +703,43 @@ fun PortraitAperturePanel(
                     .fillMaxWidth()
                     .testTag("portrait_bokeh_slider")
             )
+
+            // Bokeh rendering style selector (Natural vs Creamy optical disc shaping)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val styles = listOf(
+                    com.example.camera.PortraitBokehStyle.NATURAL to stringResource(R.string.portrait_bokeh_natural),
+                    com.example.camera.PortraitBokehStyle.CREAMY to stringResource(R.string.portrait_bokeh_creamy)
+                )
+                styles.forEach { (style, label) ->
+                    val selected = bokehStyle == style
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (selected) AccentOrange.copy(alpha = 0.22f) else Color(0x24FFFFFF))
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) AccentOrange else Color(0x30FFFFFF),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .clickable { onBokehStyleChange(style) }
+                            .testTag("portrait_bokeh_style_${style.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.5.sp,
+                            color = if (selected) AccentOrange else PrimaryWhite
+                        )
+                    }
+                }
+            }
 
             // Photo / Video Portrait mode switch using exact same visual language
             Row(

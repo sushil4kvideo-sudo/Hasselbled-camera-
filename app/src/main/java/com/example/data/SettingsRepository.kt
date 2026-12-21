@@ -59,6 +59,7 @@ class SettingsRepository(private val context: Context) {
         val MASTER_STYLE_ID = stringPreferencesKey("master_style_id")
         val MASTER_AUTO_NIGHT = booleanPreferencesKey("master_auto_night")
         val PORTRAIT_FACE_BEAUTY = floatPreferencesKey("portrait_face_beauty_level")
+        val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data.map { prefs ->
@@ -105,7 +106,9 @@ class SettingsRepository(private val context: Context) {
             masterFormat = prefs[Keys.MASTER_FORMAT] ?: MasterFormat.JPEG.name,
             masterStyleId = prefs[Keys.MASTER_STYLE_ID] ?: MasterStyleRegistry.ID_NATURAL,
             masterAutoNight = prefs[Keys.MASTER_AUTO_NIGHT] ?: false,
-            portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f)
+            portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f),
+            portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
+                ?: com.example.camera.PortraitBokehStyle.NATURAL.name
         )
     }
 
@@ -154,7 +157,9 @@ class SettingsRepository(private val context: Context) {
                 masterFormat = prefs[Keys.MASTER_FORMAT] ?: MasterFormat.JPEG.name,
                 masterStyleId = prefs[Keys.MASTER_STYLE_ID] ?: MasterStyleRegistry.ID_NATURAL,
                 masterAutoNight = prefs[Keys.MASTER_AUTO_NIGHT] ?: false,
-                portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f)
+                portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f),
+                portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
+                    ?: com.example.camera.PortraitBokehStyle.NATURAL.name
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -192,6 +197,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.MASTER_STYLE_ID] = next.masterStyleId
             prefs[Keys.MASTER_AUTO_NIGHT] = next.masterAutoNight
             prefs[Keys.PORTRAIT_FACE_BEAUTY] = next.portraitFaceBeautyLevel.coerceIn(0f, 1f)
+            prefs[Keys.PORTRAIT_BOKEH_STYLE] = next.portraitBokehStyle
         }
     }
 

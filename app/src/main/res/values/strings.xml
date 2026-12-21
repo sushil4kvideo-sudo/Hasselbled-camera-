@@ -122,6 +122,9 @@
     <string name="face_beauty_title">Face Beauty</string>
     <string name="face_beauty_off">Off</string>
     <string name="portrait_aperture_title">Portrait Bokeh</string>
+    <string name="portrait_aperture_simulated">Simulated ƒ %1$s</string>
+    <string name="portrait_bokeh_natural">Natural</string>
+    <string name="portrait_bokeh_creamy">Creamy</string>
     <string name="portrait_mode_photo">Photo</string>
     <string name="portrait_mode_video">Video</string>
     <string name="quick_beauty">Beauty</string>

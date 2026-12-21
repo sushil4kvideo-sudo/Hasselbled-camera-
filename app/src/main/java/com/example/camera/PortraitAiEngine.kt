@@ -22,6 +22,8 @@ import kotlin.math.roundToInt
 
 /**
  * Snapshot of a stabilized AI segmentation mask ready for zero-stall GPU texture upload.
+ * Carries source frame timestamp, lens key, rotation, and mirror metadata so shaders always
+ * sample the mask using the exact coordinate space in which it was computed.
  */
 class PortraitMaskFrame(
     val width: Int,
@@ -29,17 +31,34 @@ class PortraitMaskFrame(
     val alphaBytes: ByteArray,
     val sequence: Long,
     val inferenceMs: Float,
-    val acceleratorLabel: String
+    val acceleratorLabel: String,
+    val frameTimestampNs: Long = 0L,
+    val lensKey: String = "",
+    val rotationDegrees: Int = 0,
+    val mirrorHorizontal: Boolean = false
+)
+
+/**
+ * Result of Portrait Photo AI processing with honest status reporting so the UI never claims
+ * portrait bokeh was applied when segmentation was unavailable or failed.
+ */
+data class PortraitCaptureResult(
+    val bitmap: Bitmap,
+    val applied: Boolean,
+    val modelUsed: String? = null,
+    val acceleratorUsed: String? = null,
+    val inferenceMs: Float = 0f,
+    val statusMessage: String = ""
 )
 
 /**
  * Production On-Device Two-Layer AI Portrait Engine powered by LiteRT 2.3.0 (GPU + CPU/XNNPACK):
  *
- * Bundled Pretrained Models (Apache License 2.0, stored uncompressed in app/src/main/assets/):
- * 1. `selfie_segmenter.tflite` (FP16, 256x256, 249 KB)
+ * Pretrained Models (Apache License 2.0, stored uncompressed in app/src/main/assets/):
+ * 1. `selfie_segmenter.tflite` (FP16, 256x256, bundled)
  *    - Ultra-fast real-time human segmentation for live Portrait Photo preview & Portrait Video.
  *    - Input: RGB float32 in [0.0, 1.0]. Output: [1, 256, 256, 1] person probability (sigmoid).
- * 2. `selfie_multiclass_256x256.tflite` (FP32, 256x256, 6 classes, 16.4 MB)
+ * 2. `selfie_multiclass_256x256.tflite` (FP32, 256x256, 6 classes, optional if present in assets)
  *    - High-precision semantic segmentation for final captured Portrait photographs.
  *    - Input: RGB float32 in [-1.0, 1.0]. Output: [1, 256, 256, 6]
  *      (0=background, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=others).
@@ -65,7 +84,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private var realtimeInitFailed = false
     private var captureInitFailed = false
 
-    // Latest-frame async buffer (triple-buffered byte copy to avoid blocking CameraX / GL)
+    // Bounded single-slot latest-frame buffer: newest frame always wins without queueing stale frames
     private val pendingLock = Any()
     private var hasPendingRealtime = false
     private var pendingY = ByteArray(0)
@@ -75,6 +94,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private var pendingH = 0
     private var pendingRot = 0
     private var pendingMirror = false
+    private var pendingTimestampNs = 0L
+    private var pendingLensKey = ""
     private var pendingRowScratch = ByteArray(0)
     private var pendingCallback: ((PortraitMaskFrame) -> Unit)? = null
 
@@ -85,9 +106,9 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private val guideLumaBuf = FloatArray(pixelCount)
     private val rawAlphaBuf = FloatArray(pixelCount)
     private val refinedAlphaBuf = FloatArray(pixelCount)
+    private val hairRefinedBuf = FloatArray(pixelCount)
     private val hairWeightBuf = FloatArray(pixelCount)
     private val backgroundProbBuf = FloatArray(pixelCount)
-    private val depthFieldBuf = FloatArray(pixelCount)
     private val prevStabilizedBuf = FloatArray(pixelCount)
     private val stabilizedBuf = FloatArray(pixelCount)
     private val outputMaskBytesA = ByteArray(pixelCount)
@@ -171,7 +192,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
 
     /**
      * Non-blocking entry point for CameraX Portrait Photo `ImageAnalysis` YUV_420_888 frames.
-     * Copies tightly-packed planes into reusable staging arrays and ALWAYS closes [image].
+     * Always updates the single latest pending slot (never drops the newest frame just because an
+     * earlier inference is finishing) and ALWAYS closes [image].
      */
     fun submitPreviewImageProxy(
         image: ImageProxy,
@@ -182,8 +204,6 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         try {
             if (isClosed.get()) return
             if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) return
-            // Backpressure: drop stale frame while an inference is actively running
-            if (inferenceInFlight.get()) return
 
             val crop = image.cropRect
             val even = YuvCropCalculator.computeEvenCrop(
@@ -200,14 +220,6 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             val uPlane = image.planes[1]
             val vPlane = image.planes[2]
 
-            if (lensKey != lastCameraLensKey) {
-                lastCameraLensKey = lensKey
-                synchronized(pendingLock) {
-                    hasPendingRealtime = false
-                }
-                executor.execute { hasPreviousFrame = false }
-            }
-
             copyPlanesIntoPending(
                 ySrc = yPlane.buffer, yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
                 uSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
@@ -215,6 +227,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                 w = even.width, h = even.height, cropL = even.left, cropT = even.top,
                 rotationDegrees = image.imageInfo.rotationDegrees,
                 mirrorHorizontal = mirrorHorizontal,
+                frameTimestampNs = image.imageInfo.timestamp,
+                lensKey = lensKey,
                 onMaskReady = onMaskReady
             )
         } catch (t: Throwable) {
@@ -227,6 +241,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     /**
      * Non-blocking entry point for already-packed YUV_420_888 frames inside [CustomVideoPipeline]
      * (Portrait Video preview & recording — shares the camera's existing YUV stream!).
+     * Uses a bounded single-slot latest-frame buffer so the worker always runs on the newest frame.
      */
     fun submitPackedYuvFrame(
         yBuf: ByteBuffer,
@@ -236,10 +251,11 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         height: Int,
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
+        frameTimestampNs: Long = 0L,
+        lensKey: String = "",
         onMaskReady: (PortraitMaskFrame) -> Unit
     ) {
         if (isClosed.get() || width < 16 || height < 16) return
-        if (inferenceInFlight.get()) return
 
         val ySize = width * height
         val cSize = (width / 2) * (height / 2)
@@ -258,8 +274,10 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             vDup.get(pendingV, 0, cSize)
             pendingW = width
             pendingH = height
-            pendingRot = rotationDegrees
+            pendingRot = PreviewTransformMath.normalizeDegrees(rotationDegrees)
             pendingMirror = mirrorHorizontal
+            pendingTimestampNs = frameTimestampNs
+            pendingLensKey = lensKey
             pendingCallback = onMaskReady
             hasPendingRealtime = true
         }
@@ -273,6 +291,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         w: Int, h: Int, cropL: Int, cropT: Int,
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
+        frameTimestampNs: Long,
+        lensKey: String,
         onMaskReady: (PortraitMaskFrame) -> Unit
     ) {
         val ySize = w * h
@@ -293,8 +313,10 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
 
             pendingW = w
             pendingH = h
-            pendingRot = rotationDegrees
+            pendingRot = PreviewTransformMath.normalizeDegrees(rotationDegrees)
             pendingMirror = mirrorHorizontal
+            pendingTimestampNs = frameTimestampNs
+            pendingLensKey = lensKey
             pendingCallback = onMaskReady
             hasPendingRealtime = true
         }
@@ -313,6 +335,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     val h: Int
                     val rot: Int
                     val mirror: Boolean
+                    val tsNs: Long
+                    val lensKey: String
                     val cb: ((PortraitMaskFrame) -> Unit)?
                     synchronized(pendingLock) {
                         if (!hasPendingRealtime) return@execute
@@ -324,7 +348,14 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         h = pendingH
                         rot = pendingRot
                         mirror = pendingMirror
+                        tsNs = pendingTimestampNs
+                        lensKey = pendingLensKey
                         cb = pendingCallback
+                    }
+
+                    if (lensKey.isNotEmpty() && lensKey != lastCameraLensKey) {
+                        hasPreviousFrame = false
+                        lastCameraLensKey = lensKey
                     }
 
                     val session = ensureRealtimeSession() ?: return@execute
@@ -348,7 +379,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     // 2. Real LiteRT GPU/CPU inference (selfie_segmenter.tflite)
                     val rawOutput = session.run(inputTensorBuf)
 
-                    // 3. Soft alpha confidence shaping + Guided Filter edge snapping (hair/ears/shoulders)
+                    // 3. Soft alpha confidence shaping + Guided Filter + hair/edge matte refinement
                     PortraitMaskMath.refineSelfieAlpha(rawOutput, rawAlphaBuf, pixelCount)
                     PortraitMaskMath.guidedFilterRefine(
                         guideLuma = guideLumaBuf,
@@ -357,13 +388,21 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         width = side,
                         height = side,
                         radius = 2,
-                        eps = 0.0055f
+                        eps = 0.0052f
+                    )
+                    PortraitMaskMath.refineHairAndEdgeMatte(
+                        guideLuma = guideLumaBuf,
+                        alpha = refinedAlphaBuf,
+                        outAlpha = hairRefinedBuf,
+                        width = side,
+                        height = side,
+                        hairWeight = null
                     )
 
                     // 4. Motion-aware temporal stabilization (reduces jitter while staying snappy during motion)
                     PortraitMaskMath.stabilizeTemporally(
                         previous = prevStabilizedBuf,
-                        current = refinedAlphaBuf,
+                        current = hairRefinedBuf,
                         output = stabilizedBuf,
                         count = pixelCount,
                         hasPrevious = hasPreviousFrame
@@ -380,7 +419,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         outBytes = targetBytes,
                         outW = side,
                         outH = side,
-                        mirrorHorizontal = false // already mirrored in fillTensorFromPackedYuv when front camera
+                        mirrorHorizontal = false // already applied in fillTensorFromPackedYuv if mirror==true
                     )
 
                     val dtMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
@@ -391,7 +430,11 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         alphaBytes = targetBytes,
                         sequence = maskSequence.incrementAndGet(),
                         inferenceMs = dtMs,
-                        acceleratorLabel = session.label
+                        acceleratorLabel = session.label,
+                        frameTimestampNs = tsNs,
+                        lensKey = lensKey,
+                        rotationDegrees = rot,
+                        mirrorHorizontal = mirror
                     )
                     latestMaskFrame = frame
                     cb?.invoke(frame)
@@ -400,33 +443,60 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                 Log.e(tag, "Real-time portrait segmentation error", t)
             } finally {
                 inferenceInFlight.set(false)
+                // Re-check once so a frame submitted right as the loop exited is never stranded.
+                val needsRestart = synchronized(pendingLock) { hasPendingRealtime } && !isClosed.get()
+                if (needsRestart) {
+                    scheduleRealtimeInference()
+                }
             }
         }
     }
 
     /**
-     * Full-resolution, offline **Two-Layer AI Portrait Processing** for captured photographs:
-     *
-     * Layer 1 — Subject Layer:
-     * - Runs `selfie_multiclass_256x256.tflite` (6 semantic classes: background, hair, body-skin,
-     *   face-skin, clothes, others) with aspect-preserving letterboxing (zero crop/distortion!).
-     * - Applies hair-aware Guided Filter refinement to snap soft alpha tightly around hair strands,
-     *   ears, shoulders, and clothing.
-     *
-     * Layer 2 — Background / Depth Layer:
-     * - Estimates relative background depth via Chamfer distance from foreground + perspective falloff.
-     * - Builds two **halo-free, foreground-excluded** optical bokeh layers (near-plane & far-plane).
-     *
-     * Final Composite:
-     * - Bilinearly upsamples the crisp alpha & depth fields to the **exact original photo resolution**
-     *   and composites sharp Layer 1 over depth-blurred Layer 2 with zero aspect/size loss.
+     * Compatibility entry point returning only the processed [Bitmap].
+     * Prefer [processPortraitCaptureWithResult] when honest status reporting is needed.
      */
     suspend fun processPortraitCapture(
         source: Bitmap,
         blurLevel: Float
-    ): Bitmap = withContext(Dispatchers.Default) {
+    ): Bitmap = processPortraitCaptureWithResult(
+        source = source,
+        blurLevel = blurLevel,
+        bokehStyle = PortraitBokehStyle.NATURAL
+    ).bitmap
+
+    /**
+     * Full-resolution, offline **Two-Layer AI Portrait Processing** for captured photographs:
+     *
+     * Layer 1 — Subject Layer:
+     * - Prefers `selfie_multiclass_256x256.tflite` (6 semantic classes) when present in assets,
+     *   falling back transparently to the bundled `selfie_segmenter.tflite` pretrained model.
+     * - Applies Guided Filter + hair/edge matte refinement so strands, ears, shoulders, glasses,
+     *   and hands stay crisp with reduced background leakage.
+     *
+     * Layer 2 — Background / Depth Layer:
+     * - Estimates relative background depth via Chamfer distance from foreground + perspective falloff.
+     * - Runs foreground color decontamination along semi-transparent edges to suppress halos.
+     * - Builds two **halo-free, foreground-excluded** optical bokeh layers (`NATURAL` or `CREAMY`)
+     *   with bounded specular highlight energy shaping.
+     *
+     * Final Composite:
+     * - Bilinearly upsamples alpha & depth fields to the **exact original photo resolution**
+     *   and composites sharp Layer 1 over depth-blurred Layer 2 with zero aspect/size loss.
+     */
+    suspend fun processPortraitCaptureWithResult(
+        source: Bitmap,
+        blurLevel: Float,
+        bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL
+    ): PortraitCaptureResult = withContext(Dispatchers.Default) {
         val strength = blurLevel.coerceIn(0f, 1f)
-        if (strength <= 0.05f) return@withContext source
+        if (strength <= 0.05f) {
+            return@withContext PortraitCaptureResult(
+                bitmap = source,
+                applied = false,
+                statusMessage = "Portrait blur off"
+            )
+        }
 
         val srcW = source.width
         val srcH = source.height
@@ -438,13 +508,17 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         val inferResult = runCaptureSegmentationOnExecutor(srcArgb, srcW, srcH, spec)
         if (inferResult == null) {
             Log.e(tag, "AI portrait capture model unavailable — returning unblurred image (no fake ellipse fallback)")
-            return@withContext source
+            return@withContext PortraitCaptureResult(
+                bitmap = source,
+                applied = false,
+                statusMessage = "Portrait blur unavailable — saved original"
+            )
         }
 
         val (refinedAlpha, depthField, modelUsed, accelUsed, inferMs) = inferResult
 
-        // Work at balanced bokeh resolution (~1/4 of full image, capped at 960px long side) for ultra-smooth
-        // creamy optical blur & blazing speed, while Layer 1 (sharp subject) stays 100% ORIGINAL FULL RESOLUTION!
+        // Work at balanced bokeh resolution (~1/4 of full image, capped at 960px long side) for smooth
+        // optical blur & fast processing, while Layer 1 (sharp subject) stays 100% ORIGINAL FULL RESOLUTION!
         val maxBlurDim = 960
         val blurScale = if (maxOf(srcW, srcH) > maxBlurDim) {
             maxBlurDim.toFloat() / maxOf(srcW, srcH).toFloat()
@@ -475,15 +549,38 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             }
         }
 
+        // Decontaminate boundary pixels along the working-resolution band before optical bokeh
+        val decontamWork = PortraitMaskMath.decontaminateForegroundColor(
+            srcArgb = workSrcArgb,
+            subjectAlpha = workAlpha,
+            w = workW,
+            h = workH,
+            searchRadius = 2
+        )
+
         // Two-level depth-aware halo-free optical bokeh (near-plane gentle blur + far-plane creamy bokeh)
         val nearRadius = (2f + strength * 4.5f).roundToInt().coerceIn(2, 8)
         val farRadius = (4f + strength * 12.0f).roundToInt().coerceIn(4, 18)
-        val blurNear = PortraitMaskMath.premultipliedBackgroundBlur(workSrcArgb, workAlpha, workW, workH, nearRadius)
-        val blurFar = PortraitMaskMath.premultipliedBackgroundBlur(workSrcArgb, workAlpha, workW, workH, farRadius)
+        val blurNear = PortraitMaskMath.premultipliedOpticalBokeh(
+            srcArgb = decontamWork,
+            subjectAlpha = workAlpha,
+            w = workW,
+            h = workH,
+            radius = nearRadius,
+            bokehStyle = bokehStyle
+        )
+        val blurFar = PortraitMaskMath.premultipliedOpticalBokeh(
+            srcArgb = decontamWork,
+            subjectAlpha = workAlpha,
+            w = workW,
+            h = workH,
+            radius = farRadius,
+            bokehStyle = bokehStyle
+        )
 
         // Final resolution-aware Layer 1 over Layer 2 alpha compositing at EXACT original resolution
         val outArgb = IntArray(srcW * srcH)
-        PortraitMaskMath.compositeTwoLayerPortrait(
+        PortraitMaskMath.compositeTwoLayerPortraitStyled(
             sharpSrcArgb = srcArgb,
             outArgb = outArgb,
             srcW = srcW,
@@ -495,18 +592,27 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             alphaMask = refinedAlpha,
             depthField = depthField,
             spec = spec,
-            strength = strength
+            strength = strength,
+            bokehStyle = bokehStyle
         )
 
         Log.i(
             tag,
             "Captured two-layer AI portrait ${srcW}x${srcH} model=$modelUsed accel=$accelUsed " +
-                "infer=${"%.1f".format(inferMs)}ms blur=${"%.2f".format(strength)}"
+                "style=${bokehStyle.label} infer=${"%.1f".format(inferMs)}ms blur=${"%.2f".format(strength)}"
         )
 
-        Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).apply {
+        val outBitmap = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).apply {
             setPixels(outArgb, 0, srcW, 0, 0, srcW, srcH)
         }
+        PortraitCaptureResult(
+            bitmap = outBitmap,
+            applied = true,
+            modelUsed = modelUsed,
+            acceleratorUsed = accelUsed,
+            inferenceMs = inferMs,
+            statusMessage = "Portrait saved (${bokehStyle.label})"
+        )
     }
 
     private data class CaptureSegmentationResult(
@@ -549,15 +655,24 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         outHairWeight = hairWeightBuf,
                         outBackgroundProb = backgroundProbBuf
                     )
-                    val alphaCopy = FloatArray(pixelCount)
+                    val guidedAlpha = FloatArray(pixelCount)
                     PortraitMaskMath.guidedFilterRefine(
                         guideLuma = guideLumaBuf,
                         rawAlpha = rawAlphaBuf,
-                        outAlpha = alphaCopy,
+                        outAlpha = guidedAlpha,
                         width = side,
                         height = side,
                         radius = 3,
                         eps = 0.0042f,
+                        hairWeight = hairWeightBuf
+                    )
+                    val alphaCopy = FloatArray(pixelCount)
+                    PortraitMaskMath.refineHairAndEdgeMatte(
+                        guideLuma = guideLumaBuf,
+                        alpha = guidedAlpha,
+                        outAlpha = alphaCopy,
+                        width = side,
+                        height = side,
                         hairWeight = hairWeightBuf
                     )
                     val depthCopy = FloatArray(pixelCount)
@@ -575,7 +690,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     return@execute
                 }
 
-                // Fallback strictly to the SECOND real pretrained AI model (never fake blur!)
+                // Fallback strictly to the bundled real pretrained AI model (never fake blur!)
                 val fastSession = ensureRealtimeSession()
                 if (fastSession != null) {
                     PortraitMaskMath.fillLetterboxedRgbTensor(
@@ -589,15 +704,24 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     )
                     val out = fastSession.run(inputTensorBuf)
                     PortraitMaskMath.refineSelfieAlpha(out, rawAlphaBuf, pixelCount)
-                    val alphaCopy = FloatArray(pixelCount)
+                    val guidedAlpha = FloatArray(pixelCount)
                     PortraitMaskMath.guidedFilterRefine(
                         guideLuma = guideLumaBuf,
                         rawAlpha = rawAlphaBuf,
-                        outAlpha = alphaCopy,
+                        outAlpha = guidedAlpha,
                         width = side,
                         height = side,
                         radius = 3,
-                        eps = 0.005f
+                        eps = 0.0048f
+                    )
+                    val alphaCopy = FloatArray(pixelCount)
+                    PortraitMaskMath.refineHairAndEdgeMatte(
+                        guideLuma = guideLumaBuf,
+                        alpha = guidedAlpha,
+                        outAlpha = alphaCopy,
+                        width = side,
+                        height = side,
+                        hairWeight = null
                     )
                     val depthCopy = FloatArray(pixelCount)
                     PortraitMaskMath.computeBackgroundDepthField(alphaCopy, depthCopy, side, side)

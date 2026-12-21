@@ -386,7 +386,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setPortraitBlurLevel(level: Float) {
-        _uiState.update { it.copy(portraitBlurLevel = level.coerceIn(0f, 1f), activePanel = ActivePanel.NONE) }
+        // Keep the aperture slider panel open while dragging so users can adjust continuously.
+        _uiState.update { it.copy(portraitBlurLevel = level.coerceIn(0f, 1f)) }
+    }
+
+    fun setPortraitBokehStyle(style: com.example.camera.PortraitBokehStyle) {
+        _uiState.update { it.copy(settings = it.settings.copy(portraitBokehStyle = style.name)) }
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(portraitBokehStyle = style.name) }
+        }
     }
 
     fun cyclePortraitBlurLevel() {

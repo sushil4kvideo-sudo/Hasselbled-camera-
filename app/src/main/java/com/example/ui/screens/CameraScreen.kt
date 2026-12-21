@@ -347,8 +347,6 @@ fun CameraScreen(
         state.settings.proVideoBakedLut,
         state.settings.proVideo10BitHevc,
         state.lowLightVideoBoost,
-        state.settings.portraitFaceBeautyLevel,
-        state.portraitBlurLevel,
         state.activeMoreSubMode,
         state.timeLapseIntervalSec,
         state.isPortraitActive,
@@ -409,7 +407,7 @@ fun CameraScreen(
         }
     }
 
-    // Push live LOG / LUT / Master Style / Portrait Face Beauty & Bokeh updates to GPU preview shader with zero rebind
+    // Push live LOG / LUT / Master Style / Portrait Face Beauty, Bokeh & Style updates with zero rebind
     LaunchedEffect(
         hasCameraPermission,
         state.isMasterMode,
@@ -417,6 +415,7 @@ fun CameraScreen(
         state.isPortraitActive,
         state.settings.portraitFaceBeautyLevel,
         state.portraitBlurLevel,
+        state.settings.portraitBokehStyle,
         state.trackedFaces,
         state.activeLogProfile,
         state.settings.proVideo10BitHevc,
@@ -427,8 +426,13 @@ fun CameraScreen(
         state.settings.proVideoBakedLut,
         state.lutPresets
     ) {
-        if (hasCameraPermission && state.useGlLutPreview) {
-            cameraEngine.updateGlLutPreview(glLutPreviewView, state)
+        if (hasCameraPermission) {
+            if (state.isPortraitActive) {
+                cameraEngine.updatePortraitEffects(state)
+            }
+            if (state.useGlLutPreview) {
+                cameraEngine.updateGlLutPreview(glLutPreviewView, state)
+            }
         }
     }
 
@@ -2024,7 +2028,9 @@ private fun CameraMainViewport(
                     onBlurChange = viewModel::setPortraitBlurLevel,
                     onSwitchToPhoto = viewModel::switchPortraitToPhoto,
                     onSwitchToVideo = viewModel::switchPortraitToVideo,
-                    onDismiss = viewModel::closePanel
+                    onDismiss = viewModel::closePanel,
+                    bokehStyle = state.activePortraitBokehStyle,
+                    onBokehStyleChange = viewModel::setPortraitBokehStyle
                 )
             }
         }

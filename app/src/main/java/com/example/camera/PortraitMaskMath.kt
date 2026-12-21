@@ -20,10 +20,27 @@ import kotlin.math.sqrt
  * 7. Resolution-aware bilinear mask upsampling + sharp Layer 1 over blurred Layer 2 compositing.
  * 8. Zero-Bitmap upright YUV_420_888 -> RGB float sampler for real-time preview/video inference.
  */
+/**
+ * Controls the optical character of background separation in both Portrait Photo and Portrait Video.
+ * Strictly affects real computational bokeh rendering (not physical lens aperture).
+ */
+enum class PortraitBokehStyle(val label: String, val shaderFactor: Float) {
+    NATURAL("Natural", 0.0f),
+    CREAMY("Creamy", 1.0f);
+
+    companion object {
+        fun fromStorage(raw: String?): PortraitBokehStyle =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NATURAL
+    }
+}
+
 object PortraitMaskMath {
 
     const val MODEL_INPUT_SIZE = 256
     const val MULTICLASS_CHANNELS = 6
+
+    /** Maximum allowed age difference between a segmentation mask and a video frame before treating it as stale. */
+    const val DEFAULT_MAX_MASK_AGE_NS = 450_000_000L
 
     // Semantic channel indices for MediaPipe selfie_multiclass_256x256.tflite
     const val CLASS_BACKGROUND = 0
@@ -32,6 +49,24 @@ object PortraitMaskMath {
     const val CLASS_FACE_SKIN = 3
     const val CLASS_CLOTHES = 4
     const val CLASS_OTHERS = 5
+
+    /**
+     * Checks whether a segmentation mask captured at [maskTimestampNs] is fresh enough to apply
+     * to a video frame at [frameTimestampNs] and came from the same active camera [expectedLensKey].
+     */
+    fun isMaskFresh(
+        maskTimestampNs: Long,
+        frameTimestampNs: Long,
+        maskLensKey: String,
+        expectedLensKey: String,
+        maxAgeNs: Long = DEFAULT_MAX_MASK_AGE_NS
+    ): Boolean {
+        if (expectedLensKey.isNotEmpty() && maskLensKey != expectedLensKey) return false
+        if (maskTimestampNs <= 0L || frameTimestampNs <= 0L) return true
+        val delta = frameTimestampNs - maskTimestampNs
+        // Reject masks older than maxAgeNs or wildly from the future (> 2 frames ahead)
+        return delta >= -80_000_000L && delta <= maxAgeNs
+    }
 
     /**
      * Aspect-preserving letterbox mapping from source image (srcW x srcH) into square model input (dstSize x dstSize).
@@ -766,4 +801,269 @@ object PortraitMaskMath {
             }
         }
     }
+
+    /**
+     * Hair-aware & edge-aware alpha matte refinement:
+     * Suppresses low-opacity mist leakage in solid background regions, locks confident interior
+     * foreground cores (preventing clothing/face blur holes), and preserves fine high-frequency
+     * strands (hair, ears, glasses, fingers) using local luminance gradient contrast.
+     */
+    fun refineHairAndEdgeMatte(
+        guideLuma: FloatArray,
+        alpha: FloatArray,
+        outAlpha: FloatArray,
+        width: Int,
+        height: Int,
+        hairWeight: FloatArray? = null
+    ) {
+        val n = width * height
+        if (n <= 0 || guideLuma.size < n || alpha.size < n || outAlpha.size < n) return
+        for (y in 0 until height) {
+            val row = y * width
+            val ym = (y - 1).coerceAtLeast(0) * width
+            val yp = (y + 1).coerceAtMost(height - 1) * width
+            for (x in 0 until width) {
+                val idx = row + x
+                val a = alpha[idx].coerceIn(0f, 1f)
+                val hw = hairWeight?.getOrNull(idx)?.coerceIn(0f, 1f) ?: 0f
+
+                // Confident solid interior and clean distant background pass through untouched.
+                if (a >= 0.96f && hw < 0.15f) {
+                    outAlpha[idx] = 1f
+                    continue
+                }
+                if (a <= 0.03f && hw < 0.08f) {
+                    outAlpha[idx] = 0f
+                    continue
+                }
+
+                val xm = (x - 1).coerceAtLeast(0)
+                val xp = (x + 1).coerceAtMost(width - 1)
+                val gx = abs(guideLuma[row + xp] - guideLuma[row + xm])
+                val gy = abs(guideLuma[yp + x] - guideLuma[ym + x])
+                val edgeEnergy = (gx + gy).coerceIn(0f, 1f)
+
+                // In wispy transition regions (hair/ears/shoulders), keep soft alpha proportional
+                // to true luminance edge detail so strands stay crisp without harsh binary cutouts.
+                val isTransition = a in 0.06f..0.94f
+                if (isTransition && (hw > 0.12f || edgeEnergy > 0.08f)) {
+                    val gentleContrast = softConfidenceCurve(a, lo = 0.06f, hi = 0.92f)
+                    val strandPreserve = (0.45f * a + 0.55f * gentleContrast).coerceIn(0f, 1f)
+                    outAlpha[idx] = strandPreserve
+                } else {
+                    outAlpha[idx] = softConfidenceCurve(a, lo = 0.09f, hi = 0.89f)
+                }
+            }
+        }
+    }
+
+    /**
+     * Suppresses background colour spill / bright-edge halos on semi-transparent foreground
+     * boundary pixels (`0.08 < alpha < 0.92`). Estimates the uncontaminated foreground RGB
+     * from nearby high-alpha subject pixels and blends smoothly only along the transition band.
+     */
+    fun decontaminateForegroundColor(
+        srcArgb: IntArray,
+        subjectAlpha: FloatArray,
+        w: Int,
+        h: Int,
+        searchRadius: Int = 2
+    ): IntArray {
+        val n = w * h
+        val out = srcArgb.copyOf()
+        val rLim = searchRadius.coerceIn(1, 4)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val idx = row + x
+                val a = subjectAlpha[idx].coerceIn(0f, 1f)
+                if (a <= 0.08f || a >= 0.92f) continue
+
+                var sumR = 0f
+                var sumG = 0f
+                var sumB = 0f
+                var sumW = 0f
+                for (dy in -rLim..rLim) {
+                    val ny = (y + dy).coerceIn(0, h - 1)
+                    val nRow = ny * w
+                    for (dx in -rLim..rLim) {
+                        val nx = (x + dx).coerceIn(0, w - 1)
+                        val nIdx = nRow + nx
+                        val na = subjectAlpha[nIdx]
+                        if (na < 0.82f) continue
+                        val weight = na * na
+                        val c = srcArgb[nIdx]
+                        sumR += ((c shr 16) and 0xFF) * weight
+                        sumG += ((c shr 8) and 0xFF) * weight
+                        sumB += (c and 0xFF) * weight
+                        sumW += weight
+                    }
+                }
+                if (sumW <= 1e-4f) continue
+
+                val fgR = sumR / sumW
+                val fgG = sumG / sumW
+                val fgB = sumB / sumW
+                val c = srcArgb[idx]
+                val sr = ((c shr 16) and 0xFF).toFloat()
+                val sg = ((c shr 8) and 0xFF).toFloat()
+                val sb = (c and 0xFF).toFloat()
+
+                // Blend gently toward the uncontaminated subject edge colour strongest at alpha ~ 0.5
+                val band = (4f * a * (1f - a)).coerceIn(0f, 1f)
+                val mix = (band * 0.62f).coerceIn(0f, 0.62f)
+                val nr = (sr + (fgR - sr) * mix).roundToInt().coerceIn(0, 255)
+                val ng = (sg + (fgG - sg) * mix).roundToInt().coerceIn(0, 255)
+                val nb = (sb + (fgB - sb) * mix).roundToInt().coerceIn(0, 255)
+                out[idx] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+        }
+        return out
+    }
+
+    /**
+     * Optical foreground-excluded background bokeh with natural specular highlight energy boost.
+     *
+     * Bright background point highlights receive gently elevated energy weights (bounded so they
+     * never clip or wash out) to produce creamy circular bokeh discs instead of flat dull smudges,
+     * while foreground pixels remain excluded (`(1 - alpha)^2`) to completely prevent halos.
+     */
+    fun premultipliedOpticalBokeh(
+        srcArgb: IntArray,
+        subjectAlpha: FloatArray,
+        w: Int,
+        h: Int,
+        radius: Int,
+        bokehStyle: PortraitBokehStyle
+    ): IntArray {
+        val n = w * h
+        val wr = FloatArray(n)
+        val wg = FloatArray(n)
+        val wb = FloatArray(n)
+        val ww = FloatArray(n)
+
+        val highlightGain = if (bokehStyle == PortraitBokehStyle.CREAMY) 1.35f else 0.45f
+        val rad = when (bokehStyle) {
+            PortraitBokehStyle.NATURAL -> radius.coerceIn(2, 18)
+            PortraitBokehStyle.CREAMY -> (radius * 1.28f).roundToInt().coerceIn(3, 22)
+        }
+
+        for (i in 0 until n) {
+            val c = srcArgb[i]
+            val r = ((c shr 16) and 0xFF).toFloat()
+            val g = ((c shr 8) and 0xFF).toFloat()
+            val b = (c and 0xFF).toFloat()
+            val bg = (1f - subjectAlpha[i]).coerceIn(0f, 1f)
+            val lumaNorm = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+            val specT = ((lumaNorm - 0.72f) / 0.28f).coerceIn(0f, 1f)
+            val specBoost = 1f + specT * specT * highlightGain
+            val weight = (bg * bg + 0.002f) * specBoost
+            wr[i] = r * weight
+            wg[i] = g * weight
+            wb[i] = b * weight
+            ww[i] = weight
+        }
+
+        val scratch = FloatArray(n)
+        val tmpR = FloatArray(n)
+        val tmpG = FloatArray(n)
+        val tmpB = FloatArray(n)
+        val tmpW = FloatArray(n)
+
+        // Three-pass box blur closely approximates a smooth optical disc / Gaussian falloff
+        repeat(3) {
+            boxFilterFloat(wr, tmpR, scratch, w, h, rad)
+            boxFilterFloat(wg, tmpG, scratch, w, h, rad)
+            boxFilterFloat(wb, tmpB, scratch, w, h, rad)
+            boxFilterFloat(ww, tmpW, scratch, w, h, rad)
+            System.arraycopy(tmpR, 0, wr, 0, n)
+            System.arraycopy(tmpG, 0, wg, 0, n)
+            System.arraycopy(tmpB, 0, wb, 0, n)
+            System.arraycopy(tmpW, 0, ww, 0, n)
+        }
+
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            val invW = 1f / ww[i].coerceAtLeast(1e-5f)
+            val r = (wr[i] * invW).roundToInt().coerceIn(0, 255)
+            val g = (wg[i] * invW).roundToInt().coerceIn(0, 255)
+            val b = (wb[i] * invW).roundToInt().coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return out
+    }
+
+    /**
+     * Enhanced resolution-aware two-layer portrait composite supporting [PortraitBokehStyle]
+     * and foreground colour spill / halo suppression around transition edges.
+     */
+    fun compositeTwoLayerPortraitStyled(
+        sharpSrcArgb: IntArray,
+        outArgb: IntArray,
+        srcW: Int,
+        srcH: Int,
+        blurNearArgb: IntArray,
+        blurFarArgb: IntArray,
+        blurW: Int,
+        blurH: Int,
+        alphaMask: FloatArray,
+        depthField: FloatArray,
+        spec: LetterboxSpec,
+        strength: Float,
+        bokehStyle: PortraitBokehStyle
+    ) {
+        val clampedStrength = strength.coerceIn(0f, 1f)
+        val styleBlendCurve = if (bokehStyle == PortraitBokehStyle.CREAMY) 0.22f else 0.34f
+        val styleMaxBg = if (bokehStyle == PortraitBokehStyle.CREAMY) 1.0f else 0.90f
+        val invSrcW = if (srcW > 1) 1f / (srcW - 1) else 0f
+        val invSrcH = if (srcH > 1) 1f / (srcH - 1) else 0f
+        val scaleBlurX = (blurW - 1).coerceAtLeast(0).toFloat()
+        val scaleBlurY = (blurH - 1).coerceAtLeast(0).toFloat()
+
+        for (y in 0 until srcH) {
+            val v = y * invSrcH
+            val my = spec.imageUvToMaskY(v)
+            val by = (v * scaleBlurY).roundToInt().coerceIn(0, blurH - 1)
+            val srcRow = y * srcW
+            val blurRow = by * blurW
+            for (x in 0 until srcW) {
+                val idx = srcRow + x
+                val u = x * invSrcW
+                val mx = spec.imageUvToMaskX(u)
+
+                val fgAlpha = sampleBilinear(alphaMask, spec.dstSize, spec.dstSize, mx, my).coerceIn(0f, 1f)
+                if (fgAlpha >= 0.985f) {
+                    outArgb[idx] = sharpSrcArgb[idx]
+                    continue
+                }
+
+                val bgDepth = sampleBilinear(depthField, spec.dstSize, spec.dstSize, mx, my).coerceIn(0f, 1f)
+                val bx = (u * scaleBlurX).roundToInt().coerceIn(0, blurW - 1)
+                val bIdx = blurRow + bx
+
+                val nearC = blurNearArgb[bIdx]
+                val farC = blurFarArgb[bIdx]
+                val depthMix = ((bgDepth - styleBlendCurve) / 0.56f).coerceIn(0f, 1f)
+                val bgR = ((nearC shr 16) and 0xFF) * (1f - depthMix) + ((farC shr 16) and 0xFF) * depthMix
+                val bgG = ((nearC shr 8) and 0xFF) * (1f - depthMix) + ((farC shr 8) and 0xFF) * depthMix
+                val bgB = (nearC and 0xFF) * (1f - depthMix) + (farC and 0xFF) * depthMix
+
+                // Smooth edge ramp avoids bright halos around wispy hair while maintaining sharp cores
+                val bgAlpha = (1f - fgAlpha).coerceIn(0f, 1f)
+                val bgBlend = (bgAlpha * clampedStrength * styleMaxBg).coerceIn(0f, 1f)
+                val fgBlend = 1f - bgBlend
+
+                val sc = sharpSrcArgb[idx]
+                val sr = (sc shr 16) and 0xFF
+                val sg = (sc shr 8) and 0xFF
+                val sb = sc and 0xFF
+
+                val nr = (sr * fgBlend + bgR * bgBlend).roundToInt().coerceIn(0, 255)
+                val ng = (sg * fgBlend + bgG * bgBlend).roundToInt().coerceIn(0, 255)
+                val nb = (sb * fgBlend + bgB * bgBlend).roundToInt().coerceIn(0, 255)
+                outArgb[idx] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+        }
+    }
 }
+

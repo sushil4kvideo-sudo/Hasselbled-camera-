@@ -257,4 +257,185 @@ class PortraitMaskMathTest {
         val bgIdx = (h - 2) * w + (w - 2)
         assertEquals(0xFFAA2211.toInt(), out[bgIdx])
     }
+
+    @Test
+    fun bokehStyle_fromStorage_defaultsSafelyToNatural() {
+        assertEquals(PortraitBokehStyle.NATURAL, PortraitBokehStyle.fromStorage(null))
+        assertEquals(PortraitBokehStyle.NATURAL, PortraitBokehStyle.fromStorage("unknown"))
+        assertEquals(PortraitBokehStyle.NATURAL, PortraitBokehStyle.fromStorage("natural"))
+        assertEquals(PortraitBokehStyle.CREAMY, PortraitBokehStyle.fromStorage("CREAMY"))
+        assertEquals(PortraitBokehStyle.CREAMY, PortraitBokehStyle.fromStorage("creamy"))
+    }
+
+    @Test
+    fun isMaskFresh_checksTimestampAndLensKey() {
+        assertTrue(
+            PortraitMaskMath.isMaskFresh(
+                maskTimestampNs = 1_000_000_000L,
+                frameTimestampNs = 1_100_000_000L,
+                maskLensKey = "0:",
+                expectedLensKey = "0:"
+            )
+        )
+        // Stale mask beyond default threshold
+        assertTrue(
+            !PortraitMaskMath.isMaskFresh(
+                maskTimestampNs = 1_000_000_000L,
+                frameTimestampNs = 1_600_000_000L,
+                maskLensKey = "0:",
+                expectedLensKey = "0:"
+            )
+        )
+        // Lens switched -> mask invalid immediately even if timestamp is fresh
+        assertTrue(
+            !PortraitMaskMath.isMaskFresh(
+                maskTimestampNs = 1_000_000_000L,
+                frameTimestampNs = 1_033_000_000L,
+                maskLensKey = "0:",
+                expectedLensKey = "1:"
+            )
+        )
+    }
+
+    @Test
+    fun refineHairAndEdgeMatte_preservesCoreSuppressesBackgroundAndKeepsWisps() {
+        val w = 8
+        val h = 4
+        val guide = FloatArray(w * h) { x -> if (x % 2 == 0) 0.85f else 0.15f }
+        val alpha = FloatArray(w * h) { 0.01f }
+        val hair = FloatArray(w * h) { 0f }
+        val out = FloatArray(w * h)
+
+        // Solid interior foreground pixel
+        alpha[1 * w + 1] = 0.99f
+        // Wispy hair transition pixel with strong hair weight
+        alpha[1 * w + 4] = 0.48f
+        hair[1 * w + 4] = 0.8f
+        // Clean distant background
+        alpha[2 * w + 6] = 0.02f
+
+        PortraitMaskMath.refineHairAndEdgeMatte(guide, alpha, out, w, h, hair)
+
+        assertEquals(1f, out[1 * w + 1], 0.0001f)
+        assertEquals(0f, out[2 * w + 6], 0.0001f)
+        assertTrue("Expected wispy hair alpha preserved in mid-range, got ${out[1 * w + 4]}", out[1 * w + 4] in 0.35f..0.65f)
+    }
+
+    @Test
+    fun decontaminateForegroundColor_pullsEdgeTowardCoreWithoutChangingInterior() {
+        val w = 12
+        val h = 12
+        val src = IntArray(w * h) { 0xFF00FF00.toInt() } // green background
+        val alpha = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (x in 4..8 && y in 4..8) {
+                    alpha[y * w + x] = 1f
+                    src[y * w + x] = 0xFFDC9678.toInt() // warm skin core
+                }
+            }
+        }
+        // Semi-transparent edge pixel contaminated by green background spill
+        val edgeIdx = 6 * w + 3
+        alpha[edgeIdx] = 0.5f
+        src[edgeIdx] = 0xFF20E020.toInt()
+
+        val cleaned = PortraitMaskMath.decontaminateForegroundColor(src, alpha, w, h, searchRadius = 2)
+        // Interior pixel unchanged
+        assertEquals(0xFFDC9678.toInt(), cleaned[6 * w + 6])
+        // Edge pixel shifted away from green toward warm skin red channel
+        val beforeR = (src[edgeIdx] shr 16) and 0xFF
+        val afterR = (cleaned[edgeIdx] shr 16) and 0xFF
+        assertTrue("Expected red channel restored on edge pixel: $beforeR -> $afterR", afterR > beforeR + 30)
+    }
+
+    @Test
+    fun premultipliedOpticalBokeh_creamyDiffersFromNaturalAndExcludesForegroundHalo() {
+        val w = 24
+        val h = 24
+        val src = IntArray(w * h) { 0xFF101014.toInt() }
+        val alpha = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (x in 9..14 && y in 8..16) {
+                    alpha[y * w + x] = 1f
+                    src[y * w + x] = 0xFFFFFFFF.toInt() // bright foreground block
+                }
+            }
+        }
+        // Specular point light far from foreground
+        src[3 * w + 3] = 0xFFFFFFFF.toInt()
+
+        val natural = PortraitMaskMath.premultipliedOpticalBokeh(src, alpha, w, h, radius = 4, PortraitBokehStyle.NATURAL)
+        val creamy = PortraitMaskMath.premultipliedOpticalBokeh(src, alpha, w, h, radius = 4, PortraitBokehStyle.CREAMY)
+
+        // Adjacent background pixel next to bright foreground must stay dark (no bright halo)
+        val adjNatR = (natural[12 * w + 8] shr 16) and 0xFF
+        val adjCreamR = (creamy[12 * w + 8] shr 16) and 0xFF
+        assertTrue("Natural halo leak: R=$adjNatR", adjNatR < 35)
+        assertTrue("Creamy halo leak: R=$adjCreamR", adjCreamR < 35)
+
+        // Creamy boosts and spreads total specular point-light bokeh energy relative to Natural.
+        var energyNat = 0
+        var energyCream = 0
+        for (y in 0..7) {
+            for (x in 0..7) {
+                val i = y * w + x
+                energyNat += (((natural[i] shr 16) and 0xFF) - 16).coerceAtLeast(0)
+                energyCream += (((creamy[i] shr 16) and 0xFF) - 16).coerceAtLeast(0)
+            }
+        }
+        assertTrue(
+            "Expected CREAMY specular bokeh energy ($energyCream) > NATURAL ($energyNat)",
+            energyCream > energyNat
+        )
+    }
+
+    @Test
+    fun compositeTwoLayerPortraitStyled_preservesForegroundAndDifferentiatesStyles() {
+        val w = 16
+        val h = 16
+        val sharp = IntArray(w * h) { 0xFF202020.toInt() }
+        val nearBlur = IntArray(w * h) { 0xFF406080.toInt() }
+        val farBlur = IntArray(w * h) { 0xFFE0A040.toInt() }
+        val outNat = IntArray(w * h)
+        val outCream = IntArray(w * h)
+        val alpha = FloatArray(16 * 16) { 0f }
+        val depth = FloatArray(16 * 16) { 0.45f }
+        val spec = PortraitMaskMath.computeLetterbox(w, h, 16)
+
+        // Solid foreground block
+        sharp[2 * w + 2] = 0xFF112233.toInt()
+        alpha[2 * 16 + 2] = 1f
+        depth[2 * 16 + 2] = 0f
+
+        PortraitMaskMath.compositeTwoLayerPortraitStyled(
+            sharpSrcArgb = sharp,
+            outArgb = outNat,
+            srcW = w, srcH = h,
+            blurNearArgb = nearBlur, blurFarArgb = farBlur,
+            blurW = w, blurH = h,
+            alphaMask = alpha, depthField = depth, spec = spec,
+            strength = 1.0f, bokehStyle = PortraitBokehStyle.NATURAL
+        )
+        PortraitMaskMath.compositeTwoLayerPortraitStyled(
+            sharpSrcArgb = sharp,
+            outArgb = outCream,
+            srcW = w, srcH = h,
+            blurNearArgb = nearBlur, blurFarArgb = farBlur,
+            blurW = w, blurH = h,
+            alphaMask = alpha, depthField = depth, spec = spec,
+            strength = 1.0f, bokehStyle = PortraitBokehStyle.CREAMY
+        )
+
+        // Foreground core untouched in both styles
+        assertEquals(0xFF112233.toInt(), outNat[2 * w + 2])
+        assertEquals(0xFF112233.toInt(), outCream[2 * w + 2])
+
+        // Mid-depth background pixel receives stronger far-layer creamy mix in CREAMY style
+        val bgIdx = 12 * w + 12
+        val natR = (outNat[bgIdx] shr 16) and 0xFF
+        val creamR = (outCream[bgIdx] shr 16) and 0xFF
+        assertTrue("Expected CREAMY mid-depth mix ($creamR) > NATURAL ($natR)", creamR > natR)
+    }
 }

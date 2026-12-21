@@ -216,7 +216,9 @@ data class CameraSettings(
     val masterStyleId: String = MasterStyleRegistry.ID_NATURAL,
     val masterAutoNight: Boolean = false,
     // Portrait & Portrait Video Face Beauty (0.0 = OFF, 0.01..1.0 = adjustable natural smoothing)
-    val portraitFaceBeautyLevel: Float = 0.0f
+    val portraitFaceBeautyLevel: Float = 0.0f,
+    // Optical bokeh character (NATURAL or CREAMY)
+    val portraitBokehStyle: String = com.example.camera.PortraitBokehStyle.NATURAL.name
 )
 
 data class RearLensUiOption(
@@ -411,6 +413,9 @@ data class CameraUiState(
     val activeLutPreset: LutPreset?
         get() = lutPresets.firstOrNull { it.id == settings.proVideoLutId }
             ?: lutPresets.firstOrNull()
+
+    val activePortraitBokehStyle: com.example.camera.PortraitBokehStyle
+        get() = com.example.camera.PortraitBokehStyle.fromStorage(settings.portraitBokehStyle)
 
     val useGlLutPreview: Boolean
         get() = (activeMoreSubMode == MoreSubMode.PRO_VIDEO &&

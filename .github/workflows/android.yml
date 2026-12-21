@@ -37,10 +37,20 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run YUV and camera unit tests
+      - name: Run portrait, YUV, and camera unit tests
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon testDebugUnitTest --tests com.example.camera.YuvPlanePackerTest --tests com.example.camera.CameraProUhdSourceTest --tests com.example.camera.YuvAspectCropCalculatorTest --stacktrace
+          ./gradlew --no-daemon testDebugUnitTest \
+            --tests com.example.camera.YuvPlanePackerTest \
+            --tests com.example.camera.CameraProUhdSourceTest \
+            --tests com.example.camera.YuvAspectCropCalculatorTest \
+            --tests com.example.camera.PreviewTransformMathTest \
+            --tests com.example.camera.VideoPipelinePerfTest \
+            --tests com.example.camera.VideoTextureUnitsTest \
+            --tests com.example.camera.PortraitMaskMathTest \
+            --tests com.example.camera.PortraitAssetsTest \
+            --tests com.example.camera.MasterAndPortraitTest \
+            --stacktrace
 
       - name: Build Debug APK
         run: |

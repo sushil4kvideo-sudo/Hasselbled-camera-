@@ -121,4 +121,111 @@ object YuvAspectCropCalculator {
         }
     }
 
+    /**
+     * Independent crop and orientation transform computed directly from the true camera input
+     * dimensions for a single render target (encoder, preview, or AI mask).
+     *
+     * Never derives the preview crop from an already-cropped encoder FBO, and never reuses
+     * preview horizontal mirroring on the recorded video output.
+     */
+    data class RenderTargetTransform(
+        val inputWidth: Int,
+        val inputHeight: Int,
+        val outputWidth: Int,
+        val outputHeight: Int,
+        val rotationDegrees: Int,
+        val mirrorHorizontal: Boolean,
+        val cropScaleX: Float,
+        val cropScaleY: Float,
+        val visibleSourceWidth: Float,
+        val visibleSourceHeight: Float
+    ) {
+        val outputAspect: Float
+            get() = if (outputHeight > 0) outputWidth.toFloat() / outputHeight.toFloat() else 1f
+        val orientedInputWidth: Int
+            get() = if (rotationDegrees == 90 || rotationDegrees == 270) inputHeight else inputWidth
+        val orientedInputHeight: Int
+            get() = if (rotationDegrees == 90 || rotationDegrees == 270) inputWidth else inputHeight
+    }
+
+    data class SharedFrameTransforms(
+        val encoder: RenderTargetTransform,
+        val preview: RenderTargetTransform,
+        val maskRotationDegrees: Int,
+        val maskMirrorHorizontal: Boolean
+    )
+
+    fun computeTargetTransform(
+        inputWidth: Int,
+        inputHeight: Int,
+        outputWidth: Int,
+        outputHeight: Int,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean
+    ): RenderTargetTransform {
+        val normRot = ((rotationDegrees % 360) + 360) % 360
+        val scale = textureScale(inputWidth, inputHeight, outputWidth, outputHeight, normRot)
+        val orientedW = if (normRot == 90 || normRot == 270) inputHeight else inputWidth
+        val orientedH = if (normRot == 90 || normRot == 270) inputWidth else inputHeight
+        return RenderTargetTransform(
+            inputWidth = inputWidth,
+            inputHeight = inputHeight,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
+            rotationDegrees = normRot,
+            mirrorHorizontal = mirrorHorizontal,
+            cropScaleX = scale[0],
+            cropScaleY = scale[1],
+            visibleSourceWidth = orientedW * scale[0],
+            visibleSourceHeight = orientedH * scale[1]
+        )
+    }
+
+    /**
+     * Computes separate, stretch-free transforms for the encoder and live preview directly
+     * from the raw camera sensor buffer (`inputWidth x inputHeight`).
+     *
+     * - Encoder ALWAYS keeps `rotationDegrees = 0` and `mirrorHorizontal = false` (MP4 container
+     *   metadata carries `orientationHint` once; encoded video is never selfie-mirrored).
+     * - Preview applies `previewRotationDegrees` and `mirrorPreview` independently.
+     * - AI mask stays unmirrored in upright sensor space (`maskMirrorHorizontal = false`) so
+     *   both encoder and preview sample it accurately via the exact inverse rotation.
+     */
+    fun computeSharedFrameTransforms(
+        inputWidth: Int,
+        inputHeight: Int,
+        encoderWidth: Int,
+        encoderHeight: Int,
+        previewWidth: Int,
+        previewHeight: Int,
+        previewRotationDegrees: Int,
+        isFrontCamera: Boolean,
+        mirrorPreview: Boolean
+    ): SharedFrameTransforms {
+        val normPreviewRot = ((previewRotationDegrees % 360) + 360) % 360
+        val encoderTransform = computeTargetTransform(
+            inputWidth = inputWidth,
+            inputHeight = inputHeight,
+            outputWidth = encoderWidth,
+            outputHeight = encoderHeight,
+            rotationDegrees = 0,
+            mirrorHorizontal = false
+        )
+        val effectivePreviewMirror = isFrontCamera && mirrorPreview
+        val previewTransform = computeTargetTransform(
+            inputWidth = inputWidth,
+            inputHeight = inputHeight,
+            outputWidth = previewWidth,
+            outputHeight = previewHeight,
+            rotationDegrees = normPreviewRot,
+            mirrorHorizontal = effectivePreviewMirror
+        )
+        return SharedFrameTransforms(
+            encoder = encoderTransform,
+            preview = previewTransform,
+            maskRotationDegrees = normPreviewRot,
+            maskMirrorHorizontal = false
+        )
+    }
 }
+

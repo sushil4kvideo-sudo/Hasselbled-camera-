@@ -2069,6 +2069,7 @@ class CameraEngine(private val context: Context) {
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
+            bokehStyle = state.activePortraitBokehStyle,
             onReady = onReady,
             onError = onError
         )
@@ -2158,7 +2159,8 @@ class CameraEngine(private val context: Context) {
             glLutPreviewView.updatePortraitEffects(
                 beautyLevel = state.settings.portraitFaceBeautyLevel,
                 bokehLevel = state.portraitBlurLevel,
-                trackedFaces = state.trackedFaces
+                trackedFaces = state.trackedFaces,
+                bokehStyle = state.activePortraitBokehStyle
             )
             return
         }
@@ -2200,6 +2202,40 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Pushes Portrait Face Beauty, bokeh strength, and bokeh style live to both the shared
+     * YUV video pipeline and the GL preview shader without rebinding Camera2/CameraX.
+     */
+    fun updatePortraitEffects(state: CameraUiState) {
+        val isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+        val beauty = if (state.isPortraitActive) state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f) else 0f
+        val bokeh = if (state.isPortraitActive) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
+        val style = state.activePortraitBokehStyle
+        if (isPortraitVideo) {
+            yuvVideoPipeline.updatePortraitEffects(
+                beautyLevel = beauty,
+                bokehLevel = bokeh,
+                bokehStyle = style,
+                portraitEngine = portraitAiEngine
+            )
+        }
+        latestGlLutPreviewView?.let { glView ->
+            if (state.isPortraitActive && !isPortraitVideo) {
+                if (bokeh <= 0.05f) {
+                    glView.clearPortraitMask()
+                } else {
+                    portraitAiEngine.warmUpAsync()
+                }
+                glView.updatePortraitEffects(
+                    beautyLevel = beauty,
+                    bokehLevel = bokeh,
+                    trackedFaces = state.trackedFaces,
+                    bokehStyle = style
+                )
+            }
+        }
+    }
+
     private fun buildYuvPreviewProcessingKey(state: CameraUiState): String = listOf(
         state.activeLogProfile.name,
         state.activeLutPreset?.id.orEmpty(),
@@ -2208,9 +2244,7 @@ class CameraEngine(private val context: Context) {
         state.settings.proVideoMonitoringLut,
         state.settings.proVideoBakedLut,
         state.settings.proVideo10BitHevc,
-        state.lowLightVideoBoost,
-        state.settings.portraitFaceBeautyLevel,
-        state.portraitBlurLevel
+        state.lowLightVideoBoost
     ).joinToString("|")
 
     private fun resolveVerifiedVideoConfig(
@@ -2782,14 +2816,20 @@ class CameraEngine(private val context: Context) {
                         val size = lens.maxJpegSize
                         val width = size?.width ?: 0
                         val height = size?.height ?: 0
+                        val wantsPortrait = state.primaryMode == PrimaryMode.PORTRAIT &&
+                            (state.portraitBlurLevel > 0.05f || state.settings.portraitFaceBeautyLevel > 0.01f)
+                        val toast = if (wantsPortrait) {
+                            postProcessSavedPortraitUri(uri, state)
+                                ?: "Saved original (portrait blur unavailable)"
+                        } else if (width > 0 && height > 0) {
+                            "Photo saved · ${width}×${height}"
+                        } else "Photo saved"
                         if (width > 0 && height > 0) {
                             val mp = (width.toLong() * height.toLong()) / 1_000_000.0
                             lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${width}×${height} (${String.format(Locale.US, "%.1f", mp)} MP)"
                         }
                         playShutterSuccessSound(state.settings.shutterSound)
-                        onSaved(uri, if (width > 0 && height > 0) {
-                            "Photo saved · ${width}×${height}"
-                        } else "Photo saved")
+                        onSaved(uri, toast)
                     }.onFailure { error ->
                         Log.e(lensTag, "Warm-session JPEG capture failed for ${lens.identityKey}", error)
                         onError(error.localizedMessage ?: "Camera2 still capture failed")
@@ -2831,10 +2871,18 @@ class CameraEngine(private val context: Context) {
                 result.onSuccess { photo ->
                     val width = photo.savedWidth
                     val height = photo.savedHeight
+                    val wantsPortrait = state.primaryMode == PrimaryMode.PORTRAIT &&
+                        (state.portraitBlurLevel > 0.05f || state.settings.portraitFaceBeautyLevel > 0.01f)
+                    val toast = if (wantsPortrait) {
+                        postProcessSavedPortraitUri(photo.uri, state)
+                            ?: "Saved original (portrait blur unavailable)"
+                    } else {
+                        "Photo saved · ${width}×${height}"
+                    }
                     val mp = (width.toLong() * height.toLong()) / 1_000_000.0
                     lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${width}×${height} (${String.format(Locale.US, "%.1f", mp)} MP)"
                     playShutterSuccessSound(state.settings.shutterSound)
-                    onSaved(photo.uri, "Photo saved · ${width}×${height}")
+                    onSaved(photo.uri, toast)
                 }.onFailure { error ->
                     Log.e(lensTag, "Dedicated JPEG-only still capture failed for ${lens.identityKey}", error)
                     onError(error.localizedMessage ?: "Native Camera2 photo capture failed")
@@ -2904,36 +2952,10 @@ class CameraEngine(private val context: Context) {
                 captureNightBurst(cap, state, onProcessingChanged, onProcessingStatus, onSaved, onError)
             }
             state.primaryMode == PrimaryMode.PORTRAIT && (state.portraitBlurLevel > 0.05f || state.settings.portraitFaceBeautyLevel > 0.01f) -> {
-                val beauty = state.settings.portraitFaceBeautyLevel
-                val blur = state.portraitBlurLevel
-                val facesSnapshot = state.trackedFaces
-                val toastLabel = buildString {
-                    append("Portrait saved")
-                    if (beauty > 0.01f) append(" · Beauty ${(beauty * 100f).roundToInt()}%")
-                }
-                captureAndTransform(
+                capturePortraitWithExif(
                     cap = cap,
                     state = state,
-                    label = toastLabel,
                     onProcessingChanged = onProcessingChanged,
-                    transform = { bmp ->
-                        var current = bmp
-                        if (beauty > 0.01f) {
-                            val beautyBmp = FaceBeautyProcessor.applyFaceBeauty(
-                                source = current,
-                                level = beauty,
-                                trackedFaces = facesSnapshot
-                            )
-                            if (beautyBmp !== current && current !== bmp) current.recycle()
-                            current = beautyBmp
-                        }
-                        if (blur > 0.05f) {
-                            val bokehBmp = portraitAiEngine.processPortraitCapture(current, blur)
-                            if (bokehBmp !== current && current !== bmp) current.recycle()
-                            current = bokehBmp
-                        }
-                        current
-                    },
                     onSaved = onSaved,
                     onError = onError
                 )
@@ -3634,6 +3656,201 @@ class CameraEngine(private val context: Context) {
         return out
     }
 
+    private data class PortraitRunOutcome(
+        val bitmap: Bitmap,
+        val blurApplied: Boolean,
+        val statusToast: String
+    )
+
+    private suspend fun applyPortraitPostProcessing(
+        source: Bitmap,
+        state: CameraUiState
+    ): PortraitRunOutcome {
+        val beauty = state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f)
+        val blur = state.portraitBlurLevel.coerceIn(0f, 1f)
+        val style = state.activePortraitBokehStyle
+        val facesSnapshot = state.trackedFaces
+        var current = source
+        if (beauty > 0.01f) {
+            val beautyBmp = FaceBeautyProcessor.applyFaceBeauty(
+                source = current,
+                level = beauty,
+                trackedFaces = facesSnapshot
+            )
+            if (beautyBmp !== current && current !== source) current.recycle()
+            current = beautyBmp
+        }
+        var blurApplied = false
+        var blurStatus = ""
+        if (blur > 0.05f) {
+            val res = portraitAiEngine.processPortraitCaptureWithResult(
+                source = current,
+                blurLevel = blur,
+                bokehStyle = style
+            )
+            blurApplied = res.applied
+            blurStatus = res.statusMessage
+            if (res.bitmap !== current && current !== source) current.recycle()
+            current = res.bitmap
+        }
+        val toast = when {
+            blur > 0.05f && !blurApplied && beauty > 0.01f ->
+                "Beauty saved (portrait blur unavailable)"
+            blur > 0.05f && !blurApplied ->
+                blurStatus.ifBlank { "Saved original (portrait blur unavailable)" }
+            else -> buildString {
+                append("Portrait saved")
+                if (blurApplied) append(" · ${style.label}")
+                if (beauty > 0.01f) append(" · Beauty ${(beauty * 100f).roundToInt()}%")
+            }
+        }
+        return PortraitRunOutcome(current, blurApplied, toast)
+    }
+
+    private fun capturePortraitWithExif(
+        cap: ImageCapture,
+        state: CameraUiState,
+        onProcessingChanged: (Boolean) -> Unit,
+        onSaved: (Uri, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        onProcessingChanged(true)
+        val mirror = state.isFrontCamera && state.settings.mirrorSelfie
+        cap.takePicture(
+            ContextCompat.getMainExecutor(context),
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val rawJpeg = runCatching {
+                        if (image.format == ImageFormat.JPEG) {
+                            val buf = image.planes[0].buffer
+                            ByteArray(buf.remaining()).also { buf.get(it) }
+                        } else null
+                    }.getOrNull()
+                    val rotDeg = image.imageInfo.rotationDegrees
+                    val bmp = runCatching { imageProxyToBitmap(image, mirror) }.getOrNull()
+                    image.close()
+
+                    scope.launch {
+                        try {
+                            if (bmp == null) {
+                                onError("Portrait capture failed")
+                                return@launch
+                            }
+                            val exifTags = rawJpeg?.let { extractExifTags(it) }.orEmpty()
+                            val outcome = applyPortraitPostProcessing(bmp, state)
+                            val uri = saveBitmapToMediaStore(outcome.bitmap, prefix = "IMG_")
+                            if (uri != null && exifTags.isNotEmpty()) {
+                                applyExifTagsToUri(uri, exifTags)
+                            }
+                            val w = outcome.bitmap.width
+                            val h = outcome.bitmap.height
+                            if (outcome.bitmap !== bmp) bmp.recycle()
+                            outcome.bitmap.recycle()
+                            if (uri != null) {
+                                val mp = (w.toLong() * h.toLong()) / 1_000_000.0
+                                lastPhotoCaptureInfo = "${w}×${h} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                                playShutterSuccessSound(state.settings.shutterSound)
+                                onSaved(uri, outcome.statusToast)
+                            } else {
+                                onError("Failed to save portrait photo")
+                            }
+                        } catch (t: Throwable) {
+                            Log.e(tag, "Portrait capture processing error (rot=$rotDeg)", t)
+                            onError(t.localizedMessage ?: "Portrait processing error")
+                        } finally {
+                            onProcessingChanged(false)
+                        }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    onProcessingChanged(false)
+                    Log.e(tag, "Portrait photo capture failed", exception)
+                    onError(exception.localizedMessage ?: "Portrait capture failed")
+                }
+            }
+        )
+    }
+
+    private suspend fun postProcessSavedPortraitUri(uri: Uri, state: CameraUiState): String? =
+        withContext(Dispatchers.Default) {
+            runCatching {
+                val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@withContext null
+                val exifTags = extractExifTags(rawBytes)
+                val orientation = runCatching {
+                    android.media.ExifInterface(java.io.ByteArrayInputStream(rawBytes))
+                        .getAttributeInt(
+                            android.media.ExifInterface.TAG_ORIENTATION,
+                            android.media.ExifInterface.ORIENTATION_NORMAL
+                        )
+                }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+                val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                    ?: return@withContext null
+                val upright = rotateBitmapForExifOrientation(decoded, orientation)
+                if (upright !== decoded) decoded.recycle()
+
+                val outcome = applyPortraitPostProcessing(upright, state)
+                val beauty = state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f)
+                if (outcome.blurApplied || beauty > 0.01f) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        outcome.bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                    }
+                    if (exifTags.isNotEmpty()) {
+                        applyExifTagsToUri(uri, exifTags)
+                    }
+                }
+                if (outcome.bitmap !== upright) upright.recycle()
+                outcome.bitmap.recycle()
+                outcome.statusToast
+            }.onFailure { err ->
+                Log.w(tag, "Native Camera2 portrait post-process failed; keeping original JPEG", err)
+            }.getOrNull()
+        }
+
+    private fun extractExifTags(jpegBytes: ByteArray): Map<String, String> = runCatching {
+        val exif = android.media.ExifInterface(java.io.ByteArrayInputStream(jpegBytes))
+        val out = LinkedHashMap<String, String>()
+        for (tag in PRESERVED_EXIF_TAGS) {
+            val value = exif.getAttribute(tag)
+            if (!value.isNullOrEmpty()) {
+                out[tag] = value
+            }
+        }
+        out
+    }.getOrDefault(emptyMap())
+
+    private fun applyExifTagsToUri(uri: Uri, tags: Map<String, String>) {
+        runCatching {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = android.media.ExifInterface(pfd.fileDescriptor)
+                for ((k, v) in tags) {
+                    exif.setAttribute(k, v)
+                }
+                exif.setAttribute(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL.toString()
+                )
+                exif.saveAttributes()
+            }
+        }.onFailure { err ->
+            Log.w(tag, "Could not preserve EXIF tags on portrait output: ${err.message}")
+        }
+    }
+
+    private fun rotateBitmapForExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            else -> return src
+        }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    }
+
     private suspend fun saveBitmapToMediaStore(bitmap: Bitmap, prefix: String): Uri? =
         withContext(Dispatchers.IO) {
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -3869,6 +4086,7 @@ class CameraEngine(private val context: Context) {
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
+            bokehStyle = state.activePortraitBokehStyle,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
                 dispatchCapsUpdate()
@@ -4197,4 +4415,39 @@ class CameraEngine(private val context: Context) {
                 }
             }, ContextCompat.getMainExecutor(context))
         }
+
+    companion object {
+        // Explicit EXIF tag names supported on minSdk 24+ without API-28 constant errors.
+        private val PRESERVED_EXIF_TAGS = listOf(
+            android.media.ExifInterface.TAG_MAKE,
+            android.media.ExifInterface.TAG_MODEL,
+            android.media.ExifInterface.TAG_DATETIME,
+            "DateTimeOriginal",
+            "DateTimeDigitized",
+            android.media.ExifInterface.TAG_SUBSEC_TIME,
+            "SubSecTimeOriginal",
+            "SubSecTimeDigitized",
+            android.media.ExifInterface.TAG_EXPOSURE_TIME,
+            android.media.ExifInterface.TAG_F_NUMBER,
+            "ISOSpeedRatings",
+            "PhotographicSensitivity",
+            android.media.ExifInterface.TAG_FOCAL_LENGTH,
+            "FocalLengthIn35mmFilm",
+            android.media.ExifInterface.TAG_FLASH,
+            android.media.ExifInterface.TAG_WHITE_BALANCE,
+            "ColorSpace",
+            android.media.ExifInterface.TAG_GPS_LATITUDE,
+            android.media.ExifInterface.TAG_GPS_LATITUDE_REF,
+            android.media.ExifInterface.TAG_GPS_LONGITUDE,
+            android.media.ExifInterface.TAG_GPS_LONGITUDE_REF,
+            android.media.ExifInterface.TAG_GPS_ALTITUDE,
+            android.media.ExifInterface.TAG_GPS_ALTITUDE_REF,
+            android.media.ExifInterface.TAG_GPS_TIMESTAMP,
+            android.media.ExifInterface.TAG_GPS_DATESTAMP,
+            "ExposureBiasValue",
+            "MeteringMode",
+            "SceneCaptureType",
+            "Software"
+        )
+    }
 }
