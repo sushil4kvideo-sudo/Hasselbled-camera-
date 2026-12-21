@@ -874,7 +874,7 @@ class CameraEngine(private val context: Context) {
                 .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
-            specialCapture.applyNativeControls(evIdx, torchOn)
+            specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)
             return
         }
 
@@ -1119,7 +1119,8 @@ class CameraEngine(private val context: Context) {
             specialCapture.capturePhotoFromActiveNativeSession(
                 flashMode = state.flashMode,
                 evIndex = evIdx,
-                displayRotationDegrees = displayRotDeg
+                displayRotationDegrees = displayRotDeg,
+                zoomRatio = state.zoomRatio
             ) { result ->
                 scope.launch {
                     onProcessingChanged(false)
