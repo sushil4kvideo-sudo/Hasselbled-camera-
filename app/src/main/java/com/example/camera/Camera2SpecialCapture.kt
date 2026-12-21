@@ -602,6 +602,8 @@ class Camera2SpecialCapture(private val context: Context) {
         val jpegReader: ImageReader
         val handler: Handler
         val lens: DetectedLensInfo
+        val afRegion: android.hardware.camera2.params.MeteringRectangle?
+        val aeRegion: android.hardware.camera2.params.MeteringRectangle?
         synchronized(sessionLock) {
             device = yuvActiveDevice ?: return onResult(Result.failure(IllegalStateException("Native session not open")))
             session = yuvSession ?: return onResult(Result.failure(IllegalStateException("Native session not configured")))
@@ -616,6 +618,8 @@ class Camera2SpecialCapture(private val context: Context) {
             } else {
                 yuvLens ?: return onResult(Result.failure(IllegalStateException("Native lens missing")))
             }
+            afRegion = lastNativeAfRegion
+            aeRegion = lastNativeAeRegion
         }
 
         val chars = runCatching {
@@ -631,6 +635,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrient)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+                aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
                 applyZoomToRequest(this, lens, zoomRatio)
                 set(
