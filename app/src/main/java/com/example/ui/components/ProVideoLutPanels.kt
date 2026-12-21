@@ -187,9 +187,9 @@ fun LogProfilePanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(28.dp),
         backdropState = backdropState,
-        topTint = Color(0x5E5B5E64),
-        midTint = Color(0x98282A2F),
-        bottomTint = Color(0xDC111216),
+        topTint = Color(0x76474A50),
+        midTint = Color(0xB01F2126),
+        bottomTint = Color(0xE80C0E12),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
@@ -403,9 +403,9 @@ fun LutPickerPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(28.dp),
         backdropState = backdropState,
-        topTint = Color(0x5E5B5E64),
-        midTint = Color(0x98282A2F),
-        bottomTint = Color(0xE0101216),
+        topTint = Color(0x76474A50),
+        midTint = Color(0xB01F2126),
+        bottomTint = Color(0xEA0C0D11),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp)

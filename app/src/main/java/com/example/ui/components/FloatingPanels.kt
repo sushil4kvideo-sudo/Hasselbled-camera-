@@ -19,6 +19,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -92,6 +93,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -134,6 +136,7 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Screenshot 4: Frosted glass EV exposure pill slider with reset button left,
@@ -161,9 +164,9 @@ fun ExposureSliderPanel(
     FrostedGlassPanel(
         shape = CircleShape,
         backdropState = backdropState,
-        topTint = Color(0x52606368),
-        midTint = Color(0x7A2D3035),
-        bottomTint = Color(0x9C1F2126),
+        topTint = Color(0x6E494C52),
+        midTint = Color(0x9622252A),
+        bottomTint = Color(0xB816181C),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp)
@@ -365,9 +368,10 @@ private data class ZoomDialStop(
 )
 
 private fun computeZoomArcGeometry(width: Float, height: Float): ZoomArcGeometry {
-    // Arc rises from bottom-left (0, h) and bottom-right (w, h) flush against the shutter deck
-    val rise = height.coerceAtLeast(1f)
+    // Arc rises from bottom-left/bottom-right flush against the bottom edge; clamp rise so taller
+    // Video domes (which enclose the ShutterDeck) keep a smooth, wide semicircle without pinching.
     val chordHalf = (width / 2f).coerceAtLeast(1f)
+    val rise = height.coerceAtLeast(1f).coerceAtMost(chordHalf * 0.96f)
     val radius = (chordHalf * chordHalf + rise * rise) / (2f * rise)
     val pivotY = radius
     val sinHalf = (chordHalf / radius).coerceIn(0f, 1f)
@@ -389,8 +393,13 @@ private val ZoomArcDomeShape = object : Shape {
             right = geom.cx + geom.radius,
             bottom = geom.pivotY + geom.radius
         )
+        val arcEndY = (geom.pivotY - sqrt((geom.radius * geom.radius - geom.cx * geom.cx).coerceAtLeast(0f)))
+            .coerceIn(0f, size.height)
         val path = Path().apply {
             moveTo(0f, size.height)
+            if (size.height - arcEndY > 0.5f) {
+                lineTo(0f, arcEndY)
+            }
             arcTo(
                 rect = rect,
                 startAngleDegrees = -90f - geom.halfSweepDeg,
@@ -411,6 +420,8 @@ private val ZoomArcDomeShape = object : Shape {
  *   rotates smoothly underneath the fixed orange indicator.
  * - Selected zoom value always remains upright and centered directly beneath the orange indicator.
  * - Subtle translucent smoky glass finish letting the real camera preview show clearly underneath.
+ * - When [bottomDeck] is provided (Video mode), the dome's base sits flush against the bottom edge
+ *   of the viewfinder and encloses the shutter deck inside its lower cavity.
  */
 @Composable
 fun ZoomArcDialPanel(
@@ -422,27 +433,38 @@ fun ZoomArcDialPanel(
     modifier: Modifier = Modifier,
     mainFocalMm: Int = 24,
     ultraWideFocalMm: Int? = null,
-    onSwipeDownDismiss: () -> Unit = {}
+    onSwipeDownDismiss: () -> Unit = {},
+    bottomDeck: (@Composable BoxScope.() -> Unit)? = null
 ) {
+    val hasBottomDeck = bottomDeck != null
+    val panelSizing = if (hasBottomDeck) {
+        modifier
+            .fillMaxWidth()
+            .aspectRatio(1f / 0.56f)
+            .heightIn(min = 212.dp, max = 250.dp)
+            .testTag("zoom_arc_dial_panel")
+    } else {
+        modifier
+            .fillMaxWidth()
+            .aspectRatio(1f / 0.312f)
+            .heightIn(min = 112.dp, max = 160.dp)
+            .testTag("zoom_arc_dial_panel")
+    }
     FrostedGlassPanel(
         shape = ZoomArcDomeShape,
         backdropState = backdropState,
-        // Subtle neutral dark translucent glass matching the reference screenshot
-        baseColor = Color(0x521C1E21),
-        backdropAlpha = 0.52f,
-        topTint = Color(0x28404448),
-        midTint = Color(0x38222528),
-        bottomTint = Color(0x4E141618),
+        // Subtle darker smoky translucent glass matching the reference screenshot
+        baseColor = if (hasBottomDeck) Color(0x78121316) else Color(0x6E16181C),
+        backdropAlpha = if (hasBottomDeck) 0.56f else 0.54f,
+        topTint = Color(0x46303338),
+        midTint = Color(0x5E17191C),
+        bottomTint = Color(0x880B0C0E),
         borderTopColor = Color(0x36FFFFFF),
         borderBottomColor = Color(0x14FFFFFF),
         borderWidth = 0.75.dp,
         sheenAlpha = 0.14f,
         shadowElevation = 0.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(1f / 0.312f)
-            .heightIn(min = 112.dp, max = 160.dp)
-            .testTag("zoom_arc_dial_panel")
+        modifier = panelSizing
     ) {
         ZoomArcDialContent(
             zoomRatio = zoomRatio,
@@ -451,8 +473,18 @@ fun ZoomArcDialPanel(
             mainFocalMm = mainFocalMm,
             ultraWideFocalMm = ultraWideFocalMm,
             onZoomChange = onZoomChange,
-            onSwipeDownDismiss = onSwipeDownDismiss
+            onSwipeDownDismiss = onSwipeDownDismiss,
+            bottomReserveDp = if (hasBottomDeck) 88.dp else 0.dp
         )
+        if (bottomDeck != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(bottom = 14.dp),
+                content = bottomDeck
+            )
+        }
     }
 }
 
@@ -467,7 +499,8 @@ fun ZoomArcDialContent(
     modifier: Modifier = Modifier,
     mainFocalMm: Int = 24,
     ultraWideFocalMm: Int? = null,
-    onSwipeDownDismiss: () -> Unit = {}
+    onSwipeDownDismiss: () -> Unit = {},
+    bottomReserveDp: Dp = 0.dp
 ) {
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -883,7 +916,8 @@ fun ZoomArcDialContent(
                 if (stop.mmLabel != null) {
                     val mx = cx + cosA * mmBandR
                     val my = pivotY + sinA * mmBandR
-                    if (my < h - 2.dp.toPx()) {
+                    val bottomLimit = h - bottomReserveDp.toPx() - 2.dp.toPx()
+                    if (my < bottomLimit) {
                         val mmLayout = measurer.measure(text = stop.mmLabel, style = mmLabelStyle)
                         val isAlignedUnderActive = abs(angleDeg) < 2.2f
                         val mmColor = if (isAlignedUnderActive) {
@@ -936,9 +970,9 @@ fun VideoQualityPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(26.dp),
         backdropState = backdropState,
-        topTint = Color(0x5252565E),
-        midTint = Color(0x8830343B),
-        bottomTint = Color(0xAA26292E),
+        topTint = Color(0x6E42464D),
+        midTint = Color(0xA424282E),
+        bottomTint = Color(0xC61A1C21),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
@@ -1200,9 +1234,9 @@ fun QuickSettingsPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(32.dp),
         backdropState = backdropState,
-        topTint = Color(0x585E6166),
-        midTint = Color(0x90282A2E),
-        bottomTint = Color(0xD9101114),
+        topTint = Color(0x74494C52),
+        midTint = Color(0xAC1E2025),
+        bottomTint = Color(0xE60B0C0F),
         shadowElevation = 20.dp,
         modifier = modifier
             .fillMaxWidth()
@@ -2110,9 +2144,9 @@ fun GlassChipPickerPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(28.dp),
         backdropState = backdropState,
-        topTint = Color(0x585E6166),
-        midTint = Color(0x90282A2E),
-        bottomTint = Color(0xCC121316),
+        topTint = Color(0x74494C52),
+        midTint = Color(0xAC1E2025),
+        bottomTint = Color(0xDE0D0E11),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
@@ -2178,9 +2212,9 @@ fun MoreModesPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(32.dp),
         backdropState = backdropState,
-        topTint = Color(0x5E62656A),
-        midTint = Color(0x9C2B2D32),
-        bottomTint = Color(0xE80A0A0C),
+        topTint = Color(0x784E5156),
+        midTint = Color(0xB4202227),
+        bottomTint = Color(0xEE08080A),
         shadowElevation = 22.dp,
         modifier = modifier
             .fillMaxWidth()
@@ -2447,9 +2481,9 @@ fun ProValueSliderPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(26.dp),
         backdropState = backdropState,
-        topTint = Color(0x5256595E),
-        midTint = Color(0x8824262A),
-        bottomTint = Color(0xB816171A),
+        topTint = Color(0x6E45484E),
+        midTint = Color(0xA41D1F23),
+        bottomTint = Color(0xCC101114),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp)

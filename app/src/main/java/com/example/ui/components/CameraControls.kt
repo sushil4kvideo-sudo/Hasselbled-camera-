@@ -272,8 +272,8 @@ fun TopControlBar(
                 ) {
                     // Left control
                     val buttonBg = if (isVideo) VideoGlassButtonBg else DarkButtonBg
-                    if (isPro || isVideo) {
-                        // Circular Flash Button (Screenshots 2 & 10)
+                    if (isPro) {
+                        // Circular Flash Button (Pro / Pro Video)
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
@@ -311,7 +311,7 @@ fun TopControlBar(
                                 modifier = Modifier
                                     .height(33.dp)
                                     .clip(CircleShape)
-                                    .background(DarkPillBg)
+                                    .background(if (isVideo) VideoGlassButtonBg else DarkPillBg)
                                     .border(0.6.dp, Color(0x20FFFFFF), CircleShape)
                                     .padding(start = 6.dp, end = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically

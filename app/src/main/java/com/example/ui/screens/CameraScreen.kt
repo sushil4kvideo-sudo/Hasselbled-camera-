@@ -1167,6 +1167,7 @@ private fun CameraMainViewport(
     var activeModePillBounds by remember { mutableStateOf(Rect.Zero) }
 
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val isVideoFramed = isVideo && state.effectiveAspectRatio != AspectRatioOption.FULL
     val isStandardFramed = !isOverlayChrome && state.effectiveAspectRatio != AspectRatioOption.FULL
 
     Box(
@@ -1192,8 +1193,12 @@ private fun CameraMainViewport(
         val baselineModeH = 42.dp
         val baselineOverhead = baselineTopBarH + baselineShutterH + baselineModeH
         val maxPreviewH = (maxHeight - baselineOverhead - desiredBottom).coerceAtLeast(0.dp)
-        val rawPreviewH = if (isStandardFramed) maxWidth / state.effectiveAspectRatio.ratio else maxHeight
-        val previewTargetHeight = if (isStandardFramed) minOf(rawPreviewH, maxPreviewH) else maxHeight
+        val videoMaxPreviewH = (maxHeight - baselineModeH - desiredBottom).coerceAtLeast(0.dp)
+        val previewTargetHeight = when {
+            isStandardFramed -> minOf(maxWidth / state.effectiveAspectRatio.ratio, maxPreviewH)
+            isVideoFramed -> minOf(maxWidth / state.effectiveAspectRatio.ratio, videoMaxPreviewH)
+            else -> maxHeight
+        }
         val baseNonBottomGaps = 11.dp + 17.dp + 18.dp + 35.dp // 81dp -> matches 1080x2400 daytime reference exactly
         val remainingSpace = (maxHeight - previewTargetHeight - baselineOverhead).coerceAtLeast(0.dp)
         val nonBottomPool = (remainingSpace - desiredBottom).coerceAtLeast(0.dp)
@@ -1258,8 +1263,14 @@ private fun CameraMainViewport(
             Spacer(modifier = Modifier.height(topBarBottomSpacer))
         }
 
+        if (isVideoFramed) {
+            // Keep Video viewfinder strictly 9:16 (no vertical stretch on tall screens);
+            // place any extra height above as clean black so the viewfinder rests flush above the mode bar.
+            Spacer(modifier = Modifier.weight(1f))
+        }
+
         // Main preview + floating frosted glass overlays region
-        val previewContainerModifier = if (isStandardFramed) {
+        val previewContainerModifier = if (isStandardFramed || isVideoFramed) {
             Modifier
                 .fillMaxWidth()
                 .height(previewTargetHeight)
@@ -1762,17 +1773,37 @@ private fun CameraMainViewport(
                             ActivePanel.NIGHT_FRAMES_PICKER
                         )
                         if (isOverlayChrome && !videoHideDeck) {
+                            val videoShutterDeck: @Composable () -> Unit = {
+                                if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
+                                    PortraitShutterDeck(
+                                        isVideoMode = true,
+                                        isRecording = state.isRecording,
+                                        lastCapturedUri = state.lastCapturedUri,
+                                        onGalleryClick = onGalleryClick,
+                                        onShutterClick = onShutterClick,
+                                        onSwitchCamera = viewModel::switchCamera
+                                    )
+                                } else {
+                                    ShutterDeck(
+                                        state = state,
+                                        onGalleryClick = onGalleryClick,
+                                        onShutterClick = onShutterClick,
+                                        onSwitchCamera = viewModel::switchCamera
+                                    )
+                                }
+                            }
                             AnimatedContent(
                                 targetState = state.activePanel == ActivePanel.ZOOM_DIAL,
+                                modifier = Modifier.fillMaxWidth(),
                                 transitionSpec = {
                                     (fadeIn(tween(150)) + scaleIn(
-                                        initialScale = 0.84f,
+                                        initialScale = 0.88f,
                                         transformOrigin = TransformOrigin(0.5f, 1f),
                                         animationSpec = FloatingPanelMotion.OpenSpring
                                     )) togetherWith (fadeOut(
                                         tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
                                     ) + scaleOut(
-                                        targetScale = 0.84f,
+                                        targetScale = 0.88f,
                                         transformOrigin = TransformOrigin(0.5f, 1f),
                                         animationSpec = FloatingPanelMotion.CloseTween
                                     ))
@@ -1791,6 +1822,7 @@ private fun CameraMainViewport(
                                         state.hardwareCaps.rearLensOptions.firstOrNull { it.isUltraWide }
                                             ?.let { (mainFocalMm * it.zoomEquivalent).toInt().coerceAtLeast(12) }
                                     }
+                                    // Flush to bottom viewfinder edge enclosing the shutter deck (matches screenshot)
                                     ZoomArcDialPanel(
                                         zoomRatio = displayZoomRatio,
                                         minZoom = effectiveZoomMin,
@@ -1799,96 +1831,127 @@ private fun CameraMainViewport(
                                         onZoomChange = ::applyZoomFromUser,
                                         mainFocalMm = mainFocalMm,
                                         ultraWideFocalMm = uwFocalMm,
-                                        onSwipeDownDismiss = viewModel::closePanel
-                                    )
-                                } else if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
-                                    PortraitBottomPreviewRow(
-                                        state = state,
-                                        onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
-                                        onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
-                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
-                                        onOpenZoomDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) }
+                                        onSwipeDownDismiss = viewModel::closePanel,
+                                        bottomDeck = { videoShutterDeck() }
                                     )
                                 } else {
-                                    ZoomSelectorRow(
-                                        zoomRatio = displayZoomRatio,
-                                        minZoom = effectiveZoomMin,
-                                        maxZoom = effectiveZoomMax,
-                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                        onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
-                                        onDragZoomChange = ::applyZoomFromUser,
-                                        rearLensOptions = state.hardwareCaps.rearLensOptions,
-                                        selectedRearLensIndex = state.selectedRearLensIndex,
-                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
-                                    )
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        // Video mode EV slider overlay (triggered from top-left Flash + EV pill)
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visible = state.activePanel == ActivePanel.EV,
+                                            enter = fadeIn(tween(150)) + scaleIn(
+                                                initialScale = 0.84f,
+                                                transformOrigin = TransformOrigin(0.5f, 1f),
+                                                animationSpec = FloatingPanelMotion.OpenSpring
+                                            ) + slideInVertically(
+                                                animationSpec = spring(
+                                                    dampingRatio = 0.78f,
+                                                    stiffness = 360f
+                                                )
+                                            ) { it / 4 },
+                                            exit = fadeOut(
+                                                tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+                                            ) + scaleOut(
+                                                targetScale = 0.84f,
+                                                transformOrigin = TransformOrigin(0.5f, 1f),
+                                                animationSpec = FloatingPanelMotion.CloseTween
+                                            ) + slideOutVertically(
+                                                animationSpec = tween<IntOffset>(
+                                                    durationMillis = FloatingPanelMotion.CLOSE_DURATION_MS,
+                                                    easing = FloatingPanelMotion.CloseEasing
+                                                )
+                                            ) { it / 4 }
+                                        ) {
+                                            val minEv = state.hardwareCaps.evMinIndex * state.hardwareCaps.evStep
+                                            val maxEv = state.hardwareCaps.evMaxIndex * state.hardwareCaps.evStep
+                                            ExposureSliderPanel(
+                                                evValue = state.evValue,
+                                                minEv = minEv,
+                                                maxEv = maxEv,
+                                                backdropState = backdropState,
+                                                onEvChange = viewModel::setEvValue,
+                                                onReset = viewModel::resetEv,
+                                                modifier = Modifier.padding(bottom = 10.dp)
+                                            )
+                                        }
+
+                                        if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
+                                            PortraitBottomPreviewRow(
+                                                state = state,
+                                                onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
+                                                onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
+                                                onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
+                                                onOpenZoomDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) }
+                                            )
+                                        } else {
+                                            ZoomSelectorRow(
+                                                zoomRatio = displayZoomRatio,
+                                                minZoom = effectiveZoomMin,
+                                                maxZoom = effectiveZoomMax,
+                                                onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
+                                                onDragZoomChange = ::applyZoomFromUser,
+                                                rearLensOptions = state.hardwareCaps.rearLensOptions,
+                                                selectedRearLensIndex = state.selectedRearLensIndex,
+                                                onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
+                                            )
+                                        }
+
+                                        if (isProVideo) {
+                                            androidx.compose.animation.AnimatedVisibility(
+                                                visible = state.activePanel == ActivePanel.PRO_SLIDER,
+                                                enter = fadeIn(tween(150)) + scaleIn(
+                                                    initialScale = 0.84f,
+                                                    transformOrigin = TransformOrigin(0.5f, 1f),
+                                                    animationSpec = FloatingPanelMotion.OpenSpring
+                                                ) + slideInVertically(
+                                                    animationSpec = spring(
+                                                        dampingRatio = 0.78f,
+                                                        stiffness = 360f
+                                                    )
+                                                ) { it / 4 },
+                                                exit = fadeOut(
+                                                    tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
+                                                ) + scaleOut(
+                                                    targetScale = 0.84f,
+                                                    transformOrigin = TransformOrigin(0.5f, 1f),
+                                                    animationSpec = FloatingPanelMotion.CloseTween
+                                                ) + slideOutVertically(
+                                                    animationSpec = tween<IntOffset>(
+                                                        durationMillis = FloatingPanelMotion.CLOSE_DURATION_MS,
+                                                        easing = FloatingPanelMotion.CloseEasing
+                                                    )
+                                                ) { it / 4 }
+                                            ) {
+                                                ProValueSliderPanel(
+                                                    state = state,
+                                                    backdropState = backdropState,
+                                                    onToggleAuto = viewModel::toggleProAuto,
+                                                    onChangeIso = viewModel::setProIso,
+                                                    onChangeShutterDenom = viewModel::setProShutterDenom,
+                                                    onChangeEv = viewModel::setEvValue,
+                                                    onChangeFocus = viewModel::setProFocus,
+                                                    onChangeWb = viewModel::setProWb
+                                                )
+                                            }
+                                            ProControlStrip(
+                                                state = state,
+                                                sliderOpen = state.activePanel == ActivePanel.PRO_SLIDER,
+                                                onSelectParam = viewModel::selectProParam,
+                                                onResetAll = viewModel::resetAllProParams
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        videoShutterDeck()
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                    }
                                 }
                             }
-
-                            if (isProVideo) {
-                                androidx.compose.animation.AnimatedVisibility(
-                                    visible = state.activePanel == ActivePanel.PRO_SLIDER,
-                                    enter = fadeIn(tween(150)) + scaleIn(
-                                        initialScale = 0.84f,
-                                        transformOrigin = TransformOrigin(0.5f, 1f),
-                                        animationSpec = FloatingPanelMotion.OpenSpring
-                                    ) + slideInVertically(
-                                        animationSpec = spring(
-                                            dampingRatio = 0.78f,
-                                            stiffness = 360f
-                                        )
-                                    ) { it / 4 },
-                                    exit = fadeOut(
-                                        tween(FloatingPanelMotion.CLOSE_DURATION_MS, easing = FloatingPanelMotion.CloseEasing)
-                                    ) + scaleOut(
-                                        targetScale = 0.84f,
-                                        transformOrigin = TransformOrigin(0.5f, 1f),
-                                        animationSpec = FloatingPanelMotion.CloseTween
-                                    ) + slideOutVertically(
-                                        animationSpec = tween<IntOffset>(
-                                            durationMillis = FloatingPanelMotion.CLOSE_DURATION_MS,
-                                            easing = FloatingPanelMotion.CloseEasing
-                                        )
-                                    ) { it / 4 }
-                                ) {
-                                    ProValueSliderPanel(
-                                        state = state,
-                                        backdropState = backdropState,
-                                        onToggleAuto = viewModel::toggleProAuto,
-                                        onChangeIso = viewModel::setProIso,
-                                        onChangeShutterDenom = viewModel::setProShutterDenom,
-                                        onChangeEv = viewModel::setEvValue,
-                                        onChangeFocus = viewModel::setProFocus,
-                                        onChangeWb = viewModel::setProWb
-                                    )
-                                }
-                                ProControlStrip(
-                                    state = state,
-                                    sliderOpen = state.activePanel == ActivePanel.PRO_SLIDER,
-                                    onSelectParam = viewModel::selectProParam,
-                                    onResetAll = viewModel::resetAllProParams
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-                            if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
-                                PortraitShutterDeck(
-                                    isVideoMode = true,
-                                    isRecording = state.isRecording,
-                                    lastCapturedUri = state.lastCapturedUri,
-                                    onGalleryClick = onGalleryClick,
-                                    onShutterClick = onShutterClick,
-                                    onSwitchCamera = viewModel::switchCamera
-                                )
-                            } else {
-                                ShutterDeck(
-                                    state = state,
-                                    onGalleryClick = onGalleryClick,
-                                    onShutterClick = onShutterClick,
-                                    onSwitchCamera = viewModel::switchCamera
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(14.dp))
                         } else if (!isOverlayChrome) {
                             // PHOTO / PRO / PORTRAIT bottom overlays inside 4:3 preview with bouncy expand transitions
                             AnimatedContent(
@@ -2283,9 +2346,9 @@ private fun CameraMainViewport(
             .padding(start = 10.dp, end = 10.dp, bottom = resolvedBottomPad + 48.dp),
         sourceCornerRadius = 18.dp,
         targetCornerRadius = 32.dp,
-        topTint = Color(0x5E62656A),
-        midTint = Color(0x9C2B2D32),
-        bottomTint = Color(0xE80A0A0C),
+        topTint = Color(0x784E5156),
+        midTint = Color(0xB4202227),
+        bottomTint = Color(0xEE08080A),
         shadowElevation = 22.dp,
         modifier = Modifier.fillMaxSize(),
         expandedContent = {
@@ -2307,9 +2370,9 @@ private fun CameraMainViewport(
             .padding(start = 12.dp, end = 12.dp, bottom = resolvedBottomPad + 50.dp),
         sourceCornerRadius = 20.dp,
         targetCornerRadius = 32.dp,
-        topTint = Color(0x585E6166),
-        midTint = Color(0x90282A2E),
-        bottomTint = Color(0xD9101114),
+        topTint = Color(0x74494C52),
+        midTint = Color(0xAC1E2025),
+        bottomTint = Color(0xE60B0C0F),
         shadowElevation = 20.dp,
         modifier = Modifier.fillMaxSize(),
         collapsedContent = {
@@ -2371,9 +2434,9 @@ private fun CameraMainViewport(
             .padding(start = 14.dp, end = 14.dp, top = 12.dp),
         sourceCornerRadius = 20.dp,
         targetCornerRadius = 28.dp,
-        topTint = Color(0x5252565E),
-        midTint = Color(0x8830343B),
-        bottomTint = Color(0xAA26292E),
+        topTint = Color(0x6E42464D),
+        midTint = Color(0xA424282E),
+        bottomTint = Color(0xC61A1C21),
         sourceTint = VideoGlassButtonBg,
         shadowElevation = 18.dp,
         modifier = Modifier.fillMaxSize(),
@@ -2522,9 +2585,9 @@ private fun ModeEditorPanel(
     FrostedGlassPanel(
         shape = RoundedCornerShape(28.dp),
         backdropState = backdropState,
-        topTint = Color(0x66585B60),
-        midTint = Color(0x9E26282D),
-        bottomTint = Color(0xE0121316),
+        topTint = Color(0x7C474A50),
+        midTint = Color(0xB61D1F24),
+        bottomTint = Color(0xEC0C0D10),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)

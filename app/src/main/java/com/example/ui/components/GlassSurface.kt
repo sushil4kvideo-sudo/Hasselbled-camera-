@@ -557,8 +557,8 @@ fun FrostedGlassPanel(
     borderWidth: Dp = 0.85.dp,
     shadowElevation: Dp = 14.dp,
     darkOpacityBoost: Float = 1.0f,
-    baseColor: Color = Color(0xB826282C),
-    backdropAlpha: Float = 0.92f,
+    baseColor: Color = Color(0xCA1B1D21),
+    backdropAlpha: Float = 0.85f,
     sheenAlpha: Float = 1.0f,
     content: @Composable BoxScope.() -> Unit
 ) {
@@ -833,8 +833,8 @@ fun MorphingGlassOverlay(
     bottomTint: Color = GlassTintBottomDeep,
     sourceTint: Color? = null,
     shadowElevation: Dp = 20.dp,
-    baseColor: Color = Color(0xB826282C),
-    backdropAlpha: Float = 0.92f,
+    baseColor: Color = Color(0xCA1B1D21),
+    backdropAlpha: Float = 0.85f,
     sheenAlpha: Float = 1.0f,
     modifier: Modifier = Modifier,
     collapsedContent: @Composable (BoxScope.() -> Unit)? = null,
