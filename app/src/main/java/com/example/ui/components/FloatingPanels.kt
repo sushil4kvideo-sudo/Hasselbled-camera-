@@ -484,8 +484,9 @@ fun ZoomArcDialContent(
     // Keep dial in sync with external zoom updates (e.g., pinch-to-zoom) when user isn't dragging
     LaunchedEffect(zoomRatio, safeMin, safeMax) {
         val targetLog = ln(zoomRatio.coerceIn(safeMin, safeMax))
-        if (!isUserDragging && abs(zoomRatio - lastEmittedZoom) > 0.025f && !dialLogZoom.isRunning) {
-            lastEmittedZoom = zoomRatio
+        val previousLog = ln(lastEmittedZoom.coerceIn(safeMin, safeMax))
+        if (!isUserDragging && abs(targetLog - previousLog) > 0.0005f && !dialLogZoom.isRunning) {
+            lastEmittedZoom = zoomRatio.coerceIn(safeMin, safeMax)
             dialLogZoom.snapTo(targetLog)
         }
     }
@@ -628,7 +629,7 @@ fun ZoomArcDialContent(
             .pointerInput(logMin, logMax, majorZoomValues) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    scope.launch { dialLogZoom.stop() }
+                    dialLogZoom.stop()
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
 
@@ -680,9 +681,7 @@ fun ZoomArcDialContent(
                                 val deltaLog = RotatingZoomDialMath.logZoomDeltaFromArcDrag(dx, tickRadiusPx)
                                 localLogZoom = (localLogZoom + deltaLog).coerceIn(logMin, logMax)
                                 val targetSnap = localLogZoom
-                                scope.launch {
-                                    dialLogZoom.snapTo(targetSnap)
-                                }
+                                dialLogZoom.snapTo(targetSnap)
                                 emitZoomFromLog(targetSnap)
                             }
                         }
