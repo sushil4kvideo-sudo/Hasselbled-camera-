@@ -353,7 +353,6 @@ fun CameraScreen(
     // Apply live camera controls whenever parameters change (without rebinding!)
     LaunchedEffect(
         hasCameraPermission,
-        state.zoomRatio,
         state.flashMode,
         state.evValue,
         state.isoAuto,
@@ -1211,7 +1210,7 @@ private fun CameraMainViewport(
                                         minZoom = effectiveZoomMin,
                                         maxZoom = state.hardwareCaps.maxZoom,
                                         onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                        onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                        onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
                                         onDragZoomChange = ::applyZoomFromUser,
                                         rearLensOptions = state.hardwareCaps.rearLensOptions,
                                         selectedRearLensIndex = state.selectedRearLensIndex,
@@ -1324,7 +1323,7 @@ private fun CameraMainViewport(
                                         }
                                         ZoomArcDialPanel(
                                             zoomRatio = state.zoomRatio,
-                                            minZoom = state.hardwareCaps.minZoom,
+                                            minZoom = effectiveZoomMin,
                                             maxZoom = state.hardwareCaps.maxZoom,
                                             backdropState = backdropState,
                                             onZoomChange = viewModel::setZoomRatio,
@@ -1358,7 +1357,7 @@ private fun CameraMainViewport(
                                                     onToggleAutoNight = viewModel::toggleMasterAutoNight,
                                                     onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
-                                                    onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                                    onOpenZoomDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
                                                     onOpenStylePicker = { viewModel.togglePanel(ActivePanel.MASTER_STYLE_PICKER) }
                                                 )
                                             }
@@ -1369,16 +1368,16 @@ private fun CameraMainViewport(
                                                     onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
                                                     onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
-                                                    onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
+                                                    onOpenZoomDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) }
                                                 )
                                             }
                                             else -> {
                                                 ZoomSelectorRow(
                                                     zoomRatio = state.zoomRatio,
-                                                    minZoom = state.hardwareCaps.minZoom,
+                                                    minZoom = effectiveZoomMin,
                                                     maxZoom = state.hardwareCaps.maxZoom,
                                                     onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                                    onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                                    onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
                                         onDragZoomChange = viewModel::setZoomRatio,
                                                     rearLensOptions = state.hardwareCaps.rearLensOptions,
                                                     selectedRearLensIndex = state.selectedRearLensIndex,
