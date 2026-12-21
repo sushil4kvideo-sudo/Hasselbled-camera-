@@ -521,6 +521,7 @@ class CustomVideoPipeline(private val context: Context) {
         previewWidth: Int,
         previewHeight: Int,
         previewRotationDegrees: Int,
+        isFrontCamera: Boolean,
         lowLightBoost: Boolean,
         logProfile: LogProfile,
         bakedLutData: Lut3DData?,
@@ -544,7 +545,7 @@ class CustomVideoPipeline(private val context: Context) {
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = ((previewRotationDegrees % 360) + 360) % 360
-        previewOutputRotationDegrees = (orientationHintDegrees + 180) % 360
+        previewOutputRotationDegrees = if (isFrontCamera) orientationHintDegrees else (orientationHintDegrees + 180) % 360
         lowLightBoostStrength = when {
             logProfile.isLog -> 0.0f
             lowLightBoost -> 0.85f
@@ -665,10 +666,16 @@ class CustomVideoPipeline(private val context: Context) {
         cumulativeEisX += delta.first
         cumulativeEisY += delta.second
         // Keep slow camera movement while cancelling high-frequency hand shake.
-        smoothedEisX += (cumulativeEisX - smoothedEisX) * 0.025f
-        smoothedEisY += (cumulativeEisY - smoothedEisY) * 0.025f
-        val maxX = width * 0.032f
-        val maxY = height * 0.032f
+        // Keep low-frequency intentional pans while filtering hand-shake motion more decisively.
+        smoothedEisX += (cumulativeEisX - smoothedEisX) * 0.06f
+        smoothedEisY += (cumulativeEisY - smoothedEisY) * 0.06f
+        // The shader samples with an inverse 1.08x zoom. Keep every translated sample
+        // inside the valid source image so GL_CLAMP_TO_EDGE never stretches the side borders.
+        val sampleScale = 1f / 1.08f
+        val safeMarginX = (((1f - sampleScale) * 0.5f) - (2f / width.toFloat())).coerceAtLeast(0f)
+        val safeMarginY = (((1f - sampleScale) * 0.5f) - (2f / height.toFloat())).coerceAtLeast(0f)
+        val maxX = minOf(width * 0.032f, width * safeMarginX)
+        val maxY = minOf(height * 0.032f, height * safeMarginY)
         val correctionX = (cumulativeEisX - smoothedEisX).coerceIn(-maxX, maxX)
         val correctionY = (cumulativeEisY - smoothedEisY).coerceIn(-maxY, maxY)
         return (-correctionX / width.toFloat()) to (-correctionY / height.toFloat())
@@ -696,6 +703,7 @@ class CustomVideoPipeline(private val context: Context) {
         previewSurface: Surface? = null,
         previewWidth: Int = 0,
         previewHeight: Int = 0,
+        isFrontCamera: Boolean = false,
         gyroTracker: GyroMotionTracker? = null,
         enableGyroEis: Boolean = false,
         focalLengthPx: Float = 0f,
@@ -1198,7 +1206,8 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glUniform2f(pEisOffsetUniform, eisOffset.first, eisOffset.second)
             }
             if (pEisZoomUniform >= 0) {
-                GLES20.glUniform1f(pEisZoomUniform, if (gyroEisEnabled) 1.06f else 1.0f)
+                // 1.08x is a true crop-in factor; the shader divides UV distance by it.
+                GLES20.glUniform1f(pEisZoomUniform, if (gyroEisEnabled) 1.08f else 1.0f)
             }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             checkGlError("pass1_yuv_process")
@@ -2034,7 +2043,9 @@ class CustomVideoPipeline(private val context: Context) {
 
             void main() {
                 // Gyro EIS+ applies the same stabilized crop to preview and encoded output.
-                vec2 sampleCoord = (vYuvCoord - vec2(0.5)) * uEisZoom + vec2(0.5) + uEisOffset;
+                // Divide by the digital zoom factor: multiplying expands UVs beyond [0,1]
+                // and clamp-to-edge smears the borders whenever the camera moves.
+                vec2 sampleCoord = (vYuvCoord - vec2(0.5)) / max(uEisZoom, 1.0) + vec2(0.5) + uEisOffset;
                 sampleCoord = clamp(sampleCoord, vec2(0.001), vec2(0.999));
                 vec3 center = sampleYuvAsRgb(sampleCoord);
                 float cL = luma(center);
