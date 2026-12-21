@@ -2199,6 +2199,15 @@ class CustomVideoPipeline(private val context: Context) {
             metricsTracker.record(frame.packDurationNs, uploadNs, gpuNs, totalNs, budgetNs)
 
             val totalOk = processedFrames.incrementAndGet()
+            if (gyroEisEnabled && (totalOk == 1L || totalOk % 120L == 0L)) {
+                val tracker = gyroTrackerForEis
+                Log.i(
+                    "[EIS+]",
+                    "gpuFrame=$totalOk active=${tracker?.isActive == true} samples=${tracker?.sampleCount ?: 0} " +
+                        "motionTs=${frame.motionTimestampNs} offsetPx=(${"%.2f".format(Locale.US, eisOffset.first * frame.width)}, " +
+                        "${"%.2f".format(Locale.US, eisOffset.second * frame.height)}) crop=1.08x"
+                )
+            }
             if (!loggedFirstGpuProcessed) {
                 loggedFirstGpuProcessed = true
                 reportStage(
