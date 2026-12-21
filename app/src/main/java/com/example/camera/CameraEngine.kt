@@ -132,6 +132,17 @@ class CameraEngine(private val context: Context) {
     private var latestLifecycleOwner: LifecycleOwner? = null
     private var latestPreviewView: PreviewView? = null
     private var latestGlLutPreviewView: GlLutPreviewView? = null
+    private var latestYuvPreviewView: YuvPreviewView? = null
+    private var latestYuvPreviewSurface: Surface? = null
+    private var latestYuvPreviewWidth: Int = 0
+    private var latestYuvPreviewHeight: Int = 0
+    private var latestYuvPreviewState: CameraUiState? = null
+    private var latestYuvPreviewLens: DetectedLensInfo? = null
+    private var latestYuvPreviewConfig: SupportedVideoConfig? = null
+    private var latestYuvPreviewFps: Int = 30
+    private var latestYuvPreviewOrientationHint: Int = 0
+    private var latestYuvPreviewDisplayRotation: Int = 0
+    private var isSwitchingYuvPreviewToRecord = false
     private var onCapsCallback: ((CameraHardwareCaps) -> Unit)? = null
     private var onFacesDetectedCallback: ((List<NormalizedFaceRect>) -> Unit)? = null
     private var lastFaceDispatchMs: Long = 0L
@@ -378,16 +389,18 @@ class CameraEngine(private val context: Context) {
         onCapsDiscovered: (CameraHardwareCaps) -> Unit,
         onError: (String) -> Unit,
         glLutPreviewView: GlLutPreviewView? = null,
+        yuvPreviewView: YuvPreviewView? = null,
         onFacesDetected: ((List<NormalizedFaceRect>) -> Unit)? = null,
         onLensSwitchFallback: ((Int, String, String) -> Unit)? = null
     ) {
         latestLifecycleOwner = lifecycleOwner
         latestPreviewView = previewView
         latestGlLutPreviewView = glLutPreviewView
+        latestYuvPreviewView = yuvPreviewView
         onCapsCallback = onCapsDiscovered
         onFacesDetectedCallback = onFacesDetected
 
-        if (usingYuvVideoRecording || yuvVideoPipeline.isBusy || isCapturingHiRes) return
+        if (usingYuvVideoRecording || (yuvVideoPipeline.isBusy && !yuvVideoPipeline.isPreviewing) || isCapturingHiRes) return
 
         val provider = cameraProvider ?: getCameraProvider(context).also { cameraProvider = it }
         val activeRearLens = resolveActiveRearLens(state.selectedRearLensIndex)
