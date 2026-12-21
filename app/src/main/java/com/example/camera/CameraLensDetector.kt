@@ -889,14 +889,27 @@ class CameraLensDetector(private val context: Context) {
             val encoders = list.codecInfos.filter {
                 it.isEncoder && it.supportedTypes.any { t -> t.equals("video/avc", ignoreCase = true) }
             }
-            // Prefer hardware-accelerated AVC encoder when available (API 29+)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                encoders.firstOrNull { it.isHardwareAccelerated && !it.isSoftwareOnly }
-                    ?: encoders.firstOrNull()
-            } else {
-                encoders.firstOrNull { !it.name.contains("OMX.google", ignoreCase = true) }
-                    ?: encoders.firstOrNull()
+            fun supportsUhd30(info: MediaCodecInfo): Boolean = runCatching {
+                info.getCapabilitiesForType("video/avc").videoCapabilities
+                    .areSizeAndRateSupported(3840, 2160, 30.0)
+            }.getOrDefault(false)
+
+            // Select an actual UHD-capable AVC encoder first. A generic "hardware AVC exists"
+            // result is not enough: the chosen encoder must accept the final 4K canvas.
+            val hardwareUhd = encoders.firstOrNull {
+                supportsUhd30(it) &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                        (it.isHardwareAccelerated && !it.isSoftwareOnly))
             }
+            hardwareUhd
+                ?: encoders.firstOrNull(::supportsUhd30)
+                ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    encoders.firstOrNull { it.isHardwareAccelerated && !it.isSoftwareOnly }
+                        ?: encoders.firstOrNull()
+                } else {
+                    encoders.firstOrNull { !it.name.contains("OMX.google", ignoreCase = true) }
+                        ?: encoders.firstOrNull()
+                }
         }.getOrNull()
     }
 }
