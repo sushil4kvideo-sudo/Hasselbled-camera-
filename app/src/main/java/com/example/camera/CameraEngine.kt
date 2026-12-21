@@ -389,7 +389,12 @@ class CameraEngine(private val context: Context) {
             .firstOrNull(::canRunTogether) ?: return null
         val standbyConfig = resolveVerifiedVideoConfig(standby, primaryConfig.resolution)
             ?.takeIf { it.verifiedYuvStream } ?: return null
-        if (standbyConfig.outputWidth != primaryConfig.outputWidth ||
+        // The shared YUV ingest/GL renderer has one fixed plane size. Equal MP4 output
+        // dimensions alone are not enough: both live sensor readers must have identical
+        // YUV dimensions or the standby frames would be interpreted with the primary stride.
+        if (standbyConfig.width != primaryConfig.width ||
+            standbyConfig.height != primaryConfig.height ||
+            standbyConfig.outputWidth != primaryConfig.outputWidth ||
             standbyConfig.outputHeight != primaryConfig.outputHeight
         ) return null
         val chosenFps = primaryConfig.supportedFps.firstOrNull { it.value == state.videoFrameRate.value }
