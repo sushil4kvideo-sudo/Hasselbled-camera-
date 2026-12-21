@@ -441,7 +441,9 @@ class Camera2SpecialCapture(private val context: Context) {
             videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
             // Use a YUV target only when this session was explicitly configured to stream it.
             // The Photo preview compatibility reader remains attached to the session but idle.
-            yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) yuvReader?.surface else null
+            yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
+                yuvReader?.surface?.takeIf { it.isValid }
+            } else null
             previewSurface = yuvPreviewSurface
             if (yuvSurface == null && (previewSurface == null || !previewSurface.isValid)) return false
             handler = yuvHandler ?: return false
