@@ -815,6 +815,7 @@ class CameraEngine(private val context: Context) {
                                 boundTimeLapseIntervalSec = null
                                 boundYuvPreviewProcessingKey = yuvProcessingKey
                                 boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
                                 onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
                                 val liveState = latestCameraUiState ?: state
                                 applyLiveControls(liveState)
@@ -1133,6 +1134,7 @@ class CameraEngine(private val context: Context) {
             boundTimeLapseIntervalSec = null
             boundYuvPreviewProcessingKey = yuvProcessingKey
             boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
             activeLensRouteLabel = when {
                 state.isFrontCamera -> "CameraX-Front (${discoveryReport.frontLens?.cameraId ?: "1"})"
                 activeRearLens?.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO ->
@@ -1191,6 +1193,7 @@ class CameraEngine(private val context: Context) {
         val displayRot = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
         val cameraId = lens.physicalId ?: lens.cameraId
         val orientationHint = computeOrientationHint(cameraId, state.isFrontCamera, displayRot)
+        val instantStandbyPair = resolveInstantVideoStandbyPair(lens, state, config)
         val focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
 
         // This viewfinder is sourced exclusively by the selected camera's YUV_420_888 stream.
@@ -1250,6 +1253,9 @@ class CameraEngine(private val context: Context) {
                             displayRotationDegrees = displayRot,
                             pipeline = yuvVideoPipeline,
                             initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
+                            standbyLens = instantStandbyPair?.first,
+                            standbyYuvWidth = instantStandbyPair?.second?.width,
+                            standbyYuvHeight = instantStandbyPair?.second?.height,
                             // Digital EIS+ is applied inside the shared GPU shader using gyro motion.
                             // Do not stack HAL EIS crop on top of the software stabilization crop.
                             videoStabilizationEnabled = false,
@@ -1276,9 +1282,14 @@ class CameraEngine(private val context: Context) {
                                 boundNativeSurfaceMode = null
                                 boundTimeLapseIntervalSec = null
                                 boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
                                 lastYuvStageLabel = "YUV GPU viewfinder active"
                                 lastVideoPipelineStatus =
-                                    "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
+                                    if (specialCapture.isInstantYuvInputReady()) {
+                                        "Live YUV instant lens switch ready · input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps"
+                                    } else {
+                                        "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · lens handoff"
+                                    }
                                 // The YUV video route bypasses CameraX's normal bind completion.
                                 // Reapply the latest zoom/EV/torch to the now-active native session
                                 // before notifying Compose that the destination lens is ready.
@@ -1441,6 +1452,7 @@ class CameraEngine(private val context: Context) {
                         boundPortraitActive = false
                         boundYuvPreviewProcessingKey = ""
                         boundMirrorSelfie = state.settings.mirrorSelfie
+                                boundInstantVideoSwitchEnabled = state.settings.videoInstantLensSwitchEnabled
                         lastYuvStageLabel = if (isSlowMo) "Native Surface Slow-Mo (zero YUV/GL)" else "Native Surface Time-Lapse (zero YUV/GL)"
                         lastVideoPipelineStatus = if (isSlowMo && selectedSlowMo != null) {
                             "Slow-Mo ${selectedSlowMo.width}x${selectedSlowMo.height} @ ${selectedSlowMo.captureFps}fps -> ${selectedSlowMo.playbackFps}fps (${String.format(Locale.US, "%.0fx", selectedSlowMo.slowFactor)})"
