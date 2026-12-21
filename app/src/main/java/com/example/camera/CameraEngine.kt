@@ -190,6 +190,31 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Select a PRIVATE/SurfaceTexture output supported by the physical sensor.
+     * A YUV-supported size is not proof that the same size is legal for TextureView preview.
+     */
+    private fun resolveNativePreviewSize(lens: DetectedLensInfo, heightOverWidth: Float): Size {
+        val id = lens.physicalId ?: lens.cameraId
+        val sizes = runCatching {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+                ?.toList()
+                .orEmpty()
+        }.getOrDefault(emptyList())
+        if (sizes.isEmpty()) return Size(1280, 720)
+        val desiredAspect = 1f / heightOverWidth.coerceIn(0.25f, 1f)
+        val preferredArea = 1920L * 1080L
+        return sizes.filter { it.width <= 1920 && it.height <= 1080 }
+            .ifEmpty { sizes }
+            .minByOrNull { size ->
+                val aspectError = kotlin.math.abs(size.width.toFloat() / size.height.coerceAtLeast(1) - desiredAspect)
+                val areaError = kotlin.math.abs(size.width.toLong() * size.height - preferredArea).toDouble() / preferredArea
+                aspectError * 1_000_000f + areaError.toFloat()
+            } ?: Size(1280, 720)
+    }
     @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         lifecycleOwner: LifecycleOwner,
@@ -260,6 +285,7 @@ class CameraEngine(private val context: Context) {
             val matchedCfg = resolveVerifiedVideoConfig(activeRearLens, videoRes)
             val streamW = matchedCfg?.width ?: 1280
             val streamH = matchedCfg?.height ?: 720
+            val previewSize = resolveNativePreviewSize(activeRearLens, ratio)
             val targetFps = if (matchedCfg?.supportedFps?.contains(videoFps) == true) {
                 videoFps.value
             } else {
@@ -286,6 +312,7 @@ class CameraEngine(private val context: Context) {
                         targetFps = targetFps,
                         displayRotationDegrees = displayRotDeg,
                         pipeline = null,
+                        includeYuvOutput = false,
                         includeJpegOutput = !isVideo,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
@@ -341,7 +368,8 @@ class CameraEngine(private val context: Context) {
             } else {
                 val tv = previewView.getChildAt(0) as? TextureView
                 val surf = tv?.takeIf { it.isAvailable && it.surfaceTexture != null }?.let {
-                    it.surfaceTexture?.setDefaultBufferSize(streamW, streamH)
+                    it.surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
+                    Log.i(lensTag, "Physical lens preview PRIVATE=${previewSize.width}x${previewSize.height}; YUV=${streamW}x${streamH} deferred until recording")
                     Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s }
                 }
                 launchNative(surf)
@@ -1877,63 +1905,71 @@ class CameraEngine(private val context: Context) {
             onReady = {
                 scope.launch {
                     if (needNativePhysicalSession && targetLens != null) {
-                        if (usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive()) {
-                            // Preview is already streaming from the exact physical sensor — attach zero-interruption!
-                            specialCapture.attachYuvPipelineToActiveSession(yuvVideoPipeline, orientationHint)
-                            onStarted()
+                        // The lens preview deliberately has no YUV reader. Re-open the session
+                        // with YUV only when recording begins.
+                        specialCapture.stopNativeYuvVideoSession()
+                        usingNativeCam2Session = false
+                        activeNativeRearLens = null
+                        cameraProvider?.unbindAll()
+                        camera = null
+                        boundLensKey = ""
+
+                        val tv = latestPreviewView?.getChildAt(0) as? TextureView
+                        val recordPreviewSize = resolveNativePreviewSize(targetLens, state.effectiveAspectRatio)
+                        val previewSurface = if (state.useGlLutPreview && latestGlLutPreviewView != null) {
+                            null
                         } else {
-                            cameraProvider?.unbindAll()
-                            camera = null
-                            boundLensKey = ""
-
-                            val tv = latestPreviewView?.getChildAt(0) as? TextureView
-                            val previewSurface = if (state.useGlLutPreview && latestGlLutPreviewView != null) {
-                                null
-                            } else {
-                                tv?.takeIf { it.isAvailable && it.surfaceTexture != null }
-                                    ?.let { Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s } }
-                            }
-
-                            val startNative: (Surface?) -> Unit = { surf ->
-                                specialCapture.startNativeYuvVideoSession(
-                                    lens = targetLens,
-                                    previewSurface = surf,
-                                    yuvWidth = targetW,
-                                    yuvHeight = targetH,
-                                    targetFps = targetFps,
-                                    displayRotationDegrees = displayRotDeg,
-                                    pipeline = yuvVideoPipeline,
-                                    includeJpegOutput = false,
-                                    onActivePhysicalId = { physId ->
-                                        activePhysicalIdVerified = physId
-                                        dispatchCapsUpdate()
-                                    },
-                                    onStarted = {
-                                        usingNativeCam2Session = true
-                                        activeNativeRearLens = targetLens
-                                        onStarted()
-                                    },
-                                    onError = { err ->
-                                        Log.e(yuvTag, "Native physical YUV session failed: $err")
-                                        usingYuvVideoRecording = false
-                                        usingNativeCam2Session = false
-                                        lastLensSwitchError = err
-                                        lastVideoPipelineStatus = "ERROR: $err"
-                                        yuvVideoPipeline.abort()
-                                        releaseTempNativeSurface()
-                                        dispatchCapsUpdate()
-                                        onError(err)
-                                    }
-                                )
-                            }
-
-                            if (state.useGlLutPreview && latestGlLutPreviewView != null) {
-                                latestGlLutPreviewView!!.provideNativeCameraSurface(targetW, targetH) { surf ->
-                                    startNative(surf)
+                            tv?.takeIf { it.isAvailable && it.surfaceTexture != null }
+                                ?.let {
+                                    it.surfaceTexture?.setDefaultBufferSize(
+                                        recordPreviewSize.width,
+                                        recordPreviewSize.height
+                                    )
+                                    Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s }
                                 }
-                            } else {
-                                startNative(previewSurface)
-                            }
+                        }
+
+                        val startNative: (Surface?) -> Unit = { surf ->
+                            specialCapture.startNativeYuvVideoSession(
+                                lens = targetLens,
+                                previewSurface = surf,
+                                yuvWidth = targetW,
+                                yuvHeight = targetH,
+                                targetFps = targetFps,
+                                displayRotationDegrees = displayRotDeg,
+                                pipeline = yuvVideoPipeline,
+                                includeYuvOutput = true,
+                                includeJpegOutput = false,
+                                onActivePhysicalId = { physId ->
+                                    activePhysicalIdVerified = physId
+                                    dispatchCapsUpdate()
+                                },
+                                onStarted = {
+                                    usingNativeCam2Session = true
+                                    activeNativeRearLens = targetLens
+                                    onStarted()
+                                },
+                                onError = { err ->
+                                    Log.e(yuvTag, "Native physical YUV session failed: $err")
+                                    usingYuvVideoRecording = false
+                                    usingNativeCam2Session = false
+                                    lastLensSwitchError = err
+                                    lastVideoPipelineStatus = "ERROR: $err"
+                                    yuvVideoPipeline.abort()
+                                    releaseTempNativeSurface()
+                                    dispatchCapsUpdate()
+                                    onError(err)
+                                }
+                            )
+                        }
+
+                        if (state.useGlLutPreview && latestGlLutPreviewView != null) {
+                            latestGlLutPreviewView!!.provideNativeCameraSurface(
+                                recordPreviewSize.width,
+                                recordPreviewSize.height
+                            ) { surf -> startNative(surf) }
+                        } else {
+                            startNative(previewSurface)
                         }
                     } else {
                         val analysis = yuvImageAnalysis

@@ -104,6 +104,7 @@ class Camera2SpecialCapture(private val context: Context) {
         targetFps: Int,
         displayRotationDegrees: Int,
         pipeline: CustomVideoPipeline?,
+        includeYuvOutput: Boolean = true,
         includeJpegOutput: Boolean = true,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: (() -> Unit)? = null,
@@ -132,7 +133,9 @@ class Camera2SpecialCapture(private val context: Context) {
         val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val rotHint = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
 
-        val reader = ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
+        val reader = if (includeYuvOutput) {
+            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
+        } else null
         val jpegReader = if (includeJpegOutput) {
             val jSize = lens.maxJpegSize ?: Size(yuvWidth, yuvHeight)
             ImageReader.newInstance(jSize.width, jSize.height, ImageFormat.JPEG, 2)
@@ -151,7 +154,7 @@ class Camera2SpecialCapture(private val context: Context) {
             activeYuvPipeline = pipeline
         }
 
-        reader.setOnImageAvailableListener({ rdr ->
+        reader?.setOnImageAvailableListener({ rdr ->
             val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
             val pipe = activeYuvPipeline
             val notifyFirst = synchronized(sessionLock) {
@@ -196,7 +199,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvTag,
             "Opening native Camera2 session: openId=$openCameraId physicalId=${lens.physicalId} " +
                 "physicalRouting=$usePhysicalRouting preview=${previewSurface != null && previewSurface.isValid} " +
-                "yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps jpeg=${jpegReader != null} rotHint=$rotHint"
+                "yuvEnabled=$includeYuvOutput yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps jpeg=${jpegReader != null} rotHint=$rotHint"
         )
 
         try {
@@ -222,11 +225,13 @@ class Camera2SpecialCapture(private val context: Context) {
                                         }
                                     })
                                 }
-                                outputConfigs.add(OutputConfiguration(reader.surface).apply {
-                                    if (usePhysicalRouting && lens.physicalId != null) {
-                                        setPhysicalCameraId(lens.physicalId)
-                                    }
-                                })
+                                reader?.let { yuvReader ->
+                                    outputConfigs.add(OutputConfiguration(yuvReader.surface).apply {
+                                        if (usePhysicalRouting && lens.physicalId != null) {
+                                            setPhysicalCameraId(lens.physicalId)
+                                        }
+                                    })
+                                }
                                 if (jpegReader != null) {
                                     outputConfigs.add(OutputConfiguration(jpegReader.surface).apply {
                                         if (usePhysicalRouting && lens.physicalId != null) {
@@ -241,7 +246,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                     buildYuvSessionCallback(
                                         device = device,
                                         previewSurface = previewSurface,
-                                        yuvSurface = reader.surface,
+                                        yuvSurface = reader?.surface,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
@@ -254,7 +259,7 @@ class Camera2SpecialCapture(private val context: Context) {
                             } else {
                                 val surfaces = buildList {
                                     if (previewSurface != null && previewSurface.isValid) add(previewSurface)
-                                    add(reader.surface)
+                                    reader?.let { add(it.surface) }
                                     if (jpegReader != null) add(jpegReader.surface)
                                 }
                                 @Suppress("DEPRECATION")
@@ -263,7 +268,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                     buildYuvSessionCallback(
                                         device = device,
                                         previewSurface = previewSurface,
-                                        yuvSurface = reader.surface,
+                                        yuvSurface = reader?.surface,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = null,
@@ -360,7 +365,7 @@ class Camera2SpecialCapture(private val context: Context) {
     fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f) {
         val device: CameraDevice
         val session: CameraCaptureSession
-        val yuvSurface: Surface
+        val yuvSurface: Surface?
         val previewSurface: Surface?
         val handler: Handler
         val fps: Int
@@ -368,20 +373,29 @@ class Camera2SpecialCapture(private val context: Context) {
         synchronized(sessionLock) {
             device = yuvActiveDevice ?: return
             session = yuvSession ?: return
-            yuvSurface = yuvReader?.surface ?: return
+            yuvSurface = yuvReader?.surface
             previewSurface = yuvPreviewSurface
+            if (yuvSurface == null && (previewSurface == null || !previewSurface.isValid)) return
             handler = yuvHandler ?: return
             fps = yuvTargetFps
             lens = yuvLens ?: return
         }
         runCatching {
-            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            val req = device.createCaptureRequest(
+                if (yuvSurface != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            ).apply {
                 if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
-                addTarget(yuvSurface)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                yuvSurface?.let { addTarget(it) }
+                set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    if (yuvSurface != null) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
+                if (yuvSurface != null) {
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
+                }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 applyZoomToRequest(this, lens, zoomRatio)
                 set(
@@ -436,7 +450,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private fun buildYuvSessionCallback(
         device: CameraDevice,
         previewSurface: Surface?,
-        yuvSurface: Surface,
+        yuvSurface: Surface?,
         targetFps: Int,
         handler: Handler,
         requestedPhysicalId: String?,
@@ -454,12 +468,20 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             try {
                 var lastPhysReported: String? = null
-                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                val req = device.createCaptureRequest(
+                    if (yuvSurface != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                ).apply {
                     if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
-                    addTarget(yuvSurface)
-                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                    yuvSurface?.let { addTarget(it) }
+                    set(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        if (yuvSurface != null) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                        else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    )
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
+                    if (yuvSurface != null) {
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
+                    }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 }
                 session.setRepeatingRequest(
