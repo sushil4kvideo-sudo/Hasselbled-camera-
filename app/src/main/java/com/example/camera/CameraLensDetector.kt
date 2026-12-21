@@ -737,7 +737,7 @@ class CameraLensDetector(private val context: Context) {
             }.getOrDefault(0L)
 
             val fps30AllowedBySensor = aeSupports30 && (minDurNs == 0L || minDurNs <= 34_500_000L)
-            val codec30 = avcCaps?.areSizeAndRateSupported(w, h, 30.0) ?: (w <= 1920)
+            val codec30 = avcCaps?.areSizeAndRateSupported(w, h, 30.0) == true
             if (!fps30AllowedBySensor || !codec30) {
                 Log.d(
                     yuvTag,
@@ -889,28 +889,33 @@ class CameraLensDetector(private val context: Context) {
             val encoders = list.codecInfos.filter {
                 it.isEncoder && it.supportedTypes.any { t -> t.equals("video/avc", ignoreCase = true) }
             }
+            // This app feeds frames into a MediaCodec input Surface; size support without
+            // COLOR_FormatSurface is not sufficient for this recording pipeline.
+            val surfaceEncoders = encoders.filter { info ->
+                runCatching {
+                    info.getCapabilitiesForType("video/avc").colorFormats.contains(
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    )
+                }.getOrDefault(false)
+            }
             fun supportsSurfaceUhd30(info: MediaCodecInfo): Boolean = runCatching {
-                val capabilities = info.getCapabilitiesForType("video/avc")
-                capabilities.colorFormats.contains(
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                ) && capabilities.videoCapabilities?.areSizeAndRateSupported(3840, 2160, 30.0) == true
+                info.getCapabilitiesForType("video/avc").videoCapabilities
+                    ?.areSizeAndRateSupported(3840, 2160, 30.0) == true
             }.getOrDefault(false)
 
-            // Select an actual UHD-capable AVC encoder first. A generic "hardware AVC exists"
-            // result is not enough: the chosen encoder must accept the final 4K canvas.
-            val hardwareUhd = encoders.firstOrNull {
+            // Choose a hardware surface encoder that supports UHD when available. Otherwise
+            // use another surface encoder, but never a codec the GPU pipeline cannot feed.
+            surfaceEncoders.firstOrNull {
                 supportsSurfaceUhd30(it) &&
                     (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
                         (it.isHardwareAccelerated && !it.isSoftwareOnly))
-            }
-            hardwareUhd
-                ?: encoders.firstOrNull(::supportsSurfaceUhd30)
+            } ?: surfaceEncoders.firstOrNull(::supportsSurfaceUhd30)
                 ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    encoders.firstOrNull { it.isHardwareAccelerated && !it.isSoftwareOnly }
-                        ?: encoders.firstOrNull()
+                    surfaceEncoders.firstOrNull { it.isHardwareAccelerated && !it.isSoftwareOnly }
+                        ?: surfaceEncoders.firstOrNull()
                 } else {
-                    encoders.firstOrNull { !it.name.contains("OMX.google", ignoreCase = true) }
-                        ?: encoders.firstOrNull()
+                    surfaceEncoders.firstOrNull { !it.name.contains("OMX.google", ignoreCase = true) }
+                        ?: surfaceEncoders.firstOrNull()
                 }
         }.getOrNull()
     }
