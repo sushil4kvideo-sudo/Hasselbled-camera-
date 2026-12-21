@@ -434,6 +434,44 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        // Leave the previous processed preview cleanly before switching lens/mode/quality.
+        if (yuvVideoPipeline.isPreviewing) {
+            yuvVideoPipeline.stopPreview {
+                scope.launch {
+                    if (specialCapture.isNativePhysicalSessionActive()) {
+                        specialCapture.stopNativeYuvVideoSession()
+                    }
+                    usingNativeCam2Session = false
+                    activeNativeRearLens = null
+                    releaseYuvPreviewSurface()
+                    bindCamera(
+                        lifecycleOwner, previewView, state, onCapsDiscovered, onError,
+                        glLutPreviewView, yuvPreviewView, onFacesDetected, onLensSwitchFallback
+                    )
+                }
+            }
+            return
+        }
+
+        if (isVideo) {
+            if (yuvPreviewView == null) {
+                onError("Processed YUV preview view is unavailable")
+                return
+            }
+            bindYuvVideoPreview(
+                provider = provider,
+                previewView = yuvPreviewView,
+                state = state,
+                activeLens = if (state.isFrontCamera) discoveryReport.frontLens else activeRearLens,
+                targetLensKey = targetLensKey,
+                useGlLut = useGlLut,
+                isPortraitActive = isPortraitActive,
+                onCapsDiscovered = onCapsDiscovered,
+                onError = onError
+            )
+            return
+        }
+
         val myGen = ++lensSwitchGen
 
         // The 4K YUV stream is configured as a dedicated Camera2 ImageReader stream.
@@ -785,6 +823,235 @@ class CameraEngine(private val context: Context) {
             Log.e(tag, "Failed to bind camera use cases for $targetLensKey (isVideo=$isVideo)", t)
             onError(t.localizedMessage ?: "Unable to start camera")
         }
+    }
+
+    private fun bindYuvVideoPreview(
+        provider: ProcessCameraProvider,
+        previewView: YuvPreviewView,
+        state: CameraUiState,
+        activeLens: DetectedLensInfo?,
+        targetLensKey: String,
+        useGlLut: Boolean,
+        isPortraitActive: Boolean,
+        onCapsDiscovered: (CameraHardwareCaps) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val lens = activeLens
+        if (lens == null) {
+            onError("No camera lens is available for processed YUV video preview")
+            return
+        }
+
+        val config = resolveVerifiedVideoConfig(lens, state.videoResolution)
+        if (config == null || !config.verifiedYuvStream) {
+            val available = lens.supportedVideoConfigs
+                .filter { it.verifiedYuvStream }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val detail = available?.let { "highest verified YUV mode is ${it.width}x${it.height}" }
+                ?: "this lens exposes no verified YUV_420_888 video stream"
+            onError("${state.videoResolution.label} YUV preview is unavailable on this lens; $detail")
+            return
+        }
+
+        val fps = if (config.supportedFps.contains(state.videoFrameRate)) {
+            state.videoFrameRate.value
+        } else {
+            config.supportedFps.firstOrNull()?.value ?: 30
+        }
+        val displayRot = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
+        val cameraId = lens.physicalId ?: lens.cameraId
+        val orientationHint = computeOrientationHint(cameraId, state.isFrontCamera, displayRot)
+        val focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+
+        // This viewfinder is sourced exclusively by the selected camera's YUV_420_888 stream.
+        // Stop PRIVATE Preview/CameraX use cases so the viewfinder cannot bypass the GPU pipeline.
+        scope.launch {
+            runCatching { unbindCameraXAndAwaitRelease(provider) }
+                .onFailure { Log.w(tag, "CameraX release before YUV preview: ${it.message}") }
+            camera = null
+            preview = null
+            imageCapture = null
+            yuvImageAnalysis = null
+            if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
+                specialCapture.stopNativeYuvVideoSession()
+            }
+            usingNativeCam2Session = false
+            activeNativeRearLens = null
+            releaseTempNativeSurface()
+            releaseYuvPreviewSurface()
+
+            if (state.settings.videoStabilization) {
+                gyroTracker.start()
+            } else {
+                gyroTracker.stop()
+            }
+
+            previewView.provideOutputSurface { surface, outWidth, outHeight ->
+                latestYuvPreviewSurface = surface
+                latestYuvPreviewWidth = outWidth
+                latestYuvPreviewHeight = outHeight
+                latestYuvPreviewState = state
+                latestYuvPreviewLens = lens
+                latestYuvPreviewConfig = config
+                latestYuvPreviewFps = fps
+                latestYuvPreviewOrientationHint = orientationHint
+                latestYuvPreviewDisplayRotation = displayRot
+
+                startYuvPreviewPipeline(
+                    state = state,
+                    lens = lens,
+                    config = config,
+                    fps = fps,
+                    orientationHint = orientationHint,
+                    surface = surface,
+                    outWidth = outWidth,
+                    outHeight = outHeight,
+                    onReady = {
+                        activeLensRouteLabel = "Camera2-YUV-Preview (${lens.physicalId ?: lens.cameraId})"
+                        specialCapture.startNativeYuvVideoSession(
+                            lens = lens,
+                            previewSurface = null,
+                            yuvWidth = config.width,
+                            yuvHeight = config.height,
+                            targetFps = fps,
+                            displayRotationDegrees = displayRot,
+                            pipeline = yuvVideoPipeline,
+                            // Digital EIS+ is applied inside the shared GPU shader using gyro motion.
+                            // Do not stack HAL EIS crop on top of the software stabilization crop.
+                            videoStabilizationEnabled = false,
+                            includeYuvOutput = true,
+                            includeJpegOutput = false,
+                            includeYuvInRepeatingRequest = true,
+                            useRecordTemplate = true,
+                            onActivePhysicalId = { physId ->
+                                activePhysicalIdVerified = physId
+                            },
+                            onStarted = {
+                                usingNativeCam2Session = true
+                                activeNativeRearLens = lens
+                                lastLensSwitchError = null
+                                boundLensKey = targetLensKey
+                                boundIsVideo = true
+                                boundAspectRatio = state.effectiveAspectRatio
+                                boundVideoRes = state.videoResolution
+                                boundVideoFps = state.videoFrameRate
+                                boundVideoStabilization = state.settings.videoStabilization
+                                boundHiRes = state.activeMoreSubMode == MoreSubMode.HI_RES
+                                boundUseGlLut = useGlLut
+                                boundPortraitActive = isPortraitActive
+                                lastYuvStageLabel = "YUV GPU viewfinder active"
+                                lastVideoPipelineStatus =
+                                    "Live YUV ${config.width}x${config.height} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
+                                onCapsDiscovered(state.hardwareCaps)
+                            },
+                            onError = { err ->
+                                usingNativeCam2Session = false
+                                activeNativeRearLens = null
+                                lastVideoPipelineStatus = "ERROR: $err"
+                                yuvVideoPipeline.stopPreview()
+                                Log.e(yuvTag, "Native YUV preview session failed: $err")
+                                onError(err)
+                            }
+                        )
+                    },
+                    onError = { err ->
+                        usingNativeCam2Session = false
+                        lastVideoPipelineStatus = "ERROR: $err"
+                        onError(err)
+                    }
+                )
+            }
+        }
+    }
+
+    private fun startYuvPreviewPipeline(
+        state: CameraUiState,
+        lens: DetectedLensInfo,
+        config: SupportedVideoConfig,
+        fps: Int,
+        orientationHint: Int,
+        surface: Surface,
+        outWidth: Int,
+        outHeight: Int,
+        onReady: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val profile = state.activeLogProfile
+        val preset = state.activeLutPreset
+        val (_, applyToEncoder) = BuiltInLuts.resolveLutRouting(
+            lutEnabled = state.settings.proVideoLutEnabled,
+            lutPreset = preset,
+            monitoringLutEnabled = state.settings.proVideoMonitoringLut,
+            bakedLutEnabled = state.settings.proVideoBakedLut,
+            activeLogProfile = profile
+        )
+        val lutData = if (applyToEncoder && preset != null) {
+            runCatching { lutRepository.loadLutSync(preset.id) }.getOrNull()
+        } else null
+        val isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+        val beauty = if (isPortraitVideo) state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f) else 0f
+        val bokeh = if (isPortraitVideo) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
+
+        yuvVideoPipeline.startPreview(
+            width = config.width,
+            height = config.height,
+            fps = fps,
+            previewSurface = surface,
+            previewWidth = outWidth,
+            previewHeight = outHeight,
+            previewRotationDegrees = orientationHint,
+            lowLightBoost = state.lowLightVideoBoost,
+            logProfile = profile,
+            bakedLutData = lutData,
+            bakedLutName = if (lutData != null) preset?.name else null,
+            bakedLutIntensity = state.settings.proVideoLutIntensity,
+            beautyLevel = beauty,
+            bokehLevel = bokeh,
+            cameraId = lens.cameraId,
+            physicalId = lens.physicalId,
+            gyroTracker = gyroTracker,
+            enableGyroEis = state.settings.videoStabilization,
+            focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
+            onReady = onReady,
+            onError = onError
+        )
+    }
+
+    private fun restartYuvPreviewAfterRecording() {
+        val state = latestYuvPreviewState ?: return
+        val lens = latestYuvPreviewLens ?: return
+        val config = latestYuvPreviewConfig ?: return
+        val surface = latestYuvPreviewSurface?.takeIf { it.isValid } ?: return
+        val width = latestYuvPreviewWidth
+        val height = latestYuvPreviewHeight
+        val fps = latestYuvPreviewFps
+        startYuvPreviewPipeline(
+            state = state,
+            lens = lens,
+            config = config,
+            fps = fps,
+            orientationHint = latestYuvPreviewOrientationHint,
+            surface = surface,
+            outWidth = width,
+            outHeight = height,
+            onReady = {
+                specialCapture.attachYuvPipelineToActiveSession(yuvVideoPipeline, latestYuvPreviewOrientationHint)
+                usingNativeCam2Session = true
+                activeNativeRearLens = lens
+                lastYuvStageLabel = "YUV GPU viewfinder active"
+            },
+            onError = { err ->
+                lastVideoPipelineStatus = "ERROR: $err"
+                Log.e(yuvTag, "Could not restore processed YUV viewfinder: $err")
+            }
+        )
+    }
+
+    private fun releaseYuvPreviewSurface() {
+        runCatching { latestYuvPreviewSurface?.release() }
+        latestYuvPreviewSurface = null
+        latestYuvPreviewWidth = 0
+        latestYuvPreviewHeight = 0
     }
 
     /**
