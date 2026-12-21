@@ -4084,8 +4084,8 @@ class CameraEngine(private val context: Context) {
             previewWidth = latestYuvPreviewWidth,
             previewHeight = latestYuvPreviewHeight,
             isFrontCamera = state.isFrontCamera,
-            // Front-camera video must show the real scene orientation; never apply selfie mirroring.
-            mirrorPreview = false,
+            // Match the front-camera viewfinder to the saved mirror-style selfie output.
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
@@ -4364,7 +4364,7 @@ class CameraEngine(private val context: Context) {
     fun updateMirrorPreference(state: CameraUiState) {
         yuvVideoPipeline.updatePreviewOrientation(
             orientationHint = latestYuvPreviewOrientationHint,
-            mirrorPreview = state.isFrontCamera && !state.isVideoActive && state.settings.mirrorSelfie
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
         )
     }
 
