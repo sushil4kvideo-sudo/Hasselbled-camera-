@@ -116,6 +116,8 @@ class CameraEngine(private val context: Context) {
     private val portraitAiEngine = PortraitAiEngine(context)
     private val depthAnythingV2Engine = DepthAnythingV2Engine(context)
     private val specialCapture = Camera2SpecialCapture(context)
+
+    fun mgcEisDiagnosticsSnapshot(): String = specialCapture.mgcEisDiagnosticsSnapshot()
     private val masterRawCapture = MasterRawCapture(context)
     private val lutRepository = LutRepository(context)
     private val gyroTracker = GyroMotionTracker(context)
@@ -4629,6 +4631,11 @@ class CameraEngine(private val context: Context) {
 
         if (matchedConfig == null || !matchedConfig.verifiedYuvStream) {
             val msg = "No verified YUV_420_888 stream available for ${state.videoResolution.label} on this lens"
+            if (state.settings.videoStabilization) {
+                specialCapture.markMgcEisUnavailable(
+                    "MGC EIS+ unavailable: no verified Camera2 YUV stream for the selected ${if (state.isFrontCamera) "front" else "rear"} lens at ${state.videoResolution.label}."
+                )
+            }
             Log.e(yuvTag, msg)
             onError(msg)
             return
@@ -4651,6 +4658,7 @@ class CameraEngine(private val context: Context) {
         // If CameraX cannot deliver the exact YUV dimensions, reopen the rear sensor through
         // Camera2 ImageReader at the exact verified stream size instead of exporting 1080p/4:3.
         val needNativePhysicalSession = alreadyNativeYuvSession || requiresPhysicalIdSession ||
+            (state.settings.videoStabilization && targetLens != null) ||
             (!state.isFrontCamera && targetLens != null && !cameraXMatchesRequested)
 
         if (state.isFrontCamera && !alreadyNativeYuvSession && !cameraXMatchesRequested) {
@@ -4745,20 +4753,18 @@ class CameraEngine(private val context: Context) {
             }
         }
 
-        val gyroActiveForRecording = if (state.settings.videoStabilization) {
-            val ok = gyroTracker.start()
+        // MGC EIS+ owns the timestamp-matched Camera2 path. Do not run the legacy
+        // quaternion stabilizer in parallel or report its sensor start as MGC success.
+        gyroTracker.stop()
+        val gyroActiveForRecording = false
+        if (state.settings.videoStabilization) {
             Log.i(
-                "[EIS+]",
-                "Recording start EIS+: enabled=true gyroActive=$ok " +
-                    "tsSrc=${if (targetLens?.isTimestampSourceRealtime == true) "REALTIME" else "UNKNOWN"} " +
-                    "sensorOrient=${targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90} " +
-                    "zoom=${"%.2f".format(Locale.US, state.zoomRatio)}x (${gyroTracker.status})"
+                "[MGC_EIS+]",
+                "MGC requested=true; waiting for native Camera2 coordinator readiness, " +
+                    "sensor=${targetLens?.physicalId ?: targetLens?.cameraId ?: "unavailable"}"
             )
-            ok
         } else {
-            gyroTracker.stop()
-            Log.i("[EIS+]", "Recording start EIS+: disabled by user")
-            false
+            Log.i("[MGC_EIS+]", "MGC requested=false")
         }
 
         yuvVideoPipeline.prepareAndStart(
@@ -4803,7 +4809,9 @@ class CameraEngine(private val context: Context) {
             },
             onReady = {
                 scope.launch {
-                    if (needNativePhysicalSession && targetLens != null && specialCapture.isNativePhysicalSessionActive()) {
+                    if (needNativePhysicalSession && targetLens != null && specialCapture.isNativePhysicalSessionActive() &&
+                        !state.settings.videoStabilization
+                    ) {
                         // The live YUV session already targets the processed viewfinder. Attach
                         // the same pipeline to it after its preview-only EGL context is replaced.
                         specialCapture.attachYuvPipelineToActiveSession(
@@ -4837,8 +4845,10 @@ class CameraEngine(private val context: Context) {
                                 pipeline = yuvVideoPipeline,
                                 // If software gyro sampling failed, let Camera2 stabilize the
                                 // recording stream; never enable HAL and GPU EIS simultaneously.
-                                videoStabilizationEnabled = state.settings.videoStabilization &&
-                                    !gyroTracker.isActive && targetLens.supportsVideoStabilization,
+                                // MGC EIS+ explicitly requests HAL video EIS OFF; the coordinator
+                                // verifies the actual CaptureResult mode before calling frames active.
+                                videoStabilizationEnabled = false,
+                                enableMgcEis = state.settings.videoStabilization,
                                 initialZoomRatio = state.zoomRatio,
                                 includeYuvOutput = true,
                                 includeJpegOutput = false,

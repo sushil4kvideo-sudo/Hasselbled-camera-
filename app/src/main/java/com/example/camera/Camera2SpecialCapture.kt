@@ -34,6 +34,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import com.example.camera.stabilization.RealtimeStabilizationCoordinator
+import com.example.camera.stabilization.StabilizationUseCase
 import kotlin.coroutines.resume
 
 data class HiResCaptureResult(
@@ -109,11 +111,75 @@ class Camera2SpecialCapture(private val context: Context) {
     private var lastNativeEvIndex: Int = 0
     private var lastNativeTorchOn: Boolean = false
     @Volatile private var lastCapturedExposureTimeNs: Long = 0L
+    private val mgcEisCoordinator by lazy { RealtimeStabilizationCoordinator(context.applicationContext) }
+    @Volatile private var activeMgcEisSession: RealtimeStabilizationCoordinator.Session? = null
+    @Volatile private var mgcEisRequested = false
+    @Volatile private var mgcEisStatus = "OFF"
+    @Volatile private var mgcEisUnavailableReason = "MGC EIS+ has not been requested."
     @Volatile var lastNativeSessionFailureDetails: String? = null
         private set
 
     fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
         yuvDevice != null && yuvPrimarySession != null
+    }
+
+    fun markMgcEisUnavailable(reason: String) {
+        mgcEisRequested = true
+        mgcEisStatus = "UNAVAILABLE"
+        mgcEisUnavailableReason = reason
+        Log.w("[MGC_EIS+]", reason)
+    }
+
+    fun mgcEisDiagnosticsSnapshot(): String {
+        val session = activeMgcEisSession
+        if (mgcEisRequested && mgcEisStatus.startsWith("ACTIVE")) {
+            if (session == null || !session.isOperational) {
+                mgcEisStatus = "UNAVAILABLE — MGC session is no longer operational"
+                mgcEisUnavailableReason =
+                    "The native MGC session stopped after becoming active. Check the HAL-conflict, capture-result and queue counters below."
+            } else if (!session.isPoseSourceReady) {
+                mgcEisStatus = "DEGRADED — calibrated gyro pose is no longer ready"
+                mgcEisUnavailableReason =
+                    "The coordinator is operational, but the calibrated gyro pose source is not currently ready; the latest frame must not be reported as fully stabilized."
+            }
+        }
+        return buildString {
+            appendLine("MGC EIS+ status=$mgcEisStatus")
+            appendLine("requested=$mgcEisRequested")
+            appendLine("sessionOperational=${activeMgcEisSession?.isOperational == true}")
+            appendLine("gyroPoseReady=${activeMgcEisSession?.isPoseSourceReady == true}")
+            appendLine("reason=$mgcEisUnavailableReason")
+            appendLine("camera2SessionActive=${isNativePhysicalSessionActive()}")
+            if (mgcEisRequested) appendLine(mgcEisCoordinator.videoDiagnosticsSnapshot())
+            appendLine(activeYuvPipeline?.mgcDiagnosticsSnapshot() ?: "pipelineMgcDiagnostics=unavailable")
+        }
+    }
+
+    private fun drainMgcEisFrames(rotationDegrees: Int) {
+        val session = activeMgcEisSession ?: return
+        val pipeline = activeYuvPipeline ?: return
+        if (!session.isOperational) {
+            activeMgcEisSession = null
+            mgcEisStatus = "UNAVAILABLE"
+            mgcEisUnavailableReason = "The MGC coordinator stopped its session (check HAL stabilization conflict and diagnostic counters)."
+            return
+        }
+        while (true) {
+            val frame = session.dequeueFrame() ?: break
+            if (frame.transform != null) {
+                mgcEisStatus = "ACTIVE — timestamp-matched 12-strip correction"
+                mgcEisUnavailableReason = ""
+            } else if (session.isPoseSourceReady) {
+                mgcEisStatus = "DEGRADED — this frame used safety-crop fallback"
+                mgcEisUnavailableReason =
+                    "The current timestamp-matched frame had no valid 12-strip MGC pose; no gyro correction was applied to this frame."
+            } else {
+                mgcEisStatus = "WARMING UP — calibrated gyro pose not ready"
+                mgcEisUnavailableReason =
+                    "Waiting for calibrated gyro samples and a timestamp-matched MGC reconstruction."
+            }
+            pipeline.submitMgcStabilizationFrame(frame, rotationDegrees)
+        }
     }
 
     fun attachYuvPipelineToActiveSession(pipeline: CustomVideoPipeline?, rotationDegrees: Int) {
@@ -127,6 +193,11 @@ class Camera2SpecialCapture(private val context: Context) {
      * No close/open or capture-session reconfiguration occurs during the handoff.
      */
     fun switchActiveYuvInput(lens: DetectedLensInfo): Boolean = synchronized(sessionLock) {
+        if (activeMgcEisSession?.isOperational == true && lens.identityKey != yuvLens?.identityKey) {
+            mgcEisStatus = "UNAVAILABLE — lens changed"
+            mgcEisUnavailableReason = "MGC calibration belongs to ${yuvLens?.identityKey}; stop recording before switching physical sensors."
+            return@synchronized false
+        }
         if (yuvDevice == null || yuvPrimarySession == null) return@synchronized false
         val primary = yuvLens ?: return@synchronized false
         val standby = yuvStandbyLens
@@ -209,9 +280,13 @@ class Camera2SpecialCapture(private val context: Context) {
         onFirstFrame: (() -> Unit)? = null,
         onYuvImage: ((Image, Int) -> Unit)? = null,
         onStarted: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        enableMgcEis: Boolean = false
     ) {
         stopNativeYuvVideoSession()
+        mgcEisRequested = enableMgcEis
+        mgcEisStatus = if (enableMgcEis) "CHECKING CAMERA2 READINESS" else "OFF"
+        mgcEisUnavailableReason = if (enableMgcEis) "Waiting for Camera2 metadata, gyro and native engine." else "Disabled by user."
         lastNativeSessionFailureDetails = null
 
         val standbyOpenId = standbyLens?.let { candidate ->
@@ -267,6 +342,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val chars = runCatching {
             cameraManager.getCameraCharacteristics(if (usePhysicalRouting) lens.physicalId!! else openCameraId)
         }.getOrNull()
+        val timingChars = runCatching { cameraManager.getCameraCharacteristics(openCameraId) }.getOrNull() ?: chars
         val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val rotHint = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
         lastNativeDisplayRotationDegrees = displayRotationDegrees
@@ -279,7 +355,10 @@ class Camera2SpecialCapture(private val context: Context) {
         val effectiveStandby = requestedStandby
 
         val reader = if (includeYuvOutput) {
-            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
+            val maxImages = if (enableMgcEis) {
+                RealtimeStabilizationCoordinator.STABILIZATION_IMAGE_READER_MAX_IMAGES
+            } else 4
+            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, maxImages)
         } else null
         val standbyReader = if (includeYuvOutput && includeStandbyYuvOutput && effectiveStandby != null) {
             ImageReader.newInstance(
@@ -332,7 +411,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvFirstFrameNotified = false
             nativeYuvIncludeYuvInRepeatingRequest = includeYuvInRepeatingRequest
             nativeYuvUseRecordTemplate = useRecordTemplate
-            nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
+            nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled && !enableMgcEis
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
             activeYuvRotHint = rotHint
@@ -340,8 +419,72 @@ class Camera2SpecialCapture(private val context: Context) {
             activeYuvFrameConsumer = onYuvImage
         }
 
+        if (enableMgcEis) {
+            val cameraCharacteristics = chars
+            val timingCharacteristics = timingChars
+            when {
+                !includeYuvOutput || pipeline == null -> {
+                    mgcEisStatus = "UNAVAILABLE"
+                    mgcEisUnavailableReason = "MGC requires the native Camera2 YUV_420_888 recording path."
+                }
+                cameraCharacteristics == null || timingCharacteristics == null -> {
+                    mgcEisStatus = "UNAVAILABLE"
+                    mgcEisUnavailableReason = "Camera2 characteristics could not be read for the selected physical sensor."
+                }
+                !mgcEisCoordinator.isCameraSupported(cameraCharacteristics, timingCharacteristics) -> {
+                    mgcEisStatus = "UNAVAILABLE"
+                    mgcEisUnavailableReason = buildString {
+                        append("Camera/gyro prerequisites failed: gyro=${mgcEisCoordinator.isGyroscopeAvailable}, ")
+                        append("timestampSource=${timingCharacteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)}, ")
+                        append("lensFacing=${cameraCharacteristics.get(CameraCharacteristics.LENS_FACING)}, ")
+                        append("activeArray=${cameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)}, ")
+                        append("physicalSize=${cameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)}. ")
+                        append("MGC requires calibrated gyro + REALTIME timestamps + valid sensor geometry.")
+                    }
+                }
+                else -> {
+                    runCatching {
+                        mgcEisCoordinator.configureCamera(
+                            cameraId = lens.physicalId ?: openCameraId,
+                            characteristics = cameraCharacteristics,
+                            timingCharacteristics = timingCharacteristics
+                        )
+                        mgcEisCoordinator.beginVideoDiagnostics()
+                        val mgcSession = mgcEisCoordinator.createSession(
+                            useCase = StabilizationUseCase.VIDEO,
+                            frameWidth = yuvWidth,
+                            frameHeight = yuvHeight,
+                            onFrameAvailable = {
+                                (imageHandler ?: handler).post { drainMgcEisFrames(rotHint) }
+                            }
+                        )
+                        if (mgcSession.start()) {
+                            activeMgcEisSession = mgcSession
+                            mgcEisStatus = "WARMING UP — waiting for calibrated gyro pose"
+                            mgcEisUnavailableReason = ""
+                            Log.i("[MGC_EIS+]", "MGC session started: ${yuvWidth}x$yuvHeight, 12 strips, 7-frame lookahead, sensor=${lens.physicalId ?: openCameraId}")
+                        } else {
+                            mgcSession.stop()
+                            activeMgcEisSession = null
+                            mgcEisStatus = "UNAVAILABLE"
+                            mgcEisUnavailableReason = "MGC native session start failed; check native library load, gyro registration and coordinator calibration."
+                        }
+                    }.onFailure { error ->
+                        activeMgcEisSession = null
+                        mgcEisStatus = "UNAVAILABLE"
+                        mgcEisUnavailableReason = "MGC startup exception: ${error.javaClass.simpleName}: ${error.localizedMessage}"
+                        Log.e("[MGC_EIS+]", mgcEisUnavailableReason, error)
+                    }
+                }
+            }
+        }
+
         reader?.setOnImageAvailableListener({ rdr ->
-            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val img = if (enableMgcEis && activeMgcEisSession?.isOperational == true) {
+                runCatching { rdr.acquireNextImage() }.getOrNull()
+            } else {
+                rdr.acquireLatestImage()
+            } ?: return@setOnImageAvailableListener
             val selected = activeYuvInputIdentity == lens.identityKey
             val pipe = activeYuvPipeline
             if (selected) {
@@ -354,7 +497,14 @@ class Camera2SpecialCapture(private val context: Context) {
                 if (notifyFirst) onFirstFrame?.invoke()
             }
             val yuvConsumer = activeYuvFrameConsumer
-            if (selected && pipe != null) {
+            if (selected && pipe != null && activeMgcEisSession?.isOperational == true) {
+                mgcEisCoordinator.submitStabilizationImage(img)
+                drainMgcEisFrames(rotHint)
+            } else if (selected && pipe != null) {
+                if (enableMgcEis && mgcEisRequested && mgcEisStatus != "UNAVAILABLE") {
+                    mgcEisStatus = "UNAVAILABLE"
+                    mgcEisUnavailableReason = "MGC session is not operational; frame is not marked stabilized."
+                }
                 pipe.submitYuvImage(img, rotHint, exposureTimeNs = lastCapturedExposureTimeNs)
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
@@ -902,7 +1052,14 @@ class Camera2SpecialCapture(private val context: Context) {
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization
+                val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization && activeMgcEisSession?.isOperational != true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    activeMgcEisSession?.isOperational == true && mgcEisCoordinator.shouldRequestOisSamples
+                ) {
+                    runCatching {
+                        set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CaptureRequest.STATISTICS_OIS_DATA_MODE_ON)
+                    }
+                }
                 set(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     if (applyHalEis) {
@@ -924,7 +1081,25 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
                 )
             }
-            session.setRepeatingRequest(req.build(), null, handler)
+            session.setRepeatingRequest(
+                req.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }
+                            ?.let { lastCapturedExposureTimeNs = it }
+                        if (activeMgcEisSession?.isOperational == true) {
+                            mgcEisCoordinator.submitCaptureResult(
+                                result, request, outputPhysicalCameraId = lens.physicalId
+                            )
+                        }
+                    }
+                },
+                handler
+            )
             true
         }.onFailure {
             Log.w(yuvTag, "Failed applying live Camera2 controls", it)
@@ -1228,6 +1403,11 @@ class Camera2SpecialCapture(private val context: Context) {
                         appendLine("The session configured, but no valid Surface remained for a repeating request.")
                     }
                     runCatching { session.close() }
+                    if (mgcEisRequested) {
+                        markMgcEisUnavailable(
+                            "MGC EIS+ unavailable: Camera2 lost its repeating output surface before recording started."
+                        )
+                    }
                     stopNativeYuvVideoSession()
                     onError("Preview Surface became unavailable before Camera2 repeating request")
                     return
@@ -1249,9 +1429,14 @@ class Camera2SpecialCapture(private val context: Context) {
                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        activeMgcEisSession?.isOperational == true && mgcEisCoordinator.shouldRequestOisSamples
+                    ) {
+                        runCatching { set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CaptureRequest.STATISTICS_OIS_DATA_MODE_ON) }
+                    }
                     // Apply hardware EIS to the actual native recording request; the CameraX
                     // control path is bypassed entirely for hidden/physical Camera2 sessions.
-                    val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization
+                    val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization && activeMgcEisSession?.isOperational != true
                     set(
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                         if (applyHalEis) {
@@ -1283,6 +1468,11 @@ class Camera2SpecialCapture(private val context: Context) {
                             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
                                 if (expNs > 0L) lastCapturedExposureTimeNs = expNs
                             }
+                            if (activeMgcEisSession?.isOperational == true) {
+                                mgcEisCoordinator.submitCaptureResult(
+                                    result, request, outputPhysicalCameraId = requestedPhysicalId
+                                )
+                            }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                                 if (phys != null && phys != lastPhysReported) {
@@ -1306,6 +1496,11 @@ class Camera2SpecialCapture(private val context: Context) {
                     appendLine(t.stackTraceToString())
                 }
                 Log.e(yuvTag, "setRepeatingRequest failed on native Camera2 session", t)
+                if (mgcEisRequested) {
+                    markMgcEisUnavailable(
+                        "MGC EIS+ unavailable: Camera2 rejected the repeating request: ${t.javaClass.simpleName}: ${t.localizedMessage}"
+                    )
+                }
                 stopNativeYuvVideoSession()
                 onError(t.localizedMessage ?: "Failed starting Camera2 physical stream")
             }
@@ -1335,6 +1530,12 @@ class Camera2SpecialCapture(private val context: Context) {
                 "Camera2 HAL configureFailed: logical=$logicalId physical=${requestedPhysicalId ?: "none"} " +
                     "preview=$previewState yuv=$yuvState jpeg=$jpegState"
             )
+            if (mgcEisRequested) {
+                markMgcEisUnavailable(
+                    "MGC EIS+ unavailable: Camera2 HAL rejected the stream configuration. " +
+                        "logical=$logicalId physical=${requestedPhysicalId ?: "none"} preview=$previewState yuv=$yuvState jpeg=$jpegState"
+                )
+            }
             stopNativeYuvVideoSession()
             onError(
                 "Camera2 HAL rejected physical stream configuration " +
@@ -1344,6 +1545,12 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     fun stopNativeYuvVideoSession() {
+        activeMgcEisSession?.stop()
+        activeMgcEisSession = null
+        if (mgcEisRequested && mgcEisStatus != "UNAVAILABLE") {
+            mgcEisStatus = "STOPPED"
+            mgcEisUnavailableReason = "Recording session stopped."
+        }
         val sessions: List<CameraCaptureSession>
         val oldDevice: CameraDevice?
         val oldStandbyDevice: CameraDevice?
