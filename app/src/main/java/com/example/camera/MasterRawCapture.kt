@@ -286,7 +286,13 @@ class MasterRawCapture(private val context: Context) {
                     if (meta == null) {
                         return Result.failure(IllegalStateException("Missing CaptureResult metadata required for valid DNG"))
                     }
-                    val saved = saveGenuineDng(img, meta, chars, orientationDeg)
+                    val saved = saveGenuineDng(
+                        img,
+                        meta,
+                        chars,
+                        orientationDeg,
+                        mirrorHorizontal = lens.isFront && params.mirrorFront
+                    )
                         ?: return Result.failure(IllegalStateException("Failed writing genuine DNG file"))
 
                     val sizeMb = String.format(Locale.US, "%.1f MB", saved.second / (1024f * 1024f))
@@ -454,7 +460,8 @@ class MasterRawCapture(private val context: Context) {
         image: Image,
         result: TotalCaptureResult,
         chars: CameraCharacteristics,
-        orientationDeg: Int
+        orientationDeg: Int,
+        mirrorHorizontal: Boolean
     ): Pair<Uri, Long>? {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val cv = ContentValues().apply {
@@ -467,12 +474,10 @@ class MasterRawCapture(private val context: Context) {
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
             ?: return null
 
-        val exifOrientation = when (orientationDeg) {
-            90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90
-            180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
-            270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270
-            else -> android.media.ExifInterface.ORIENTATION_NORMAL
-        }
+        val exifOrientation = PreviewTransformMath.exifOrientationForDisplayTransform(
+            rotationDegrees = orientationDeg,
+            mirrorHorizontal = mirrorHorizontal
+        )
 
         val ok = runCatching {
             DngCreator(chars, result).use { creator ->
@@ -543,12 +548,43 @@ class MasterRawCapture(private val context: Context) {
             runCatching { context.contentResolver.delete(uri, null, null) }
             return null
         }
-        val oriented = if (mirrorFront) {
-            val m = Matrix().apply { postScale(-1f, 1f) }
-            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
-                if (it !== decoded) decoded.recycle()
+        val exifOrientation = runCatching {
+            android.media.ExifInterface(java.io.ByteArrayInputStream(rawJpeg)).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        val orientationMatrix = Matrix()
+        when (exifOrientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> orientationMatrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> orientationMatrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> orientationMatrix.postRotate(270f)
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> orientationMatrix.postScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> orientationMatrix.postScale(1f, -1f)
+            android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                orientationMatrix.postRotate(90f)
+                orientationMatrix.postScale(-1f, 1f)
             }
-        } else decoded
+            android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                orientationMatrix.postRotate(270f)
+                orientationMatrix.postScale(-1f, 1f)
+            }
+        }
+        val upright = if (exifOrientation == android.media.ExifInterface.ORIENTATION_NORMAL) {
+            decoded
+        } else {
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, orientationMatrix, true)
+                .also { if (it !== decoded) decoded.recycle() }
+        }
+        val exifAlreadyMirrored = exifOrientation == android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL ||
+            exifOrientation == android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL ||
+            exifOrientation == android.media.ExifInterface.ORIENTATION_TRANSPOSE ||
+            exifOrientation == android.media.ExifInterface.ORIENTATION_TRANSVERSE
+        val oriented = if (exifAlreadyMirrored != mirrorFront) {
+            val m = Matrix().apply { postScale(-1f, 1f) }
+            Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, m, true)
+                .also { if (it !== upright) upright.recycle() }
+        } else upright
 
         val styled = MasterImageProcessor.process(oriented, style)
         if (styled !== oriented) oriented.recycle()
