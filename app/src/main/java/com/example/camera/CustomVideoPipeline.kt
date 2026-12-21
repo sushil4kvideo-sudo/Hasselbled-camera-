@@ -1113,9 +1113,13 @@ class CustomVideoPipeline(private val context: Context) {
     /** Updates preview orientation and mirroring live (e.g. device rotation or mirror toggle). */
     fun updatePreviewOrientation(orientationHint: Int, mirrorPreview: Boolean) {
         val norm = PreviewTransformMath.normalizeDegrees(orientationHint)
-        previewOutputRotationDegrees = norm
         if (previewOnly) {
+            // In preview-only mode there is no muxer metadata, so the live orientation can
+            // follow display rotation. During recording, keep the orientation locked to the
+            // value already written into MP4 metadata; changing only the preview would make
+            // the live viewfinder diverge from the saved clip when the device is rotated.
             orientationHintDegrees = norm
+            previewOutputRotationDegrees = norm
         }
         activeMirrorPreview = activeIsFrontCamera && mirrorPreview
     }
@@ -1946,7 +1950,7 @@ class CustomVideoPipeline(private val context: Context) {
                 motionTimestampNs = frame.motionTimestampNs,
                 width = frame.width,
                 height = frame.height,
-                rotationDegrees = frame.rotationDegrees
+                rotationDegrees = previewOutputRotationDegrees
             )
             val eisZoomInv = if (gyroEisEnabled && gyroTrackerForEis?.isActive == true) {
                 1f / 1.08f
@@ -1986,7 +1990,10 @@ class CustomVideoPipeline(private val context: Context) {
                 encoderHeight = encoderHeight,
                 previewWidth = previewOutputWidth.coerceAtLeast(16),
                 previewHeight = previewOutputHeight.coerceAtLeast(16),
-                previewRotationDegrees = frame.rotationDegrees,
+                // YUV planes are raw sensor pixels. Use the same canonical orientation as
+                // MediaMuxer.setOrientationHint(), not ImageProxy metadata which can lag or
+                // differ after display rotation changes.
+                previewRotationDegrees = previewOutputRotationDegrees,
                 isFrontCamera = activeIsFrontCamera,
                 mirrorPreview = activeMirrorPreview
             )
@@ -2082,11 +2089,12 @@ class CustomVideoPipeline(private val context: Context) {
                 bokehPyramidReady = false
             }
 
-            // Single-pass fast path preserves EXACT color science while eliminating FBO bandwidth
-            // at 4K when Beauty/Bokeh are off (and in preview-only mode).
+            // Select the same GPU pass structure for preview and recording. In particular,
+            // low-light preview must not bypass the multi-pass spatial processing used by
+            // the corresponding recorded frames.
             val useFusedSinglePass = activeBeautyLevel <= 0.01f &&
                 activeBokehLevel <= 0.05f &&
-                (previewOnly || lowLightBoostStrength < 0.8f)
+                lowLightBoostStrength < 0.8f
 
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
@@ -2249,7 +2257,7 @@ class CustomVideoPipeline(private val context: Context) {
                     uPixelStride = frame.uPixelStride,
                     vRowStride = frame.vRowStride,
                     vPixelStride = frame.vPixelStride,
-                    rotationDegrees = frame.rotationDegrees,
+                    rotationDegrees = previewOutputRotationDegrees,
                     codecName = encoderCodecName,
                     processedFrames = totalOk,
                     droppedFrames = droppedFrames.get(),
@@ -3460,6 +3468,7 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec2 aTexCoord;
             uniform int uRotationDegrees;
             uniform float uMirrorX;
+            uniform float uMirrorY;
             uniform vec2 uCropScale;
             varying vec2 vTexCoord;
             void main() {
@@ -3469,7 +3478,9 @@ class CustomVideoPipeline(private val context: Context) {
                 // preview stretching when the two-pass image path is active.
                 vec2 outputUv = (vec2(aTexCoord.x, 1.0 - aTexCoord.y) - vec2(0.5)) * uCropScale + vec2(0.5);
                 float ux = (uMirrorX > 0.5) ? (1.0 - outputUv.x) : outputUv.x;
-                float uy = outputUv.y;
+                // For quarter-turn MP4 metadata, display-horizontal selfie mirroring
+                // maps to the encoder's vertical source axis.
+                float uy = (uMirrorY > 0.5) ? (1.0 - outputUv.y) : outputUv.y;
                 vec2 uv;
                 if (uRotationDegrees == 90) {
                     uv = vec2(uy, ux);

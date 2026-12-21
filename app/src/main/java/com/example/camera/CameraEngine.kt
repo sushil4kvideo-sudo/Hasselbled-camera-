@@ -1385,6 +1385,7 @@ class CameraEngine(private val context: Context) {
             .build()
 
         val analysisBuilder = ImageAnalysis.Builder()
+            .setTargetRotation(displayRotEnum)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(yuvResSelector)
@@ -4436,6 +4437,9 @@ class CameraEngine(private val context: Context) {
     fun updateDisplayRotation(displayRotEnum: Int, state: CameraUiState) {
         preview?.targetRotation = displayRotEnum
         imageCapture?.targetRotation = displayRotEnum
+        // Keep CameraX YUV frame metadata in the same display-orientation domain as Preview
+        // and the MP4 orientation hint, including rotations that happen after binding.
+        yuvImageAnalysis?.targetRotation = displayRotEnum
         val displayRotDeg = rotationEnumToDegrees(displayRotEnum)
         latestInstantLensPreviewView?.let { view ->
             view.post { if (latestInstantLensPreviewView === view) view.updateDisplayRotation(displayRotEnum) }

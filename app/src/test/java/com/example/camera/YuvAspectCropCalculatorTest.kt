@@ -56,6 +56,31 @@ class YuvAspectCropCalculatorTest {
     }
 
     @Test
+    fun portraitPreviewAndLandscapeEncoderUseEquivalentSensorCropAfterMuxerRotation() {
+        for (rotation in listOf(90, 270)) {
+            val transforms = YuvAspectCropCalculator.computeSharedFrameTransforms(
+                inputWidth = 3264,
+                inputHeight = 2448,
+                encoderWidth = 3840,
+                encoderHeight = 2160,
+                previewWidth = 1080,
+                previewHeight = 1920,
+                previewRotationDegrees = rotation,
+                isFrontCamera = false,
+                mirrorPreview = false
+            )
+
+            // The encoded landscape frame is rotated by MP4 metadata at playback. Its
+            // source-space vertical crop must therefore equal the preview's horizontal crop.
+            assertEquals(1f, transforms.encoder.cropScaleX, 1e-5f)
+            assertEquals(0.75f, transforms.encoder.cropScaleY, 1e-5f)
+            assertEquals(0.75f, transforms.preview.cropScaleX, 1e-5f)
+            assertEquals(1f, transforms.preview.cropScaleY, 1e-5f)
+            assertEquals(rotation, transforms.preview.rotationDegrees)
+        }
+    }
+
+    @Test
     fun rearCameraNeverReceivesSelfieMirroring() {
         for (rotation in listOf(0, 90, 180, 270)) {
             val transforms = YuvAspectCropCalculator.computeSharedFrameTransforms(
