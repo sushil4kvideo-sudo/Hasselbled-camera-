@@ -963,7 +963,10 @@ class CameraEngine(private val context: Context) {
             val standbyPair = primaryConfig?.let {
                 resolveInstantStandbyPair(activeRearLens, photoState, it)
             }
-            if (primaryConfig != null && standbyPair != null) {
+            if (primaryConfig != null && standbyPair != null &&
+                activeRearLens.maxJpegSize != null &&
+                standbyPair.first.maxJpegSize != null
+            ) {
                 bindInstantPhotoYuvPreview(
                     provider = provider,
                     previewView = yuvPreviewView,
