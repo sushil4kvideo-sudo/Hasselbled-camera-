@@ -139,6 +139,7 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             standby != null && lens.identityKey == standby.identityKey &&
                 yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+                (yuvStandbyReader == null || yuvStandbyFirstFrameReceived) &&
                 (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null)) -> {
                 if (yuvStandbyUsesSeparateDevice) {
                     yuvActiveDevice = yuvStandbyDevice
@@ -155,10 +156,15 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     fun isInstantYuvInputReady(): Boolean = synchronized(sessionLock) {
-        yuvStandbyReader != null && yuvStandbyLens != null && yuvPrimarySession != null &&
-            yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+        val standbyStreamReady = if (yuvStandbyReader != null) {
+            yuvStandbyFirstFrameReceived
+        } else {
             yuvStandbyFirstFrameReceived &&
-            (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
+                (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
+        }
+        yuvStandbyLens != null && yuvPrimarySession != null &&
+            yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+            standbyStreamReady
     }
 
     private fun getSensorOrientation(lens: DetectedLensInfo): Int {
@@ -185,6 +191,7 @@ class Camera2SpecialCapture(private val context: Context) {
         displayRotationDegrees: Int,
         pipeline: CustomVideoPipeline?,
         includeYuvOutput: Boolean = true,
+        includeStandbyYuvOutput: Boolean = includeYuvOutput,
         includeJpegOutput: Boolean = true,
         includeYuvInRepeatingRequest: Boolean = true,
         useRecordTemplate: Boolean = true,
@@ -269,7 +276,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val reader = if (includeYuvOutput) {
             ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
         } else null
-        val standbyReader = if (includeYuvOutput && effectiveStandby != null) {
+        val standbyReader = if (includeYuvOutput && includeStandbyYuvOutput && effectiveStandby != null) {
             ImageReader.newInstance(
                 requireNotNull(standbyYuvWidth),
                 requireNotNull(standbyYuvHeight),
@@ -402,13 +409,19 @@ class Camera2SpecialCapture(private val context: Context) {
                         targetFps = targetFps,
                         initialZoomRatio = initialZoomRatio,
                         onReady = {
-                            Log.i(yuvTag, "Concurrent standby session configured; waiting for its first YUV frame")
+                            synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
+                            onStandbyReady?.invoke()
+                            Log.i(yuvTag, "Concurrent standby preview session is continuously streaming")
                         },
                         onError = { detail ->
                             Log.w(yuvTag, "Concurrent standby ${standby.identityKey} unavailable: $detail")
                             onStandbyError?.invoke(detail)
                         }
                     )
+                } else if (standbyReader == null) {
+                    synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
+                    onStandbyReady?.invoke()
+                    Log.i(yuvTag, "Logical dual TextureView standby preview configured")
                 } else {
                     Log.i(yuvTag, "Logical standby output configured; waiting for its first YUV frame")
                 }
@@ -956,7 +969,7 @@ class Camera2SpecialCapture(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun openConcurrentStandbySession(
         lens: DetectedLensInfo,
-        reader: ImageReader,
+        reader: ImageReader?,
         jpegReader: ImageReader?,
         previewSurface: Surface?,
         targetFps: Int,
@@ -993,8 +1006,11 @@ class Camera2SpecialCapture(private val context: Context) {
                     try {
                         val surfaces = buildList {
                             previewSurface?.takeIf { it.isValid }?.let { add(it) }
-                            add(reader.surface)
+                            reader?.let { add(it.surface) }
                             jpegReader?.let { add(it.surface) }
+                        }
+                        if (surfaces.isEmpty()) {
+                            throw IllegalStateException("Concurrent standby has no valid output surface")
                         }
                         @Suppress("DEPRECATION")
                         device.createCaptureSession(
@@ -1023,7 +1039,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         }.getOrNull()
                                         val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                             previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
-                                            addTarget(reader.surface)
+                                            reader?.let { addTarget(it.surface) }
                                             standbyFpsRange?.let {
                                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
                                             }
@@ -1040,6 +1056,13 @@ class Camera2SpecialCapture(private val context: Context) {
                                             )
                                         }.build()
                                         session.setRepeatingRequest(request, null, handler)
+                                        if (reader == null) {
+                                            synchronized(sessionLock) {
+                                                if (yuvStandbyDevice === device && yuvStandbySession === session) {
+                                                    yuvStandbyFirstFrameReceived = true
+                                                }
+                                            }
+                                        }
                                         Log.i(
                                             yuvTag,
                                             "Concurrent standby ready: camera=$openId lens=${lens.identityKey} " +
