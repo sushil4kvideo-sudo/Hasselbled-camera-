@@ -134,6 +134,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun openPanel(panel: ActivePanel) {
+        _uiState.update { state ->
+            state.copy(
+                activePanel = panel,
+                quickMenuSource = if (panel == ActivePanel.QUICK_SETTINGS) QuickMenuSource.SIX_DOT else state.quickMenuSource
+            )
+        }
+    }
+
     fun closePanel() {
         _uiState.update { it.copy(activePanel = ActivePanel.NONE) }
     }
@@ -163,12 +172,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val caps = state.hardwareCaps
         val selectedOpt = caps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
-        val minZ = if (selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
-            minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
-        } else {
-            caps.minZoom.coerceAtLeast(0.4f)
+        val minZ = when {
+            !state.isFrontCamera && selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO" ->
+                minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
+            !state.isFrontCamera && selectedOpt != null -> 1.0f
+            else -> caps.minZoom.coerceAtLeast(0.4f)
         }
-        val maxZ = caps.maxZoom.coerceAtLeast(minZ.coerceAtLeast(1.0f))
+        val maxZ = caps.maxZoom.coerceAtLeast(minZ)
         val clamped = zoom.coerceIn(minZ, maxZ)
         _uiState.update { it.copy(zoomRatio = clamped) }
     }
@@ -181,8 +191,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val isStandaloneOrPhysical = targetOpt != null && !isLogicalSwitch
         _uiState.update { state ->
             val resolvedZoom = when {
-                // Standalone and OutputConfiguration.setPhysicalCameraId sensors run at their own native 1.0x FOV
-                isStandaloneOrPhysical -> 1.0f
+                // Dedicated sensors use their own local zoom space (minimum 1x). During a
+                // handoff, initialZoomRatio preserves the previous field of view, then animates to 1x.
+                isStandaloneOrPhysical -> (initialZoomRatio ?: 1.0f)
+                    .coerceIn(1.0f, caps.maxZoom.coerceAtLeast(1.0f))
                 // Logical zoom-ratio switching must NOT clamp against stale minZoom from a different camera ID
                 isLogicalSwitch -> (initialZoomRatio ?: targetZoom).coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
                 else -> targetZoom.coerceIn(
