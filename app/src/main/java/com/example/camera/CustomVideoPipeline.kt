@@ -518,6 +518,7 @@ class CustomVideoPipeline(private val context: Context) {
         previewSurface: Surface,
         previewWidth: Int,
         previewHeight: Int,
+        previewRotationDegrees: Int,
         lowLightBoost: Boolean,
         logProfile: LogProfile,
         bakedLutData: Lut3DData?,
@@ -540,7 +541,7 @@ class CustomVideoPipeline(private val context: Context) {
         encoderWidth = (width and -2).coerceAtLeast(16)
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
-        orientationHintDegrees = 0
+        orientationHintDegrees = ((previewRotationDegrees % 360) + 360) % 360
         lowLightBoostStrength = when {
             logProfile.isLog -> 0.0f
             lowLightBoost -> 0.85f
@@ -1064,10 +1065,42 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    private fun drawBlitPass(outputWidth: Int, outputHeight: Int, rotationDegrees: Int) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, outputWidth.coerceAtLeast(1), outputHeight.coerceAtLeast(1))
+        GLES20.glUseProgram(blitProgram)
+        GLES20.glEnableVertexAttribArray(bPosLoc)
+        GLES20.glVertexAttribPointer(bPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        GLES20.glEnableVertexAttribArray(bTexLoc)
+        GLES20.glVertexAttribPointer(bTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexIds[writeFboIndex])
+        GLES20.glUniform1i(bTexUniform, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+        GLES20.glUniform1i(bLutTexUniform, 1)
+        GLES20.glUniform1i(bLogModeUniform, activeLogProfile.shaderMode)
+        GLES20.glUniform1f(bUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
+        GLES20.glUniform1f(bLutEnabledUniform, if (activeBakedLutData != null) 1f else 0f)
+        GLES20.glUniform1f(bLutIntensityUniform, activeBakedLutIntensity)
+        GLES20.glUniform1f(bLutSizeUniform, lutTexSize.toFloat())
+        GLES20.glUniform1f(bBeautyLevelUniform, activeBeautyLevel)
+        GLES20.glUniform1f(bBokehLevelUniform, activeBokehLevel)
+        GLES20.glUniform2f(
+            bTexelSizeUniform,
+            1f / encoderWidth.coerceAtLeast(1).toFloat(),
+            1f / encoderHeight.coerceAtLeast(1).toFloat()
+        )
+        GLES20.glUniform1i(bRotationUniform, ((rotationDegrees % 360) + 360) % 360)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        checkGlError("pass2_blit")
+    }
+
     private fun renderAndEncodeFrame(frame: YuvFrameSlot) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, System.nanoTime())
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
+            val eisOffset = calculateEisOffset(frame.timestampNs, frame.width, frame.height)
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = android.os.SystemClock.elapsedRealtime()
             }
@@ -1154,48 +1187,48 @@ class CustomVideoPipeline(private val context: Context) {
             if (pColorMatrixModeUniform >= 0) {
                 GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
             }
+            if (pEisOffsetUniform >= 0) {
+                GLES20.glUniform2f(pEisOffsetUniform, eisOffset.first, eisOffset.second)
+            }
+            if (pEisZoomUniform >= 0) {
+                GLES20.glUniform1f(pEisZoomUniform, if (gyroEisEnabled) 1.06f else 1.0f)
+            }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             checkGlError("pass1_yuv_process")
 
-            // Pass 2: Blit clean FBO through BT.709->BT.2020 + O-Log/ProLog + optional baked 3D LUT -> MediaCodec Surface
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
-            GLES20.glUseProgram(blitProgram)
-            GLES20.glEnableVertexAttribArray(bPosLoc)
-            GLES20.glVertexAttribPointer(bPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-            GLES20.glEnableVertexAttribArray(bTexLoc)
-            GLES20.glVertexAttribPointer(bTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexIds[writeFboIndex])
-            GLES20.glUniform1i(bTexUniform, 0)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
-            GLES20.glUniform1i(bLutTexUniform, 1)
-            GLES20.glUniform1i(bLogModeUniform, activeLogProfile.shaderMode)
-            GLES20.glUniform1f(bUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
-            GLES20.glUniform1f(bLutEnabledUniform, if (activeBakedLutData != null) 1f else 0f)
-            GLES20.glUniform1f(bLutIntensityUniform, activeBakedLutIntensity)
-            GLES20.glUniform1f(bLutSizeUniform, lutTexSize.toFloat())
-            GLES20.glUniform1f(bBeautyLevelUniform, activeBeautyLevel)
-            GLES20.glUniform1f(bBokehLevelUniform, activeBokehLevel)
-            GLES20.glUniform2f(bTexelSizeUniform, 1f / encoderWidth.coerceAtLeast(1).toFloat(), 1f / encoderHeight.coerceAtLeast(1).toFloat())
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            checkGlError("pass2_blit_encoder")
+            if (videoEncoder != null) {
+                // Recording target: exactly the processed FBO used by the live viewfinder.
+                drawBlitPass(encoderWidth, encoderHeight, 0)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
+                val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                if (!swapped) {
+                    val eglErr = EGL14.eglGetError()
+                    gpuErrorCount.incrementAndGet()
+                    lastGpuError = "encoder eglSwapBuffers failed: 0x${Integer.toHexString(eglErr)}"
+                    Log.e(tag, lastGpuError!!)
+                    droppedFrames.incrementAndGet()
+                    return
+                }
+                drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
 
-            // Stamp monotonic GPU presentation time & submit processed frame to MediaCodec input Surface
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
-            val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-            if (!swapped) {
-                val eglErr = EGL14.eglGetError()
-                gpuErrorCount.incrementAndGet()
-                lastGpuError = "eglSwapBuffers failed: 0x${Integer.toHexString(eglErr)}"
-                Log.e(tag, lastGpuError!!)
-                droppedFrames.incrementAndGet()
-                return
+                // Mirror the same processed FBO to the viewfinder, not a separate PRIVATE preview.
+                if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                    check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
+                        "eglMakeCurrent(preview) failed"
+                    }
+                    drawBlitPass(previewOutputWidth, previewOutputHeight, orientationHintDegrees)
+                    EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
+                    check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
+                    check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                        "eglMakeCurrent(encoder) restore failed"
+                    }
+                }
+            } else {
+                // Preview-only mode uses the same processing passes and final blit shader as recording.
+                drawBlitPass(previewOutputWidth, previewOutputHeight, orientationHintDegrees)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
+                check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
             }
-
-            // Drain immediately after swap so encoded packets are observed promptly
-            drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
 
             hasPrevFrame = true
             writeFboIndex = 1 - writeFboIndex
@@ -1661,7 +1694,12 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    private fun initEgl(outputSurface: Surface) {
+    private fun initEgl(
+        outputSurface: Surface,
+        previewSurface: Surface? = null,
+        previewWidth: Int = 0,
+        previewHeight: Int = 0
+    ) {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "EGL_NO_DISPLAY" }
         val version = IntArray(2)
@@ -1686,6 +1724,14 @@ class CustomVideoPipeline(private val context: Context) {
         val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
         eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, configs[0], outputSurface, surfaceAttribs, 0)
         check(eglSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }
+        if (previewSurface != null && previewSurface.isValid) {
+            previewEglSurface = EGL14.eglCreateWindowSurface(
+                eglDisplay, configs[0], previewSurface, surfaceAttribs, 0
+            )
+            check(previewEglSurface != EGL14.EGL_NO_SURFACE) { "preview eglCreateWindowSurface failed" }
+            previewOutputWidth = previewWidth.coerceAtLeast(16)
+            previewOutputHeight = previewHeight.coerceAtLeast(16)
+        }
         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) { "eglMakeCurrent failed" }
     }
 
@@ -1715,6 +1761,8 @@ class CustomVideoPipeline(private val context: Context) {
         pHasPrevUniform = GLES20.glGetUniformLocation(processProgram, "uHasPrev")
         pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
+        pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
+        pEisZoomUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoom")
 
         blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_LOG_LUT_FRAGMENT_SHADER)
         bPosLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
@@ -1729,6 +1777,7 @@ class CustomVideoPipeline(private val context: Context) {
         bBeautyLevelUniform = GLES20.glGetUniformLocation(blitProgram, "uBeautyLevel")
         bBokehLevelUniform = GLES20.glGetUniformLocation(blitProgram, "uBokehLevel")
         bTexelSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uTexelSize")
+        bRotationUniform = GLES20.glGetUniformLocation(blitProgram, "uRotationDegrees")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val lutIds = IntArray(1)
@@ -1880,6 +1929,9 @@ class CustomVideoPipeline(private val context: Context) {
                 processProgram = 0
                 blitProgram = 0
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+                }
                 EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
                 EGL14.eglTerminate(eglDisplay)
@@ -1888,6 +1940,14 @@ class CustomVideoPipeline(private val context: Context) {
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT
         eglSurface = EGL14.EGL_NO_SURFACE
+        previewEglSurface = EGL14.EGL_NO_SURFACE
+        previewOnly = false
+        previewOutputWidth = 0
+        previewOutputHeight = 0
+        gyroTrackerForEis = null
+        gyroEisEnabled = false
+        eisFocalLengthPx = 0f
+        resetEisState()
 
         synchronized(slotLock) {
             hasPendingFrame = false
@@ -1934,6 +1994,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uHasPrev;
             uniform float uLowLightBoost;
             uniform int uColorMatrixMode;
+            uniform vec2 uEisOffset;
+            uniform float uEisZoom;
             varying vec2 vYuvCoord;
             varying vec2 vScreenCoord;
 
@@ -1961,14 +2023,17 @@ class CustomVideoPipeline(private val context: Context) {
             }
 
             void main() {
-                vec3 center = sampleYuvAsRgb(vYuvCoord);
+                // Gyro EIS+ applies the same stabilized crop to preview and encoded output.
+                vec2 sampleCoord = (vYuvCoord - vec2(0.5)) * uEisZoom + vec2(0.5) + uEisOffset;
+                sampleCoord = clamp(sampleCoord, vec2(0.001), vec2(0.999));
+                vec3 center = sampleYuvAsRgb(sampleCoord);
                 float cL = luma(center);
 
                 // 1. Edge-preserving spatial bilateral filter (5-tap cross on real YUV->RGB samples)
-                vec3 n1 = sampleYuvAsRgb(vYuvCoord + vec2(uTexelSize.x, 0.0));
-                vec3 n2 = sampleYuvAsRgb(vYuvCoord - vec2(uTexelSize.x, 0.0));
-                vec3 n3 = sampleYuvAsRgb(vYuvCoord + vec2(0.0, uTexelSize.y));
-                vec3 n4 = sampleYuvAsRgb(vYuvCoord - vec2(0.0, uTexelSize.y));
+                vec3 n1 = sampleYuvAsRgb(sampleCoord + vec2(uTexelSize.x, 0.0));
+                vec3 n2 = sampleYuvAsRgb(sampleCoord - vec2(uTexelSize.x, 0.0));
+                vec3 n3 = sampleYuvAsRgb(sampleCoord + vec2(0.0, uTexelSize.y));
+                vec3 n4 = sampleYuvAsRgb(sampleCoord - vec2(0.0, uTexelSize.y));
 
                 float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
                 float denom = 2.0 * sigma * sigma;
@@ -2010,10 +2075,19 @@ class CustomVideoPipeline(private val context: Context) {
         private const val BLIT_VERTEX_SHADER = """
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
+            uniform int uRotationDegrees;
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = aPosition;
-                vTexCoord = aTexCoord;
+                vec2 uv = aTexCoord;
+                if (uRotationDegrees == 90) {
+                    uv = vec2(aTexCoord.y, 1.0 - aTexCoord.x);
+                } else if (uRotationDegrees == 180) {
+                    uv = vec2(1.0 - aTexCoord.x, 1.0 - aTexCoord.y);
+                } else if (uRotationDegrees == 270) {
+                    uv = vec2(1.0 - aTexCoord.y, aTexCoord.x);
+                }
+                vTexCoord = uv;
             }
         """
 
