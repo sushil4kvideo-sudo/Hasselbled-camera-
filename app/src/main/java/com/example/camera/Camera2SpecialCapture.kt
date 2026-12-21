@@ -210,9 +210,9 @@ class Camera2SpecialCapture(private val context: Context) {
             else candidate.cameraId
         }
         val sameLogicalPhysicalPair = standbyLens?.let { candidate ->
-            usePhysicalRouting &&
-                lens.physicalId != null && candidate.physicalId != null &&
-                !candidate.isStandalonePublic && candidate.cameraId == lens.cameraId &&
+            (usePhysicalRouting || lens.isLogicalMultiCamera) &&
+                candidate.physicalId != null &&
+                candidate.cameraId == lens.cameraId &&
                 candidate.identityKey != lens.identityKey &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                 runCatching {
@@ -220,7 +220,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     val physicalIds = parent.physicalCameraIds
                     parent.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                         ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true &&
-                        lens.physicalId in physicalIds && candidate.physicalId in physicalIds
+                        (lens.physicalId == null || lens.physicalId in physicalIds) &&
+                        candidate.physicalId in physicalIds
                 }.getOrDefault(false)
         } == true
         val concurrentPublicPair = standbyLens != null && standbyOpenId != null &&
