@@ -20,6 +20,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
@@ -96,6 +97,12 @@ class CameraEngine(private val context: Context) {
     private val hiResTag = "[HI_RES]"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val zoomDispatchHandler = Handler(Looper.getMainLooper())
+    private val zoomDispatchLock = Any()
+    private var pendingZoomRatio: Float? = null
+    private var zoomDispatchScheduled = false
+    private var lastZoomDispatchUptimeMs = 0L
+    private var lastAppliedZoomRatio: Float? = null
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val specialCapture = Camera2SpecialCapture(context)
@@ -181,6 +188,72 @@ class CameraEngine(private val context: Context) {
     }
 
     fun currentYuvPreviewView(): YuvPreviewView? = latestYuvPreviewView
+
+    /**
+     * Coalesces high-frequency touch events to one Camera2/CameraX zoom command per display
+     * frame. The latest value wins, so a slow camera-control future cannot build a backlog.
+     */
+    fun applyLiveZoom(requestedZoom: Float) {
+        if (!requestedZoom.isFinite() || requestedZoom <= 0f) return
+        synchronized(zoomDispatchLock) {
+            pendingZoomRatio = requestedZoom
+            if (zoomDispatchScheduled) return
+            val now = SystemClock.uptimeMillis()
+            val delayMs = if (lastZoomDispatchUptimeMs == 0L) 0L
+            else (16L - (now - lastZoomDispatchUptimeMs)).coerceAtLeast(0L)
+            zoomDispatchScheduled = true
+            val dispatch = Runnable {
+                val latest = synchronized(zoomDispatchLock) {
+                    zoomDispatchScheduled = false
+                    lastZoomDispatchUptimeMs = SystemClock.uptimeMillis()
+                    val value = pendingZoomRatio
+                    pendingZoomRatio = null
+                    value
+                }
+                if (latest != null) dispatchLiveZoom(latest)
+            }
+            zoomDispatchHandler.postDelayed(dispatch, delayMs)
+        }
+    }
+
+    private fun dispatchLiveZoom(requestedZoom: Float) {
+        if (!requestedZoom.isFinite() || requestedZoom <= 0f) return
+        if (usingNativeCam2Session) {
+            if (specialCapture.applyNativeZoom(requestedZoom)) {
+                lastAppliedZoomRatio = requestedZoom
+            }
+            return
+        }
+
+        val activeCamera = camera ?: return
+        val zoomState = activeCamera.cameraInfo.zoomState.value
+        val minZoom = zoomState?.minZoomRatio ?: 1.0f
+        val maxZoom = zoomState?.maxZoomRatio ?: requestedZoom.coerceAtLeast(minZoom)
+        val target = requestedZoom.coerceIn(minZoom, maxZoom.coerceAtLeast(minZoom))
+        val previous = lastAppliedZoomRatio
+        if (previous != null && previous > 0f &&
+            kotlin.math.abs(ln(previous / target)) < 0.0008f
+        ) return
+
+        runCatching {
+            val future = activeCamera.cameraControl.setZoomRatio(target)
+            lastAppliedZoomRatio = target
+            future.addListener({
+                runCatching { future.get() }.onFailure {
+                    if (lastAppliedZoomRatio?.let { applied ->
+                            kotlin.math.abs(ln(applied / target)) < 0.0008f
+                        } == true
+                    ) {
+                        lastAppliedZoomRatio = null
+                    }
+                    Log.w(tag, "Live zoom request was rejected by CameraX", it)
+                }
+            }, ContextCompat.getMainExecutor(context))
+        }.onFailure {
+            lastAppliedZoomRatio = null
+            Log.w(tag, "Unable to submit live CameraX zoom request", it)
+        }
+    }
 
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
@@ -422,6 +495,9 @@ class CameraEngine(private val context: Context) {
         } else {
             "rear_${activeRearLens?.identityKey ?: "0"}"
         }
+        if (boundLensKey != targetLensKey) {
+            lastAppliedZoomRatio = null
+        }
 
         val isVideo = state.isVideoActive
         val yuvProcessingKey = buildYuvPreviewProcessingKey(state)
@@ -587,8 +663,9 @@ class CameraEngine(private val context: Context) {
                                 boundPortraitActive = isPortraitActive
                                 boundYuvPreviewProcessingKey = yuvProcessingKey
                                 onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
-                                applyLiveControls(state)
-                                updateGlLutPreview(glLutPreviewView, state)
+                                val liveState = latestCameraUiState ?: state
+                                applyLiveControls(liveState)
+                                updateGlLutPreview(glLutPreviewView, liveState)
                             }
                         },
                         onError = { err ->
@@ -846,8 +923,9 @@ class CameraEngine(private val context: Context) {
 
             val caps = queryHardwareCaps(bound, state.isFrontCamera, activeRearLens)
             onCapsDiscovered(caps)
-            applyLiveControls(state)
-            updateGlLutPreview(glLutPreviewView, state)
+            val liveState = latestCameraUiState ?: state
+            applyLiveControls(liveState)
+            updateGlLutPreview(glLutPreviewView, liveState)
         } catch (t: Throwable) {
             Log.e(tag, "Failed to bind camera use cases for $targetLensKey (isVideo=$isVideo)", t)
             onError(t.localizedMessage ?: "Unable to start camera")
@@ -1443,7 +1521,11 @@ class CameraEngine(private val context: Context) {
                 .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
-            specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)
+            if (specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)) {
+                lastAppliedZoomRatio = state.zoomRatio
+            } else {
+                lastAppliedZoomRatio = null
+            }
             return
         }
 
@@ -1454,7 +1536,7 @@ class CameraEngine(private val context: Context) {
         val minZ = liveZoomRange?.minZoomRatio ?: caps.minZoom
         val maxZ = liveZoomRange?.maxZoomRatio ?: caps.maxZoom
         val targetZoom = state.zoomRatio.coerceIn(minZ, maxZ.coerceAtLeast(minZ))
-        runCatching { cam.cameraControl.setZoomRatio(targetZoom) }
+        dispatchLiveZoom(targetZoom)
 
         imageCapture?.flashMode = mapImageFlashMode(state.flashMode)
         if (cam.cameraInfo.hasFlashUnit()) {
@@ -2726,6 +2808,11 @@ class CameraEngine(private val context: Context) {
                 yuvVideoPipeline.abort()
             }
         }
+        synchronized(zoomDispatchLock) {
+            pendingZoomRatio = null
+            zoomDispatchScheduled = false
+        }
+        lastAppliedZoomRatio = null
         usingYuvVideoRecording = false
         usingNativeCam2Session = false
         activeNativeRearLens = null
