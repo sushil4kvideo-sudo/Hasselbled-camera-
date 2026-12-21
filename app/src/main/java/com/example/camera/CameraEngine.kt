@@ -176,6 +176,10 @@ class CameraEngine(private val context: Context) {
         latestYuvPreviewView = view
     }
 
+    fun updateLatestCameraUiState(state: CameraUiState) {
+        latestCameraUiState = state
+    }
+
     fun currentYuvPreviewView(): YuvPreviewView? = latestYuvPreviewView
 
     fun refreshLensReport() {
