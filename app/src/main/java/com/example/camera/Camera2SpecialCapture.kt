@@ -110,6 +110,7 @@ class Camera2SpecialCapture(private val context: Context) {
         includeJpegOutput: Boolean = true,
         includeYuvInRepeatingRequest: Boolean = true,
         useRecordTemplate: Boolean = true,
+        videoStabilizationEnabled: Boolean = false,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: (() -> Unit)? = null,
         onStarted: () -> Unit,
@@ -256,6 +257,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         yuvSurface = reader?.surface,
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
                                         useRecordTemplate = useRecordTemplate,
+                                        videoStabilizationEnabled = videoStabilizationEnabled,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
@@ -280,6 +282,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         yuvSurface = reader?.surface,
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
                                         useRecordTemplate = useRecordTemplate,
+                                        videoStabilizationEnabled = videoStabilizationEnabled,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = null,
@@ -500,6 +503,7 @@ class Camera2SpecialCapture(private val context: Context) {
         yuvSurface: Surface?,
         includeYuvInRepeatingRequest: Boolean,
         useRecordTemplate: Boolean,
+        videoStabilizationEnabled: Boolean,
         targetFps: Int,
         handler: Handler,
         requestedPhysicalId: String?,
@@ -532,6 +536,16 @@ class Camera2SpecialCapture(private val context: Context) {
                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    // Apply hardware EIS to the actual native recording request; the CameraX
+                    // control path is bypassed entirely for hidden/physical Camera2 sessions.
+                    set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        if (videoStabilizationEnabled) {
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        } else {
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                        }
+                    )
                 }
                 session.setRepeatingRequest(
                     req.build(),
