@@ -7,7 +7,6 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import android.widget.FrameLayout
-import kotlin.math.max
 
 /**
  * Oppo-style persistent dual native preview.
@@ -115,6 +114,12 @@ class InstantLensPreviewView @JvmOverloads constructor(
         ultraWideTextureView.translationZ = if (enabled) 2f else 0f
     }
 
+    fun updateDisplayRotation(displayRotation: Int) {
+        displayRotationEnum = displayRotation
+        mainTexture?.let { configureTexture(mainTextureView, it, mainConfig, false) }
+        ultraWideTexture?.let { configureTexture(ultraWideTextureView, it, ultraWideConfig, true) }
+    }
+
     private fun listener(isUltraWide: Boolean) = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
             if (isUltraWide) {
@@ -148,7 +153,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
                 runCatching { mainSurface?.release() }
                 mainSurface = null
             }
-            pendingSurfaceCallback = null
+            // Keep a pending callback while a TextureView is being recreated; the next
+            // SurfaceTextureAvailable event will deliver the fresh pair of Surface objects.
             onPreviewSurfaceDestroyed?.invoke(isUltraWide)
             return true
         }
