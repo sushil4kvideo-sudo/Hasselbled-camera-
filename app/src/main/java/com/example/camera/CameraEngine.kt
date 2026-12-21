@@ -572,7 +572,8 @@ class CameraEngine(private val context: Context) {
                 useGlLut = useGlLut,
                 isPortraitActive = isPortraitActive,
                 onCapsDiscovered = onCapsDiscovered,
-                onError = onError
+                onError = onError,
+                onCameraReady = onCameraReady
             )
             return
         }
@@ -957,7 +958,8 @@ class CameraEngine(private val context: Context) {
         useGlLut: Boolean,
         isPortraitActive: Boolean,
         onCapsDiscovered: (CameraHardwareCaps) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onCameraReady: (() -> Unit)? = null
     ) {
         val lens = activeLens
         if (lens == null) {
@@ -1066,7 +1068,14 @@ class CameraEngine(private val context: Context) {
                                 lastYuvStageLabel = "YUV GPU viewfinder active"
                                 lastVideoPipelineStatus =
                                     "Live YUV ${config.width}x${config.height} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
+                                // The YUV video route bypasses CameraX's normal bind completion.
+                                // Reapply the latest zoom/EV/torch to the now-active native session
+                                // before notifying Compose that the destination lens is ready.
+                                val liveState = latestCameraUiState ?: state
+                                applyLiveControls(liveState)
+                                updateGlLutPreview(latestGlLutPreviewView, liveState)
                                 onCapsDiscovered(state.hardwareCaps)
+                                onCameraReady?.invoke()
                             },
                             onError = { err ->
                                 usingNativeCam2Session = false
