@@ -121,7 +121,6 @@ import com.example.data.PrimaryMode
 import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
 import com.example.ui.components.CameraInfoOverlay
-import com.example.ui.components.CameraLensDiagnosticsDialog
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
 import com.example.ui.components.FaceBeautyPanel
@@ -481,7 +480,8 @@ fun CameraScreen(
                     onUpdateSettings = viewModel::updateSettings,
                     onCommitUiScale = viewModel::commitUiScalePercent,
                     onResetDefaults = viewModel::resetSettingsDefaults,
-                    onBack = viewModel::closeSettings
+                    onBack = viewModel::closeSettings,
+                    lensDiagnosticReport = state.lastLensSwitchDiagnostic
                 )
             } else {
                 CameraMainViewport(
@@ -1103,12 +1103,8 @@ private fun CameraMainViewport(
                     )
                 }
 
-                state.lastLensSwitchDiagnostic?.let { report ->
-                    CameraLensDiagnosticsDialog(
-                        report = report,
-                        onDismiss = viewModel::dismissLensSwitchDiagnostics
-                    )
-                }
+                // Lens diagnostics are intentionally not shown over the viewfinder.
+                // Open Settings > Diagnostics > Lens diagnostics to review the latest report.
 
                 // Subtle transient status toast pill
                 androidx.compose.animation.AnimatedVisibility(
