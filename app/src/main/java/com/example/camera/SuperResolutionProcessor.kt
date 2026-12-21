@@ -148,7 +148,9 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     private data class Sample(val timestampNs: Long, val wx: Float, val wy: Float, val wz: Float)
     private val samples = mutableListOf<Sample>()
     private val lock = Any()
-    private var active = false
+    @Volatile private var active = false
+    private val maxSamples = 4096
+    private val historyWindowNs = 2_000_000_000L
 
     val sampleCount: Int get() = synchronized(lock) { samples.size }
 
@@ -199,9 +201,15 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type != Sensor.TYPE_GYROSCOPE) return
         synchronized(lock) {
-            if (samples.size < 512) {
-                samples.add(Sample(event.timestamp, event.values[0], event.values[1], event.values[2]))
+            val timestamp = event.timestamp
+            samples.add(Sample(timestamp, event.values[0], event.values[1], event.values[2]))
+            // Keep a rolling time window; a fixed "first 512 samples" cap would stop
+            // stabilization permanently a few seconds after recording began.
+            val cutoff = timestamp - historyWindowNs
+            while (samples.size > 2 && samples.first().timestampNs < cutoff) {
+                samples.removeAt(0)
             }
+            while (samples.size > maxSamples) samples.removeAt(0)
         }
     }
 
