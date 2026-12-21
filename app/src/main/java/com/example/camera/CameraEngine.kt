@@ -483,19 +483,10 @@ class CameraEngine(private val context: Context) {
             (requiresNativeCamera2LensSession(activeRearLens) || needsNative4kVideoSession)
 
         if (needNativePhysicalSession && activeRearLens != null) {
-            // Route preview + YUV to the exact same physical sub-camera. In video mode,
-            // omit the unused full-resolution JPEG output: some OEM HALs reject that 3-stream
-            // physical-camera combination. Photo mode retains JPEG for native still capture.
-            val cameraReleaseSummary = unbindCameraXAndAwaitRelease(provider)
-            lastCameraXReleaseSummary = cameraReleaseSummary
-            Log.i(lensTag, "Native hidden-lens handoff: $cameraReleaseSummary")
-            camera = null
-            preview = null
-            imageCapture = null
-            yuvImageAnalysis = null
-            specialCapture.stopNativeYuvVideoSession()
-            releaseTempNativeSurface()
-
+            // Resolve sizes first, then stop a previous native owner and retain the currently
+            // attached PreviewView TextureView surface BEFORE CameraX unbinds its preview.
+            // Looking up PreviewView.getChildAt(0) after unbindAll can return no TextureView or
+            // a surface that is already being torn down, which produced an empty repeating request.
             val matchedCfg = resolveVerifiedVideoConfig(activeRearLens, videoRes)
             val streamW = matchedCfg?.width ?: 1280
             val streamH = matchedCfg?.height ?: 720
@@ -507,17 +498,32 @@ class CameraEngine(private val context: Context) {
             }
             val displayRotDeg = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
 
+            specialCapture.stopNativeYuvVideoSession()
+            releaseTempNativeSurface()
+            val retainedTexturePreviewSurface = if (!useGlLut || glLutPreviewView == null) {
+                createNativePreviewSurface(previewView, previewSize.width, previewSize.height)
+            } else null
+            Log.i(
+                lensTag,
+                "Native preview surface retained before CameraX release: " +
+                    "available=${retainedTexturePreviewSurface?.isValid == true}"
+            )
+
+            val cameraReleaseSummary = unbindCameraXAndAwaitRelease(provider)
+            lastCameraXReleaseSummary = cameraReleaseSummary
+            Log.i(lensTag, "Native hidden-lens handoff: $cameraReleaseSummary")
+            camera = null
+            preview = null
+            imageCapture = null
+            yuvImageAnalysis = null
+
             val launchNative: (Surface?) -> Unit = { previewSurface ->
                 if (myGen != lensSwitchGen) {
                     // Stale switch cancelled by newer lens selection
                 } else {
                     activePhysicalIdVerified = null
-                    activeNativeRearLens = activeRearLens
-                    activeLensRouteLabel = if (activeRearLens.physicalId != null) {
-                        "Camera2-Physical (${activeRearLens.physicalId})"
-                    } else {
-                        "Camera2-Probed-ID (${activeRearLens.cameraId})"
-                    }
+                    // Publish the selected route only after Camera2 has a valid repeating request.
+                    // This prevents UI state from claiming a successful switch before preview starts.
                     specialCapture.startNativeYuvVideoSession(
                         lens = activeRearLens,
                         previewSurface = previewSurface,
@@ -548,6 +554,12 @@ class CameraEngine(private val context: Context) {
                             scope.launch {
                                 if (myGen != lensSwitchGen) return@launch
                                 usingNativeCam2Session = true
+                                activeNativeRearLens = activeRearLens
+                                activeLensRouteLabel = if (activeRearLens.physicalId != null) {
+                                    "Camera2-Physical (${activeRearLens.physicalId})"
+                                } else {
+                                    "Camera2-Probed-ID (${activeRearLens.cameraId})"
+                                }
                                 lastLensSwitchError = null
                                 boundLensKey = targetLensKey
                                 boundIsVideo = isVideo
@@ -569,6 +581,7 @@ class CameraEngine(private val context: Context) {
                                 Log.e(lensTag, "Native physical lens switch failed ($targetLensKey): $err")
                                 usingNativeCam2Session = false
                                 activeNativeRearLens = null
+                                activeLensRouteLabel = "CameraX (fallback)"
                                 activePhysicalIdVerified = null
                                 boundLensKey = ""
                                 lastLensSwitchError = err
@@ -599,13 +612,12 @@ class CameraEngine(private val context: Context) {
                     launchNative(surf)
                 }
             } else {
-                val tv = previewView.getChildAt(0) as? TextureView
-                val surf = tv?.takeIf { it.isAvailable && it.surfaceTexture != null }?.let {
-                    it.surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
-                    Log.i(lensTag, "Physical lens preview PRIVATE=${previewSize.width}x${previewSize.height}; YUV=${streamW}x${streamH} deferred until recording")
-                    Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s }
-                }
-                launchNative(surf)
+                Log.i(
+                    lensTag,
+                    "Physical lens preview PRIVATE=${previewSize.width}x${previewSize.height}; " +
+                        "YUV=${streamW}x${streamH} deferred until recording"
+                )
+                launchNative(retainedTexturePreviewSurface)
             }
             return
         }
@@ -2606,6 +2618,39 @@ class CameraEngine(private val context: Context) {
         if (playSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
             runCatching { mediaActionSound?.play(MediaActionSound.STOP_VIDEO_RECORDING) }
         }
+    }
+
+    /**
+     * Retain a private Camera2 preview Surface while the CameraX provider is still bound.
+     * PreviewView uses TextureView in COMPATIBLE mode; CameraX unbind can tear down the child
+     * before a subsequent getChildAt(0), so the Surface must be created before unbindAll().
+     */
+    private fun createNativePreviewSurface(
+        previewView: PreviewView,
+        width: Int,
+        height: Int
+    ): Surface? {
+        val textureView = (0 until previewView.childCount)
+            .mapNotNull { index -> previewView.getChildAt(index) as? TextureView }
+            .firstOrNull { it.isAttachedToWindow && it.isAvailable && it.surfaceTexture != null }
+            ?: run {
+                Log.w(lensTag, "No live PreviewView TextureView available before CameraX unbind")
+                return null
+            }
+        val texture = textureView.surfaceTexture ?: return null
+        return runCatching {
+            texture.setDefaultBufferSize(width, height)
+            Surface(texture).also { surface ->
+                tempNativePreviewSurface = surface
+                Log.i(
+                    lensTag,
+                    "Retained TextureView Surface before unbind: valid=${surface.isValid}, " +
+                        "viewAttached=${textureView.isAttachedToWindow}"
+                )
+            }
+        }.onFailure {
+            Log.e(lensTag, "Unable to retain PreviewView TextureView surface", it)
+        }.getOrNull()
     }
 
     private fun releaseTempNativeSurface() {
