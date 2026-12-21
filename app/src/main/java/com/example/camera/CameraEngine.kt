@@ -1170,9 +1170,9 @@ class CameraEngine(private val context: Context) {
             .setResolutionSelector(previewResSelector)
             .setTargetRotation(displayRotEnum)
             .setMirrorMode(
-                // Do not mirror the live video viewfinder. The Mirror Selfie preference
-                // remains available for still-photo preview/capture only.
-                if (state.isFrontCamera && !state.isVideoActive && state.settings.mirrorSelfie) {
+                // Keep the front-camera live viewfinder in the same mirror orientation
+                // as the saved selfie photos and videos in both Photo and Video modes.
+                if (state.isFrontCamera && state.settings.mirrorSelfie) {
                     MirrorMode.MIRROR_MODE_ON_FRONT_ONLY
                 } else {
                     MirrorMode.MIRROR_MODE_OFF
@@ -1881,6 +1881,9 @@ class CameraEngine(private val context: Context) {
                             displayRotationEnum = displayRotEnum,
                             isFront = state.isFrontCamera
                         )
+                        // This direct Surface path bypasses the YUV/GL preview shader.
+                        // Apply only a view-space X flip so the live selfie view remains mirrored.
+                        previewView.scaleX = if (state.isFrontCamera && state.settings.mirrorSelfie) -1f else 1f
                         activeNativeRearLens = lens
                         activeLensRouteLabel = if (isSlowMo) {
                             val hsTag = if (selectedSlowMo?.isConstrainedHighSpeed == true) "ConstrainedHS" else "HighFPS"
@@ -2052,8 +2055,8 @@ class CameraEngine(private val context: Context) {
             previewHeight = outHeight,
             previewRotationDegrees = orientationHint,
             isFrontCamera = state.isFrontCamera,
-            // Front-camera video must show the real scene orientation; never apply selfie mirroring.
-            mirrorPreview = false,
+            // Match the front-camera viewfinder to the saved mirror-style selfie output.
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             lowLightBoost = state.lowLightVideoBoost,
             logProfile = profile,
             bakedLutData = lutData,
@@ -4351,7 +4354,7 @@ class CameraEngine(private val context: Context) {
         latestYuvPreviewOrientationHint = hint
         yuvVideoPipeline.updatePreviewOrientation(
             orientationHint = hint,
-            mirrorPreview = state.isFrontCamera && !state.isVideoActive && state.settings.mirrorSelfie
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
         )
     }
 
