@@ -757,33 +757,54 @@ class CameraLensDetector(private val context: Context) {
             )
         }
 
-        // If none of the canonical 16:9 sizes exist in YUV_420_888, expose the highest genuine YUV size honestly
+        // If there is no canonical size, only expose a fallback YUV stream when it is
+        // genuinely 16:9. A large 4:3 still/binned stream such as 4032x3024 must NEVER be
+        // relabelled as 4K video: muxer rotation would turn it into the reported 3:4 output.
         if (results.isEmpty() && yuvSizes.isNotEmpty()) {
-            val best = yuvSizes.firstOrNull { it.width <= 1920 && it.height <= 1080 } ?: yuvSizes.last()
-            val minDurNs = runCatching {
-                map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, best)
-            }.getOrDefault(0L)
-            val mappedRes = when {
-                best.width >= 3200 -> VideoResolution.RES_4K
-                best.width >= 1600 -> VideoResolution.RES_1080P
-                else -> VideoResolution.RES_720P
-            }
-            Log.w(
-                yuvTag,
-                "cam=$cameraId had no exact 720p/1080p/4K YUV size; exposing genuine YUV size ${best.width}x${best.height} as ${mappedRes.label}"
-            )
-            results.add(
-                SupportedVideoConfig(
-                    resolution = mappedRes,
-                    width = best.width,
-                    height = best.height,
-                    supportedFps = listOf(VideoFrameRate.FPS_30),
-                    maxBitrateBps = if (best.width >= 1600) 16_000_000 else 8_000_000,
-                    minFrameDurationNs = minDurNs,
-                    verifiedYuvStream = true,
-                    encoderName = avcEncoder?.name
+            val best = yuvSizes
+                .filter { size ->
+                    size.width >= 1280 && size.height >= 720 &&
+                        abs(size.width.toFloat() / size.height.toFloat() - (16f / 9f)) <= 0.02f
+                }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+
+            if (best == null) {
+                Log.w(
+                    yuvTag,
+                    "cam=$cameraId has no genuine 16:9 YUV_420_888 video stream; refusing to advertise a 4:3 stream as 4K"
                 )
-            )
+            } else {
+                val minDurNs = runCatching {
+                    map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, best)
+                }.getOrDefault(0L)
+                val mappedRes = when {
+                    best.width >= 3200 && best.height >= 1800 -> VideoResolution.RES_4K
+                    best.width >= 1920 && best.height >= 1080 -> VideoResolution.RES_1080P
+                    else -> VideoResolution.RES_720P
+                }
+                val fallbackBitrate = when (mappedRes) {
+                    VideoResolution.RES_4K -> 45_000_000
+                    VideoResolution.RES_1080P -> 16_000_000
+                    VideoResolution.RES_720P -> 8_000_000
+                }
+                Log.w(
+                    yuvTag,
+                    "cam=$cameraId had no exact canonical YUV size; exposing 16:9 stream " +
+                        "${best.width}x${best.height} as ${mappedRes.label}"
+                )
+                results.add(
+                    SupportedVideoConfig(
+                        resolution = mappedRes,
+                        width = best.width,
+                        height = best.height,
+                        supportedFps = listOf(VideoFrameRate.FPS_30),
+                        maxBitrateBps = fallbackBitrate,
+                        minFrameDurationNs = minDurNs,
+                        verifiedYuvStream = true,
+                        encoderName = avcEncoder?.name
+                    )
+                )
+            }
         }
 
         return results
