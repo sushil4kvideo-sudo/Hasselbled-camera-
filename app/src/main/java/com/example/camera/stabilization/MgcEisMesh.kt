@@ -7,18 +7,11 @@ internal object MgcEisMesh {
     const val INDEX_COUNT = ROW_COUNT * 6
 
     val indices: ShortArray = ShortArray(INDEX_COUNT).also { out ->
-        var cursor = 0
-        for (row in 0 until ROW_COUNT) {
-            val tl = row * 2
-            val tr = tl + 1
-            val bl = tl + 2
-            val br = tl + 3
-            out[cursor++] = tl.toShort()
-            out[cursor++] = bl.toShort()
-            out[cursor++] = tr.toShort()
-            out[cursor++] = tr.toShort()
-            out[cursor++] = bl.toShort()
-            out[cursor++] = br.toShort()
+        // Match Camera Pro's strip topology exactly: two sequential triangles per row.
+        for (triangle in 0 until ROW_COUNT * 2) {
+            for (corner in 0 until 3) {
+                out[triangle * 3 + corner] = (triangle + corner).toShort()
+            }
         }
     }
 
