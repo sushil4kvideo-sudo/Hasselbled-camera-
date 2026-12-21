@@ -121,6 +121,7 @@ class CameraEngine(private val context: Context) {
     private var activePhysicalIdVerified: String? = null
     private var activeLensRouteLabel: String = "CameraX"
     private var lastLensSwitchError: String? = null
+    private var lastCameraXReleaseSummary: String = "Not attempted"
     private var lastYuvStageLabel: String? = null
     private var requestedVsActualVideoSummary: String? = null
     private var lastVideoPipelineStatus: String? = null
@@ -230,6 +231,9 @@ class CameraEngine(private val context: Context) {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val publicIds = runCatching { manager.cameraIdList.toList() }
             .getOrElse { listOf("QUERY_FAILED: ${it.javaClass.simpleName}: ${it.message}") }
+        val concurrentCameraSets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { manager.concurrentCameraIds.map { it.toList().sorted() } }.getOrDefault(emptySet())
+        } else emptySet()
         val openedId = if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
         val physicalRouting = lens.physicalId != null && !lens.isStandalonePublic &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
@@ -247,7 +251,9 @@ class CameraEngine(private val context: Context) {
                 buildString {
                     appendLine("Camera ID: $id")
                     appendLine("  facing=${chars.get(CameraCharacteristics.LENS_FACING)} hardwareLevel=${chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)}")
-                    appendLine("  capabilities=${chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contentToString() ?: "null"}")
+                    val availableCapabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    appendLine("  capabilities=${availableCapabilities?.contentToString() ?: "null"}")
+                    appendLine("  logicalMultiCameraCapability=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) availableCapabilities?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true else false}")
                     appendLine("  physicalCameraIds=$physicalIds")
                     appendLine("  focalLengthsMm=${chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.contentToString() ?: "null"}")
                     appendLine("  sensorPhysicalSize=${chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)}")
@@ -304,6 +310,8 @@ class CameraEngine(private val context: Context) {
             appendLine("--------------------------------------------------")
             appendLine("CAMERA MANAGER")
             appendLine("cameraIdList=$publicIds")
+            appendLine("concurrentCameraIdSets=$concurrentCameraSets")
+            appendLine("priorCameraXRelease=$lastCameraXReleaseSummary")
             appendLine("physicalIdErrors=${discoveryReport.physicalIdErrors}")
             appendLine("logicalMultiCamPhysicalIds=${discoveryReport.logicalMultiCamPhysicalIds}")
             appendLine("detectorNote=${discoveryReport.inaccessibleNote ?: "none"}")
@@ -419,6 +427,7 @@ class CameraEngine(private val context: Context) {
             // omit the unused full-resolution JPEG output: some OEM HALs reject that 3-stream
             // physical-camera combination. Photo mode retains JPEG for native still capture.
             val cameraReleaseSummary = unbindCameraXAndAwaitRelease(provider)
+            lastCameraXReleaseSummary = cameraReleaseSummary
             Log.i(lensTag, "Native hidden-lens handoff: $cameraReleaseSummary")
             camera = null
             preview = null
@@ -462,8 +471,8 @@ class CameraEngine(private val context: Context) {
                         pipeline = null,
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
-                        includeYuvInRepeatingRequest = isVideo,
-                        useRecordTemplate = isVideo,
+                        includeYuvInRepeatingRequest = false,
+                        useRecordTemplate = false,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
                                 activePhysicalIdVerified = physId
