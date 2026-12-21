@@ -118,6 +118,7 @@ class Camera2SpecialCapture(private val context: Context) {
         includeYuvInRepeatingRequest: Boolean = true,
         useRecordTemplate: Boolean = true,
         videoStabilizationEnabled: Boolean = false,
+        initialZoomRatio: Float = 1.0f,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: (() -> Unit)? = null,
         onStarted: () -> Unit,
@@ -219,7 +220,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 "physicalRouting=$usePhysicalRouting preview=${previewSurface != null && previewSurface.isValid} " +
                 "yuvEnabled=$includeYuvOutput yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps " +
                 "yuvRepeating=$includeYuvInRepeatingRequest recordTemplate=$useRecordTemplate " +
-                "jpeg=${jpegReader != null} rotHint=$rotHint"
+                "initialZoom=$initialZoomRatio jpeg=${jpegReader != null} rotHint=$rotHint"
         )
 
         try {
@@ -265,6 +266,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                     executor,
                                     buildYuvSessionCallback(
                                         device = device,
+                                        lens = lens,
+                                        initialZoomRatio = initialZoomRatio,
                                         previewSurface = previewSurface,
                                         yuvSurface = reader?.surface,
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
@@ -290,6 +293,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                     surfaces,
                                     buildYuvSessionCallback(
                                         device = device,
+                                        lens = lens,
+                                        initialZoomRatio = initialZoomRatio,
                                         previewSurface = previewSurface,
                                         yuvSurface = reader?.surface,
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
@@ -540,6 +545,8 @@ class Camera2SpecialCapture(private val context: Context) {
 
     private fun buildYuvSessionCallback(
         device: CameraDevice,
+        lens: DetectedLensInfo,
+        initialZoomRatio: Float,
         previewSurface: Surface?,
         yuvSurface: Surface?,
         includeYuvInRepeatingRequest: Boolean,
@@ -610,6 +617,10 @@ class Camera2SpecialCapture(private val context: Context) {
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                         }
                     )
+                    // Start the first repeating request at the requested zoom. This matters
+                    // during handoff: the destination sensor must hold the old field of view
+                    // until Compose starts the post-ready zoom animation.
+                    applyZoomToRequest(this, lens, initialZoomRatio)
                 }
                 session.setRepeatingRequest(
                     req.build(),
