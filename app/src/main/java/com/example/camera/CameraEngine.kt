@@ -218,6 +218,18 @@ class CameraEngine(private val context: Context) {
 
     private fun dispatchLiveZoom(requestedZoom: Float) {
         if (!requestedZoom.isFinite() || requestedZoom <= 0f) return
+        // During a sensor handoff the Compose state changes before the old camera is released.
+        // Never send the new sensor's local zoom ratio to the previously bound physical camera.
+        val requestedState = latestCameraUiState
+        if (requestedState != null && boundLensKey.isNotBlank()) {
+            val requestedLens = resolveActiveRearLens(requestedState.selectedRearLensIndex)
+            val expectedLensKey = if (requestedState.isFrontCamera) {
+                "front_${discoveryReport.frontLens?.identityKey ?: "1"}"
+            } else {
+                "rear_${requestedLens?.identityKey ?: "0"}"
+            }
+            if (expectedLensKey != boundLensKey) return
+        }
         if (usingNativeCam2Session) {
             if (specialCapture.applyNativeZoom(requestedZoom)) {
                 lastAppliedZoomRatio = requestedZoom
