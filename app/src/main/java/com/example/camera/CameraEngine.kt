@@ -1540,6 +1540,20 @@ class CameraEngine(private val context: Context) {
                             standbyLens = instantStandbyPair?.first,
                             standbyYuvWidth = instantStandbyPair?.second?.width,
                             standbyYuvHeight = instantStandbyPair?.second?.height,
+                            onStandbyReady = {
+                                if (boundLensKey == targetLensKey && specialCapture.isInstantYuvInputReady()) {
+                                    lastVideoPipelineStatus =
+                                        "Instant lens switching ready · ${instantStandbyPair?.first?.identityKey}"
+                                    onCapsDiscovered(enrichCapsForActiveMode(
+                                        buildCapsFromLensConfigs(state.hardwareCaps, activeNativeRearLens ?: lens),
+                                        activeNativeRearLens ?: lens,
+                                        latestCameraUiState ?: state
+                                    ))
+                                }
+                            },
+                            onStandbyError = { detail ->
+                                Log.w(lensTag, "Standby lens stream unavailable; standard lens switching remains available: $detail")
+                            },
                             // Digital EIS+ is applied inside the shared GPU shader using gyro motion.
                             // Do not stack HAL EIS crop on top of the software stabilization crop.
                             videoStabilizationEnabled = false,
