@@ -245,6 +245,7 @@ class Camera2SpecialCapture(private val context: Context) {
             (sameLogicalPhysicalPair || distinctPublicPair) &&
                 candidate.identityKey != lens.identityKey &&
                 !candidate.isFront &&
+                (candidate.physicalId == null || candidate.isStandalonePublic) &&
                 (standbyYuvWidth ?: 0) >= 2 &&
                 (standbyYuvHeight ?: 0) >= 2 &&
                 standbyPreviewSurface?.isValid == true
