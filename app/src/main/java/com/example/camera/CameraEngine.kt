@@ -177,8 +177,13 @@ class CameraEngine(private val context: Context) {
     private var activeSensorArrayRect: android.graphics.Rect? = null
     private var activeSensorOrientation: Int = 90
     private var activeNativeRearLens: DetectedLensInfo? = null
+    private var latestInstantLensPreviewView: InstantLensPreviewView? = null
     private val _instantPhotoPreviewActive = MutableStateFlow(false)
     val instantPhotoPreviewActive: StateFlow<Boolean> = _instantPhotoPreviewActive.asStateFlow()
+    private val _instantNativePreviewVisible = MutableStateFlow(false)
+    val instantNativePreviewVisible: StateFlow<Boolean> = _instantNativePreviewVisible.asStateFlow()
+    private val _instantNativePreviewIsUltraWide = MutableStateFlow(false)
+    val instantNativePreviewIsUltraWide: StateFlow<Boolean> = _instantNativePreviewIsUltraWide.asStateFlow()
     private var boundInstantVideoSwitchEnabled: Boolean? = null
     private var activeYuvRecordingFps: Int = 30
     private var activeYuvRecordingOutputWidth: Int = 0
@@ -215,6 +220,90 @@ class CameraEngine(private val context: Context) {
             latestYuvPreviewHeight = height
             yuvVideoPipeline.updatePreviewSize(width, height)
         }
+    }
+
+    /**
+     * Two independent TextureViews stay attached for the complete native Camera2 session.
+     * Their SurfaceTextures are never reused for the other sensor, so a lens handoff only
+     * changes alpha/visibility and never changes the buffer geometry underneath a live view.
+     */
+    fun setInstantLensPreviewView(view: InstantLensPreviewView) {
+        latestInstantLensPreviewView = view
+        view.onPreviewFrameAvailable = { isUltraWide ->
+            if (isUltraWide == _instantNativePreviewIsUltraWide.value) {
+                _instantNativePreviewVisible.value = true
+            }
+        }
+        view.onPreviewSurfaceDestroyed = {
+            _instantNativePreviewVisible.value = false
+        }
+        view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
+    }
+
+    private fun prepareInstantLensPreviewSurfaces(
+        primaryLens: DetectedLensInfo,
+        standbyLens: DetectedLensInfo,
+        state: CameraUiState,
+        displayRotationEnum: Int,
+        onReady: (primarySurface: Surface, standbySurface: Surface) -> Unit
+    ) {
+        val view = latestInstantLensPreviewView ?: run {
+            Log.w(lensTag, "Dual native preview view is not attached; using YUV-only preview fallback")
+            _instantNativePreviewVisible.value = false
+            return
+        }
+        val mainLens: DetectedLensInfo
+        val ultraWideLens: DetectedLensInfo
+        when {
+            primaryLens.lensType == LensType.ULTRA_WIDE -> {
+                ultraWideLens = primaryLens
+                mainLens = standbyLens
+            }
+            standbyLens.lensType == LensType.ULTRA_WIDE -> {
+                mainLens = primaryLens
+                ultraWideLens = standbyLens
+            }
+            else -> {
+                Log.w(lensTag, "Instant preview pair does not contain a verified ultra-wide lens")
+                _instantNativePreviewVisible.value = false
+                return
+            }
+        }
+        val ratio = state.effectiveAspectRatio.ratio
+        val mainSize = resolveNativePreviewSize(mainLens, ratio)
+        val ultraSize = resolveNativePreviewSize(ultraWideLens, ratio)
+        fun sensorOrientation(lens: DetectedLensInfo): Int = runCatching {
+            val id = lens.physicalId ?: lens.cameraId
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            manager.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        }.getOrDefault(90)
+
+        _instantNativePreviewVisible.value = false
+        _instantNativePreviewIsUltraWide.value = primaryLens.lensType == LensType.ULTRA_WIDE
+        view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
+        view.providePreviewSurfaces(
+            mainSize = mainSize,
+            ultraWideSize = ultraSize,
+            mainSensorOrientation = sensorOrientation(mainLens),
+            ultraWideSensorOrientation = sensorOrientation(ultraWideLens),
+            displayRotation = displayRotationEnum
+        ) { mainSurface, ultraWideSurface ->
+            val primarySurface = if (primaryLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
+            val standbySurface = if (standbyLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
+            if (!primarySurface.isValid || !standbySurface.isValid) {
+                Log.w(lensTag, "Dual native preview supplied an invalid Surface; keep YUV preview fallback")
+                return@providePreviewSurfaces
+            }
+            onReady(primarySurface, standbySurface)
+        }
+    }
+
+    private fun setInstantNativePreviewSource(lens: DetectedLensInfo) {
+        val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
+        _instantNativePreviewIsUltraWide.value = isUltraWide
+        latestInstantLensPreviewView?.setActiveUltraWide(isUltraWide)
+        _instantNativePreviewVisible.value =
+            latestInstantLensPreviewView?.isFrameReady(isUltraWide) == true
     }
 
     fun updateLatestCameraUiState(state: CameraUiState) {
@@ -359,9 +448,8 @@ class CameraEngine(private val context: Context) {
 
         fun canRunTogether(candidate: DetectedLensInfo): Boolean {
             val sameLogicalPhysicalPair =
-                (selectedLens.physicalId != null || selectedLens.isLogicalMultiCamera) &&
-                    candidate.physicalId != null &&
-                    selectedLens.cameraId == candidate.cameraId &&
+                selectedLens.cameraId == candidate.cameraId &&
+                    (selectedLens.physicalId != null || candidate.physicalId != null) &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                     runCatching {
                         val parent = manager.getCameraCharacteristics(selectedLens.cameraId)
@@ -369,15 +457,15 @@ class CameraEngine(private val context: Context) {
                         parent.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                             ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true &&
                             (selectedLens.physicalId == null || selectedLens.physicalId in physicalIds) &&
-                            candidate.physicalId in physicalIds
+                            (candidate.physicalId == null || candidate.physicalId in physicalIds)
                     }.getOrDefault(false)
             if (sameLogicalPhysicalPair) return true
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+            // Attempt Oppo-style persistent dual sessions for independently addressable rear
+            // sensors even when the OEM omits the pair from concurrentCameraIds. The standby
+            // open/configure operation is isolated and may fail without interrupting primary.
             val firstId = openId(selectedLens)
             val secondId = openId(candidate)
-            return firstId != secondId && runCatching {
-                manager.concurrentCameraIds.any { ids -> firstId in ids && secondId in ids }
-            }.getOrDefault(false)
+            return firstId != secondId
         }
 
         val standby = discoveryReport.rearLenses
@@ -388,14 +476,9 @@ class CameraEngine(private val context: Context) {
             .firstOrNull(::canRunTogether) ?: return null
         val standbyConfig = resolveVerifiedVideoConfig(standby, primaryConfig.resolution)
             ?.takeIf { it.verifiedYuvStream } ?: return null
-        // The shared YUV ingest/GL renderer has one fixed plane size. Equal MP4 output
-        // dimensions alone are not enough: both live sensor readers must have identical
-        // YUV dimensions or the standby frames would be interpreted with the primary stride.
-        if (standbyConfig.width != primaryConfig.width ||
-            standbyConfig.height != primaryConfig.height ||
-            standbyConfig.outputWidth != primaryConfig.outputWidth ||
-            standbyConfig.outputHeight != primaryConfig.outputHeight
-        ) return null
+        // The native TextureViews use independent buffer sizes and transforms. The YUV
+        // ingest keeps each Image's own row stride/dimensions, so the two sensors need not
+        // advertise identical input sizes; both must merely support the active frame rate.
         val chosenFps = primaryConfig.supportedFps.firstOrNull { it.value == state.videoFrameRate.value }
             ?: primaryConfig.supportedFps.firstOrNull() ?: return null
         if (chosenFps !in standbyConfig.supportedFps) return null
@@ -615,10 +698,13 @@ class CameraEngine(private val context: Context) {
         ) return false
         val target = resolveActiveRearLens(index) ?: return false
         if (activeNativeRearLens?.identityKey == target.identityKey) return false
+        val targetIsUltraWide = target.lensType == LensType.ULTRA_WIDE
+        if (latestInstantLensPreviewView?.isFrameReady(targetIsUltraWide) != true) return false
         if (!specialCapture.switchActiveYuvInput(target)) return false
 
         activeNativeRearLens = target
         latestYuvPreviewLens = target
+        setInstantNativePreviewSource(target)
         activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
         boundLensKey = "rear_${target.identityKey}"
         boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
