@@ -85,9 +85,13 @@ class VideoTextureUnitsTest {
                         mirrorPreview = mirrorPreview
                     )
 
-                    // Encoder must NEVER rotate or selfie-mirror regardless of preview settings.
+                    // The muxer owns rotation metadata. A selfie mirror is therefore
+                    // applied on the matching source axis for the encoded display orientation.
                     assertEquals(0, shared.encoder.rotationDegrees)
-                    assertFalse(shared.encoder.mirrorHorizontal)
+                    val shouldMirror = isFront && mirrorPreview
+                    val quarterTurn = rot == 90 || rot == 270
+                    assertEquals(shouldMirror && !quarterTurn, shared.encoder.mirrorHorizontal)
+                    assertEquals(shouldMirror && quarterTurn, shared.encoder.mirrorVertical)
                     assertEquals(1f, shared.encoder.cropScaleX, 1e-5f)
                     assertEquals(1f, shared.encoder.cropScaleY, 1e-5f)
 
