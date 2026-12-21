@@ -104,11 +104,12 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
     fun setActiveUltraWide(enabled: Boolean) {
         activeUltraWide = enabled
-        // Keep both TextureViews VISIBLE so their SurfaceTexture producers are never torn down.
+        // Keep both TextureViews VISIBLE so their SurfaceTexture producers never stop.
+        // Only reveal a sensor after its own SurfaceTexture has delivered a real frame.
         mainTextureView.visibility = VISIBLE
         ultraWideTextureView.visibility = VISIBLE
-        mainTextureView.alpha = if (enabled) 0f else 1f
-        ultraWideTextureView.alpha = if (enabled) 1f else 0f
+        mainTextureView.alpha = if (!enabled && mainFirstFrame) 1f else 0f
+        ultraWideTextureView.alpha = if (enabled && ultraWideFirstFrame) 1f else 0f
         mainTextureView.translationZ = if (enabled) 0f else 2f
         ultraWideTextureView.translationZ = if (enabled) 2f else 0f
     }
@@ -170,7 +171,12 @@ class InstantLensPreviewView @JvmOverloads constructor(
                     true
                 }
             }
-            if (first) onPreviewFrameAvailable?.invoke(isUltraWide)
+            if (first) {
+                if (isUltraWide == activeUltraWide) {
+                    setActiveUltraWide(activeUltraWide)
+                }
+                onPreviewFrameAvailable?.invoke(isUltraWide)
+            }
         }
     }
 
