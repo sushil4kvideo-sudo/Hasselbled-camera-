@@ -301,8 +301,17 @@ class Camera2SpecialCapture(private val context: Context) {
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
+                        lastNativeSessionFailureDetails = buildString {
+                            appendLine("Failure stage: CameraDevice.StateCallback.onDisconnected")
+                            appendLine("openCameraId=$openCameraId")
+                            appendLine("requestedPhysicalId=${lens.physicalId ?: "none"}")
+                            appendLine("lensIdentity=${lens.identityKey}")
+                            appendLine("Android API=${Build.VERSION.SDK_INT}")
+                            appendLine("The camera service disconnected the selected device before a usable preview session was confirmed.")
+                        }
                         Log.w(yuvTag, "Native Camera2 device disconnected ($openCameraId)")
                         stopNativeYuvVideoSession()
+                        onError("Camera2 disconnected while opening lens ${lens.physicalId ?: openCameraId}")
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
