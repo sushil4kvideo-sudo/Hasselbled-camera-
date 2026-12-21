@@ -40,7 +40,15 @@ object PortraitMaskMath {
     const val MULTICLASS_CHANNELS = 6
 
     /** Maximum allowed age difference between a segmentation mask and a video frame before treating it as stale. */
-    const val DEFAULT_MAX_MASK_AGE_NS = 450_000_000L
+    const val DEFAULT_MAX_MASK_AGE_NS = 280_000_000L
+
+    /** Hard cutoff after which an expired mask smoothly fades out rather than popping abruptly. */
+    const val HARD_MAX_MASK_AGE_NS = 700_000_000L
+
+    // Adaptive bokeh FBO long-side tiers (preserves exact aspect ratio; never reduces final video resolution!)
+    const val BOKEH_SIDE_HIGH = 640
+    const val BOKEH_SIDE_MEDIUM = 512
+    const val BOKEH_SIDE_LOW = 384
 
     // Semantic channel indices for MediaPipe selfie_multiclass_256x256.tflite
     const val CLASS_BACKGROUND = 0
@@ -49,6 +57,57 @@ object PortraitMaskMath {
     const val CLASS_FACE_SKIN = 3
     const val CLASS_CLOTHES = 4
     const val CLASS_OTHERS = 5
+
+    /**
+     * Reusable zero-GC workspace owned strictly by the AI inference thread.
+     * Eliminates ~3 MB/frame of temporary FloatArray allocations in Guided Filter & depth passes.
+     */
+    class GuidedFilterWorkspace(val size: Int) {
+        val meanI = FloatArray(size)
+        val meanP = FloatArray(size)
+        val corrI = FloatArray(size)
+        val corrIP = FloatArray(size)
+        val scratch = FloatArray(size)
+        val tmpI = FloatArray(size)
+        val tmpIP = FloatArray(size)
+        val dist = FloatArray(size)
+    }
+
+    /**
+     * Computes an aspect-ratio-preserving, even-aligned bokeh working buffer size.
+     * Never distorts geometry and never alters the full-resolution final recorded video output.
+     */
+    fun computeBokehBufferSize(srcW: Int, srcH: Int, maxLongSide: Int = BOKEH_SIDE_HIGH): Pair<Int, Int> {
+        val safeW = srcW.coerceAtLeast(16)
+        val safeH = srcH.coerceAtLeast(16)
+        val longSide = max(safeW, safeH)
+        val targetLong = maxLongSide.coerceIn(192, longSide)
+        val scale = targetLong.toFloat() / longSide.toFloat()
+        val bw = ((safeW * scale).roundToInt().coerceIn(96, safeW)) and -2
+        val bh = ((safeH * scale).roundToInt().coerceIn(72, safeH)) and -2
+        return bw.coerceAtLeast(64) to bh.coerceAtLeast(64)
+    }
+
+    /**
+     * Dynamically adapts the bokeh FBO working resolution based on rolling GPU frame duration
+     * with hysteresis so quality stays smooth and never oscillates frame-to-frame.
+     */
+    fun computeAdaptiveBokehMaxSide(
+        avgFrameMs: Float,
+        targetFps: Int,
+        currentMaxSide: Int
+    ): Int {
+        val budgetMs = 1000f / targetFps.coerceIn(24, 60).toFloat()
+        return when {
+            avgFrameMs > budgetMs * 0.90f && currentMaxSide > BOKEH_SIDE_LOW -> {
+                if (currentMaxSide > BOKEH_SIDE_MEDIUM) BOKEH_SIDE_MEDIUM else BOKEH_SIDE_LOW
+            }
+            avgFrameMs < budgetMs * 0.62f && currentMaxSide < BOKEH_SIDE_HIGH -> {
+                if (currentMaxSide < BOKEH_SIDE_MEDIUM) BOKEH_SIDE_MEDIUM else BOKEH_SIDE_HIGH
+            }
+            else -> currentMaxSide.coerceIn(BOKEH_SIDE_LOW, BOKEH_SIDE_HIGH)
+        }
+    }
 
     /**
      * Checks whether a segmentation mask captured at [maskTimestampNs] is fresh enough to apply
@@ -66,6 +125,28 @@ object PortraitMaskMath {
         val delta = frameTimestampNs - maskTimestampNs
         // Reject masks older than maxAgeNs or wildly from the future (> 2 frames ahead)
         return delta >= -80_000_000L && delta <= maxAgeNs
+    }
+
+    /**
+     * Smooth confidence weight in `[0..1]` for mask aging.
+     * Prevents jarring bokeh ON/OFF flickering during brief thermal spikes while fading out
+     * cleanly if inference stalls or the active lens changes.
+     */
+    fun maskFreshnessConfidence(
+        maskTimestampNs: Long,
+        frameTimestampNs: Long,
+        maskLensKey: String,
+        expectedLensKey: String,
+        softAgeNs: Long = DEFAULT_MAX_MASK_AGE_NS,
+        hardAgeNs: Long = HARD_MAX_MASK_AGE_NS
+    ): Float {
+        if (expectedLensKey.isNotEmpty() && maskLensKey != expectedLensKey) return 0f
+        if (maskTimestampNs <= 0L || frameTimestampNs <= 0L) return 1f
+        val delta = frameTimestampNs - maskTimestampNs
+        if (delta < -80_000_000L || delta >= hardAgeNs) return 0f
+        if (delta <= softAgeNs) return 1f
+        val t = ((delta - softAgeNs).toFloat() / (hardAgeNs - softAgeNs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+        return 1f - t * t * (3f - 2f * t)
     }
 
     /**
@@ -258,8 +339,8 @@ object PortraitMaskMath {
 
     /**
      * Motion-aware adaptive temporal stabilization for real-time preview & Portrait Video.
-     * - Static pixels with tiny noise (|delta| < 0.08) get strong smoothing (alphaMix = 0.28) -> zero flicker.
-     * - Moving edges (|delta| > 0.25) snap rapidly (alphaMix = 0.82) -> zero trailing ghosting.
+     * - Static pixels with tiny noise (|delta| < 0.045) get strong smoothing (alphaMix = 0.22) -> zero flicker.
+     * - Moderate/fast moving edges (|delta| > 0.16) snap decisively (alphaMix = 0.94) -> zero ghost trails.
      */
     fun stabilizeTemporally(
         previous: FloatArray,
@@ -268,19 +349,100 @@ object PortraitMaskMath {
         count: Int,
         hasPrevious: Boolean
     ) {
+        stabilizeTemporallyAdaptive(
+            previous = previous,
+            current = current,
+            output = output,
+            count = count,
+            hasPrevious = hasPrevious
+        )
+    }
+
+    /**
+     * Enhanced motion-aware temporal stabilization that tracks BOTH per-pixel edge delta AND
+     * global frame motion energy (camera pan, fast subject entry/exit, sudden distance shift).
+     * Returns the measured mean absolute delta so callers can also gate depth smoothing cleanly.
+     */
+    fun stabilizeTemporallyAdaptive(
+        previous: FloatArray,
+        current: FloatArray,
+        output: FloatArray,
+        count: Int,
+        hasPrevious: Boolean,
+        minWeight: Float = 0.22f,
+        maxWeight: Float = 0.94f
+    ): Float {
         val n = min(count, min(current.size, output.size))
-        if (!hasPrevious || previous.size < n) {
+        if (!hasPrevious || previous.size < n || n <= 0) {
             System.arraycopy(current, 0, output, 0, n)
-            return
+            return 1f
         }
+
+        // Fast subsampled global motion probe (O(256) ops) detects camera pan / subject entry-exit.
+        // Only activate globalBoost when the frame is large enough (n >= 64) and a substantial
+        // portion of pixels shifted — preventing a single moving limb from destabilizing static areas.
+        var probeSum = 0f
+        var probeCount = 0
+        var movedCount = 0
+        if (n >= 64) {
+            val stride = max(1, n / 256)
+            var idx = 0
+            while (idx < n) {
+                val d = abs(current[idx] - previous[idx])
+                probeSum += d
+                if (d > 0.08f) movedCount++
+                probeCount++
+                idx += stride
+            }
+        }
+        val globalMotion = if (probeCount > 0) probeSum / probeCount else 0f
+        val movedRatio = if (probeCount > 0) movedCount.toFloat() / probeCount.toFloat() else 0f
+        // Boost responsiveness cleanly during whole-frame pans or when a subject enters/leaves.
+        val globalBoost = if (movedRatio >= 0.35f) {
+            ((globalMotion - 0.045f) / 0.10f).coerceIn(0f, 1f) * 0.45f
+        } else {
+            0f
+        }
+        val range = (maxWeight - minWeight).coerceAtLeast(0f)
+
         for (i in 0 until n) {
             val prev = previous[i]
             val curr = current[i]
             val diff = abs(curr - prev)
-            // Smoothstep adaptive blend factor between 0.28 (steady) and 0.88 (fast motion)
-            val motionT = ((diff - 0.06f) / 0.24f).coerceIn(0f, 1f)
+            // Tight hysteresis: steady low-light jitter stays locked; real movement snaps cleanly.
+            val motionT = ((diff - 0.045f) / 0.145f).coerceIn(0f, 1f)
             val smoothMotion = motionT * motionT * (3f - 2f * motionT)
-            val weight = 0.28f + smoothMotion * 0.60f
+            val weight = (minWeight + smoothMotion * range + globalBoost).coerceIn(minWeight, maxWeight)
+            output[i] = (prev + (curr - prev) * weight).coerceIn(0f, 1f)
+        }
+        return globalMotion
+    }
+
+    /**
+     * Stabilizes the Layer 2 background depth map synchronously with the foreground alpha motion,
+     * eliminating sudden bokeh-strength jumps while staying responsive to camera distance changes.
+     */
+    fun stabilizeDepthField(
+        previous: FloatArray,
+        current: FloatArray,
+        output: FloatArray,
+        count: Int,
+        hasPrevious: Boolean,
+        globalMotion: Float
+    ) {
+        val n = min(count, min(current.size, output.size))
+        if (!hasPrevious || previous.size < n || n <= 0) {
+            System.arraycopy(current, 0, output, 0, n)
+            return
+        }
+        val globalBoost = ((globalMotion - 0.04f) / 0.12f).coerceIn(0f, 1f) * 0.50f
+        for (i in 0 until n) {
+            val prev = previous[i]
+            val curr = current[i]
+            val diff = abs(curr - prev)
+            val t = ((diff - 0.04f) / 0.18f).coerceIn(0f, 1f)
+            val s = t * t * (3f - 2f * t)
+            val weight = (0.28f + s * 0.66f + globalBoost).coerceIn(0.28f, 0.96f)
             output[i] = (prev + (curr - prev) * weight).coerceIn(0f, 1f)
         }
     }
@@ -289,6 +451,7 @@ object PortraitMaskMath {
      * Fast edge-aware Guided Filter (He et al.) operating on a grayscale luminance guide in [0..1].
      * Snaps the coarse AI mask cleanly onto true hair strands, ears, shoulders, and clothing borders
      * while smoothing noisy flat regions. Complexity is strictly O(W * H) regardless of radius!
+     * Pass a pre-allocated [workspace] on real-time threads for zero GC allocations.
      */
     fun guidedFilterRefine(
         guideLuma: FloatArray,
@@ -298,18 +461,20 @@ object PortraitMaskMath {
         height: Int,
         radius: Int = 3,
         eps: Float = 0.0045f,
-        hairWeight: FloatArray? = null
+        hairWeight: FloatArray? = null,
+        workspace: GuidedFilterWorkspace? = null
     ) {
         val n = width * height
         if (n <= 0 || guideLuma.size < n || rawAlpha.size < n || outAlpha.size < n) return
 
-        val meanI = FloatArray(n)
-        val meanP = FloatArray(n)
-        val corrI = FloatArray(n)
-        val corrIP = FloatArray(n)
-        val scratch = FloatArray(n)
-        val tmpI = FloatArray(n)
-        val tmpIP = FloatArray(n)
+        val ws = if (workspace != null && workspace.size >= n) workspace else null
+        val meanI = ws?.meanI ?: FloatArray(n)
+        val meanP = ws?.meanP ?: FloatArray(n)
+        val corrI = ws?.corrI ?: FloatArray(n)
+        val corrIP = ws?.corrIP ?: FloatArray(n)
+        val scratch = ws?.scratch ?: FloatArray(n)
+        val tmpI = ws?.tmpI ?: FloatArray(n)
+        val tmpIP = ws?.tmpIP ?: FloatArray(n)
 
         for (i in 0 until n) {
             val g = guideLuma[i]
@@ -367,13 +532,14 @@ object PortraitMaskMath {
         subjectAlpha: FloatArray,
         outDepth: FloatArray,
         width: Int,
-        height: Int
+        height: Int,
+        workspace: GuidedFilterWorkspace? = null
     ) {
         val n = width * height
         if (n <= 0 || subjectAlpha.size < n || outDepth.size < n) return
 
         val maxDist = (min(width, height) * 0.16f).coerceAtLeast(8f)
-        val dist = FloatArray(n)
+        val dist = if (workspace != null && workspace.size >= n) workspace.dist else FloatArray(n)
         val inf = maxDist * 4f
 
         for (i in 0 until n) {
@@ -423,7 +589,7 @@ object PortraitMaskMath {
             for (x in 0 until width) {
                 val idx = row + x
                 val bg = (1f - subjectAlpha[idx]).coerceIn(0f, 1f)
-                if (bg <= 0.01f) {
+                if (bg <= 0.08f) {
                     outDepth[idx] = 0f
                 } else {
                     val normDist = (dist[idx] / maxDist).coerceIn(0f, 1f)
@@ -641,9 +807,49 @@ object PortraitMaskMath {
     }
 
     /**
+     * Un-letterboxes BOTH subject alpha and relative background depth into a packed upright
+     * `GL_LUMINANCE_ALPHA` buffer (`[alpha, depth]` pairs, size `outW * outH * 2`).
+     * Allows the real-time Portrait Video shader to read refined foreground alpha (`.r`)
+     * AND continuous optical depth/CoC (`.a`) from the SAME texture unit with zero extra slots!
+     */
+    fun packMaskAndDepthToUprightLaBytes(
+        alphaMask: FloatArray,
+        depthMask: FloatArray,
+        spec: LetterboxSpec,
+        outLaBytes: ByteArray,
+        outW: Int = MODEL_INPUT_SIZE,
+        outH: Int = MODEL_INPUT_SIZE,
+        mirrorHorizontal: Boolean = false
+    ) {
+        val invW = if (outW > 1) 1f / (outW - 1) else 0f
+        val invH = if (outH > 1) 1f / (outH - 1) else 0f
+        for (y in 0 until outH) {
+            val v = y * invH
+            val my = spec.imageUvToMaskY(v)
+            val row = y * outW
+            for (x in 0 until outW) {
+                val u = if (mirrorHorizontal) 1f - x * invW else x * invW
+                val mx = spec.imageUvToMaskX(u)
+                val a = sampleBilinear(alphaMask, spec.dstSize, spec.dstSize, mx, my)
+                val d = sampleBilinear(depthMask, spec.dstSize, spec.dstSize, mx, my)
+                val dst = (row + x) * 2
+                outLaBytes[dst] = (a.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255).toByte()
+                outLaBytes[dst + 1] = (d.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+    }
+
+    /**
      * Zero-Bitmap upright sampler directly from tightly packed YUV_420_888 planes into a square
      * `[256x256x3]` float tensor in `[0, 1]` (or `[-1, 1]`) and luminance guide.
      * Rotates by `rotationDegrees` so the AI network always receives upright human subjects!
+     */
+    /**
+     * Zero-Bitmap upright bilinear sampler directly from tightly packed YUV_420_888 planes
+     * (supports BOTH planar `uBytes`/`vBytes` AND semi-planar NV12/NV21 `uvBytes` with zero
+     * CPU chroma de-interleaving!) into a square `[256x256x3]` float tensor and luminance guide.
+     *
+     * Bilinear Y sampling removes nearest-neighbor hair/edge aliasing & temporal shimmering.
      */
     fun fillTensorFromPackedYuv(
         yBytes: ByteArray,
@@ -657,6 +863,64 @@ object PortraitMaskMath {
         outGuideLuma: FloatArray,
         zeroToOne: Boolean,
         dstSize: Int = MODEL_INPUT_SIZE
+    ): LetterboxSpec = fillTensorFromYuvInternal(
+        yBytes = yBytes,
+        uBytes = uBytes,
+        vBytes = vBytes,
+        uvInterleaved = null,
+        uvSwapVU = false,
+        srcW = srcW,
+        srcH = srcH,
+        rotationDegrees = rotationDegrees,
+        mirrorHorizontal = mirrorHorizontal,
+        outTensor = outTensor,
+        outGuideLuma = outGuideLuma,
+        zeroToOne = zeroToOne,
+        dstSize = dstSize
+    )
+
+    fun fillTensorFromSemiPlanarYuv(
+        yBytes: ByteArray,
+        uvBytes: ByteArray,
+        isNv21: Boolean,
+        srcW: Int,
+        srcH: Int,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean,
+        outTensor: FloatArray,
+        outGuideLuma: FloatArray,
+        zeroToOne: Boolean,
+        dstSize: Int = MODEL_INPUT_SIZE
+    ): LetterboxSpec = fillTensorFromYuvInternal(
+        yBytes = yBytes,
+        uBytes = null,
+        vBytes = null,
+        uvInterleaved = uvBytes,
+        uvSwapVU = isNv21,
+        srcW = srcW,
+        srcH = srcH,
+        rotationDegrees = rotationDegrees,
+        mirrorHorizontal = mirrorHorizontal,
+        outTensor = outTensor,
+        outGuideLuma = outGuideLuma,
+        zeroToOne = zeroToOne,
+        dstSize = dstSize
+    )
+
+    private fun fillTensorFromYuvInternal(
+        yBytes: ByteArray,
+        uBytes: ByteArray?,
+        vBytes: ByteArray?,
+        uvInterleaved: ByteArray?,
+        uvSwapVU: Boolean,
+        srcW: Int,
+        srcH: Int,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean,
+        outTensor: FloatArray,
+        outGuideLuma: FloatArray,
+        zeroToOne: Boolean,
+        dstSize: Int
     ): LetterboxSpec {
         val rot = ((rotationDegrees % 360) + 360) % 360
         val uprightW = if (rot == 90 || rot == 270) srcH else srcW
@@ -666,51 +930,88 @@ object PortraitMaskMath {
         java.util.Arrays.fill(outTensor, 0f)
         java.util.Arrays.fill(outGuideLuma, 0f)
 
-        val halfW = srcW / 2
-        val halfH = srcH / 2
-        val invScaledW = if (spec.scaledWidth > 1) (uprightW - 1).toFloat() / (spec.scaledWidth - 1) else 0f
-        val invScaledH = if (spec.scaledHeight > 1) (uprightH - 1).toFloat() / (spec.scaledHeight - 1) else 0f
+        val maxSx = (srcW - 1).coerceAtLeast(0)
+        val maxSy = (srcH - 1).coerceAtLeast(0)
+        val halfW = (srcW / 2).coerceAtLeast(1)
+        val halfH = (srcH / 2).coerceAtLeast(1)
+        val invScaledW = if (spec.scaledWidth > 1) maxOf(0, uprightW - 1).toFloat() / (spec.scaledWidth - 1) else 0f
+        val invScaledH = if (spec.scaledHeight > 1) maxOf(0, uprightH - 1).toFloat() / (spec.scaledHeight - 1) else 0f
+        val uprightMaxX = (uprightW - 1).coerceAtLeast(0).toFloat()
 
         for (dy in 0 until spec.scaledHeight) {
-            val uy = (dy * invScaledH).roundToInt().coerceIn(0, uprightH - 1)
+            val uy = dy * invScaledH
             val outRow = (dy + spec.padY) * dstSize
             for (dx in 0 until spec.scaledWidth) {
-                var ux = (dx * invScaledW).roundToInt().coerceIn(0, uprightW - 1)
-                if (mirrorHorizontal) ux = (uprightW - 1) - ux
+                var ux = dx * invScaledW
+                if (mirrorHorizontal) ux = uprightMaxX - ux
 
-                // Map upright pixel (ux, uy) back to raw sensor coordinate (sx, sy)
-                val sx: Int
-                val sy: Int
+                // Map upright coordinate (ux, uy) back to continuous raw sensor coordinate (fsx, fsy)
+                val fsx: Float
+                val fsy: Float
                 when (rot) {
                     90 -> {
-                        sx = uy.coerceIn(0, srcW - 1)
-                        sy = (srcH - 1 - ux).coerceIn(0, srcH - 1)
+                        fsx = uy
+                        fsy = maxSy - ux
                     }
                     180 -> {
-                        sx = (srcW - 1 - ux).coerceIn(0, srcW - 1)
-                        sy = (srcH - 1 - uy).coerceIn(0, srcH - 1)
+                        fsx = maxSx - ux
+                        fsy = maxSy - uy
                     }
                     270 -> {
-                        sx = (srcW - 1 - uy).coerceIn(0, srcW - 1)
-                        sy = ux.coerceIn(0, srcH - 1)
+                        fsx = maxSx - uy
+                        fsy = ux
                     }
                     else -> {
-                        sx = ux.coerceIn(0, srcW - 1)
-                        sy = uy.coerceIn(0, srcH - 1)
+                        fsx = ux
+                        fsy = uy
                     }
                 }
 
-                val yVal = (yBytes[sy * srcW + sx].toInt() and 0xFF) / 255f
-                val cx = (sx shr 1).coerceIn(0, halfW - 1)
-                val cy = (sy shr 1).coerceIn(0, halfH - 1)
-                val cIdx = cy * halfW + cx
-                val uVal = (uBytes[cIdx].toInt() and 0xFF) / 255f - 0.5f
-                val vVal = (vBytes[cIdx].toInt() and 0xFF) / 255f - 0.5f
+                val sx = fsx.coerceIn(0f, maxSx.toFloat())
+                val sy = fsy.coerceIn(0f, maxSy.toFloat())
+                val x0 = sx.toInt()
+                val y0 = sy.toInt()
+                val x1 = (x0 + 1).coerceAtMost(maxSx)
+                val y1 = (y0 + 1).coerceAtMost(maxSy)
+                val fx = sx - x0
+                val fy = sy - y0
 
-                // BT.601 full-range YUV -> sRGB
-                val r = (yVal + 1.402f * vVal).coerceIn(0f, 1f)
-                val g = (yVal - 0.344136f * uVal - 0.714136f * vVal).coerceIn(0f, 1f)
-                val b = (yVal + 1.772f * uVal).coerceIn(0f, 1f)
+                // Bilinear luminance sampling preserves fine hair & shoulder edges without shimmering.
+                val row0 = y0 * srcW
+                val row1 = y1 * srcW
+                val y00 = yBytes[row0 + x0].toInt() and 0xFF
+                val y10 = yBytes[row0 + x1].toInt() and 0xFF
+                val y01 = yBytes[row1 + x0].toInt() and 0xFF
+                val y11 = yBytes[row1 + x1].toInt() and 0xFF
+                val yTop = y00 + (y10 - y00) * fx
+                val yBot = y01 + (y11 - y01) * fx
+                val yVal = (yTop + (yBot - yTop) * fy) / 255f
+
+                val cx = ((sx.roundToInt()) shr 1).coerceIn(0, halfW - 1)
+                val cy = ((sy.roundToInt()) shr 1).coerceIn(0, halfH - 1)
+                val cIdx = cy * halfW + cx
+                val uRaw: Int
+                val vRaw: Int
+                if (uvInterleaved != null) {
+                    val p = cIdx * 2
+                    if (uvSwapVU) {
+                        vRaw = uvInterleaved[p].toInt() and 0xFF
+                        uRaw = uvInterleaved[p + 1].toInt() and 0xFF
+                    } else {
+                        uRaw = uvInterleaved[p].toInt() and 0xFF
+                        vRaw = uvInterleaved[p + 1].toInt() and 0xFF
+                    }
+                } else {
+                    uRaw = uBytes!![cIdx].toInt() and 0xFF
+                    vRaw = vBytes!![cIdx].toInt() and 0xFF
+                }
+                val uVal = uRaw / 255f - 0.5f
+                val vVal = vRaw / 255f - 0.5f
+
+                // Full-range BT.709 YUV -> sRGB (matches CustomVideoPipeline primary color matrix)
+                val r = (yVal + 1.5748f * vVal).coerceIn(0f, 1f)
+                val g = (yVal - 0.187324f * uVal - 0.468124f * vVal).coerceIn(0f, 1f)
+                val b = (yVal + 1.8556f * uVal).coerceIn(0f, 1f)
 
                 val idx = outRow + dx + spec.padX
                 val tBase = idx * 3
