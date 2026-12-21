@@ -528,7 +528,7 @@ private fun CameraMainViewport(
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
 
-    // Camera Pro-style 400 ms log-space zoom-stop animation. Dedicated sensor changes also
+    // Camera Pro-style 300 ms log-space zoom-stop animation. Dedicated sensor changes also
     // receive a short viewfinder handoff pulse while Camera2 rebinds the selected lens.
     val lensTransitionScope = rememberCoroutineScope()
     val zoomStopProgress = remember { Animatable(0f) }
@@ -581,14 +581,17 @@ private fun CameraMainViewport(
         previewHandoffJob?.cancel()
         previewHandoffJob = lensTransitionScope.launch {
             previewHandoffProgress.snapTo(0f)
+            // Start the Camera2/CameraX switch immediately; do not spend the first
+            // 180 ms animating before the camera request is even issued.
+            viewModel.selectRearLens(index, targetZoom)
+            // Identical timing in both directions: 150 ms into the handoff, 150 ms out.
             previewHandoffProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(180, easing = ZoomStopAnimationEasing)
+                animationSpec = tween(150, easing = ZoomStopAnimationEasing)
             )
-            viewModel.selectRearLens(index, targetZoom)
             previewHandoffProgress.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(220, easing = ZoomStopAnimationEasing)
+                animationSpec = tween(150, easing = ZoomStopAnimationEasing)
             )
         }
     }

@@ -246,8 +246,9 @@ class CameraEngine(private val context: Context) {
             requiresNativeCamera2LensSession(activeRearLens)
 
         if (needNativePhysicalSession && activeRearLens != null) {
-            // Route preview + YUV video + still JPEG to the exact same physical sub-camera
-            // via OutputConfiguration.setPhysicalCameraId() so viewfinder & capture never diverge.
+            // Route preview + YUV to the exact same physical sub-camera. In video mode,
+            // omit the unused full-resolution JPEG output: some OEM HALs reject that 3-stream
+            // physical-camera combination. Photo mode retains JPEG for native still capture.
             provider.unbindAll()
             camera = null
             preview = null
@@ -285,7 +286,7 @@ class CameraEngine(private val context: Context) {
                         targetFps = targetFps,
                         displayRotationDegrees = displayRotDeg,
                         pipeline = null,
-                        includeJpegOutput = true,
+                        includeJpegOutput = !isVideo,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
                                 activePhysicalIdVerified = physId
@@ -1902,6 +1903,7 @@ class CameraEngine(private val context: Context) {
                                     targetFps = targetFps,
                                     displayRotationDegrees = displayRotDeg,
                                     pipeline = yuvVideoPipeline,
+                                    includeJpegOutput = false,
                                     onActivePhysicalId = { physId ->
                                         activePhysicalIdVerified = physId
                                         dispatchCapsUpdate()

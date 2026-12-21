@@ -23,4 +23,9 @@ class ZoomStopAnimationTest {
         assertEquals(0.6f, interpolateZoomRatio(0.6f, 1.0f, -1f), 0.0001f)
         assertEquals(1.0f, interpolateZoomRatio(0.6f, 1.0f, 2f), 0.0001f)
     }
+
+    @Test
+    fun durationIs300Millis() {
+        assertEquals(300, ZoomStopAnimationDurationMillis)
+    }
 }

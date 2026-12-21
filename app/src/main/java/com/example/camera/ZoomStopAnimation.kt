@@ -4,8 +4,8 @@ import androidx.compose.animation.core.CubicBezierEasing
 import kotlin.math.exp
 import kotlin.math.ln
 
-/** Camera Pro-style zoom-stop motion: 400 ms with a smooth cubic-bezier and log-space zoom. */
-internal const val ZoomStopAnimationDurationMillis = 400
+/** Camera Pro-style zoom-stop motion: 300 ms with a smooth cubic-bezier and log-space zoom. */
+internal const val ZoomStopAnimationDurationMillis = 300
 internal val ZoomStopAnimationEasing = CubicBezierEasing(0.4f, 0f, 0.6f, 1f)
 
 internal fun interpolateZoomRatio(startZoom: Float, targetZoom: Float, progress: Float): Float {
