@@ -138,6 +138,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 true
             }
             standby != null && lens.identityKey == standby.identityKey &&
+                yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
                 (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null)) -> {
                 if (yuvStandbyUsesSeparateDevice) {
                     yuvActiveDevice = yuvStandbyDevice
@@ -155,6 +156,7 @@ class Camera2SpecialCapture(private val context: Context) {
 
     fun isInstantYuvInputReady(): Boolean = synchronized(sessionLock) {
         yuvStandbyReader != null && yuvStandbyLens != null && yuvPrimarySession != null &&
+            yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
             yuvStandbyFirstFrameReceived &&
             (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
     }
