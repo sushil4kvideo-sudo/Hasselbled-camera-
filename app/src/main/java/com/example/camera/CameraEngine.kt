@@ -600,6 +600,31 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Fast-path main/ultra-wide selection used by both the regular selector and the active
+     * recorder. Returns true only after a continuously running standby stream was selected.
+     */
+    fun switchRearLensInstantly(index: Int): Boolean {
+        val state = latestCameraUiState ?: return false
+        if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
+            !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady()
+        ) return false
+        val target = resolveActiveRearLens(index) ?: return false
+        if (activeNativeRearLens?.identityKey == target.identityKey) return false
+        if (!specialCapture.switchActiveYuvInput(target)) return false
+
+        activeNativeRearLens = target
+        latestYuvPreviewLens = target
+        activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
+        boundLensKey = "rear_${target.identityKey}"
+        boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+        activePhysicalIdVerified = target.physicalId
+        lastLensSwitchError = null
+        lastAppliedZoomRatio = null
+        runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(target)) }
+        return true
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         lifecycleOwner: LifecycleOwner,
@@ -679,6 +704,29 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        // Oppo-style handoff: when both YUV readers are already receiving frames, switch the
+        // active source/device/session pointers before any teardown or CameraX rebind can run.
+        if (!state.isFrontCamera &&
+            usingNativeCam2Session &&
+            activeNativeRearLens?.identityKey != activeRearLens?.identityKey &&
+            activeRearLens != null &&
+            specialCapture.isInstantYuvInputReady() &&
+            specialCapture.switchActiveYuvInput(activeRearLens)
+        ) {
+            activeNativeRearLens = activeRearLens
+            latestYuvPreviewLens = activeRearLens
+            activeLensRouteLabel = "Camera2-Instant (${activeRearLens.physicalId ?: activeRearLens.cameraId})"
+            boundLensKey = targetLensKey
+            boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+            lastLensSwitchError = null
+            val liveState = latestCameraUiState ?: state
+            applyLiveControls(liveState)
+            onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
+            updateGlLutPreview(glLutPreviewView, liveState)
+            onCameraReady?.invoke()
+            return
+        }
+
         // Leave previous native Surface Slow-Mo / Time-Lapse session cleanly before switching modes.
         if (nativeVideoRecorder.isActive && nativeSurfaceMode == null) {
             nativeVideoRecorder.release()
@@ -746,6 +794,39 @@ class CameraEngine(private val context: Context) {
             )
             return
         }
+
+        val useInstantPhotoPreview = !state.isFrontCamera &&
+            state.primaryMode == PrimaryMode.PHOTO &&
+            state.activeMoreSubMode == null &&
+            !state.isMasterMode &&
+            state.settings.instantLensSwitchEnabled &&
+            yuvPreviewView != null
+        if (useInstantPhotoPreview && activeRearLens != null) {
+            val photoState = state.copy(
+                videoResolution = VideoResolution.RES_1080P,
+                videoFrameRate = VideoFrameRate.FPS_30
+            )
+            val primaryConfig = resolveInstantPhotoYuvConfig(activeRearLens)
+            val standbyPair = primaryConfig?.let {
+                resolveInstantStandbyPair(activeRearLens, photoState, it)
+            }
+            if (primaryConfig != null && standbyPair != null) {
+                bindInstantPhotoYuvPreview(
+                    provider = provider,
+                    previewView = yuvPreviewView,
+                    state = state,
+                    lens = activeRearLens,
+                    targetLensKey = targetLensKey,
+                    primaryConfig = primaryConfig,
+                    standbyPair = standbyPair,
+                    onCapsDiscovered = onCapsDiscovered,
+                    onError = onError,
+                    onCameraReady = onCameraReady
+                )
+                return
+            }
+        }
+        _instantPhotoPreviewActive.value = false
 
         val myGen = ++lensSwitchGen
 
