@@ -2474,9 +2474,17 @@ class CameraEngine(private val context: Context) {
             },
             onReady = {
                 scope.launch {
-                    if (needNativePhysicalSession && targetLens != null) {
-                        // The lens preview deliberately has no YUV reader. Re-open the session
-                        // with YUV only when recording begins.
+                    if (needNativePhysicalSession && targetLens != null && specialCapture.isNativePhysicalSessionActive()) {
+                        // The live YUV session already targets the processed viewfinder. Attach
+                        // the same pipeline to it after its preview-only EGL context is replaced.
+                        specialCapture.attachYuvPipelineToActiveSession(
+                            yuvVideoPipeline,
+                            latestYuvPreviewOrientationHint
+                        )
+                        usingNativeCam2Session = true
+                        activeNativeRearLens = targetLens
+                        onStarted()
+                    } else if (needNativePhysicalSession && targetLens != null) {
                         specialCapture.stopNativeYuvVideoSession()
                         releaseTempNativeSurface()
                         usingNativeCam2Session = false
@@ -2485,20 +2493,9 @@ class CameraEngine(private val context: Context) {
                         camera = null
                         boundLensKey = ""
 
-                        val tv = latestPreviewView?.getChildAt(0) as? TextureView
-                        val recordPreviewSize = resolveNativePreviewSize(targetLens, state.effectiveAspectRatio.ratio)
-                        val previewSurface = if (state.useGlLutPreview && latestGlLutPreviewView != null) {
-                            null
-                        } else {
-                            tv?.takeIf { it.isAvailable && it.surfaceTexture != null }
-                                ?.let {
-                                    it.surfaceTexture?.setDefaultBufferSize(
-                                        recordPreviewSize.width,
-                                        recordPreviewSize.height
-                                    )
-                                    Surface(it.surfaceTexture).also { s -> tempNativePreviewSurface = s }
-                                }
-                        }
+                        // The processed YUV EGL output supplies the visible preview; no PRIVATE surface
+                        // is attached to the sensor session.
+                        val previewSurface: Surface? = null
 
                         val startNative: (Surface?) -> Unit = { surf ->
                             specialCapture.startNativeYuvVideoSession(
@@ -2509,10 +2506,11 @@ class CameraEngine(private val context: Context) {
                                 targetFps = targetFps,
                                 displayRotationDegrees = displayRotDeg,
                                 pipeline = yuvVideoPipeline,
-                                videoStabilizationEnabled = state.settings.videoStabilization &&
-                                    targetLens.supportsVideoStabilization,
+                                videoStabilizationEnabled = false,
                                 includeYuvOutput = true,
                                 includeJpegOutput = false,
+                                includeYuvInRepeatingRequest = true,
+                                useRecordTemplate = true,
                                 onActivePhysicalId = { physId ->
                                     activePhysicalIdVerified = physId
                                     dispatchCapsUpdate()
@@ -2536,14 +2534,7 @@ class CameraEngine(private val context: Context) {
                             )
                         }
 
-                        if (state.useGlLutPreview && latestGlLutPreviewView != null) {
-                            latestGlLutPreviewView!!.provideNativeCameraSurface(
-                                recordPreviewSize.width,
-                                recordPreviewSize.height
-                            ) { surf -> startNative(surf) }
-                        } else {
-                            startNative(previewSurface)
-                        }
+                        startNative(previewSurface)
                     } else {
                         val analysis = yuvImageAnalysis
                         if (analysis == null) {
