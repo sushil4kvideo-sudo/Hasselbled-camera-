@@ -34,6 +34,7 @@ import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.ArrayDeque
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -191,10 +192,13 @@ object YuvPlanePacker {
         }
         val expectedBytes = planeWidth * planeHeight
         val srcBuf = src.duplicate()
+        // Android camera U/V planes can be slices into the same interleaved chroma buffer.
+        // Their ByteBuffer.position() may differ (often by one byte); preserve that offset.
+        val basePosition = srcBuf.position()
         val limit = srcBuf.limit()
 
         if (pixelStride == 1 && rowStride == planeWidth && cropLeft == 0) {
-            val start = (cropTop * rowStride).coerceIn(0, limit)
+            val start = (basePosition + cropTop * rowStride).coerceIn(basePosition, limit)
             val end = (start + expectedBytes).coerceAtMost(limit)
             srcBuf.position(start)
             srcBuf.limit(end)
@@ -226,7 +230,7 @@ object YuvPlanePacker {
 
         if (pixelStride == 1) {
             for (row in 0 until planeHeight) {
-                val offset = (cropTop + row) * rowStride + cropLeft
+                val offset = basePosition + (cropTop + row) * rowStride + cropLeft
                 if (offset < 0 || offset >= limit) {
                     java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
                     dst.put(scratch, 0, planeWidth)
@@ -247,7 +251,7 @@ object YuvPlanePacker {
         // Semi-planar or arbitrary pixelStride (e.g. NV12 / NV21 U/V planes with pixelStride == 2)
         val span = (planeWidth - 1) * pixelStride + 1
         for (row in 0 until planeHeight) {
-            val rowStart = (cropTop + row) * rowStride + cropLeft * pixelStride
+            val rowStart = basePosition + (cropTop + row) * rowStride + cropLeft * pixelStride
             if (rowStart < 0 || rowStart >= limit) {
                 java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
                 dst.put(scratch, 0, planeWidth)
@@ -291,6 +295,12 @@ object YuvPlanePacker {
 class CustomVideoPipeline(private val context: Context) {
 
     private val tag = "[YUV_PIPELINE]"
+    private data class PendingEncodedSample(
+        val isVideo: Boolean,
+        val presentationTimeUs: Long,
+        val flags: Int,
+        val bytes: ByteArray
+    )
 
     private class YuvFrameSlot {
         var yBuf: ByteBuffer = ByteBuffer.allocateDirect(0)
@@ -352,6 +362,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var audioTrackIndex = -1
     private var muxerStarted = false
     private val muxerLock = Any()
+    // Some devices deliver AAC output format later than AVC (or never, if AudioRecord fails).
+    // Keep early encoded packets until tracks are known instead of silently discarding the GOP.
+    private val pendingMuxerSamples = ArrayDeque<PendingEncodedSample>()
+    @Volatile private var audioFormatFallbackRunnable: Runnable? = null
+    private val maxPendingMuxerSamples = 90
 
     private var encoderInputSurface: Surface? = null
 
@@ -555,6 +570,11 @@ class CustomVideoPipeline(private val context: Context) {
         videoTrackIndex = -1
         audioTrackIndex = -1
         muxerStarted = false
+        audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
+        audioFormatFallbackRunnable = null
+        synchronized(muxerLock) {
+            pendingMuxerSamples.clear()
+        }
         currentStage = YuvPipelineStage.IDLE
         synchronized(slotLock) {
             hasPendingFrame = false
@@ -1078,6 +1098,10 @@ class CustomVideoPipeline(private val context: Context) {
         }
         isRecording.set(false)
         glReady.set(false)
+        audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
+
+        // Stop AudioRecord to unblock a pending blocking read so the AAC pump can enqueue EOS.
+        runCatching { audioRecord?.stop() }
 
         val savedUri = outputUri
         val handler = glHandler
@@ -1088,28 +1112,25 @@ class CustomVideoPipeline(private val context: Context) {
         }
         handler.post {
             try {
-                audioThread?.join(700)
+                audioThread?.join(1_200)
                 runCatching { videoEncoder?.signalEndOfInputStream() }
                 drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
                 drainEncoder(audioEncoder, isVideo = false, endOfStream = true)
 
-                // Guard against audio track never emitting format on short/muted clips
+                // If AAC never announced its output format (for example AudioRecord.startRecording
+                // failed), the old code skipped this recovery whenever any AVC packets had already
+                // been encoded. Those packets had also been discarded before muxer start, leaving
+                // a zero-sample MP4. Always start a video-only muxer when the video track exists.
                 synchronized(muxerLock) {
-                    val mx = muxer
-                    if (!muxerStarted && mx != null && videoTrackIndex >= 0 && encodedVideoFrames.get() == 0L) {
-                        Log.w(tag, "Muxer never started before stop (audioTrack=$audioTrackIndex, enableAudio=$enableAudio); starting video-only fallback for drain")
-                        runCatching {
-                            mx.start()
-                            muxerStarted = true
-                            reportStage(YuvPipelineStage.MUXER_STARTED, "video-only recovery (videoTrack=$videoTrackIndex)")
-                        }.onFailure { err ->
-                            Log.e(tag, "Video-only muxer start failed", err)
-                        }
-                        if (muxerStarted) {
-                            drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
+                    if (!muxerStarted && videoTrackIndex >= 0) {
+                        if (enableAudio && audioTrackIndex >= 0) {
+                            startMuxerLocked("finalize with video+audio tracks")
+                        } else {
+                            startMuxerLocked("finalize video-only fallback", forceVideoOnly = true)
                         }
                     }
                     if (muxerStarted) {
+                        flushPendingMuxerSamplesLocked(videoOnly = !enableAudio)
                         runCatching { muxer?.stop() }.onFailure {
                             Log.e(tag, "MediaMuxer stop failed", it)
                         }
@@ -1238,6 +1259,10 @@ class CustomVideoPipeline(private val context: Context) {
             }
             while (isRecording.get() && !isStopping.get()) {
                 val read = rec.read(buf, 0, buf.size)
+                if (read < 0) {
+                    Log.w(tag, "AudioRecord.read failed: $read; ending AAC input pump")
+                    break
+                }
                 if (read > 0) {
                     // Wait until the first video frame establishes timeline anchor to keep A/V synced
                     if (!ptsTracker.hasAnchor()) {
@@ -1266,6 +1291,80 @@ class CustomVideoPipeline(private val context: Context) {
         audioThread = thread
     }
 
+    private fun startMuxerLocked(detail: String, forceVideoOnly: Boolean = false) {
+        if (muxerStarted || videoTrackIndex < 0) return
+        if (forceVideoOnly) {
+            enableAudio = false
+            audioTrackIndex = -1
+        } else if (enableAudio && audioTrackIndex < 0) {
+            return
+        }
+        val mx = muxer ?: return
+        mx.start()
+        muxerStarted = true
+        audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
+        audioFormatFallbackRunnable = null
+        reportStage(
+            YuvPipelineStage.MUXER_STARTED,
+            "$detail · videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex enableAudio=$enableAudio"
+        )
+        flushPendingMuxerSamplesLocked(videoOnly = !enableAudio)
+    }
+
+    /** Called after the first AVC format notification if AAC has not announced a track yet. */
+    private fun scheduleAudioFormatFallback() {
+        val handler = glHandler ?: return
+        if (audioFormatFallbackRunnable != null) return
+        val fallback = Runnable {
+            synchronized(muxerLock) {
+                audioFormatFallbackRunnable = null
+                if (!muxerStarted && enableAudio && videoTrackIndex >= 0 && audioTrackIndex < 0) {
+                    Log.w(tag, "AAC output format timed out; starting a verified video-only YUV MP4")
+                    runCatching { audioRecord?.stop() }
+                    runCatching {
+                        startMuxerLocked("AAC format timeout; video-only fallback", forceVideoOnly = true)
+                    }.onFailure { err ->
+                        Log.e(tag, "Video-only muxer fallback failed", err)
+                    }
+                }
+            }
+        }
+        audioFormatFallbackRunnable = fallback
+        handler.postDelayed(fallback, 1_500L)
+    }
+
+    /** Muxer operations and packet ordering are serialized by muxerLock. */
+    private fun writeMuxerSampleLocked(
+        trackIndex: Int,
+        bytes: ByteArray,
+        presentationTimeUs: Long,
+        flags: Int
+    ) {
+        val mx = muxer ?: return
+        val info = MediaCodec.BufferInfo().apply {
+            set(0, bytes.size, presentationTimeUs, flags)
+        }
+        mx.writeSampleData(trackIndex, ByteBuffer.wrap(bytes), info)
+    }
+
+    /** Flush buffered early packets only after MediaMuxer.start() has succeeded. */
+    private fun flushPendingMuxerSamplesLocked(videoOnly: Boolean) {
+        if (!muxerStarted || pendingMuxerSamples.isEmpty()) return
+        val queued = pendingMuxerSamples.toList().sortedBy { it.presentationTimeUs }
+        pendingMuxerSamples.clear()
+        queued.forEach { sample ->
+            if (videoOnly && !sample.isVideo) return@forEach
+            val track = if (sample.isVideo) videoTrackIndex else audioTrackIndex
+            if (track >= 0) {
+                runCatching {
+                    writeMuxerSampleLocked(track, sample.bytes, sample.presentationTimeUs, sample.flags)
+                }.onFailure { err ->
+                    Log.e(tag, "Failed writing buffered ${if (sample.isVideo) "video" else "audio"} packet", err)
+                }
+            }
+        }
+    }
+
     private fun drainEncoder(codec: MediaCodec?, isVideo: Boolean, endOfStream: Boolean) {
         if (codec == null) return
         val info = MediaCodec.BufferInfo()
@@ -1273,7 +1372,10 @@ class CustomVideoPipeline(private val context: Context) {
         var loops = 0
         while (loops < 40) {
             loops++
-            val status = runCatching { codec.dequeueOutputBuffer(info, timeoutUs) }.getOrElse { return }
+            val status = runCatching { codec.dequeueOutputBuffer(info, timeoutUs) }.getOrElse { err ->
+                Log.e(tag, "MediaCodec dequeue failed (${if (isVideo) "video" else "audio"})", err)
+                return
+            }
             when {
                 status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (!endOfStream) break
@@ -1283,21 +1385,23 @@ class CustomVideoPipeline(private val context: Context) {
                     synchronized(muxerLock) {
                         val mx = muxer ?: return
                         if (!muxerStarted) {
-                            if (isVideo) {
+                            if (isVideo && videoTrackIndex < 0) {
                                 videoTrackIndex = mx.addTrack(codec.outputFormat)
                                 Log.i(tag, "Video track added: ${codec.outputFormat}")
-                            } else {
+                            } else if (!isVideo && enableAudio && audioTrackIndex < 0) {
                                 audioTrackIndex = mx.addTrack(codec.outputFormat)
                                 Log.i(tag, "Audio track added: ${codec.outputFormat}")
                             }
                             val ready = videoTrackIndex >= 0 && (!enableAudio || audioTrackIndex >= 0)
                             if (ready) {
-                                mx.start()
-                                muxerStarted = true
-                                reportStage(
-                                    YuvPipelineStage.MUXER_STARTED,
-                                    "videoTrack=$videoTrackIndex audioTrack=$audioTrackIndex enableAudio=$enableAudio"
-                                )
+                                runCatching {
+                                    startMuxerLocked("Encoder tracks ready")
+                                }.onFailure { err ->
+                                    Log.e(tag, "MediaMuxer start failed", err)
+                                    throw err
+                                }
+                            } else if (isVideo && enableAudio && audioTrackIndex < 0) {
+                                scheduleAudioFormatFallback()
                             }
                         }
                     }
@@ -1319,18 +1423,40 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                     if (isRealFrame && data != null) {
                         synchronized(muxerLock) {
-                            val mx = muxer
-                            val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
-                            if (muxerStarted && mx != null && trackIdx >= 0) {
-                                val prev = if (isVideo) lastVideoPtsUs else lastAudioPtsUs
-                                if (info.presentationTimeUs <= prev) {
-                                    info.presentationTimeUs = prev + 1L
+                            val prev = if (isVideo) lastVideoPtsUs else lastAudioPtsUs
+                            val ptsUs = if (info.presentationTimeUs <= prev) prev + 1L else info.presentationTimeUs
+                            if (isVideo) lastVideoPtsUs = ptsUs else lastAudioPtsUs = ptsUs
+
+                            if (muxerStarted) {
+                                val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
+                                if (trackIdx >= 0) {
+                                    val sampleInfo = MediaCodec.BufferInfo().apply {
+                                        set(info.offset, info.size, ptsUs, info.flags)
+                                    }
+                                    val outputBuffer = data.duplicate().apply {
+                                        position(info.offset)
+                                        limit(info.offset + info.size)
+                                    }
+                                    runCatching {
+                                        muxer?.writeSampleData(trackIdx, outputBuffer, sampleInfo)
+                                    }.onFailure { err ->
+                                        Log.e(tag, "Failed writing encoded ${if (isVideo) "video" else "audio"} sample", err)
+                                    }
                                 }
-                                if (isVideo) lastVideoPtsUs = info.presentationTimeUs
-                                else lastAudioPtsUs = info.presentationTimeUs
-                                data.position(info.offset)
-                                data.limit(info.offset + info.size)
-                                mx.writeSampleData(trackIdx, data, info)
+                            } else {
+                                // Copy early packets because MediaCodec reuses its output buffers as soon as released.
+                                val dup = data.duplicate()
+                                dup.position(info.offset)
+                                dup.limit(info.offset + info.size)
+                                val bytes = ByteArray(info.size)
+                                dup.get(bytes)
+                                if (pendingMuxerSamples.size >= maxPendingMuxerSamples) {
+                                    val dropped = pendingMuxerSamples.removeFirst()
+                                    if (dropped.isVideo) droppedFrames.incrementAndGet()
+                                }
+                                pendingMuxerSamples.addLast(
+                                    PendingEncodedSample(isVideo, ptsUs, info.flags, bytes)
+                                )
                             }
                         }
                     }
@@ -1536,6 +1662,11 @@ class CustomVideoPipeline(private val context: Context) {
 
     private fun cleanupInternal() {
         glReady.set(false)
+        audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
+        audioFormatFallbackRunnable = null
+        synchronized(muxerLock) {
+            pendingMuxerSamples.clear()
+        }
         runCatching { audioRecord?.release() }; audioRecord = null
         runCatching { audioEncoder?.stop(); audioEncoder?.release() }; audioEncoder = null
         runCatching { videoEncoder?.stop(); videoEncoder?.release() }; videoEncoder = null

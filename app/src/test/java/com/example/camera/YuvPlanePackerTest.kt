@@ -88,6 +88,56 @@ class YuvPlanePackerTest {
     }
 
     @Test
+    fun packPlane_respectsNonZeroBufferPositionForSlicedCameraPlanes() {
+        val src = ByteBuffer.wrap(byteArrayOf(99, 98, 10, 20, 30, 40, 97, 96)).apply {
+            position(2)
+            limit(6)
+        }
+        val dst = ByteBuffer.allocateDirect(4)
+
+        YuvPlanePacker.packPlane(
+            src = src,
+            planeWidth = 2,
+            planeHeight = 2,
+            rowStride = 2,
+            pixelStride = 1,
+            cropLeft = 0,
+            cropTop = 0,
+            dst = dst,
+            rowScratch = ByteArray(4)
+        )
+
+        val out = ByteArray(dst.remaining()).also { dst.get(it) }
+        assertArrayEquals(byteArrayOf(10, 20, 30, 40), out)
+    }
+
+    @Test
+    fun packSemiPlanarUv_respectsDifferentUAndVPlanePositions() {
+        // Simulate Android's shared interleaved chroma buffer exposed as offset U/V slices.
+        val shared = ByteBuffer.wrap(byteArrayOf(90, 91, 10, 110, 20, 120, 80, 81))
+        val uPlane = shared.duplicate().apply { position(2); limit(6) }
+        val vPlane = shared.duplicate().apply { position(3); limit(6) }
+        val uDst = ByteBuffer.allocateDirect(2)
+        val vDst = ByteBuffer.allocateDirect(2)
+
+        YuvPlanePacker.packPlane(
+            src = uPlane, planeWidth = 2, planeHeight = 1,
+            rowStride = 4, pixelStride = 2, cropLeft = 0, cropTop = 0,
+            dst = uDst, rowScratch = ByteArray(4)
+        )
+        YuvPlanePacker.packPlane(
+            src = vPlane, planeWidth = 2, planeHeight = 1,
+            rowStride = 4, pixelStride = 2, cropLeft = 0, cropTop = 0,
+            dst = vDst, rowScratch = ByteArray(4)
+        )
+
+        val u = ByteArray(uDst.remaining()).also { uDst.get(it) }
+        val v = ByteArray(vDst.remaining()).also { vDst.get(it) }
+        assertArrayEquals(byteArrayOf(10, 20), u)
+        assertArrayEquals(byteArrayOf(110, 120), v)
+    }
+
+    @Test
     fun packTruncatedPlanarY_padsMissingBytesWithZero() {
         val src = ByteBuffer.wrap(byteArrayOf(10, 20, 30))
         val dst = ByteBuffer.allocateDirect(6)
