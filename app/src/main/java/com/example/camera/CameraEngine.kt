@@ -4098,7 +4098,7 @@ class CameraEngine(private val context: Context) {
             // Match the front-camera viewfinder to the saved mirror-style selfie output.
             mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             gyroTracker = gyroTracker,
-            enableGyroEis = state.settings.videoStabilization,
+            enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
@@ -4142,7 +4142,10 @@ class CameraEngine(private val context: Context) {
                                 targetFps = targetFps,
                                 displayRotationDegrees = displayRotDeg,
                                 pipeline = yuvVideoPipeline,
-                                videoStabilizationEnabled = false,
+                                // If software gyro sampling failed, let Camera2 stabilize the
+                                // recording stream; never enable HAL and GPU EIS simultaneously.
+                                videoStabilizationEnabled = state.settings.videoStabilization &&
+                                    !gyroTracker.isActive && targetLens.supportsVideoStabilization,
                                 initialZoomRatio = state.zoomRatio,
                                 includeYuvOutput = true,
                                 includeJpegOutput = false,
