@@ -14,6 +14,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -102,10 +103,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import com.example.R
 import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
 import com.example.camera.MasterControlMode
+import com.example.camera.ZoomStopAnimationDurationMillis
+import com.example.camera.ZoomStopAnimationEasing
+import com.example.camera.interpolateZoomRatio
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraUiState
@@ -266,6 +272,21 @@ fun CameraScreen(
                 onFacesDetected = viewModel::updateTrackedFaces,
                 onLensSwitchFallback = viewModel::onLensSwitchFallback
             )
+        }
+    }
+
+    // Zoom ratio is a live Camera2 control, not a camera-binding key. Keep it separate so
+    // every animation/pinch frame reaches CameraX or the native hidden-lens repeating request
+    // without tearing down and reopening the preview session.
+    LaunchedEffect(
+        hasCameraPermission,
+        state.zoomRatio,
+        state.selectedRearLensIndex,
+        state.isFrontCamera,
+        state.isRecording
+    ) {
+        if (hasCameraPermission && !state.isRecording) {
+            cameraEngine.applyLiveControls(state)
         }
     }
 
@@ -507,6 +528,74 @@ private fun CameraMainViewport(
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
 
+    // Camera Pro-style 400 ms log-space zoom-stop animation. Dedicated sensor changes also
+    // receive a short viewfinder handoff pulse while Camera2 rebinds the selected lens.
+    val lensTransitionScope = rememberCoroutineScope()
+    val zoomStopProgress = remember { Animatable(0f) }
+    val previewHandoffProgress = remember { Animatable(0f) }
+    var zoomStopJob by remember { mutableStateOf<Job?>(null) }
+    var previewHandoffJob by remember { mutableStateOf<Job?>(null) }
+
+    fun runZoomStopAnimation(startZoom: Float, targetZoom: Float, minZoom: Float, maxZoom: Float) {
+        val safeStart = startZoom.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val safeTarget = targetZoom.coerceIn(minZoom, maxZoom.coerceAtLeast(minZoom))
+        if (kotlin.math.abs(safeTarget - safeStart) <= 0.001f) {
+            viewModel.setZoomRatio(safeTarget)
+            return
+        }
+        zoomStopJob?.cancel()
+        previewHandoffJob?.cancel()
+        zoomStopJob = lensTransitionScope.launch {
+            zoomStopProgress.snapTo(0f)
+            zoomStopProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = ZoomStopAnimationDurationMillis,
+                    easing = ZoomStopAnimationEasing
+                )
+            ) {
+                viewModel.setZoomRatio(interpolateZoomRatio(safeStart, safeTarget, value))
+            }
+            viewModel.setZoomRatio(safeTarget)
+        }
+    }
+
+    fun animateZoomStopTo(targetZoom: Float) {
+        val minZoom = state.hardwareCaps.minZoom.coerceAtLeast(0.4f)
+        val maxZoom = state.hardwareCaps.maxZoom.coerceAtLeast(minZoom)
+        runZoomStopAnimation(state.zoomRatio, targetZoom, minZoom, maxZoom)
+    }
+
+    fun selectRearLensWithTransition(index: Int, targetZoom: Float) {
+        val option = state.hardwareCaps.rearLensOptions.getOrNull(index)
+        val startZoom = state.zoomRatio.coerceAtLeast(0.4f)
+        if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            val minZoom = minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f)
+            val maxZoom = state.hardwareCaps.maxZoom.coerceAtLeast(minZoom)
+            viewModel.selectRearLens(index, targetZoom, initialZoomRatio = startZoom)
+            runZoomStopAnimation(startZoom, targetZoom, minZoom, maxZoom)
+            return
+        }
+
+        zoomStopJob?.cancel()
+        previewHandoffJob?.cancel()
+        previewHandoffJob = lensTransitionScope.launch {
+            previewHandoffProgress.snapTo(0f)
+            previewHandoffProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(180, easing = ZoomStopAnimationEasing)
+            )
+            viewModel.selectRearLens(index, targetZoom)
+            previewHandoffProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(220, easing = ZoomStopAnimationEasing)
+            )
+        }
+    }
+
+    val previewHandoffScale = 1f + (previewHandoffProgress.value * 0.055f)
+    val previewHandoffAlpha = 1f - (previewHandoffProgress.value * 0.08f)
+
     // Measured root bounds for continuous liquid-glass pill-to-menu morph animations
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var quickButtonBounds by remember { mutableStateOf(Rect.Zero) }
@@ -662,7 +751,11 @@ private fun CameraMainViewport(
                                 (glLutPreviewView.parent as? android.view.ViewGroup)?.removeView(glLutPreviewView)
                                 glLutPreviewView
                             },
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier.fillMaxSize().graphicsLayer {
+                                scaleX = previewHandoffScale
+                                scaleY = previewHandoffScale
+                                alpha = previewHandoffAlpha
+                            }
                         )
                     } else {
                         AndroidView(
@@ -670,7 +763,11 @@ private fun CameraMainViewport(
                                 (previewView.parent as? android.view.ViewGroup)?.removeView(previewView)
                                 previewView
                             },
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier.fillMaxSize().graphicsLayer {
+                                scaleX = previewHandoffScale
+                                scaleY = previewHandoffScale
+                                alpha = previewHandoffAlpha
+                            }
                         )
                     }
                 } else {
@@ -996,8 +1093,8 @@ private fun CameraMainViewport(
                                         state = state,
                                         onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
                                         onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
-                                        onSelectZoom = viewModel::setZoomRatio,
-                                        onSelectRearLens = viewModel::selectRearLens,
+                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                         onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
                                     )
                                 } else {
@@ -1005,11 +1102,11 @@ private fun CameraMainViewport(
                                         zoomRatio = state.zoomRatio,
                                         minZoom = state.hardwareCaps.minZoom,
                                         maxZoom = state.hardwareCaps.maxZoom,
-                                        onSelectZoom = viewModel::setZoomRatio,
+                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                         onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
                                         rearLensOptions = state.hardwareCaps.rearLensOptions,
                                         selectedRearLensIndex = state.selectedRearLensIndex,
-                                        onSelectRearLens = viewModel::selectRearLens
+                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
                                     )
                                 }
                             }
@@ -1150,8 +1247,8 @@ private fun CameraMainViewport(
                                                     state = state,
                                                     onSelectControlMode = viewModel::setMasterControlMode,
                                                     onToggleAutoNight = viewModel::toggleMasterAutoNight,
-                                                    onSelectZoom = viewModel::setZoomRatio,
-                                                    onSelectRearLens = viewModel::selectRearLens,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                                     onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
                                                     onOpenStylePicker = { viewModel.togglePanel(ActivePanel.MASTER_STYLE_PICKER) }
                                                 )
@@ -1161,8 +1258,8 @@ private fun CameraMainViewport(
                                                     state = state,
                                                     onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
                                                     onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
-                                                    onSelectZoom = viewModel::setZoomRatio,
-                                                    onSelectRearLens = viewModel::selectRearLens,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                                     onOpenZoomDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) }
                                                 )
                                             }
@@ -1171,11 +1268,11 @@ private fun CameraMainViewport(
                                                     zoomRatio = state.zoomRatio,
                                                     minZoom = state.hardwareCaps.minZoom,
                                                     maxZoom = state.hardwareCaps.maxZoom,
-                                                    onSelectZoom = viewModel::setZoomRatio,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
                                                     rearLensOptions = state.hardwareCaps.rearLensOptions,
                                                     selectedRearLensIndex = state.selectedRearLensIndex,
-                                                    onSelectRearLens = viewModel::selectRearLens,
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
                                                     bottomAligned = !isPro,
                                                     modifier = Modifier.padding(bottom = if (isPro) 2.dp else 0.dp)
                                                 )

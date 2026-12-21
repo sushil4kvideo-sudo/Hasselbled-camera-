@@ -118,7 +118,11 @@ data class DetectedLensInfo(
 ) {
     /** Unique identity key preserving logical parent + physical sub-camera distinction. */
     val identityKey: String
-        get() = if (physicalId != null) "${cameraId}:phys:$physicalId" else "${cameraId}:pub"
+        get() = when {
+            physicalId != null -> "${cameraId}:phys:$physicalId"
+            isStandalonePublic -> "${cameraId}:pub"
+            else -> "${cameraId}:probed"
+        }
 
     val parentLogicalCameraId: String?
         get() = if (physicalId != null) cameraId else null
@@ -134,6 +138,7 @@ enum class LensType {
 
 enum class LensSwitchMethod {
     STANDALONE_CAMERA_ID,
+    PROBED_CAMERA_ID,
     LOGICAL_ZOOM_RATIO,
     PHYSICAL_OUTPUT_CONFIG,
     DEFAULT_ONLY
@@ -176,9 +181,60 @@ class CameraLensDetector(private val context: Context) {
     private val yuvTag = "[YUV_PIPELINE]"
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
+    /**
+     * Some OEM Camera2 HALs accept additional numeric camera IDs that are omitted from
+     * CameraManager.cameraIdList. Probe the same conservative 0..5 range used by Camera Pro,
+     * but only keep IDs that return a real backward-compatible rear camera with JPEG output.
+     * Failed probes are expected on most devices and are never treated as fatal errors.
+     */
+    private fun probeAdditionalRearCameraIds(publicIds: Set<String>): List<String> {
+        val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
+        if (manufacturer in setOf("google", "huawei", "honor")) return emptyList()
+
+        val candidates = buildList {
+            addAll((0..5).map { it.toString() })
+            if (manufacturer.contains("samsung")) addAll(listOf("52", "54", "56", "58"))
+        }
+
+        return candidates.asSequence()
+            .filterNot(publicIds::contains)
+            .mapNotNull { id ->
+                val chars = runCatching { cameraManager.getCameraCharacteristics(id) }
+                    .getOrElse { error ->
+                        Log.d(lensTag, "Hidden camera ID probe '$id' unavailable: ${error.javaClass.simpleName}")
+                        return@mapNotNull null
+                    }
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val usable = facing == CameraCharacteristics.LENS_FACING_BACK &&
+                    caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE) == true &&
+                    !map?.getOutputSizes(ImageFormat.JPEG).isNullOrEmpty()
+                if (!usable) {
+                    Log.d(lensTag, "Hidden camera ID probe '$id' rejected: facing=$facing backwardCompatible=${caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)} jpeg=${!map?.getOutputSizes(ImageFormat.JPEG).isNullOrEmpty()}")
+                    null
+                } else {
+                    Log.i(lensTag, "Hidden rear camera ID probe succeeded: id=$id")
+                    id
+                }
+            }
+            .distinct()
+            .toList()
+    }
+
     fun discoverAll(): AuxiliaryDiscoveryReport {
         val publicIds = runCatching { cameraManager.cameraIdList.toList() }.getOrDefault(emptyList())
         val publicIdSet = publicIds.toSet()
+        // Physical IDs reported by logical cameras are queryable through getCameraCharacteristics(),
+        // but are not standalone IDs that can be passed to openCamera(). Exclude them from numeric probing.
+        val logicalPhysicalIdsForProbe = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            publicIds.flatMap { id ->
+                runCatching { cameraManager.getCameraCharacteristics(id).physicalCameraIds }
+                    .getOrDefault(emptySet())
+            }.toSet()
+        } else emptySet()
+        val probedIds = probeAdditionalRearCameraIds(publicIdSet + logicalPhysicalIdsForProbe)
+        val enumerationIds = (publicIds + probedIds).distinct()
         val logicalPhysicalMap = mutableMapOf<String, Set<String>>()
         val physicalIdErrors = mutableMapOf<String, String>()
         val vendorKeysFound = mutableSetOf<String>()
@@ -188,10 +244,10 @@ class CameraLensDetector(private val context: Context) {
         val avcEncoder = findHardwareAvcEncoder()
         Log.i(
             lensTag,
-            "=== Camera2 Enumeration Start (SDK=${Build.VERSION.SDK_INT}) publicIds=$publicIds avcEncoder=${avcEncoder?.name ?: "none"} ==="
+            "=== Camera2 Enumeration Start (SDK=${Build.VERSION.SDK_INT}) publicIds=$publicIds probedIds=$probedIds avcEncoder=${avcEncoder?.name ?: "none"} ==="
         )
 
-        for (id in publicIds) {
+        for (id in enumerationIds) {
             val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrElse { err ->
                 val reason = "${err.javaClass.simpleName}: ${err.message}"
                 physicalIdErrors["pub:$id"] = reason
@@ -220,7 +276,7 @@ class CameraLensDetector(private val context: Context) {
                     frontCandidate = buildLensInfo(
                         cameraId = id,
                         physicalId = null,
-                        isStandalonePublic = true,
+                        isStandalonePublic = id in publicIdSet,
                         isLogicalMultiCamera = isLogical,
                         parentZoomRange = zoomRatioRange,
                         chars = chars,
@@ -237,7 +293,7 @@ class CameraLensDetector(private val context: Context) {
             val publicInfo = buildLensInfo(
                 cameraId = id,
                 physicalId = null,
-                isStandalonePublic = true,
+                isStandalonePublic = id in publicIdSet,
                 isLogicalMultiCamera = isLogical,
                 parentZoomRange = zoomRatioRange,
                 chars = chars,
@@ -338,6 +394,10 @@ class CameraLensDetector(private val context: Context) {
                         switchMethod = LensSwitchMethod.DEFAULT_ONLY
                         accessNote = "Non-backward-compatible sensor (depth/IR/aux)"
                     }
+                    lens.physicalId == null && !lens.isStandalonePublic -> {
+                        switchMethod = LensSwitchMethod.PROBED_CAMERA_ID
+                        accessNote = "Hidden numeric Camera2 ID '${lens.cameraId}' discovered outside cameraIdList"
+                    }
                     lens.physicalId == null -> {
                         switchMethod = LensSwitchMethod.STANDALONE_CAMERA_ID
                         accessNote = if (lens.discoveryConfidence != DiscoveryConfidence.HIGH_METADATA) {
@@ -390,7 +450,7 @@ class CameraLensDetector(private val context: Context) {
         }
         val note = when {
             !verifiedUltraWide && logicalPhysicalMap.isEmpty() && physicalIdErrors.isEmpty() -> {
-                "Outcome A (HAL-hidden): No ultra-wide camera exposed in public IDs ($publicIds) and no logical multi-camera physical IDs reported. " +
+                "Outcome A (HAL-hidden): No verified ultra-wide camera in public IDs ($publicIds) or additional probed IDs ($probedIds), and no logical multi-camera physical IDs reported. " +
                     "On Motorola/Qualcomm devices, OEM-restricted auxiliary sensors cannot be opened by third-party Camera2 apps."
             }
             !verifiedUltraWide && physicalIdErrors.isNotEmpty() -> {
@@ -477,11 +537,11 @@ class CameraLensDetector(private val context: Context) {
                             (lens.physicalId == null && existing.physicalId != null && !existing.isLogicalMultiCamera)
                     }
                     else -> {
-                        // Prefer direct standalone public ID; for hidden physical IDs, prefer explicit
-                        // OutputConfiguration.setPhysicalCameraId routing when parent zoom range cannot reach it,
-                        // or logical zoomRatio when supported by parent zoom range.
+                        // Prefer a directly public sensor, then logical zoom, then the documented
+                        // physical-output route over a numeric probe that may only be queryable metadata.
                         (lens.isStandalonePublic && lens.physicalId == null && existing.physicalId != null) ||
-                            (lens.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO && existing.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG)
+                            (lens.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO && existing.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG) ||
+                            (lens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG && existing.switchMethod == LensSwitchMethod.PROBED_CAMERA_ID)
                     }
                 }
                 if (preferNew) {

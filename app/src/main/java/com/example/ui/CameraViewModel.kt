@@ -160,14 +160,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setZoomRatio(zoom: Float) {
-        val caps = _uiState.value.hardwareCaps
-        val minZ = caps.minZoom.coerceAtLeast(0.4f)
+        val state = _uiState.value
+        val caps = state.hardwareCaps
+        val selectedOpt = caps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+        val minZ = if (selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
+        } else {
+            caps.minZoom.coerceAtLeast(0.4f)
+        }
         val maxZ = caps.maxZoom.coerceAtLeast(minZ.coerceAtLeast(1.0f))
         val clamped = zoom.coerceIn(minZ, maxZ)
         _uiState.update { it.copy(zoomRatio = clamped) }
     }
 
-    fun selectRearLens(index: Int, targetZoom: Float) {
+    fun selectRearLens(index: Int, targetZoom: Float, initialZoomRatio: Float? = null) {
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
         val caps = _uiState.value.hardwareCaps
         val targetOpt = caps.rearLensOptions.getOrNull(index)
@@ -178,7 +184,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 // Standalone and OutputConfiguration.setPhysicalCameraId sensors run at their own native 1.0x FOV
                 isStandaloneOrPhysical -> 1.0f
                 // Logical zoom-ratio switching must NOT clamp against stale minZoom from a different camera ID
-                isLogicalSwitch -> targetZoom.coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
+                isLogicalSwitch -> (initialZoomRatio ?: targetZoom).coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
                 else -> targetZoom.coerceIn(
                     caps.minZoom.coerceAtLeast(0.4f),
                     caps.maxZoom.coerceAtLeast(1.0f)
@@ -735,7 +741,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val validFpsList = caps.supportedFpsByRes[validRes].orEmpty().ifEmpty { listOf(VideoFrameRate.FPS_30) }
             val validFps = if (validFpsList.contains(state.videoFrameRate)) state.videoFrameRate else validFpsList.first()
 
-            val selectedOpt = caps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+            // Lens options are sorted by optical focal length (ultra-wide first). On first
+            // discovery, default to the real 1x main sensor instead of accidentally launching
+            // straight into the first/ultra-wide entry.
+            val isFirstLensDiscovery = state.hardwareCaps.rearLensOptions.isEmpty()
+            val discoveredMainIndex = caps.rearLensOptions.indexOfFirst {
+                !it.isUltraWide && !it.isTelephoto
+            }
+            val selectedLensIndex = when {
+                isFirstLensDiscovery && discoveredMainIndex >= 0 -> discoveredMainIndex
+                caps.rearLensOptions.isNotEmpty() ->
+                    state.selectedRearLensIndex.coerceIn(caps.rearLensOptions.indices)
+                else -> state.selectedRearLensIndex
+            }
+            val selectedOpt = caps.rearLensOptions.getOrNull(selectedLensIndex)
             val effectiveMin = if (selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
                 minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
             } else {
@@ -743,6 +762,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             state.copy(
                 hardwareCaps = caps,
+                selectedRearLensIndex = selectedLensIndex,
                 videoResolution = validRes,
                 videoFrameRate = validFps,
                 zoomRatio = state.zoomRatio.coerceIn(effectiveMin, caps.maxZoom.coerceAtLeast(2f))

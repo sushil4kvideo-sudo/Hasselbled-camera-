@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Rect
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -308,6 +309,7 @@ class Camera2SpecialCapture(private val context: Context) {
         flashMode: FlashMode,
         evIndex: Int,
         displayRotationDegrees: Int,
+        zoomRatio: Float = 1.0f,
         onResult: (Result<Uri>) -> Unit
     ) {
         val device: CameraDevice
@@ -338,6 +340,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                applyZoomToRequest(this, lens, zoomRatio)
                 set(
                     CaptureRequest.CONTROL_AE_MODE,
                     when (flashMode) {
@@ -354,13 +357,14 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
-    fun applyNativeControls(evIndex: Int, torchOn: Boolean) {
+    fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f) {
         val device: CameraDevice
         val session: CameraCaptureSession
         val yuvSurface: Surface
         val previewSurface: Surface?
         val handler: Handler
         val fps: Int
+        val lens: DetectedLensInfo
         synchronized(sessionLock) {
             device = yuvActiveDevice ?: return
             session = yuvSession ?: return
@@ -368,6 +372,7 @@ class Camera2SpecialCapture(private val context: Context) {
             previewSurface = yuvPreviewSurface
             handler = yuvHandler ?: return
             fps = yuvTargetFps
+            lens = yuvLens ?: return
         }
         runCatching {
             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -378,12 +383,53 @@ class Camera2SpecialCapture(private val context: Context) {
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                applyZoomToRequest(this, lens, zoomRatio)
                 set(
                     CaptureRequest.FLASH_MODE,
                     if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
                 )
             }
             session.setRepeatingRequest(req.build(), null, handler)
+        }
+    }
+
+    /**
+     * Applies the same zoom control to native Camera2 preview, YUV recording and still requests.
+     * API 30+ uses CONTROL_ZOOM_RATIO; older devices use a centered SCALER_CROP_REGION.
+     */
+    private fun applyZoomToRequest(
+        request: CaptureRequest.Builder,
+        lens: DetectedLensInfo,
+        requestedZoom: Float
+    ) {
+        val zoom = requestedZoom.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val range = lens.zoomRatioRange ?: runCatching {
+                cameraManager.getCameraCharacteristics(lens.cameraId)
+                    .get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            }.getOrNull()
+            if (range != null) {
+                request.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.coerceIn(range.lower, range.upper))
+                return
+            }
+        }
+
+        if (zoom <= 1.001f) return
+        val activeArray = runCatching {
+            cameraManager.getCameraCharacteristics(lens.cameraId)
+                .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        }.getOrNull() ?: return
+
+        val cropWidth = (activeArray.width() / zoom).toInt().coerceAtLeast(1)
+        val cropHeight = (activeArray.height() / zoom).toInt().coerceAtLeast(1)
+        val centerX = activeArray.centerX()
+        val centerY = activeArray.centerY()
+        val left = (centerX - cropWidth / 2).coerceAtLeast(activeArray.left)
+        val top = (centerY - cropHeight / 2).coerceAtLeast(activeArray.top)
+        val right = (left + cropWidth).coerceAtMost(activeArray.right)
+        val bottom = (top + cropHeight).coerceAtMost(activeArray.bottom)
+        if (right > left && bottom > top) {
+            request.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, right, bottom))
         }
     }
 

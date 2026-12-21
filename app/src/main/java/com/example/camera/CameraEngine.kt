@@ -173,6 +173,23 @@ class CameraEngine(private val context: Context) {
             ?: list.firstOrNull()
     }
 
+    /**
+     * Hidden physical sub-cameras must be routed through OutputConfiguration, while OEM-probed
+     * numeric IDs must be opened directly through Camera2 (they are not present in CameraX's
+     * public camera list). Both use the native Camera2 preview/capture session.
+     */
+    private fun requiresNativeCamera2LensSession(lens: DetectedLensInfo?): Boolean {
+        lens ?: return false
+        if (lens.isStandalonePublic) return false
+        return when (lens.switchMethod) {
+            LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG ->
+                lens.physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            LensSwitchMethod.PROBED_CAMERA_ID ->
+                lens.physicalId == null
+            else -> false
+        }
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         lifecycleOwner: LifecycleOwner,
@@ -226,11 +243,7 @@ class CameraEngine(private val context: Context) {
         val myGen = ++lensSwitchGen
 
         val needNativePhysicalSession = !state.isFrontCamera &&
-            activeRearLens != null &&
-            activeRearLens.physicalId != null &&
-            !activeRearLens.isStandalonePublic &&
-            activeRearLens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            requiresNativeCamera2LensSession(activeRearLens)
 
         if (needNativePhysicalSession && activeRearLens != null) {
             // Route preview + YUV video + still JPEG to the exact same physical sub-camera
@@ -259,7 +272,11 @@ class CameraEngine(private val context: Context) {
                 } else {
                     activePhysicalIdVerified = null
                     activeNativeRearLens = activeRearLens
-                    activeLensRouteLabel = "Camera2-Physical (${activeRearLens.physicalId})"
+                    activeLensRouteLabel = if (activeRearLens.physicalId != null) {
+                        "Camera2-Physical (${activeRearLens.physicalId})"
+                    } else {
+                        "Camera2-Probed-ID (${activeRearLens.cameraId})"
+                    }
                     specialCapture.startNativeYuvVideoSession(
                         lens = activeRearLens,
                         previewSurface = previewSurface,
@@ -308,7 +325,7 @@ class CameraEngine(private val context: Context) {
                                 val fallbackIdx = resolveMainRearIndex()
                                 onLensSwitchFallback?.invoke(
                                     fallbackIdx,
-                                    "Ultra-wide (${activeRearLens.physicalId}) unavailable: $err"
+                                    "Ultra-wide (${activeRearLens.physicalId ?: activeRearLens.cameraId}) unavailable: $err"
                                 ) ?: onError(err)
                             }
                         }
@@ -801,8 +818,8 @@ class CameraEngine(private val context: Context) {
         }
         return CameraHardwareCaps(
             sensorName = when (activeRear.lensType) {
-                LensType.ULTRA_WIDE -> "Ultra-Wide (Phys ${activeRear.physicalId ?: activeRear.cameraId})"
-                LensType.TELEPHOTO -> "Telephoto (Phys ${activeRear.physicalId ?: activeRear.cameraId})"
+                LensType.ULTRA_WIDE -> "Ultra-Wide (ID ${activeRear.physicalId ?: activeRear.cameraId})"
+                LensType.TELEPHOTO -> "Telephoto (ID ${activeRear.physicalId ?: activeRear.cameraId})"
                 else -> "Rear Lens (${activeRear.physicalId ?: activeRear.cameraId})"
             },
             activeCameraId = activeRear.cameraId,
@@ -857,7 +874,7 @@ class CameraEngine(private val context: Context) {
                 .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
-            specialCapture.applyNativeControls(evIdx, torchOn)
+            specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)
             return
         }
 
@@ -1102,7 +1119,8 @@ class CameraEngine(private val context: Context) {
             specialCapture.capturePhotoFromActiveNativeSession(
                 flashMode = state.flashMode,
                 evIndex = evIdx,
-                displayRotationDegrees = displayRotDeg
+                displayRotationDegrees = displayRotDeg,
+                zoomRatio = state.zoomRatio
             ) { result ->
                 scope.launch {
                     onProcessingChanged(false)
@@ -1748,11 +1766,7 @@ class CameraEngine(private val context: Context) {
         }
 
         val needNativePhysicalSession = !state.isFrontCamera &&
-            targetLens != null &&
-            targetLens.physicalId != null &&
-            !targetLens.isStandalonePublic &&
-            targetLens.switchMethod == LensSwitchMethod.PHYSICAL_OUTPUT_CONFIG &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            requiresNativeCamera2LensSession(targetLens)
 
         // On CameraX path, prefer the actual negotiated ImageAnalysis resolution over theoretical config
         val negotiatedCamXSize = if (!needNativePhysicalSession) {
@@ -1815,7 +1829,7 @@ class CameraEngine(private val context: Context) {
         Log.i(
             yuvTag,
             "Requesting YUV recording: lens=${targetLens?.identityKey} route=$activeLensRouteLabel " +
-                "nativePhys=$needNativePhysicalSession req=${matchedConfig.width}x${matchedConfig.height} " +
+                "nativeLensRoute=$needNativePhysicalSession req=${matchedConfig.width}x${matchedConfig.height} " +
                 "negotiated=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
                 "log=${logProfile.shortLabel} prefer10b=$prefer10BitHevc bakedLut=${bakedLutName ?: "none"} " +
                 "encoder=${matchedConfig.encoderName}"
