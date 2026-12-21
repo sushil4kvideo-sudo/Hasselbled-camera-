@@ -242,10 +242,10 @@ class Camera2SpecialCapture(private val context: Context) {
         val distinctPublicPair = standbyLens != null && standbyOpenId != null &&
             standbyOpenId != openCameraId && !sameLogicalPhysicalPair
         val requestedStandby = standbyLens?.takeIf { candidate ->
-            (sameLogicalPhysicalPair || distinctPublicPair) &&
+            (sameLogicalPhysicalPair ||
+                (distinctPublicPair && (candidate.physicalId == null || candidate.isStandalonePublic))) &&
                 candidate.identityKey != lens.identityKey &&
                 !candidate.isFront &&
-                (candidate.physicalId == null || candidate.isStandalonePublic) &&
                 (standbyYuvWidth ?: 0) >= 2 &&
                 (standbyYuvHeight ?: 0) >= 2 &&
                 standbyPreviewSurface?.isValid == true
