@@ -257,6 +257,7 @@ fun CameraScreen(
         state.effectiveAspectRatio,
         state.videoResolution,
         state.videoFrameRate,
+        state.settings.videoStabilization,
         state.activeMoreSubMode == MoreSubMode.HI_RES,
         state.isPortraitActive,
         state.useGlLutPreview,
