@@ -272,9 +272,11 @@ class Camera2SpecialCapture(private val context: Context) {
             ImageReader.newInstance(jSize.width, jSize.height, ImageFormat.JPEG, 2)
         } else null
         val standbyJpegReader = if (includeJpegOutput && effectiveStandby != null) {
-            effectiveStandby.maxJpegSize?.let { size ->
-                ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
-            }
+            val size = effectiveStandby.maxJpegSize ?: Size(
+                requireNotNull(standbyYuvWidth),
+                requireNotNull(standbyYuvHeight)
+            )
+            ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
         } else null
         // Plane packing copies several megabytes per frame. Keep it off the Camera2
         // session Handler and at URGENT_DISPLAY priority so 4K frames stay on cadence.
@@ -868,6 +870,12 @@ class Camera2SpecialCapture(private val context: Context) {
                         if (yuvStandbyDevice === device) {
                             yuvStandbyDevice = null
                             yuvStandbySession = null
+                            if (yuvActiveDevice === device) {
+                                yuvActiveDevice = yuvDevice
+                                yuvSession = yuvPrimarySession
+                                activeYuvInputIdentity = yuvLens?.identityKey
+                                activeYuvRotHint = yuvPrimaryRotHint
+                            }
                         }
                     }
                     runCatching { device.close() }
@@ -879,6 +887,12 @@ class Camera2SpecialCapture(private val context: Context) {
                         if (yuvStandbyDevice === device) {
                             yuvStandbyDevice = null
                             yuvStandbySession = null
+                            if (yuvActiveDevice === device) {
+                                yuvActiveDevice = yuvDevice
+                                yuvSession = yuvPrimarySession
+                                activeYuvInputIdentity = yuvLens?.identityKey
+                                activeYuvRotHint = yuvPrimaryRotHint
+                            }
                         }
                     }
                     runCatching { device.close() }
