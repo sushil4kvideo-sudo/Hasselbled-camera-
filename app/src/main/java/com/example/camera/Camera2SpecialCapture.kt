@@ -737,6 +737,152 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
+    /**
+     * Keeps an independently-addressable public lens open beside the active camera.
+     * This path is used only for pairs explicitly listed by CameraManager.concurrentCameraIds.
+     * The background YUV reader is continuously fed; JPEG remains attached for Photo mode.
+     */
+    @SuppressLint("MissingPermission")
+    private fun openConcurrentStandbySession(
+        lens: DetectedLensInfo,
+        reader: ImageReader,
+        jpegReader: ImageReader?,
+        targetFps: Int,
+        onReady: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val openId = if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
+        val thread = HandlerThread("ProCamInstantStandby", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        val handler = Handler(thread.looper)
+        synchronized(sessionLock) {
+            if (yuvStandbyReader !== reader || yuvStandbyLens?.identityKey != lens.identityKey || yuvDevice == null) {
+                thread.quitSafely()
+                return
+            }
+            yuvStandbyThread?.quitSafely()
+            yuvStandbyThread = thread
+            yuvStandbyHandler = handler
+        }
+        try {
+            cameraManager.openCamera(openId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    val accepted = synchronized(sessionLock) {
+                        yuvStandbyReader === reader &&
+                            yuvStandbyLens?.identityKey == lens.identityKey &&
+                            yuvDevice != null
+                    }
+                    if (!accepted) {
+                        device.close()
+                        thread.quitSafely()
+                        return
+                    }
+                    synchronized(sessionLock) { yuvStandbyDevice = device }
+                    try {
+                        val surfaces = buildList {
+                            add(reader.surface)
+                            jpegReader?.let { add(it.surface) }
+                        }
+                        @Suppress("DEPRECATION")
+                        device.createCaptureSession(
+                            surfaces,
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    val current = synchronized(sessionLock) {
+                                        if (yuvStandbyReader !== reader ||
+                                            yuvStandbyDevice !== device ||
+                                            yuvStandbyLens?.identityKey != lens.identityKey
+                                        ) false else {
+                                            yuvStandbySession = session
+                                            true
+                                        }
+                                    }
+                                    if (!current) {
+                                        runCatching { session.close() }
+                                        return
+                                    }
+                                    try {
+                                        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                            addTarget(reader.surface)
+                                            set(
+                                                CaptureRequest.CONTROL_AF_MODE,
+                                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                            )
+                                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                            set(
+                                                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                                            )
+                                        }.build()
+                                        session.setRepeatingRequest(request, null, handler)
+                                        Log.i(
+                                            yuvTag,
+                                            "Concurrent standby ready: camera=$openId lens=${lens.identityKey} " +
+                                                "${reader.width}x${reader.height} jpeg=${jpegReader != null} fps=$targetFps"
+                                        )
+                                        onReady()
+                                    } catch (t: Throwable) {
+                                        synchronized(sessionLock) {
+                                            if (yuvStandbySession === session) yuvStandbySession = null
+                                        }
+                                        runCatching { session.close() }
+                                        runCatching { device.close() }
+                                        onError("Standby repeating request failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                                    }
+                                }
+
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    synchronized(sessionLock) {
+                                        if (yuvStandbySession === session) yuvStandbySession = null
+                                    }
+                                    runCatching { session.close() }
+                                    runCatching { device.close() }
+                                    onError("Camera2 HAL rejected concurrent standby session for $openId")
+                                }
+                            },
+                            handler
+                        )
+                    } catch (t: Throwable) {
+                        synchronized(sessionLock) {
+                            if (yuvStandbyDevice === device) yuvStandbyDevice = null
+                        }
+                        runCatching { device.close() }
+                        onError("Could not configure standby camera $openId: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                    }
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    synchronized(sessionLock) {
+                        if (yuvStandbyDevice === device) {
+                            yuvStandbyDevice = null
+                            yuvStandbySession = null
+                        }
+                    }
+                    runCatching { device.close() }
+                    onError("Concurrent standby camera $openId disconnected")
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    synchronized(sessionLock) {
+                        if (yuvStandbyDevice === device) {
+                            yuvStandbyDevice = null
+                            yuvStandbySession = null
+                        }
+                    }
+                    runCatching { device.close() }
+                    onError("Concurrent standby camera $openId Camera2 error=$error")
+                }
+            }, handler)
+        } catch (t: Throwable) {
+            synchronized(sessionLock) {
+                yuvStandbyDevice = null
+                yuvStandbySession = null
+            }
+            runCatching { thread.quitSafely() }
+            onError("Unable to open concurrent standby $openId: ${t.localizedMessage ?: t.javaClass.simpleName}")
+        }
+    }
+
     private fun buildYuvSessionCallback(
         device: CameraDevice,
         lens: DetectedLensInfo,
@@ -761,6 +907,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     return
                 }
                 yuvSession = session
+                yuvPrimarySession = session
+                yuvActiveDevice = device
             }
             try {
                 var lastPhysReported: String? = null
