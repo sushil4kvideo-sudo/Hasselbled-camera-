@@ -897,6 +897,13 @@ private fun CameraMainViewport(
             pendingLensZoomTransition = null
             return
         }
+        // If Camera2 has both sessions running but the destination TextureView is waiting
+        // for its first SurfaceTexture update, do not fall through to a close/reopen lens bind.
+        // The same tap becomes a true instantaneous handoff as soon as that already-running
+        // preview surface delivers its first frame.
+        if (latestState.settings.instantLensSwitchEnabled &&
+            cameraEngine.isInstantLensSessionReady()
+        ) return
         // Never mutate the selected sensor if the camera HAL did not provide a ready standby
         // stream during recording. The recorder must keep its current valid input.
         if (latestState.isRecording) return
