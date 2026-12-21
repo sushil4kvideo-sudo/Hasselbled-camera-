@@ -137,6 +137,8 @@ class CameraEngine(private val context: Context) {
     private var latestYuvPreviewWidth: Int = 0
     private var latestYuvPreviewHeight: Int = 0
     private var latestYuvPreviewState: CameraUiState? = null
+    private var latestCameraUiState: CameraUiState? = null
+    private var boundYuvPreviewProcessingKey: String? = null
     private var latestYuvPreviewLens: DetectedLensInfo? = null
     private var latestYuvPreviewConfig: SupportedVideoConfig? = null
     private var latestYuvPreviewFps: Int = 30
@@ -403,6 +405,7 @@ class CameraEngine(private val context: Context) {
         latestPreviewView = previewView
         latestGlLutPreviewView = glLutPreviewView
         latestYuvPreviewView = yuvPreviewView
+        latestCameraUiState = state
         onCapsCallback = onCapsDiscovered
         onFacesDetectedCallback = onFacesDetected
 
@@ -417,6 +420,7 @@ class CameraEngine(private val context: Context) {
         }
 
         val isVideo = state.isVideoActive
+        val yuvProcessingKey = buildYuvPreviewProcessingKey(state)
         val ratio = state.effectiveAspectRatio
         val videoRes = state.videoResolution
         val videoFps = state.videoFrameRate
@@ -433,7 +437,8 @@ class CameraEngine(private val context: Context) {
             boundVideoStabilization == state.settings.videoStabilization &&
             boundHiRes == isHiRes &&
             boundUseGlLut == useGlLut &&
-            boundPortraitActive == isPortraitActive
+            boundPortraitActive == isPortraitActive &&
+            boundYuvPreviewProcessingKey == yuvProcessingKey
         if (alreadyBound) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
@@ -576,6 +581,7 @@ class CameraEngine(private val context: Context) {
                                 boundHiRes = isHiRes
                                 boundUseGlLut = useGlLut
                                 boundPortraitActive = isPortraitActive
+                                boundYuvPreviewProcessingKey = yuvProcessingKey
                                 onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
                                 applyLiveControls(state)
                                 updateGlLutPreview(glLutPreviewView, state)
@@ -824,6 +830,7 @@ class CameraEngine(private val context: Context) {
             boundHiRes = isHiRes
             boundUseGlLut = useGlLut
             boundPortraitActive = isPortraitActive
+            boundYuvPreviewProcessingKey = yuvProcessingKey
             activeLensRouteLabel = when {
                 state.isFrontCamera -> "CameraX-Front (${discoveryReport.frontLens?.cameraId ?: "1"})"
                 activeRearLens?.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO ->
@@ -910,6 +917,7 @@ class CameraEngine(private val context: Context) {
                 latestYuvPreviewHeight = outHeight
                 latestYuvPreviewState = state
                 latestYuvPreviewLens = lens
+                boundYuvPreviewProcessingKey = buildYuvPreviewProcessingKey(state)
                 latestYuvPreviewConfig = config
                 latestYuvPreviewFps = fps
                 latestYuvPreviewOrientationHint = orientationHint
@@ -1036,7 +1044,34 @@ class CameraEngine(private val context: Context) {
     }
 
     private fun restartYuvPreviewAfterRecording() {
-        val state = latestYuvPreviewState ?: return
+        val state = latestCameraUiState ?: latestYuvPreviewState ?: return
+        if (!state.isVideoActive) {
+            gyroTracker.stop()
+            if (specialCapture.isNativePhysicalSessionActive()) {
+                specialCapture.stopNativeYuvVideoSession()
+            }
+            usingNativeCam2Session = false
+            activeNativeRearLens = null
+            releaseYuvPreviewSurface()
+            val owner = latestLifecycleOwner
+            val pv = latestPreviewView
+            val caps = onCapsCallback
+            if (owner != null && pv != null && caps != null) {
+                scope.launch {
+                    bindCamera(
+                        lifecycleOwner = owner,
+                        previewView = pv,
+                        state = state,
+                        onCapsDiscovered = caps,
+                        onError = { err -> Log.e(yuvTag, "Failed restoring photo camera after recording: $err") },
+                        glLutPreviewView = latestGlLutPreviewView,
+                        yuvPreviewView = latestYuvPreviewView,
+                        onFacesDetected = onFacesDetectedCallback
+                    )
+                }
+            }
+            return
+        }
         val lens = latestYuvPreviewLens ?: return
         val config = latestYuvPreviewConfig ?: return
         val surface = latestYuvPreviewSurface?.takeIf { it.isValid } ?: return
@@ -1129,6 +1164,19 @@ class CameraEngine(private val context: Context) {
             )
         }
     }
+
+    private fun buildYuvPreviewProcessingKey(state: CameraUiState): String = listOf(
+        state.activeLogProfile.name,
+        state.activeLutPreset?.id.orEmpty(),
+        state.settings.proVideoLutEnabled,
+        state.settings.proVideoLutIntensity,
+        state.settings.proVideoMonitoringLut,
+        state.settings.proVideoBakedLut,
+        state.settings.proVideo10BitHevc,
+        state.lowLightVideoBoost,
+        state.settings.portraitFaceBeautyLevel,
+        state.portraitBlurLevel
+    ).joinToString("|")
 
     private fun resolveVerifiedVideoConfig(
         lens: DetectedLensInfo?,
@@ -2612,10 +2660,7 @@ class CameraEngine(private val context: Context) {
             yuvVideoPipeline.stop {
                 scope.launch {
                     usingYuvVideoRecording = false
-                    if (latestYuvPreviewState?.isVideoActive == true &&
-                        specialCapture.isNativePhysicalSessionActive() &&
-                        latestYuvPreviewSurface?.isValid == true
-                    ) {
+                    if (specialCapture.isNativePhysicalSessionActive()) {
                         restartYuvPreviewAfterRecording()
                     }
                 }
