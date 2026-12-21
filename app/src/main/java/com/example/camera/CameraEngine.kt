@@ -255,61 +255,76 @@ class CameraEngine(private val context: Context) {
             onReady(null, null)
             return
         }
-        val mainLens: DetectedLensInfo
-        val ultraWideLens: DetectedLensInfo
-        when {
-            primaryLens.lensType == LensType.ULTRA_WIDE -> {
-                ultraWideLens = primaryLens
-                mainLens = standbyLens
-            }
-            standbyLens.lensType == LensType.ULTRA_WIDE -> {
-                mainLens = primaryLens
-                ultraWideLens = standbyLens
-            }
-            else -> {
-                Log.w(lensTag, "Instant preview pair does not contain a verified ultra-wide lens; YUV-only fallback")
+        val posted = view.post {
+            if (latestInstantLensPreviewView !== view) {
                 _instantNativePreviewVisible.value = false
                 onReady(null, null)
-                return
+                return@post
+            }
+            val mainLens: DetectedLensInfo
+            val ultraWideLens: DetectedLensInfo
+            when {
+                primaryLens.lensType == LensType.ULTRA_WIDE -> {
+                    ultraWideLens = primaryLens
+                    mainLens = standbyLens
+                }
+                standbyLens.lensType == LensType.ULTRA_WIDE -> {
+                    mainLens = primaryLens
+                    ultraWideLens = standbyLens
+                }
+                else -> {
+                    Log.w(lensTag, "Instant preview pair does not contain a verified ultra-wide lens; YUV-only fallback")
+                    _instantNativePreviewVisible.value = false
+                    onReady(null, null)
+                    return@post
+                }
+            }
+            val ratio = state.effectiveAspectRatio.ratio
+            val mainSize = resolveNativePreviewSize(mainLens, ratio)
+            val ultraSize = resolveNativePreviewSize(ultraWideLens, ratio)
+            fun sensorOrientation(lens: DetectedLensInfo): Int = runCatching {
+                val id = lens.physicalId ?: lens.cameraId
+                val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                manager.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            }.getOrDefault(90)
+
+            _instantNativePreviewVisible.value = false
+            _instantNativePreviewIsUltraWide.value = primaryLens.lensType == LensType.ULTRA_WIDE
+            view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
+            view.providePreviewSurfaces(
+                mainSize = mainSize,
+                ultraWideSize = ultraSize,
+                mainSensorOrientation = sensorOrientation(mainLens),
+                ultraWideSensorOrientation = sensorOrientation(ultraWideLens),
+                displayRotation = displayRotationEnum
+            ) { mainSurface, ultraWideSurface ->
+                val primarySurface = if (primaryLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
+                val standbySurface = if (standbyLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
+                if (!primarySurface.isValid || !standbySurface.isValid) {
+                    Log.w(lensTag, "Dual native preview supplied an invalid Surface; keep YUV preview fallback")
+                    _instantNativePreviewVisible.value = false
+                    onReady(null, null)
+                    return@providePreviewSurfaces
+                }
+                onReady(primarySurface, standbySurface)
             }
         }
-        val ratio = state.effectiveAspectRatio.ratio
-        val mainSize = resolveNativePreviewSize(mainLens, ratio)
-        val ultraSize = resolveNativePreviewSize(ultraWideLens, ratio)
-        fun sensorOrientation(lens: DetectedLensInfo): Int = runCatching {
-            val id = lens.physicalId ?: lens.cameraId
-            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            manager.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        }.getOrDefault(90)
-
-        _instantNativePreviewVisible.value = false
-        _instantNativePreviewIsUltraWide.value = primaryLens.lensType == LensType.ULTRA_WIDE
-        view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
-        view.providePreviewSurfaces(
-            mainSize = mainSize,
-            ultraWideSize = ultraSize,
-            mainSensorOrientation = sensorOrientation(mainLens),
-            ultraWideSensorOrientation = sensorOrientation(ultraWideLens),
-            displayRotation = displayRotationEnum
-        ) { mainSurface, ultraWideSurface ->
-            val primarySurface = if (primaryLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
-            val standbySurface = if (standbyLens.lensType == LensType.ULTRA_WIDE) ultraWideSurface else mainSurface
-            if (!primarySurface.isValid || !standbySurface.isValid) {
-                Log.w(lensTag, "Dual native preview supplied an invalid Surface; keep YUV preview fallback")
-                _instantNativePreviewVisible.value = false
-                onReady(null, null)
-                return@providePreviewSurfaces
-            }
-            onReady(primarySurface, standbySurface)
+        if (!posted) {
+            _instantNativePreviewVisible.value = false
+            onReady(null, null)
         }
     }
 
     private fun setInstantNativePreviewSource(lens: DetectedLensInfo) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         _instantNativePreviewIsUltraWide.value = isUltraWide
-        latestInstantLensPreviewView?.setActiveUltraWide(isUltraWide)
-        _instantNativePreviewVisible.value =
-            latestInstantLensPreviewView?.isFrameReady(isUltraWide) == true
+        val view = latestInstantLensPreviewView
+        _instantNativePreviewVisible.value = view?.isFrameReady(isUltraWide) == true
+        view?.post {
+            if (latestInstantLensPreviewView === view) {
+                view.setActiveUltraWide(isUltraWide)
+            }
+        }
     }
 
     fun updateLatestCameraUiState(state: CameraUiState) {
@@ -4102,7 +4117,9 @@ class CameraEngine(private val context: Context) {
         preview?.targetRotation = displayRotEnum
         imageCapture?.targetRotation = displayRotEnum
         val displayRotDeg = rotationEnumToDegrees(displayRotEnum)
-        latestInstantLensPreviewView?.updateDisplayRotation(displayRotEnum)
+        latestInstantLensPreviewView?.let { view ->
+            view.post { if (latestInstantLensPreviewView === view) view.updateDisplayRotation(displayRotEnum) }
+        }
         val activeLens = if (state.isFrontCamera) {
             discoveryReport.frontLens
         } else {
