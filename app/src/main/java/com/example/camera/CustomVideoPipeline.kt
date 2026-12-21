@@ -720,6 +720,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var encoderInputSurface: Surface? = null
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
     @Volatile private var gyroEisEnabled: Boolean = false
+    /** True only after this exact rendered frame interval has valid, continuous gyro coverage. */
+    @Volatile private var eisCorrectionReady: Boolean = false
     @Volatile private var eisFocalLengthPx: Float = 0f
     private val eisClockLock = Any()
     @Volatile private var cameraToElapsedRealtimeOffsetNs: Long? = null
@@ -1197,6 +1199,7 @@ class CustomVideoPipeline(private val context: Context) {
         cumulativeEisY = 0f
         smoothedEisX = 0f
         smoothedEisY = 0f
+        eisCorrectionReady = false
     }
 
     private fun calculateEisOffset(
@@ -1208,11 +1211,28 @@ class CustomVideoPipeline(private val context: Context) {
         val tracker = gyroTrackerForEis
         if (!gyroEisEnabled || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
             lastEisTimestampNs = motionTimestampNs
+            cumulativeEisX = 0f
+            cumulativeEisY = 0f
+            smoothedEisX = 0f
+            smoothedEisY = 0f
+            eisCorrectionReady = false
             return 0f to 0f
         }
+
         val previous = lastEisTimestampNs
+        if (previous <= 0L || motionTimestampNs <= previous ||
+            !tracker.hasPixelShiftCoverage(previous, motionTimestampNs)
+        ) {
+            lastEisTimestampNs = motionTimestampNs
+            cumulativeEisX = 0f
+            cumulativeEisY = 0f
+            smoothedEisX = 0f
+            smoothedEisY = 0f
+            eisCorrectionReady = false
+            return 0f to 0f
+        }
         lastEisTimestampNs = motionTimestampNs
-        if (previous <= 0L || motionTimestampNs <= previous) return 0f to 0f
+        eisCorrectionReady = true
 
         val delta = tracker.estimatePixelShift(
             fromNs = previous,
@@ -1906,6 +1926,7 @@ class CustomVideoPipeline(private val context: Context) {
         frame: YuvFrameSlot,
         transform: YuvAspectCropCalculator.RenderTargetTransform,
         eisOffset: Pair<Float, Float>,
+        eisZoomInv: Float,
         checkErr: Boolean
     ) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -1933,7 +1954,7 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1f(fSharpnessUniform, activeVideoSharpness)
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
         GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
-        GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
+        GLES20.glUniform1f(fEisZoomInvUniform, eisZoomInv)
         GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
         if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
@@ -1966,11 +1987,9 @@ class CustomVideoPipeline(private val context: Context) {
                 height = frame.height,
                 rotationDegrees = previewOutputRotationDegrees
             )
-            val eisZoomInv = if (gyroEisEnabled && gyroTrackerForEis?.isActive == true) {
-                1f / 1.08f
-            } else {
-                1.0f
-            }
+            // Both fused and multi-pass renderers consume the same per-frame readiness.
+            // Never zoom/crop the image merely because the settings toggle is ON.
+            val eisZoomInv = if (eisCorrectionReady) (1f / 1.08f) else 1.0f
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = SystemClock.elapsedRealtime()
             }
@@ -2143,7 +2162,7 @@ class CustomVideoPipeline(private val context: Context) {
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
-                    drawFusedYuvPass(frame, transforms.encoder, eisOffset = eisOffset, checkErr = checkErr)
+                    drawFusedYuvPass(frame, transforms.encoder, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -2160,7 +2179,7 @@ class CustomVideoPipeline(private val context: Context) {
                         check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                             "eglMakeCurrent(preview) failed"
                         }
-                        drawFusedYuvPass(frame, transforms.preview, eisOffset = eisOffset, checkErr = false)
+                        drawFusedYuvPass(frame, transforms.preview, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = false)
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
@@ -2168,7 +2187,7 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                     }
                 } else {
-                    drawFusedYuvPass(frame, transforms.preview, eisOffset = eisOffset, checkErr = checkErr)
+                    drawFusedYuvPass(frame, transforms.preview, eisOffset = eisOffset, eisZoomInv = eisZoomInv, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
