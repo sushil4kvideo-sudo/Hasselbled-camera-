@@ -201,15 +201,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun onLensSwitchFallback(fallbackIndex: Int, reason: String) {
+    fun onLensSwitchFallback(fallbackIndex: Int, reason: String, diagnosticReport: String) {
         _uiState.update { state ->
             state.copy(
                 isFrontCamera = false,
                 selectedRearLensIndex = fallbackIndex.coerceAtLeast(0),
-                zoomRatio = 1.0f
+                zoomRatio = 1.0f,
+                lastLensSwitchDiagnostic = diagnosticReport
             )
         }
-        showToast(reason)
+        showToast("Lens switch failed — detailed Camera2 diagnostics opened")
+    }
+
+    fun dismissLensSwitchDiagnostics() {
+        _uiState.update { it.copy(lastLensSwitchDiagnostic = null) }
     }
 
     fun switchCamera() {

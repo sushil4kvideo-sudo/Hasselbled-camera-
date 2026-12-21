@@ -499,12 +499,16 @@ fun ZoomSelectorRow(
     selectedRearLensIndex: Int = 0,
     onSelectRearLens: (Int, Float) -> Unit = { _, z -> onSelectZoom(z) },
     onBoundsChanged: (Rect) -> Unit = {},
-    bottomAligned: Boolean = false
+    bottomAligned: Boolean = false,
+    onDragZoomChange: (Float) -> Unit = onSelectZoom
 ) {
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val latestOnOpenDial by rememberUpdatedState(onOpenDial)
+    val latestOnDragZoomChange by rememberUpdatedState(onDragZoomChange)
+    val latestZoomRatio by rememberUpdatedState(zoomRatio)
     val dragOpenThresholdPx = with(density) { 12.dp.toPx() }
+    val pixelsPerDoubling = with(density) { 180.dp.toPx() }
 
     data class ZoomBarItem(
         val zoomValue: Float,
@@ -553,27 +557,53 @@ fun ZoomSelectorRow(
                     )
                 )
             }
-            // Capture horizontal OR upward swipe immediately on Initial pass before child clickables consume it
-            .pointerInput(dragOpenThresholdPx) {
+            // One horizontal swipe both scrubs zoom and opens the dial. Keep this Row
+            // composed until pointer-up so the opening animation cannot cancel the gesture.
+            .pointerInput(dragOpenThresholdPx, pixelsPerDoubling, minZoom, maxZoom) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val startPos = down.position
-                    var opened = false
+                    val startZoom = latestZoomRatio.coerceIn(minZoom.coerceAtLeast(0.4f), maxZoom.coerceAtLeast(minZoom))
+                    var horizontalDrag = false
+                    var verticalOpen = false
+                    var shouldOpenDial = false
+
                     while (true) {
                         val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) break
-                        val dx = abs(change.position.x - startPos.x)
-                        val dy = change.position.y - startPos.y
-                        if (!opened && (dx > dragOpenThresholdPx || dy < -dragOpenThresholdPx)) {
-                            opened = true
+                        val totalDx = change.position.x - startPos.x
+                        val totalDy = change.position.y - startPos.y
+
+                        if (!horizontalDrag && !verticalOpen) {
+                            if (abs(totalDx) > dragOpenThresholdPx && abs(totalDx) > abs(totalDy) * 1.15f) {
+                                horizontalDrag = true
+                                shouldOpenDial = true
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } else if (totalDy < -dragOpenThresholdPx && abs(totalDy) > abs(totalDx)) {
+                                verticalOpen = true
+                                shouldOpenDial = true
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+
+                        if (horizontalDrag) {
                             change.consume()
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            latestOnOpenDial()
-                        } else if (opened) {
+                            val targetZoom = zoomAfterHorizontalSwipe(
+                                startZoom = startZoom,
+                                dragDeltaPx = totalDx,
+                                pixelsPerDoubling = pixelsPerDoubling,
+                                minZoom = minZoom.coerceAtLeast(0.4f),
+                                maxZoom = maxZoom.coerceAtLeast(minZoom.coerceAtLeast(0.4f))
+                            )
+                            latestOnDragZoomChange(targetZoom)
+                        } else if (verticalOpen) {
                             change.consume()
                         }
+
+                        if (!change.pressed) break
                     }
+
+                    if (shouldOpenDial) latestOnOpenDial()
                 }
             }
             .testTag("zoom_selector_row"),

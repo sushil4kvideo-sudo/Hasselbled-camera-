@@ -120,6 +120,7 @@ import com.example.data.PrimaryMode
 import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
 import com.example.ui.components.CameraInfoOverlay
+import com.example.ui.components.CameraLensDiagnosticsDialog
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
 import com.example.ui.components.FaceBeautyPanel
@@ -566,9 +567,18 @@ private fun CameraMainViewport(
         runZoomStopAnimation(state.zoomRatio, targetZoom, minZoom, maxZoom)
     }
 
+    var handoffLogZoomDelta by remember { mutableStateOf(0f) }
+
     fun selectRearLensWithTransition(index: Int, targetZoom: Float) {
         val option = state.hardwareCaps.rearLensOptions.getOrNull(index)
-        val startZoom = state.zoomRatio.coerceAtLeast(0.4f)
+        val currentOption = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+        val startZoom = (
+            if (currentOption != null && currentOption.switchMethodLabel != "LOGICAL_ZOOM_RATIO") {
+                currentOption.zoomEquivalent
+            } else {
+                state.zoomRatio
+            }
+        ).coerceAtLeast(0.4f)
         if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
             val minZoom = minOf(state.hardwareCaps.minZoom, option.zoomEquivalent).coerceAtLeast(0.4f)
             val maxZoom = state.hardwareCaps.maxZoom.coerceAtLeast(minZoom)
@@ -579,25 +589,22 @@ private fun CameraMainViewport(
 
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
+        handoffLogZoomDelta = kotlin.math.ln(targetZoom.coerceAtLeast(0.4f) / startZoom)
         previewHandoffJob = lensTransitionScope.launch {
             previewHandoffProgress.snapTo(0f)
-            // Start the Camera2/CameraX switch immediately; do not spend the first
-            // 180 ms animating before the camera request is even issued.
+            // Start native lens rebind immediately while the symmetrical 300 ms handoff runs.
             viewModel.selectRearLens(index, targetZoom)
-            // Identical timing in both directions: 150 ms into the handoff, 150 ms out.
             previewHandoffProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(150, easing = ZoomStopAnimationEasing)
-            )
-            previewHandoffProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(150, easing = ZoomStopAnimationEasing)
+                animationSpec = tween(ZoomStopAnimationDurationMillis, easing = ZoomStopAnimationEasing)
             )
         }
     }
 
-    val previewHandoffScale = 1f + (previewHandoffProgress.value * 0.055f)
-    val previewHandoffAlpha = 1f - (previewHandoffProgress.value * 0.08f)
+    val handoffEnvelope = kotlin.math.sin(kotlin.math.PI * previewHandoffProgress.value)
+        .toFloat().coerceIn(0f, 1f)
+    val previewHandoffScale = kotlin.math.exp(handoffLogZoomDelta * 0.34f * handoffEnvelope)
+    val previewHandoffAlpha = 1f - (0.12f * handoffEnvelope)
 
     // Measured root bounds for continuous liquid-glass pill-to-menu morph animations
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -935,6 +942,13 @@ private fun CameraMainViewport(
                     )
                 }
 
+                state.lastLensSwitchDiagnostic?.let { report ->
+                    CameraLensDiagnosticsDialog(
+                        report = report,
+                        onDismiss = viewModel::dismissLensSwitchDiagnostics
+                    )
+                }
+
                 // Subtle transient status toast pill
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.statusToast != null,
@@ -1107,6 +1121,7 @@ private fun CameraMainViewport(
                                         maxZoom = state.hardwareCaps.maxZoom,
                                         onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                         onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                        onDragZoomChange = viewModel::setZoomRatio,
                                         rearLensOptions = state.hardwareCaps.rearLensOptions,
                                         selectedRearLensIndex = state.selectedRearLensIndex,
                                         onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
@@ -1273,6 +1288,7 @@ private fun CameraMainViewport(
                                                     maxZoom = state.hardwareCaps.maxZoom,
                                                     onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
                                                     onOpenDial = { viewModel.togglePanel(ActivePanel.ZOOM_DIAL) },
+                                        onDragZoomChange = viewModel::setZoomRatio,
                                                     rearLensOptions = state.hardwareCaps.rearLensOptions,
                                                     selectedRearLensIndex = state.selectedRearLensIndex,
                                                     onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },

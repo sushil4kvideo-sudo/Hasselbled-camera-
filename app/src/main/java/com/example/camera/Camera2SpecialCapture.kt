@@ -79,6 +79,8 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvTargetFps: Int = 30
     private var yuvLens: DetectedLensInfo? = null
     private var yuvFirstFrameNotified: Boolean = false
+    @Volatile var lastNativeSessionFailureDetails: String? = null
+        private set
 
     fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
         yuvDevice != null && yuvSession != null
@@ -112,6 +114,7 @@ class Camera2SpecialCapture(private val context: Context) {
         onError: (String) -> Unit
     ) {
         stopNativeYuvVideoSession()
+        lastNativeSessionFailureDetails = null
 
         val usePhysicalRouting = lens.physicalId != null &&
             !lens.isStandalonePublic &&
@@ -280,6 +283,17 @@ class Camera2SpecialCapture(private val context: Context) {
                                 )
                             }
                         } catch (t: Throwable) {
+                            lastNativeSessionFailureDetails = buildString {
+                                appendLine("Failure stage: CameraDevice.createCaptureSession")
+                                appendLine("lensIdentity=${lens.identityKey}")
+                                appendLine("logicalCameraId=$openCameraId")
+                                appendLine("requestedPhysicalId=${lens.physicalId ?: "none"}")
+                                appendLine("previewSurfaceValid=${previewSurface?.isValid == true}")
+                                appendLine("YUV output=${reader?.let { "${it.width}x${it.height}" } ?: "off"}")
+                                appendLine("JPEG output=${jpegReader?.let { "${it.width}x${it.height}" } ?: "off"}")
+                                appendLine("exception=${t.javaClass.name}: ${t.localizedMessage}")
+                                appendLine(t.stackTraceToString())
+                            }
                             Log.e(lensTag, "OEM rejected native Camera2 physical session (${lens.identityKey}): ${t.message}", t)
                             stopNativeYuvVideoSession()
                             onError("Physical lens ${lens.physicalId ?: openCameraId} session rejected: ${t.localizedMessage ?: t.javaClass.simpleName}")
@@ -292,6 +306,14 @@ class Camera2SpecialCapture(private val context: Context) {
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
+                        lastNativeSessionFailureDetails = buildString {
+                            appendLine("Failure stage: CameraDevice.StateCallback.onError")
+                            appendLine("CameraDevice.errorCode=$error")
+                            appendLine("openCameraId=$openCameraId")
+                            appendLine("requestedPhysicalId=${lens.physicalId ?: "none"}")
+                            appendLine("lensIdentity=${lens.identityKey}")
+                            appendLine("Android API=${Build.VERSION.SDK_INT}")
+                        }
                         Log.e(yuvTag, "Native Camera2 device error=$error ($openCameraId)")
                         stopNativeYuvVideoSession()
                         onError("Camera2 error ($error) opening lens ${lens.physicalId ?: openCameraId}")
@@ -300,6 +322,14 @@ class Camera2SpecialCapture(private val context: Context) {
                 handler
             )
         } catch (t: Throwable) {
+            lastNativeSessionFailureDetails = buildString {
+                appendLine("Failure stage: CameraManager.openCamera")
+                appendLine("openCameraId=$openCameraId")
+                appendLine("requestedPhysicalId=${lens.physicalId ?: "none"}")
+                appendLine("lensIdentity=${lens.identityKey}")
+                appendLine("exception=${t.javaClass.name}: ${t.localizedMessage}")
+                appendLine(t.stackTraceToString())
+            }
             Log.e(yuvTag, "openCamera failed for native Camera2 session ($openCameraId)", t)
             stopNativeYuvVideoSession()
             onError("Failed opening lens ${lens.physicalId ?: openCameraId}: ${t.localizedMessage ?: t.javaClass.simpleName}")
@@ -509,6 +539,11 @@ class Camera2SpecialCapture(private val context: Context) {
                 )
                 onStarted()
             } catch (t: Throwable) {
+                lastNativeSessionFailureDetails = buildString {
+                    appendLine("Failure stage: CameraCaptureSession.setRepeatingRequest")
+                    appendLine("exception=${t.javaClass.name}: ${t.localizedMessage}")
+                    appendLine(t.stackTraceToString())
+                }
                 Log.e(yuvTag, "setRepeatingRequest failed on native Camera2 session", t)
                 stopNativeYuvVideoSession()
                 onError(t.localizedMessage ?: "Failed starting Camera2 physical stream")
@@ -520,6 +555,18 @@ class Camera2SpecialCapture(private val context: Context) {
             val yuvState = yuvSurface?.let { "${yuvReader?.width}x${yuvReader?.height}" } ?: "off"
             val jpegState = yuvJpegReader?.let { "${it.width}x${it.height}" } ?: "off"
             val logicalId = runCatching { device.id }.getOrDefault("unknown")
+            lastNativeSessionFailureDetails = buildString {
+                appendLine("Failure stage: CameraCaptureSession.StateCallback.onConfigureFailed")
+                appendLine("HAL callback does not expose a vendor error code or Throwable cause.")
+                appendLine("logicalCameraId=$logicalId")
+                appendLine("requestedPhysicalId=${requestedPhysicalId ?: "none"}")
+                appendLine("preview=$previewState")
+                appendLine("previewSurfaceValid=${previewSurface?.isValid == true}")
+                appendLine("YUV=$yuvState; YUV surface attached=${yuvSurface != null}")
+                appendLine("JPEG=$jpegState")
+                appendLine("Android API=${Build.VERSION.SDK_INT}")
+                appendLine("sessionClass=${session.javaClass.name}")
+            }
             Log.e(
                 yuvTag,
                 "Camera2 HAL configureFailed: logical=$logicalId physical=${requestedPhysicalId ?: "none"} " +

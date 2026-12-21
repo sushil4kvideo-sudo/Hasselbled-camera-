@@ -295,6 +295,7 @@ data class CameraUiState(
     val tiltShiftPos: Float = 0.5f,
     val scanOverlayText: String? = null,
     val statusToast: String? = null,
+    val lastLensSwitchDiagnostic: String? = null,
     // Hardware & settings
     val hardwareCaps: CameraHardwareCaps = CameraHardwareCaps(),
     val settings: CameraSettings = CameraSettings(),

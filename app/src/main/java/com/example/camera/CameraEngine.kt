@@ -215,6 +215,113 @@ class CameraEngine(private val context: Context) {
                 aspectError * 1_000_000f + areaError.toFloat()
             } ?: Size(1280, 720)
     }
+    private fun buildLensSwitchDiagnosticReport(
+        lens: DetectedLensInfo,
+        state: CameraUiState,
+        reason: String,
+        previewSize: Size,
+        yuvWidth: Int,
+        yuvHeight: Int,
+        targetFps: Int,
+        useGlPreview: Boolean
+    ): String {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val publicIds = runCatching { manager.cameraIdList.toList() }
+            .getOrElse { listOf("QUERY_FAILED: ${it.javaClass.simpleName}: ${it.message}") }
+        val openedId = if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
+        val physicalRouting = lens.physicalId != null && !lens.isStandalonePublic &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+        fun describeCamera(id: String): String {
+            return runCatching {
+                val chars = manager.getCameraCharacteristics(id)
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val privateSizes = map?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+                val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+                val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
+                val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { chars.physicalCameraIds.toList().sorted() }.getOrDefault(emptyList())
+                } else emptyList()
+                buildString {
+                    appendLine("Camera ID: $id")
+                    appendLine("  facing=${chars.get(CameraCharacteristics.LENS_FACING)} hardwareLevel=${chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)}")
+                    appendLine("  capabilities=${chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contentToString() ?: "null"}")
+                    appendLine("  physicalCameraIds=$physicalIds")
+                    appendLine("  focalLengthsMm=${chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.contentToString() ?: "null"}")
+                    appendLine("  sensorPhysicalSize=${chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)}")
+                    appendLine("  pixelArray=${chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)} activeArray=${chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)}")
+                    appendLine("  zoomRatioRange=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else "API<30"}")
+                    appendLine("  SurfaceTexture outputs=${privateSizes?.take(24)?.joinToString { "${it.width}x${it.height}" } ?: "none"}")
+                    appendLine("  YUV_420_888 outputs=${yuvSizes?.take(24)?.joinToString { "${it.width}x${it.height}" } ?: "none"}")
+                    appendLine("  JPEG outputs=${jpegSizes?.take(24)?.joinToString { "${it.width}x${it.height}" } ?: "none"}")
+                }
+            }.getOrElse { error ->
+                "Camera ID: $id
+  CHARACTERISTICS QUERY FAILED: ${error.javaClass.name}: ${error.message}
+${error.stackTraceToString()}"
+            }
+        }
+
+        val cameraIdsToInspect = listOfNotNull(lens.cameraId, lens.physicalId).distinct()
+        val discovered = discoveryReport.allDiscoveredRearLenses.joinToString("
+") { candidate ->
+            "  ${candidate.identityKey} type=${candidate.lensType} confidence=${candidate.discoveryConfidence} " +
+                "switch=${candidate.switchMethod} focal=${candidate.focalLengthMm}mm eq35=${candidate.focalLength35mmEquiv}mm " +
+                "zoomEquivalent=${candidate.zoomEquivalent} zoomRange=${candidate.zoomRatioRange} " +
+                "standalone=${candidate.isStandalonePublic} backwardCompatible=${candidate.isBackwardCompatible} " +
+                "YUV=${candidate.supportedYuvSizes.joinToString { "${it.width}x${it.height}" }}"
+        }.ifEmpty { "  none" }
+
+        return buildString {
+            appendLine("ULTRA-WIDE / CAMERA2 LENS SWITCH DIAGNOSTIC")
+            appendLine("Captured: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())}")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (device=${Build.DEVICE}, product=${Build.PRODUCT})")
+            appendLine("Android: ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}")
+            appendLine("--------------------------------------------------")
+            appendLine("FAILURE")
+            appendLine(reason)
+            appendLine("Low-level Camera2 callback detail:")
+            appendLine(specialCapture.lastNativeSessionFailureDetails ?: "  No low-level Camera2 detail was recorded.")
+            appendLine("--------------------------------------------------")
+            appendLine("REQUESTED LENS")
+            appendLine("identityKey=${lens.identityKey}")
+            appendLine("label=${lens.label} type=${lens.lensType} confidence=${lens.discoveryConfidence}")
+            appendLine("logicalCameraId=${lens.cameraId}")
+            appendLine("physicalCameraId=${lens.physicalId ?: "none"}")
+            appendLine("openedCameraId=$openedId")
+            appendLine("isStandalonePublic=${lens.isStandalonePublic}")
+            appendLine("isLogicalMultiCamera=${lens.isLogicalMultiCamera}")
+            appendLine("switchMethod=${lens.switchMethod}")
+            appendLine("accessNote=${lens.accessNote ?: "none"}")
+            appendLine("physicalOutputRouting=$physicalRouting")
+            appendLine("--------------------------------------------------")
+            appendLine("REQUESTED SESSION")
+            appendLine("mode=${state.primaryMode} moreMode=${state.activeMoreSubMode}")
+            appendLine("aspectRatio=${state.effectiveAspectRatio} PRIVATE preview target=${previewSize.width}x${previewSize.height}")
+            appendLine("previewSurface=${if (useGlPreview) "GL-provided Surface" else "TextureView SurfaceTexture"}")
+            appendLine("YUV output=OFF in preview; recording target would be ${yuvWidth}x${yuvHeight} @ ${targetFps}fps")
+            appendLine("JPEG output=OFF in preview")
+            appendLine("physical OutputConfiguration ID=${if (physicalRouting) lens.physicalId else "not set"}")
+            appendLine("--------------------------------------------------")
+            appendLine("CAMERA MANAGER")
+            appendLine("cameraIdList=$publicIds")
+            appendLine("physicalIdErrors=${discoveryReport.physicalIdErrors}")
+            appendLine("logicalMultiCamPhysicalIds=${discoveryReport.logicalMultiCamPhysicalIds}")
+            appendLine("detectorNote=${discoveryReport.inaccessibleNote ?: "none"}")
+            appendLine("--------------------------------------------------")
+            appendLine("CAMERA CHARACTERISTICS / OUTPUT STREAM MAPS")
+            cameraIdsToInspect.forEach { id -> appendLine(describeCamera(id)) }
+            appendLine("--------------------------------------------------")
+            appendLine("ALL DISCOVERED REAR CANDIDATES")
+            appendLine(discovered)
+            appendLine("--------------------------------------------------")
+            appendLine("DIAGNOSIS NOTES")
+            appendLine("- onConfigureFailed does not expose the HAL vendor error code or Throwable cause.")
+            appendLine("- Compare logical and physical SurfaceTexture/YUV/JPEG output maps above.")
+            appendLine("- A physical ID listed by a logical camera does not prove third-party physical OutputConfiguration is allowed.")
+        }
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     suspend fun bindCamera(
         lifecycleOwner: LifecycleOwner,
@@ -224,7 +331,7 @@ class CameraEngine(private val context: Context) {
         onError: (String) -> Unit,
         glLutPreviewView: GlLutPreviewView? = null,
         onFacesDetected: ((List<NormalizedFaceRect>) -> Unit)? = null,
-        onLensSwitchFallback: ((Int, String) -> Unit)? = null
+        onLensSwitchFallback: ((Int, String, String) -> Unit)? = null
     ) {
         latestLifecycleOwner = lifecycleOwner
         latestPreviewView = previewView
@@ -351,10 +458,20 @@ class CameraEngine(private val context: Context) {
                                 lastLensSwitchError = err
                                 releaseTempNativeSurface()
                                 val fallbackIdx = resolveMainRearIndex()
-                                onLensSwitchFallback?.invoke(
-                                    fallbackIdx,
-                                    "Ultra-wide (${activeRearLens.physicalId ?: activeRearLens.cameraId}) unavailable: $err"
-                                ) ?: onError(err)
+                                val failureReason = "Ultra-wide (${activeRearLens.physicalId ?: activeRearLens.cameraId}) unavailable: $err"
+                                val diagnosticReport = buildLensSwitchDiagnosticReport(
+                                    lens = activeRearLens,
+                                    state = state,
+                                    reason = failureReason,
+                                    previewSize = previewSize,
+                                    yuvWidth = streamW,
+                                    yuvHeight = streamH,
+                                    targetFps = targetFps,
+                                    useGlPreview = useGlLut
+                                )
+                                Log.e(lensTag, diagnosticReport)
+                                onLensSwitchFallback?.invoke(fallbackIdx, failureReason, diagnosticReport)
+                                    ?: onError(failureReason)
                             }
                         }
                     )
