@@ -769,11 +769,8 @@ private fun CameraMainViewport(
                     if (state.isVideoActive) {
                         AndroidView(
                             factory = {
-                                val processedPreview = requireNotNull(cameraEngine.currentYuvPreviewView()) {
-                                    "Processed YUV preview view was not registered"
-                                }
-                                (processedPreview.parent as? android.view.ViewGroup)?.removeView(processedPreview)
-                                processedPreview
+                                (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
+                                yuvPreviewView
                             },
                             modifier = Modifier.fillMaxSize().graphicsLayer {
                                 scaleX = previewHandoffScale
