@@ -210,8 +210,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(zoomRatio = clamped) }
     }
 
-    fun selectRearLens(index: Int, targetZoom: Float, initialZoomRatio: Float? = null) {
-        if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
+    fun selectRearLens(
+        index: Int,
+        targetZoom: Float,
+        initialZoomRatio: Float? = null,
+        allowWhileRecording: Boolean = false
+    ) {
+        if ((_uiState.value.isRecording && !allowWhileRecording) || _uiState.value.isProcessingCapture) return
         val caps = _uiState.value.hardwareCaps
         val targetOpt = caps.rearLensOptions.getOrNull(index)
         val isLogicalSwitch = targetOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO"

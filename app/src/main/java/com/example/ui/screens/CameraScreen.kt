@@ -191,6 +191,7 @@ fun CameraScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val cameraEngine = remember { CameraEngine(context.applicationContext) }
+    val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
     val previewView = remember {
         PreviewView(context).apply {
@@ -216,10 +217,13 @@ fun CameraScreen(
         cameraEngine.updateLatestCameraUiState(state)
     }
 
-    LaunchedEffect(previewView, glLutPreviewView, yuvPreviewView, state.useGlLutPreview, state.isVideoActive) {
+    LaunchedEffect(
+        previewView, glLutPreviewView, yuvPreviewView,
+        state.useGlLutPreview, state.isVideoActive, instantPhotoPreviewActive
+    ) {
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
-            state.isVideoActive -> yuvPreviewView
+            state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> null
         }
@@ -326,6 +330,7 @@ fun CameraScreen(
         state.videoResolution,
         state.videoFrameRate,
         state.settings.videoStabilization,
+        state.settings.instantLensSwitchEnabled,
         state.activeLogProfile,
         state.activeLutPreset?.id,
         state.settings.proVideoLutEnabled,
@@ -370,7 +375,7 @@ fun CameraScreen(
         state.isFrontCamera,
         state.isRecording
     ) {
-        if (hasCameraPermission && !state.isRecording) {
+        if (hasCameraPermission) {
             cameraEngine.applyLiveControls(state)
         }
     }
@@ -567,6 +572,7 @@ fun CameraScreen(
                     previewView = previewView,
                     glLutPreviewView = glLutPreviewView,
                     yuvPreviewView = yuvPreviewView,
+                    instantPhotoPreviewActive = instantPhotoPreviewActive,
                     panoStripBitmap = panoStripBitmap,
                     backdropState = backdropState,
                     viewModel = viewModel,
@@ -641,6 +647,7 @@ private fun CameraMainViewport(
     previewView: PreviewView,
     glLutPreviewView: GlLutPreviewView,
     yuvPreviewView: YuvPreviewView,
+    instantPhotoPreviewActive: Boolean,
     panoStripBitmap: Bitmap?,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
@@ -745,7 +752,7 @@ private fun CameraMainViewport(
 
     fun retainCurrentPreviewFrame() {
         val textureView: TextureView? = when {
-            state.isVideoActive -> yuvPreviewView
+            state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> (0 until previewView.childCount)
                 .mapNotNull { index -> previewView.getChildAt(index) as? TextureView }
@@ -859,6 +866,24 @@ private fun CameraMainViewport(
             )
             return
         }
+
+        // The alternate lens is already live: swap its warmed Camera2 session/readers directly.
+        // This also permits the same handoff while recording; no recorder/session restart occurs.
+        if (cameraEngine.switchRearLensInstantly(index)) {
+            retainCurrentPreviewFrame()
+            viewModel.selectRearLens(
+                index,
+                targetLocalFinal,
+                initialZoomRatio = targetLocalFinal,
+                allowWhileRecording = true
+            )
+            pendingLensZoomTransition = null
+            startPreviewHandoffPulse()
+            return
+        }
+        // Never mutate the selected sensor if the camera HAL did not provide a ready standby
+        // stream during recording. The recorder must keep its current valid input.
+        if (latestState.isRecording) return
 
         val sourceMaxZoom = if (currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
             latestState.hardwareCaps.maxZoom
@@ -1177,7 +1202,7 @@ private fun CameraMainViewport(
                     }
             ) {
                 if (hasCameraPermission) {
-                    if (state.isVideoActive) {
+                    if (state.isVideoActive || instantPhotoPreviewActive) {
                         AndroidView(
                             factory = {
                                 (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)

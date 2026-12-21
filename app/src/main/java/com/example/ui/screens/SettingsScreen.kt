@@ -355,13 +355,13 @@ fun SettingsScreen(
                         )
                         SettingsDivider()
                         SettingsRowToggle(
-                            title = "Instant video lens switching",
-                            subtitle = "Pre-warm the rear main and ultra-wide cameras when simultaneous streaming is supported.",
-                            checked = settings.videoInstantLensSwitchEnabled,
+                            title = "Instant lens switching",
+                            subtitle = "Keep the main and ultra-wide cameras ready in Photo and Video when supported.",
+                            checked = settings.instantLensSwitchEnabled,
                             onCheckedChange = { v ->
-                                onUpdateSettings { it.copy(videoInstantLensSwitchEnabled = v) }
+                                onUpdateSettings { it.copy(instantLensSwitchEnabled = v) }
                             },
-                            testTag = "setting_video_instant_lens_switch"
+                            testTag = "setting_instant_lens_switch"
                         )
                     }
                 }

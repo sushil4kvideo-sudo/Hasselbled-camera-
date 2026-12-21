@@ -91,7 +91,7 @@ class SettingsRepository(private val context: Context) {
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             videoNoiseReductionLevel = (prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] ?: 2).coerceIn(0, 4),
             videoSharpnessLevel = (prefs[Keys.VIDEO_SHARPNESS_LEVEL] ?: 1).coerceIn(0, 4),
-            videoInstantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: false,
+            instantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: true,
             uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
             proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
             proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
@@ -140,7 +140,7 @@ class SettingsRepository(private val context: Context) {
                 hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             videoNoiseReductionLevel = (prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] ?: 2).coerceIn(0, 4),
             videoSharpnessLevel = (prefs[Keys.VIDEO_SHARPNESS_LEVEL] ?: 1).coerceIn(0, 4),
-            videoInstantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: false,
+            instantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: true,
                 uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
                 proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
                 proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
@@ -177,7 +177,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
             prefs[Keys.VIDEO_NOISE_REDUCTION_LEVEL] = next.videoNoiseReductionLevel.coerceIn(0, 4)
             prefs[Keys.VIDEO_SHARPNESS_LEVEL] = next.videoSharpnessLevel.coerceIn(0, 4)
-            prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] = next.videoInstantLensSwitchEnabled
+            prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] = next.instantLensSwitchEnabled
             prefs[Keys.UI_SCALE_PERCENT] = next.uiScalePercent.coerceIn(50, 150)
             prefs[Keys.PRO_VIDEO_LOG_PROFILE] = next.proVideoLogProfile
             prefs[Keys.PRO_VIDEO_10BIT_HEVC] = next.proVideo10BitHevc
