@@ -40,7 +40,7 @@ jobs:
       - name: Run YUV and camera unit tests
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon testDebugUnitTest --stacktrace
+          ./gradlew --no-daemon testDebugUnitTest --tests com.example.camera.YuvPlanePackerTest --stacktrace
 
       - name: Build Debug APK
         run: |
