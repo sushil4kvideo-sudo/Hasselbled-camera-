@@ -540,7 +540,13 @@ fun ZoomSelectorRow(
 
     val selectedOpt = rearLensOptions.getOrNull(selectedRearLensIndex)
     val activeItem = when {
-        selectedOpt?.isUltraWide == true -> items.firstOrNull { it.isUltraWide }
+        // A dedicated physical sensor remains the selected lens while its own local zoom changes.
+        // Do not falsely highlight the tele lens merely because the main sensor is digitally at 2x.
+        selectedOpt != null && selectedOpt.switchMethodLabel != "LOGICAL_ZOOM_RATIO" -> when {
+            selectedOpt.isUltraWide -> items.firstOrNull { it.isUltraWide }
+            selectedOpt.isTelephoto && teleOpt != null -> items.firstOrNull { it.lensIndex == teleOpt.index }
+            else -> items.firstOrNull { abs(it.zoomValue - 1.0f) < 0.05f }
+        }
         zoomRatio < 0.85f && items.any { it.isUltraWide } -> items.firstOrNull { it.isUltraWide }
         selectedOpt?.isTelephoto == true && teleOpt != null -> items.firstOrNull { it.lensIndex == teleOpt.index }
         zoomRatio >= 1.65f -> items.lastOrNull()
