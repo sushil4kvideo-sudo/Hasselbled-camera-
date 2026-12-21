@@ -121,6 +121,7 @@ import kotlinx.coroutines.launch
 import com.example.R
 import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
+import com.example.camera.InstantLensPreviewView
 import com.example.camera.LogProfile
 import com.example.camera.YuvPreviewView
 import com.example.camera.MasterControlMode
