@@ -137,6 +137,8 @@ import com.example.data.PrimaryMode
 import com.example.data.RearLensUiOption
 import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
+import com.example.ui.components.AiExposureTeachingPanel
+import com.example.ui.components.AiExposureViewfinderButton
 import com.example.ui.components.CameraInfoOverlay
 import com.example.ui.components.CompositionGridOverlay
 import com.example.ui.components.ExposureSliderPanel
@@ -190,6 +192,7 @@ fun CameraScreen(
     onRegisterShutterTrigger: (() -> Unit) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val learnedAiProfiles by viewModel.learnedAiProfiles.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -219,9 +222,17 @@ fun CameraScreen(
         state.isRecording,
         state.zoomRatio,
         state.selectedRearLensIndex,
-        state.isFrontCamera
+        state.isFrontCamera,
+        state.evValue,
+        state.flashMode,
+        state.hardwareCaps,
+        state.settings.aiAutoExposureEnabled
     ) {
         cameraEngine.updateLatestCameraUiState(state)
+    }
+
+    LaunchedEffect(learnedAiProfiles) {
+        cameraEngine.aiAeController.loadProfiles(learnedAiProfiles)
     }
 
     LaunchedEffect(
@@ -409,6 +420,36 @@ fun CameraScreen(
         }
     }
 
+    // Experimental ~5 FPS on-device AI Auto Exposure loop (Video modes only).
+    LaunchedEffect(
+        hasCameraPermission,
+        state.settings.aiAutoExposureEnabled,
+        state.isVideoActive,
+        cameraReadyEpoch
+    ) {
+        cameraEngine.configureAiAutoExposure(
+            enabled = hasCameraPermission && state.settings.aiAutoExposureEnabled,
+            state = latestState,
+            onDecision = viewModel::onAiExposureDecision
+        )
+        if (!state.settings.aiAutoExposureEnabled || !state.isVideoActive) {
+            if (latestState.aiAeTeachingActive) {
+                viewModel.cancelAiExposureTeaching()
+            }
+        }
+    }
+
+    var wasTeachingAiAe by remember { mutableStateOf(false) }
+    LaunchedEffect(state.aiAeTeachingActive, state.aiAeTeachingTargetEv) {
+        if (state.aiAeTeachingActive) {
+            wasTeachingAiAe = true
+            cameraEngine.setAiExposureTeachingOverride(state.aiAeTeachingTargetEv, latestState)
+        } else if (wasTeachingAiAe) {
+            wasTeachingAiAe = false
+            cameraEngine.setAiExposureTeachingOverride(null, latestState)
+        }
+    }
+
     // Push live LOG / LUT / Master Style / Portrait Face Beauty, Bokeh & Style updates with zero rebind
     LaunchedEffect(
         hasCameraPermission,
@@ -589,7 +630,9 @@ fun CameraScreen(
                     onCommitUiScale = viewModel::commitUiScalePercent,
                     onResetDefaults = viewModel::resetSettingsDefaults,
                     onBack = viewModel::closeSettings,
-                    lensDiagnosticReport = state.lastLensSwitchDiagnostic
+                    lensDiagnosticReport = state.lastLensSwitchDiagnostic,
+                    learnedAiExposureCount = state.aiAeLearnedCount,
+                    onClearLearnedAiExposures = viewModel::clearLearnedAiExposures
                 )
             } else {
                 CameraMainViewport(
@@ -1518,6 +1561,51 @@ private fun CameraMainViewport(
                                 onOpenLutPanel = { viewModel.togglePanel(ActivePanel.LUT_PANEL) }
                             )
                         }
+                    }
+
+                    // Small unobtrusive AI Auto Exposure teaching button in video viewfinder
+                    if (state.settings.aiAutoExposureEnabled && state.isVideoActive && !isVideoQualityOpen) {
+                        AiExposureViewfinderButton(
+                            isCorrectionActive = kotlin.math.abs(state.aiAeDeltaEv) >= 0.08f,
+                            isLearnedMatch = state.aiAeMatchedConfidence >= 0.72f,
+                            isTeachingActive = state.aiAeTeachingActive,
+                            onClick = {
+                                if (state.aiAeTeachingActive) {
+                                    viewModel.cancelAiExposureTeaching()
+                                } else {
+                                    viewModel.startAiExposureTeaching()
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(
+                                    top = if (isProVideo && !state.isRecording) 106.dp else 56.dp,
+                                    end = 10.dp
+                                )
+                        )
+
+                        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+                        val minEv = state.hardwareCaps.evMinIndex * evStep
+                        val maxEv = state.hardwareCaps.evMaxIndex * evStep
+                        AiExposureTeachingPanel(
+                            visible = state.aiAeTeachingActive,
+                            sceneLabel = state.aiAeSceneLabel,
+                            originalEv = state.aiAeTeachingOriginalEv,
+                            targetEv = state.aiAeTeachingTargetEv,
+                            minEv = minEv,
+                            maxEv = maxEv,
+                            onTargetEvChanged = viewModel::updateAiExposureTeachingTarget,
+                            onSave = {
+                                viewModel.saveAiExposureTeaching(
+                                    controller = cameraEngine.aiAeController,
+                                    lensKey = cameraEngine.activeLensKeyForAiAe(state)
+                                )
+                            },
+                            onCancel = viewModel::cancelAiExposureTeaching,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 16.dp, vertical = 78.dp)
+                        )
                     }
                 }
 

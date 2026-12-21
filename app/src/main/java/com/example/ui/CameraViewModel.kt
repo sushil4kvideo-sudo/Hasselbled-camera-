@@ -4,12 +4,17 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.camera.AiAutoExposureController
+import com.example.camera.AiExposureDecision
+import com.example.camera.AiExposureProfileCodec
+import com.example.camera.LearnedExposureProfile
 import com.example.camera.LogProfile
 import com.example.camera.LutRepository
 import com.example.camera.MasterControlMode
 import com.example.camera.MasterFormat
 import com.example.camera.MasterStyleRegistry
 import com.example.camera.NormalizedFaceRect
+import com.example.camera.SceneLightingFeatures
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraHardwareCaps
@@ -47,6 +52,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(CameraUiState(lutPresets = lutRepository.builtInPresets))
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
+    private val _learnedAiProfiles = MutableStateFlow<List<LearnedExposureProfile>>(emptyList())
+    val learnedAiProfiles: StateFlow<List<LearnedExposureProfile>> = _learnedAiProfiles.asStateFlow()
+
+    @Volatile private var latestAiFeatures: SceneLightingFeatures? = null
+    @Volatile private var teachingFeaturesSnapshot: SceneLightingFeatures? = null
+
     private var timerJob: Job? = null
     private var recordingTickerJob: Job? = null
     private var toastJob: Job? = null
@@ -55,6 +66,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { saved ->
                 _uiState.update { it.copy(settings = saved) }
+            }
+        }
+        viewModelScope.launch {
+            settingsRepo.aiExposureProfilesFlow.collect { encoded ->
+                val decoded = withContext(Dispatchers.Default) {
+                    AiExposureProfileCodec.decode(encoded)
+                }
+                _learnedAiProfiles.value = decoded
+                _uiState.update { it.copy(aiAeLearnedCount = decoded.size) }
             }
         }
         refreshLutPresets()
@@ -799,6 +819,116 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             settingsRepo.resetDefaults()
             showToast("Settings restored to defaults")
         }
+    }
+
+    // --- Experimental AI Auto Exposure & Manual Teaching ---
+
+    fun onAiExposureDecision(decision: AiExposureDecision) {
+        if (decision.features != null) {
+            latestAiFeatures = decision.features
+        }
+        _uiState.update { state ->
+            if (state.aiAeSceneLabel == decision.sceneLabel &&
+                kotlin.math.abs(state.aiAeDeltaEv - decision.smoothedDeltaEv) < 0.02f &&
+                kotlin.math.abs(state.aiAeMatchedConfidence - decision.matchedConfidence) < 0.02f
+            ) {
+                state
+            } else {
+                state.copy(
+                    aiAeSceneLabel = decision.sceneLabel,
+                    aiAeDeltaEv = decision.smoothedDeltaEv,
+                    aiAeMatchedConfidence = decision.matchedConfidence,
+                    aiAeHighlightRisk = decision.highlightRisk,
+                    aiAeShadowRisk = decision.shadowRisk
+                )
+            }
+        }
+    }
+
+    fun startAiExposureTeaching() {
+        val state = _uiState.value
+        val caps = state.hardwareCaps
+        if (caps.evMaxIndex <= caps.evMinIndex) {
+            showToast("Manual EV control is not supported on this lens")
+            return
+        }
+        val minEv = caps.evMinIndex * caps.evStep
+        val maxEv = caps.evMaxIndex * caps.evStep
+        val snapshot = latestAiFeatures
+        if (snapshot == null) {
+            showToast("Analyzing scene lighting… try again in a moment")
+            return
+        }
+        teachingFeaturesSnapshot = snapshot
+        val originalEv = state.evValue
+        val startingTarget = (originalEv + state.aiAeDeltaEv).coerceIn(minEv, maxEv)
+        _uiState.update {
+            it.copy(
+                activePanel = ActivePanel.NONE,
+                aiAeTeachingActive = true,
+                aiAeTeachingOriginalEv = originalEv,
+                aiAeTeachingTargetEv = startingTarget
+            )
+        }
+    }
+
+    fun updateAiExposureTeachingTarget(targetEv: Float) {
+        val caps = _uiState.value.hardwareCaps
+        val minEv = caps.evMinIndex * caps.evStep
+        val maxEv = caps.evMaxIndex * caps.evStep
+        _uiState.update {
+            it.copy(aiAeTeachingTargetEv = targetEv.coerceIn(minEv, maxEv))
+        }
+    }
+
+    fun cancelAiExposureTeaching() {
+        teachingFeaturesSnapshot = null
+        _uiState.update { it.copy(aiAeTeachingActive = false) }
+    }
+
+    fun saveAiExposureTeaching(controller: AiAutoExposureController, lensKey: String) {
+        val state = _uiState.value
+        val features = teachingFeaturesSnapshot ?: latestAiFeatures
+        if (features == null) {
+            cancelAiExposureTeaching()
+            return
+        }
+        val saved = controller.recordTeaching(
+            lensKey = lensKey,
+            features = features,
+            originalEv = state.aiAeTeachingOriginalEv,
+            targetEv = state.aiAeTeachingTargetEv,
+            nowMs = System.currentTimeMillis()
+        )
+        val all = controller.getProfiles()
+        _learnedAiProfiles.value = all
+        teachingFeaturesSnapshot = null
+        _uiState.update {
+            it.copy(
+                aiAeTeachingActive = false,
+                aiAeLearnedCount = all.size,
+                aiAeDeltaEv = saved.learnedDeltaEv,
+                aiAeSceneLabel = "Learned (100%)"
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.saveAiExposureProfiles(AiExposureProfileCodec.encode(all))
+        }
+        showToast("Saved exposure preference for similar lighting")
+    }
+
+    fun clearLearnedAiExposures() {
+        _learnedAiProfiles.value = emptyList()
+        _uiState.update {
+            it.copy(
+                aiAeLearnedCount = 0,
+                aiAeMatchedConfidence = 0f
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.clearAiExposureProfiles()
+        }
+        showToast("Cleared learned exposure preferences")
     }
 
     fun reorderPrimaryMode(fromIndex: Int, toIndex: Int) {

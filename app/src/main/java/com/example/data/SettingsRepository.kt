@@ -62,6 +62,8 @@ class SettingsRepository(private val context: Context) {
         val MASTER_AUTO_NIGHT = booleanPreferencesKey("master_auto_night")
         val PORTRAIT_FACE_BEAUTY = floatPreferencesKey("portrait_face_beauty_level")
         val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
+        val AI_AUTO_EXPOSURE_ENABLED = booleanPreferencesKey("ai_auto_exposure_enabled")
+        val AI_EXPOSURE_PROFILES_V1 = stringPreferencesKey("ai_exposure_profiles_v1")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data
@@ -121,8 +123,24 @@ class SettingsRepository(private val context: Context) {
             masterAutoNight = prefs[Keys.MASTER_AUTO_NIGHT] ?: false,
             portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f),
             portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
-                ?: com.example.camera.PortraitBokehStyle.NATURAL.name
+                ?: com.example.camera.PortraitBokehStyle.NATURAL.name,
+            aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false
         )
+    }
+
+    val aiExposureProfilesFlow: Flow<String> = context.cameraSettingsDataStore.data
+        .map { prefs -> prefs[Keys.AI_EXPOSURE_PROFILES_V1] ?: "" }
+
+    suspend fun saveAiExposureProfiles(encoded: String) {
+        context.cameraSettingsDataStore.edit { prefs ->
+            prefs[Keys.AI_EXPOSURE_PROFILES_V1] = encoded
+        }
+    }
+
+    suspend fun clearAiExposureProfiles() {
+        context.cameraSettingsDataStore.edit { prefs ->
+            prefs.remove(Keys.AI_EXPOSURE_PROFILES_V1)
+        }
     }
 
     suspend fun update(transform: (CameraSettings) -> CameraSettings) {
@@ -172,7 +190,8 @@ class SettingsRepository(private val context: Context) {
                 masterAutoNight = prefs[Keys.MASTER_AUTO_NIGHT] ?: false,
                 portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f),
                 portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
-                    ?: com.example.camera.PortraitBokehStyle.NATURAL.name
+                    ?: com.example.camera.PortraitBokehStyle.NATURAL.name,
+                aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -211,6 +230,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.MASTER_AUTO_NIGHT] = next.masterAutoNight
             prefs[Keys.PORTRAIT_FACE_BEAUTY] = next.portraitFaceBeautyLevel.coerceIn(0f, 1f)
             prefs[Keys.PORTRAIT_BOKEH_STYLE] = next.portraitBokehStyle
+            prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] = next.aiAutoExposureEnabled
         }
     }
 

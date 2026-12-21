@@ -140,5 +140,15 @@
     <string name="cd_pano_direction">Toggle panorama direction</string>
     <string name="cd_exit_submode">Exit mode</string>
     <string name="cd_pro_video_tools">Toggle LOG and LUT controls</string>
+
+    <!-- Experimental Features -->
+    <string name="settings_section_experimental">Experimental features</string>
+    <string name="settings_ai_auto_exposure">AI Auto Exposure</string>
+    <string name="settings_ai_auto_exposure_desc">Analyzes live lighting (~5 FPS) to recover blown highlights, gently lift shadows, and learn your preferred exposure locally.</string>
+    <string name="settings_ai_ae_clear_learned">Clear learned exposure preferences</string>
+    <string name="cd_ai_auto_exposure_teach">Teach AI Auto Exposure</string>
+    <string name="ai_ae_teach_title">Teach AI Exposure</string>
+    <string name="ai_ae_teach_save">Save</string>
+    <string name="ai_ae_teach_cancel">Cancel</string>
 </resources>
 

@@ -110,6 +110,8 @@ fun SettingsScreen(
     onResetDefaults: () -> Unit,
     onBack: () -> Unit,
     lensDiagnosticReport: String? = null,
+    learnedAiExposureCount: Int = 0,
+    onClearLearnedAiExposures: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -363,6 +365,63 @@ fun SettingsScreen(
                             },
                             testTag = "setting_instant_lens_switch"
                         )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+                SettingsSectionHeader(stringResource(R.string.settings_section_experimental))
+                SettingsGroupCard {
+                    SettingsRowToggle(
+                        title = stringResource(R.string.settings_ai_auto_exposure),
+                        subtitle = stringResource(R.string.settings_ai_auto_exposure_desc),
+                        checked = settings.aiAutoExposureEnabled,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(aiAutoExposureEnabled = v) } },
+                        testTag = "setting_ai_auto_exposure"
+                    )
+                    if (settings.aiAutoExposureEnabled || learnedAiExposureCount > 0) {
+                        SettingsDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = learnedAiExposureCount > 0) { onClearLearnedAiExposures() }
+                                .padding(horizontal = 18.dp, vertical = 14.dp)
+                                .testTag("setting_ai_ae_learned_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = stringResource(R.string.settings_ai_ae_clear_learned),
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.Normal,
+                                    fontSize = 15.sp,
+                                    color = if (learnedAiExposureCount > 0) PrimaryWhite else MutedGrey
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (learnedAiExposureCount == 0) {
+                                        "No saved lighting preferences yet"
+                                    } else if (learnedAiExposureCount == 1) {
+                                        "1 saved lighting preference stored on device"
+                                    } else {
+                                        "$learnedAiExposureCount saved lighting preferences stored on device"
+                                    },
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 12.5.sp,
+                                    color = MutedGrey
+                                )
+                            }
+                            if (learnedAiExposureCount > 0) {
+                                Text(
+                                    text = "Clear",
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    color = AccentOrange,
+                                    modifier = Modifier.testTag("setting_ai_ae_clear_button")
+                                )
+                            }
+                        }
                     }
                 }
 

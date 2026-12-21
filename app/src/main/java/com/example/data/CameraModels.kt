@@ -218,7 +218,9 @@ data class CameraSettings(
     // Portrait & Portrait Video Face Beauty (0.0 = OFF, 0.01..1.0 = adjustable natural smoothing)
     val portraitFaceBeautyLevel: Float = 0.0f,
     // Optical bokeh character (NATURAL or CREAMY)
-    val portraitBokehStyle: String = com.example.camera.PortraitBokehStyle.NATURAL.name
+    val portraitBokehStyle: String = com.example.camera.PortraitBokehStyle.NATURAL.name,
+    // Experimental on-device ~5 FPS intelligent auto exposure correction
+    val aiAutoExposureEnabled: Boolean = false
 )
 
 data class RearLensUiOption(
@@ -358,6 +360,16 @@ data class CameraUiState(
     val settings: CameraSettings = CameraSettings(),
     val lutPresets: List<LutPreset> = emptyList(),
     val processingLabel: String? = null,
+    // Experimental AI Auto Exposure & manual exposure teaching live state
+    val aiAeSceneLabel: String = "Normal AE",
+    val aiAeDeltaEv: Float = 0f,
+    val aiAeMatchedConfidence: Float = 0f,
+    val aiAeHighlightRisk: Float = 0f,
+    val aiAeShadowRisk: Float = 0f,
+    val aiAeTeachingActive: Boolean = false,
+    val aiAeTeachingOriginalEv: Float = 0f,
+    val aiAeTeachingTargetEv: Float = 0f,
+    val aiAeLearnedCount: Int = 0,
     val primaryModeOrder: List<PrimaryMode> = listOf(
         PrimaryMode.PRO,
         PrimaryMode.VIDEO,

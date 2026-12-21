@@ -770,7 +770,13 @@ class CustomVideoPipeline(private val context: Context) {
     private var pTexelSizeUniform = -1
     private var pLowLightUniform = -1
     private var pAdvancedDenoiseUniform = -1
+    private var pLumaSigmaUniform = -1
+    private var pLumaRadiusUniform = -1
+    private var pChromaDenoiseUniform = -1
+    private var pChromaSigmaUniform = -1
     private var pSharpnessUniform = -1
+    private var pSharpCoringUniform = -1
+    private var pSharpClampUniform = -1
     private var pEisOffsetUniform = -1
     private var pEisZoomInvUniform = -1
     private var pEisRotUniform = -1
@@ -846,7 +852,13 @@ class CustomVideoPipeline(private val context: Context) {
     private var fTexelSizeUniform = -1
     private var fLowLightUniform = -1
     private var fAdvancedDenoiseUniform = -1
+    private var fLumaSigmaUniform = -1
+    private var fLumaRadiusUniform = -1
+    private var fChromaDenoiseUniform = -1
+    private var fChromaSigmaUniform = -1
     private var fSharpnessUniform = -1
+    private var fSharpCoringUniform = -1
+    private var fSharpClampUniform = -1
     private var fColorMatrixModeUniform = -1
     private var fEisOffsetUniform = -1
     private var fEisZoomInvUniform = -1
@@ -897,8 +909,11 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var activeBeautyLevel: Float = 0.0f
     @Volatile private var activeBokehLevel: Float = 0.0f
     @Volatile private var activeBokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL
-    @Volatile private var activeVideoNoiseReduction: Float = 0.5f
-    @Volatile private var activeVideoSharpness: Float = 0.25f
+    @Volatile private var activeImageQualityParams: VideoImageQualityParams =
+        VideoImageQualityCurves.resolve(noiseReductionLevel = 2, sharpnessLevel = 1)
+    @Volatile var aiSceneSamplingEnabled: Boolean = false
+    @Volatile var onSceneFeaturesSampled: ((SceneLightingFeatures) -> Unit)? = null
+    @Volatile private var lastSceneSampleMs: Long = 0L
 
     private var encoderWidth = 1280
     private var encoderHeight = 720
@@ -1033,8 +1048,12 @@ class CustomVideoPipeline(private val context: Context) {
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         activeBokehStyle = bokehStyle
-        activeVideoNoiseReduction = videoNoiseReductionLevel.coerceIn(0, 4) / 4f
-        activeVideoSharpness = videoSharpnessLevel.coerceIn(0, 4) / 4f
+        activeImageQualityParams = VideoImageQualityCurves.resolve(videoNoiseReductionLevel, videoSharpnessLevel)
+        Log.i(
+            "[VIDEO_IQ]",
+            "startPreview NR=${activeImageQualityParams.noiseReductionLevel}(luma=${activeImageQualityParams.lumaDenoiseStrength},chroma=${activeImageQualityParams.chromaDenoiseStrength},r=${activeImageQualityParams.lumaRadiusPx}) " +
+                "SHARP=${activeImageQualityParams.sharpnessLevel}(amt=${activeImageQualityParams.sharpenAmount},clamp=${activeImageQualityParams.sharpenClamp})"
+        )
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
@@ -1181,8 +1200,16 @@ class CustomVideoPipeline(private val context: Context) {
 
     /** Update GPU video image quality live without recreating the encoder or camera session. */
     fun updateVideoImageQualitySettings(noiseReductionLevel: Int, sharpnessLevel: Int) {
-        activeVideoNoiseReduction = noiseReductionLevel.coerceIn(0, 4) / 4f
-        activeVideoSharpness = sharpnessLevel.coerceIn(0, 4) / 4f
+        val next = VideoImageQualityCurves.resolve(noiseReductionLevel, sharpnessLevel)
+        val prev = activeImageQualityParams
+        activeImageQualityParams = next
+        if (next != prev) {
+            Log.i(
+                "[VIDEO_IQ]",
+                "liveUpdate NR=${next.noiseReductionLevel}(luma=${next.lumaDenoiseStrength},chroma=${next.chromaDenoiseStrength},r=${next.lumaRadiusPx}) " +
+                    "SHARP=${next.sharpnessLevel}(amt=${next.sharpenAmount},clamp=${next.sharpenClamp})"
+            )
+        }
     }
 
     /**
@@ -1357,8 +1384,12 @@ class CustomVideoPipeline(private val context: Context) {
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         activeBokehStyle = bokehStyle
-        activeVideoNoiseReduction = videoNoiseReductionLevel.coerceIn(0, 4) / 4f
-        activeVideoSharpness = videoSharpnessLevel.coerceIn(0, 4) / 4f
+        activeImageQualityParams = VideoImageQualityCurves.resolve(videoNoiseReductionLevel, videoSharpnessLevel)
+        Log.i(
+            "[VIDEO_IQ]",
+            "prepareAndStart NR=${activeImageQualityParams.noiseReductionLevel}(luma=${activeImageQualityParams.lumaDenoiseStrength},chroma=${activeImageQualityParams.chromaDenoiseStrength},r=${activeImageQualityParams.lumaRadiusPx}) " +
+                "SHARP=${activeImageQualityParams.sharpnessLevel}(amt=${activeImageQualityParams.sharpenAmount},clamp=${activeImageQualityParams.sharpenClamp})"
+        )
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
@@ -1743,6 +1774,28 @@ class CustomVideoPipeline(private val context: Context) {
         slot.ingestStartNs = packStartNs
         slot.packDurationNs = System.nanoTime() - packStartNs
 
+        // Throttled ~5 FPS (200 ms) on-device AI Auto Exposure scene sampling directly from packed YUV.
+        // Zero overhead when AI Auto Exposure is disabled; ~0.05 ms strided read when active.
+        val sceneCallback = onSceneFeaturesSampled
+        if (aiSceneSamplingEnabled && sceneCallback != null) {
+            val nowMs = android.os.SystemClock.uptimeMillis()
+            if (lastSceneSampleMs == 0L || nowMs - lastSceneSampleMs >= AiAutoExposureController.ANALYSIS_INTERVAL_MS) {
+                lastSceneSampleMs = nowMs
+                val features = SceneFeatureExtractor.extractFromPackedYuvBuffers(
+                    yBuf = slot.yBuf,
+                    width = cropW,
+                    height = cropH,
+                    uvBuf = if (useSemiPlanar) slot.uvBuf else null,
+                    uBuf = if (!useSemiPlanar) slot.uBuf else null,
+                    vBuf = if (!useSemiPlanar) slot.vBuf else null,
+                    isNv12 = uvLayout == YuvPlanePacker.SemiPlanarLayout.NV12
+                )
+                if (features != null) {
+                    sceneCallback(features)
+                }
+            }
+        }
+
         // O(1) lock-free-style reference swap (~50 ns under lock!)
         val needSchedule: Boolean
         synchronized(slotLock) {
@@ -1986,8 +2039,15 @@ class CustomVideoPipeline(private val context: Context) {
 
         GLES20.glUniform2f(fTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
         GLES20.glUniform1f(fLowLightUniform, lowLightBoostStrength)
-        GLES20.glUniform1f(fAdvancedDenoiseUniform, activeVideoNoiseReduction)
-        GLES20.glUniform1f(fSharpnessUniform, activeVideoSharpness)
+        val iqF = activeImageQualityParams
+        GLES20.glUniform1f(fAdvancedDenoiseUniform, iqF.lumaDenoiseStrength)
+        if (fLumaSigmaUniform >= 0) GLES20.glUniform1f(fLumaSigmaUniform, iqF.lumaRangeSigma)
+        if (fLumaRadiusUniform >= 0) GLES20.glUniform1f(fLumaRadiusUniform, iqF.lumaRadiusPx)
+        if (fChromaDenoiseUniform >= 0) GLES20.glUniform1f(fChromaDenoiseUniform, iqF.chromaDenoiseStrength)
+        if (fChromaSigmaUniform >= 0) GLES20.glUniform1f(fChromaSigmaUniform, iqF.chromaRangeSigma)
+        GLES20.glUniform1f(fSharpnessUniform, iqF.sharpenAmount)
+        if (fSharpCoringUniform >= 0) GLES20.glUniform1f(fSharpCoringUniform, iqF.sharpenCoring)
+        if (fSharpClampUniform >= 0) GLES20.glUniform1f(fSharpClampUniform, iqF.sharpenClamp)
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
         GLES20.glUniform2f(fEisOffsetUniform, eis.offsetU, eis.offsetV)
         GLES20.glUniform1f(fEisZoomInvUniform, eis.zoomInv)
@@ -2342,11 +2402,30 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glUniform1i(pUvPackedModeUniform, frame.uvLayout.shaderMode)
                 GLES20.glUniform2f(pTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
                 GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
+                val iqP = activeImageQualityParams
                 if (pAdvancedDenoiseUniform >= 0) {
-                    GLES20.glUniform1f(pAdvancedDenoiseUniform, activeVideoNoiseReduction)
+                    GLES20.glUniform1f(pAdvancedDenoiseUniform, iqP.lumaDenoiseStrength)
+                }
+                if (pLumaSigmaUniform >= 0) {
+                    GLES20.glUniform1f(pLumaSigmaUniform, iqP.lumaRangeSigma)
+                }
+                if (pLumaRadiusUniform >= 0) {
+                    GLES20.glUniform1f(pLumaRadiusUniform, iqP.lumaRadiusPx)
+                }
+                if (pChromaDenoiseUniform >= 0) {
+                    GLES20.glUniform1f(pChromaDenoiseUniform, iqP.chromaDenoiseStrength)
+                }
+                if (pChromaSigmaUniform >= 0) {
+                    GLES20.glUniform1f(pChromaSigmaUniform, iqP.chromaRangeSigma)
                 }
                 if (pSharpnessUniform >= 0) {
-                    GLES20.glUniform1f(pSharpnessUniform, activeVideoSharpness)
+                    GLES20.glUniform1f(pSharpnessUniform, iqP.sharpenAmount)
+                }
+                if (pSharpCoringUniform >= 0) {
+                    GLES20.glUniform1f(pSharpCoringUniform, iqP.sharpenCoring)
+                }
+                if (pSharpClampUniform >= 0) {
+                    GLES20.glUniform1f(pSharpClampUniform, iqP.sharpenClamp)
                 }
                 if (pColorMatrixModeUniform >= 0) {
                     GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
@@ -3004,7 +3083,13 @@ class CustomVideoPipeline(private val context: Context) {
         pTexelSizeUniform = GLES20.glGetUniformLocation(processProgram, "uTexelSize")
         pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
         pAdvancedDenoiseUniform = GLES20.glGetUniformLocation(processProgram, "uAdvancedDenoise")
+        pLumaSigmaUniform = GLES20.glGetUniformLocation(processProgram, "uLumaRangeSigma")
+        pLumaRadiusUniform = GLES20.glGetUniformLocation(processProgram, "uLumaRadiusPx")
+        pChromaDenoiseUniform = GLES20.glGetUniformLocation(processProgram, "uChromaDenoise")
+        pChromaSigmaUniform = GLES20.glGetUniformLocation(processProgram, "uChromaRangeSigma")
         pSharpnessUniform = GLES20.glGetUniformLocation(processProgram, "uSharpnessStrength")
+        pSharpCoringUniform = GLES20.glGetUniformLocation(processProgram, "uSharpCoring")
+        pSharpClampUniform = GLES20.glGetUniformLocation(processProgram, "uSharpClamp")
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
         pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
         pEisZoomInvUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoomInv")
@@ -3085,7 +3170,13 @@ class CustomVideoPipeline(private val context: Context) {
         fTexelSizeUniform = GLES20.glGetUniformLocation(fusedProgram, "uTexelSize")
         fLowLightUniform = GLES20.glGetUniformLocation(fusedProgram, "uLowLightBoost")
         fAdvancedDenoiseUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdvancedDenoise")
+        fLumaSigmaUniform = GLES20.glGetUniformLocation(fusedProgram, "uLumaRangeSigma")
+        fLumaRadiusUniform = GLES20.glGetUniformLocation(fusedProgram, "uLumaRadiusPx")
+        fChromaDenoiseUniform = GLES20.glGetUniformLocation(fusedProgram, "uChromaDenoise")
+        fChromaSigmaUniform = GLES20.glGetUniformLocation(fusedProgram, "uChromaRangeSigma")
         fSharpnessUniform = GLES20.glGetUniformLocation(fusedProgram, "uSharpnessStrength")
+        fSharpCoringUniform = GLES20.glGetUniformLocation(fusedProgram, "uSharpCoring")
+        fSharpClampUniform = GLES20.glGetUniformLocation(fusedProgram, "uSharpClamp")
         fColorMatrixModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uColorMatrixMode")
         fEisOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisOffset")
         fEisZoomInvUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisZoomInv")
@@ -3462,7 +3553,7 @@ class CustomVideoPipeline(private val context: Context) {
          * 5. Edge-gated adaptive sharpening (sharpens genuine texture, never flat shadow noise)
          */
         private const val YUV_LOW_LIGHT_FRAGMENT_SHADER = """
-            precision mediump float;
+            precision highp float;
             uniform sampler2D uYTex;
             uniform sampler2D uUTex;
             uniform sampler2D uVTex;
@@ -3471,7 +3562,13 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uTexelSize;
             uniform float uLowLightBoost;
             uniform float uAdvancedDenoise;
+            uniform float uLumaRangeSigma;
+            uniform float uLumaRadiusPx;
+            uniform float uChromaDenoise;
+            uniform float uChromaRangeSigma;
             uniform float uSharpnessStrength;
+            uniform float uSharpCoring;
+            uniform float uSharpClamp;
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
@@ -3484,7 +3581,7 @@ class CustomVideoPipeline(private val context: Context) {
                 return dot(c, vec3(0.2126, 0.7152, 0.0722));
             }
 
-            vec3 sampleYuvAsRgb(vec2 uv) {
+            vec3 sampleYuvRaw(vec2 uv) {
                 float y = texture2D(uYTex, uv).r;
                 float u;
                 float v;
@@ -3500,6 +3597,13 @@ class CustomVideoPipeline(private val context: Context) {
                     u = texture2D(uUTex, uv).r - 0.5;
                     v = texture2D(uVTex, uv).r - 0.5;
                 }
+                return vec3(y, u, v);
+            }
+
+            vec3 yuvToRgb(vec3 yuv) {
+                float y = yuv.x;
+                float u = yuv.y;
+                float v = yuv.z;
                 vec3 rgb;
                 if (uColorMatrixMode == 0) {
                     // Full-range BT.709 (matches COLOR_STANDARD_BT709 + COLOR_RANGE_FULL)
@@ -3521,41 +3625,104 @@ class CustomVideoPipeline(private val context: Context) {
                                  pEis.x * uEisRot.y + pEis.y * uEisRot.x);
                 vec2 sampleCoord = (rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset;
                 sampleCoord = clamp(sampleCoord, vec2(0.001), vec2(0.999));
-                vec3 center = sampleYuvAsRgb(sampleCoord);
-                float cL = luma(center);
 
-                vec3 n1 = sampleYuvAsRgb(sampleCoord + vec2(uTexelSize.x, 0.0));
-                vec3 n2 = sampleYuvAsRgb(sampleCoord - vec2(uTexelSize.x, 0.0));
-                vec3 n3 = sampleYuvAsRgb(sampleCoord + vec2(0.0, uTexelSize.y));
-                vec3 n4 = sampleYuvAsRgb(sampleCoord - vec2(0.0, uTexelSize.y));
+                vec3 centerYuv = sampleYuvRaw(sampleCoord);
+                float cY = centerYuv.x;
+                float denoisedY = cY;
+                vec2 denoisedUv = centerYuv.yz;
 
-                // Shared four-tap neighbourhood supports adjustable NR and edge sharpness.
-                float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
-                float negInvDenom = -0.5 / (sigma * sigma);
-                float d1 = luma(n1) - cL;
-                float d2 = luma(n2) - cL;
-                float d3 = luma(n3) - cL;
-                float d4 = luma(n4) - cL;
-                float w1 = exp(d1 * d1 * negInvDenom);
-                float w2 = exp(d2 * d2 * negInvDenom);
-                float w3 = exp(d3 * d3 * negInvDenom);
-                float w4 = exp(d4 * d4 * negInvDenom);
-                vec3 bilateral = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) /
-                    (1.0 + w1 + w2 + w3 + w4);
-                vec3 denoised = mix(center, bilateral, clamp(uAdvancedDenoise, 0.0, 1.0));
+                // Dedicated 9-tap YUV-space luma bilateral denoise (shadow-adaptive, edge-preserving)
+                // and local min/max tracking for halo-free sharpening on denoised luma.
+                float yLocalMin = cY;
+                float yLocalMax = cY;
+                float yBlur = cY;
+
+                if (uAdvancedDenoise > 0.001 || uSharpnessStrength > 0.001) {
+                    vec2 step1 = uTexelSize * max(uLumaRadiusPx, 1.0);
+                    vec2 stepD = step1 * 0.7071;
+
+                    float y1 = texture2D(uYTex, clamp(sampleCoord + vec2(step1.x, 0.0), 0.001, 0.999)).r;
+                    float y2 = texture2D(uYTex, clamp(sampleCoord - vec2(step1.x, 0.0), 0.001, 0.999)).r;
+                    float y3 = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, step1.y), 0.001, 0.999)).r;
+                    float y4 = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, step1.y), 0.001, 0.999)).r;
+                    float y5 = texture2D(uYTex, clamp(sampleCoord + vec2(stepD.x, stepD.y), 0.001, 0.999)).r;
+                    float y6 = texture2D(uYTex, clamp(sampleCoord + vec2(-stepD.x, stepD.y), 0.001, 0.999)).r;
+                    float y7 = texture2D(uYTex, clamp(sampleCoord + vec2(stepD.x, -stepD.y), 0.001, 0.999)).r;
+                    float y8 = texture2D(uYTex, clamp(sampleCoord + vec2(-stepD.x, -stepD.y), 0.001, 0.999)).r;
+
+                    yLocalMin = min(cY, min(min(min(y1, y2), min(y3, y4)), min(min(y5, y6), min(y7, y8))));
+                    yLocalMax = max(cY, max(max(max(y1, y2), max(y3, y4)), max(max(y5, y6), max(y7, y8))));
+                    yBlur = (y1 + y2 + y3 + y4) * 0.15 + (y5 + y6 + y7 + y8) * 0.10;
+
+                    if (uAdvancedDenoise > 0.001) {
+                        float sigmaY = max(uLumaRangeSigma, 0.015) * mix(1.28, 0.72, smoothstep(0.06, 0.45, cY));
+                        float inv2SigY = -0.5 / (sigmaY * sigmaY);
+                        float d1 = y1 - cY; float w1 = exp(d1 * d1 * inv2SigY);
+                        float d2 = y2 - cY; float w2 = exp(d2 * d2 * inv2SigY);
+                        float d3 = y3 - cY; float w3 = exp(d3 * d3 * inv2SigY);
+                        float d4 = y4 - cY; float w4 = exp(d4 * d4 * inv2SigY);
+                        float d5 = y5 - cY; float w5 = 0.75 * exp(d5 * d5 * inv2SigY);
+                        float d6 = y6 - cY; float w6 = 0.75 * exp(d6 * d6 * inv2SigY);
+                        float d7 = y7 - cY; float w7 = 0.75 * exp(d7 * d7 * inv2SigY);
+                        float d8 = y8 - cY; float w8 = 0.75 * exp(d8 * d8 * inv2SigY);
+                        float wSum = 1.0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
+                        float yBilat = (cY + y1*w1 + y2*w2 + y3*w3 + y4*w4 + y5*w5 + y6*w6 + y7*w7 + y8*w8) / wSum;
+                        denoisedY = mix(cY, yBilat, clamp(uAdvancedDenoise, 0.0, 1.0));
+                    }
+                }
+
+                // Wider dedicated chroma (U/V) bilateral filter removes color blotch noise
+                // with zero waxy luminance softening and preserves crisp color edges.
+                if (uChromaDenoise > 0.001) {
+                    vec2 cStep = uTexelSize * (1.8 + uLumaRadiusPx * 1.15);
+                    float sigmaC = max(uChromaRangeSigma, 0.015);
+                    float inv2SigC = -0.5 / (sigmaC * sigmaC);
+                    float inv2SigL = -0.5 / (0.14 * 0.14);
+
+                    vec3 cs1 = sampleYuvRaw(clamp(sampleCoord + vec2(cStep.x, 0.0), 0.001, 0.999));
+                    vec3 cs2 = sampleYuvRaw(clamp(sampleCoord - vec2(cStep.x, 0.0), 0.001, 0.999));
+                    vec3 cs3 = sampleYuvRaw(clamp(sampleCoord + vec2(0.0, cStep.y), 0.001, 0.999));
+                    vec3 cs4 = sampleYuvRaw(clamp(sampleCoord - vec2(0.0, cStep.y), 0.001, 0.999));
+                    vec3 cs5 = sampleYuvRaw(clamp(sampleCoord + vec2(cStep.x, cStep.y) * 0.72, 0.001, 0.999));
+                    vec3 cs6 = sampleYuvRaw(clamp(sampleCoord + vec2(-cStep.x, cStep.y) * 0.72, 0.001, 0.999));
+                    vec3 cs7 = sampleYuvRaw(clamp(sampleCoord + vec2(cStep.x, -cStep.y) * 0.72, 0.001, 0.999));
+                    vec3 cs8 = sampleYuvRaw(clamp(sampleCoord + vec2(-cStep.x, -cStep.y) * 0.72, 0.001, 0.999));
+
+                    vec2 cUv = centerYuv.yz;
+                    vec2 dc1 = cs1.yz - cUv; float dl1 = cs1.x - cY; float cw1 = exp(dot(dc1, dc1)*inv2SigC + dl1*dl1*inv2SigL);
+                    vec2 dc2 = cs2.yz - cUv; float dl2 = cs2.x - cY; float cw2 = exp(dot(dc2, dc2)*inv2SigC + dl2*dl2*inv2SigL);
+                    vec2 dc3 = cs3.yz - cUv; float dl3 = cs3.x - cY; float cw3 = exp(dot(dc3, dc3)*inv2SigC + dl3*dl3*inv2SigL);
+                    vec2 dc4 = cs4.yz - cUv; float dl4 = cs4.x - cY; float cw4 = exp(dot(dc4, dc4)*inv2SigC + dl4*dl4*inv2SigL);
+                    vec2 dc5 = cs5.yz - cUv; float dl5 = cs5.x - cY; float cw5 = 0.75 * exp(dot(dc5, dc5)*inv2SigC + dl5*dl5*inv2SigL);
+                    vec2 dc6 = cs6.yz - cUv; float dl6 = cs6.x - cY; float cw6 = 0.75 * exp(dot(dc6, dc6)*inv2SigC + dl6*dl6*inv2SigL);
+                    vec2 dc7 = cs7.yz - cUv; float dl7 = cs7.x - cY; float cw7 = 0.75 * exp(dot(dc7, dc7)*inv2SigC + dl7*dl7*inv2SigL);
+                    vec2 dc8 = cs8.yz - cUv; float dl8 = cs8.x - cY; float cw8 = 0.75 * exp(dot(dc8, dc8)*inv2SigC + dl8*dl8*inv2SigL);
+
+                    float cwSum = 1.0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7 + cw8;
+                    vec2 uvBilat = (cUv + cs1.yz*cw1 + cs2.yz*cw2 + cs3.yz*cw3 + cs4.yz*cw4 +
+                        cs5.yz*cw5 + cs6.yz*cw6 + cs7.yz*cw7 + cs8.yz*cw8) / cwSum;
+                    denoisedUv = mix(cUv, uvBilat, clamp(uChromaDenoise, 0.0, 1.0));
+                }
+
+                // Halo-clamped Unsharp Mask computed on the DENOISED luma channel (never raw sensor noise).
+                float finalY = denoisedY;
+                if (uSharpnessStrength > 0.001) {
+                    float detail = denoisedY - yBlur;
+                    float gate = smoothstep(uSharpCoring, uSharpCoring * 2.5, abs(detail));
+                    float delta = clamp(detail * uSharpnessStrength * gate, -uSharpClamp, uSharpClamp);
+                    float lowBound = max(0.0, yLocalMin - uSharpClamp * 0.45);
+                    float highBound = min(1.0, yLocalMax + uSharpClamp * 0.45);
+                    finalY = clamp(denoisedY + delta, lowBound, highBound);
+                }
+
+                vec3 denoised = yuvToRgb(vec3(finalY, denoisedUv));
 
                 float tL = luma(denoised);
                 float darkWeight = 1.0 - smoothstep(0.04, 0.36, tL);
                 float shadowGain = 1.0 + darkWeight * uLowLightBoost * 0.42;
                 vec3 lifted = denoised * shadowGain;
                 vec3 protectedRgb = lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65);
-
-                vec3 localAverage = (n1 + n2 + n3 + n4) * 0.25;
-                vec3 highPass = center - localAverage;
-                float edgeMag = length(highPass);
-                float edgeGate = smoothstep(0.018, 0.12, edgeMag);
-                float sharpAmt = edgeGate * clamp(uSharpnessStrength, 0.0, 1.0) * 0.32;
-                vec3 result = clamp(protectedRgb + highPass * sharpAmt, 0.0, 1.0);                gl_FragColor = vec4(result, 1.0);
+                gl_FragColor = vec4(clamp(protectedRgb, 0.0, 1.0), 1.0);
             }
         """
 
@@ -3587,7 +3754,7 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
-        // Single-pass YUV -> ToneMap -> Sharpen -> Log -> 3D LUT shader (identical color science, zero FBO bandwidth!)
+        // Single-pass YUV -> YUV-NR -> Halo-clamped Sharpen -> ToneMap -> Log -> 3D LUT shader
         private const val YUV_FUSED_FRAGMENT_SHADER = """
             precision highp float;
             uniform sampler2D uYTex;
@@ -3599,7 +3766,13 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uTexelSize;
             uniform float uLowLightBoost;
             uniform float uAdvancedDenoise;
+            uniform float uLumaRangeSigma;
+            uniform float uLumaRadiusPx;
+            uniform float uChromaDenoise;
+            uniform float uChromaRangeSigma;
             uniform float uSharpnessStrength;
+            uniform float uSharpCoring;
+            uniform float uSharpClamp;
             uniform int uColorMatrixMode;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
@@ -3632,7 +3805,7 @@ class CustomVideoPipeline(private val context: Context) {
                 return dot(c, vec3(0.2126, 0.7152, 0.0722));
             }
 
-            vec3 sampleYuvAsRgbF(vec2 uv) {
+            vec3 sampleYuvRawF(vec2 uv) {
                 float y = texture2D(uYTex, uv).r;
                 float u;
                 float v;
@@ -3648,6 +3821,13 @@ class CustomVideoPipeline(private val context: Context) {
                     u = texture2D(uUTex, uv).r - 0.5;
                     v = texture2D(uVTex, uv).r - 0.5;
                 }
+                return vec3(y, u, v);
+            }
+
+            vec3 yuvToRgbF(vec3 yuv) {
+                float y = yuv.x;
+                float u = yuv.y;
+                float v = yuv.z;
                 vec3 rgb;
                 if (uColorMatrixMode == 0) {
                     rgb.r = y + 1.5748 * v;
@@ -3666,36 +3846,97 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
                                  pEis.x * uEisRot.y + pEis.y * uEisRot.x);
                 vec2 sampleCoord = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
-                vec3 center = sampleYuvAsRgbF(sampleCoord);
-                float cL = lumaF(center);
-                vec3 n1 = sampleYuvAsRgbF(sampleCoord + vec2(uTexelSize.x, 0.0));
-                vec3 n2 = sampleYuvAsRgbF(sampleCoord - vec2(uTexelSize.x, 0.0));
-                vec3 n3 = sampleYuvAsRgbF(sampleCoord + vec2(0.0, uTexelSize.y));
-                vec3 n4 = sampleYuvAsRgbF(sampleCoord - vec2(0.0, uTexelSize.y));
-                float sigma = mix(0.085, 0.032, smoothstep(0.06, 0.45, cL));
-                float negInvDenom = -0.5 / (sigma * sigma);
-                float d1 = lumaF(n1) - cL;
-                float d2 = lumaF(n2) - cL;
-                float d3 = lumaF(n3) - cL;
-                float d4 = lumaF(n4) - cL;
-                float w1 = exp(d1 * d1 * negInvDenom);
-                float w2 = exp(d2 * d2 * negInvDenom);
-                float w3 = exp(d3 * d3 * negInvDenom);
-                float w4 = exp(d4 * d4 * negInvDenom);
-                vec3 bilateral = (center + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) /
-                    (1.0 + w1 + w2 + w3 + w4);
-                vec3 denoised = mix(center, bilateral, clamp(uAdvancedDenoise, 0.0, 1.0));
+
+                vec3 centerYuv = sampleYuvRawF(sampleCoord);
+                float cY = centerYuv.x;
+                float denoisedY = cY;
+                vec2 denoisedUv = centerYuv.yz;
+
+                float yLocalMin = cY;
+                float yLocalMax = cY;
+                float yBlur = cY;
+
+                if (uAdvancedDenoise > 0.001 || uSharpnessStrength > 0.001) {
+                    vec2 step1 = uTexelSize * max(uLumaRadiusPx, 1.0);
+                    vec2 stepD = step1 * 0.7071;
+
+                    float y1 = texture2D(uYTex, clamp(sampleCoord + vec2(step1.x, 0.0), 0.001, 0.999)).r;
+                    float y2 = texture2D(uYTex, clamp(sampleCoord - vec2(step1.x, 0.0), 0.001, 0.999)).r;
+                    float y3 = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, step1.y), 0.001, 0.999)).r;
+                    float y4 = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, step1.y), 0.001, 0.999)).r;
+                    float y5 = texture2D(uYTex, clamp(sampleCoord + vec2(stepD.x, stepD.y), 0.001, 0.999)).r;
+                    float y6 = texture2D(uYTex, clamp(sampleCoord + vec2(-stepD.x, stepD.y), 0.001, 0.999)).r;
+                    float y7 = texture2D(uYTex, clamp(sampleCoord + vec2(stepD.x, -stepD.y), 0.001, 0.999)).r;
+                    float y8 = texture2D(uYTex, clamp(sampleCoord + vec2(-stepD.x, -stepD.y), 0.001, 0.999)).r;
+
+                    yLocalMin = min(cY, min(min(min(y1, y2), min(y3, y4)), min(min(y5, y6), min(y7, y8))));
+                    yLocalMax = max(cY, max(max(max(y1, y2), max(y3, y4)), max(max(y5, y6), max(y7, y8))));
+                    yBlur = (y1 + y2 + y3 + y4) * 0.15 + (y5 + y6 + y7 + y8) * 0.10;
+
+                    if (uAdvancedDenoise > 0.001) {
+                        float sigmaY = max(uLumaRangeSigma, 0.015) * mix(1.28, 0.72, smoothstep(0.06, 0.45, cY));
+                        float inv2SigY = -0.5 / (sigmaY * sigmaY);
+                        float d1 = y1 - cY; float w1 = exp(d1 * d1 * inv2SigY);
+                        float d2 = y2 - cY; float w2 = exp(d2 * d2 * inv2SigY);
+                        float d3 = y3 - cY; float w3 = exp(d3 * d3 * inv2SigY);
+                        float d4 = y4 - cY; float w4 = exp(d4 * d4 * inv2SigY);
+                        float d5 = y5 - cY; float w5 = 0.75 * exp(d5 * d5 * inv2SigY);
+                        float d6 = y6 - cY; float w6 = 0.75 * exp(d6 * d6 * inv2SigY);
+                        float d7 = y7 - cY; float w7 = 0.75 * exp(d7 * d7 * inv2SigY);
+                        float d8 = y8 - cY; float w8 = 0.75 * exp(d8 * d8 * inv2SigY);
+                        float wSum = 1.0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
+                        float yBilat = (cY + y1*w1 + y2*w2 + y3*w3 + y4*w4 + y5*w5 + y6*w6 + y7*w7 + y8*w8) / wSum;
+                        denoisedY = mix(cY, yBilat, clamp(uAdvancedDenoise, 0.0, 1.0));
+                    }
+                }
+
+                if (uChromaDenoise > 0.001) {
+                    vec2 cStep = uTexelSize * (1.8 + uLumaRadiusPx * 1.15);
+                    float sigmaC = max(uChromaRangeSigma, 0.015);
+                    float inv2SigC = -0.5 / (sigmaC * sigmaC);
+                    float inv2SigL = -0.5 / (0.14 * 0.14);
+
+                    vec3 cs1 = sampleYuvRawF(clamp(sampleCoord + vec2(cStep.x, 0.0), 0.001, 0.999));
+                    vec3 cs2 = sampleYuvRawF(clamp(sampleCoord - vec2(cStep.x, 0.0), 0.001, 0.999));
+                    vec3 cs3 = sampleYuvRawF(clamp(sampleCoord + vec2(0.0, cStep.y), 0.001, 0.999));
+                    vec3 cs4 = sampleYuvRawF(clamp(sampleCoord - vec2(0.0, cStep.y), 0.001, 0.999));
+                    vec3 cs5 = sampleYuvRawF(clamp(sampleCoord + vec2(cStep.x, cStep.y) * 0.72, 0.001, 0.999));
+                    vec3 cs6 = sampleYuvRawF(clamp(sampleCoord + vec2(-cStep.x, cStep.y) * 0.72, 0.001, 0.999));
+                    vec3 cs7 = sampleYuvRawF(clamp(sampleCoord + vec2(cStep.x, -cStep.y) * 0.72, 0.001, 0.999));
+                    vec3 cs8 = sampleYuvRawF(clamp(sampleCoord + vec2(-cStep.x, -cStep.y) * 0.72, 0.001, 0.999));
+
+                    vec2 cUv = centerYuv.yz;
+                    vec2 dc1 = cs1.yz - cUv; float dl1 = cs1.x - cY; float cw1 = exp(dot(dc1, dc1)*inv2SigC + dl1*dl1*inv2SigL);
+                    vec2 dc2 = cs2.yz - cUv; float dl2 = cs2.x - cY; float cw2 = exp(dot(dc2, dc2)*inv2SigC + dl2*dl2*inv2SigL);
+                    vec2 dc3 = cs3.yz - cUv; float dl3 = cs3.x - cY; float cw3 = exp(dot(dc3, dc3)*inv2SigC + dl3*dl3*inv2SigL);
+                    vec2 dc4 = cs4.yz - cUv; float dl4 = cs4.x - cY; float cw4 = exp(dot(dc4, dc4)*inv2SigC + dl4*dl4*inv2SigL);
+                    vec2 dc5 = cs5.yz - cUv; float dl5 = cs5.x - cY; float cw5 = 0.75 * exp(dot(dc5, dc5)*inv2SigC + dl5*dl5*inv2SigL);
+                    vec2 dc6 = cs6.yz - cUv; float dl6 = cs6.x - cY; float cw6 = 0.75 * exp(dot(dc6, dc6)*inv2SigC + dl6*dl6*inv2SigL);
+                    vec2 dc7 = cs7.yz - cUv; float dl7 = cs7.x - cY; float cw7 = 0.75 * exp(dot(dc7, dc7)*inv2SigC + dl7*dl7*inv2SigL);
+                    vec2 dc8 = cs8.yz - cUv; float dl8 = cs8.x - cY; float cw8 = 0.75 * exp(dot(dc8, dc8)*inv2SigC + dl8*dl8*inv2SigL);
+
+                    float cwSum = 1.0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7 + cw8;
+                    vec2 uvBilat = (cUv + cs1.yz*cw1 + cs2.yz*cw2 + cs3.yz*cw3 + cs4.yz*cw4 +
+                        cs5.yz*cw5 + cs6.yz*cw6 + cs7.yz*cw7 + cs8.yz*cw8) / cwSum;
+                    denoisedUv = mix(cUv, uvBilat, clamp(uChromaDenoise, 0.0, 1.0));
+                }
+
+                float finalY = denoisedY;
+                if (uSharpnessStrength > 0.001) {
+                    float detail = denoisedY - yBlur;
+                    float gate = smoothstep(uSharpCoring, uSharpCoring * 2.5, abs(detail));
+                    float delta = clamp(detail * uSharpnessStrength * gate, -uSharpClamp, uSharpClamp);
+                    float lowBound = max(0.0, yLocalMin - uSharpClamp * 0.45);
+                    float highBound = min(1.0, yLocalMax + uSharpClamp * 0.45);
+                    finalY = clamp(denoisedY + delta, lowBound, highBound);
+                }
+
+                vec3 denoised = yuvToRgbF(vec3(finalY, denoisedUv));
 
                 float tL = lumaF(denoised);
                 float darkWeight = 1.0 - smoothstep(0.04, 0.36, tL);
                 vec3 lifted = denoised * (1.0 + darkWeight * uLowLightBoost * 0.42);
-                vec3 protectedRgb = lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65);
-
-                vec3 localAverage = (n1 + n2 + n3 + n4) * 0.25;
-                vec3 highPass = center - localAverage;
-                float edgeGate = smoothstep(0.018, 0.12, length(highPass));
-                float sharpAmt = edgeGate * clamp(uSharpnessStrength, 0.0, 1.0) * 0.32;
-                vec3 workRgb = clamp(protectedRgb + highPass * sharpAmt, 0.0, 1.0);
+                vec3 workRgb = clamp(lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65), 0.0, 1.0);
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
                 vec3 finalRgb = logRgb;

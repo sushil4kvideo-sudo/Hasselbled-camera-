@@ -119,6 +119,12 @@ class CameraEngine(private val context: Context) {
     private val masterRawCapture = MasterRawCapture(context)
     private val lutRepository = LutRepository(context)
     private val gyroTracker = GyroMotionTracker(context)
+    val aiAeController = AiAutoExposureController()
+    @Volatile private var aiAeEnabled = false
+    @Volatile private var activeAiEvDelta = 0f
+    @Volatile private var teachingOverrideEv: Float? = null
+    @Volatile private var lastAppliedEvIdx: Int? = null
+    @Volatile private var aiAeDecisionCallback: ((AiExposureDecision) -> Unit)? = null
     private val yuvAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ProCamYuvAnalyzer").apply { priority = Thread.NORM_PRIORITY + 1 }
     }
@@ -437,6 +443,125 @@ class CameraEngine(private val context: Context) {
     /** Apply Video NR and sharpness live to both the preview and active recording shader. */
     fun updateVideoImageQualitySettings(noiseReductionLevel: Int, sharpnessLevel: Int) {
         yuvVideoPipeline.updateVideoImageQualitySettings(noiseReductionLevel, sharpnessLevel)
+    }
+
+    /** Returns a stable per-lens identifier for learned AI Auto Exposure profiles. */
+    fun activeLensKeyForAiAe(state: CameraUiState? = latestCameraUiState): String {
+        val s = state ?: return "rear_main"
+        if (s.isFrontCamera) return "front"
+        val opt = s.hardwareCaps.rearLensOptions.getOrNull(s.selectedRearLensIndex)
+        return when {
+            opt?.isUltraWide == true -> "rear_ultrawide"
+            opt?.isTelephoto == true -> "rear_tele"
+            else -> "rear_main"
+        }
+    }
+
+    /** Enables or disables the on-device ~5 FPS AI Auto Exposure loop and restores normal AE cleanly when off. */
+    fun configureAiAutoExposure(
+        enabled: Boolean,
+        state: CameraUiState,
+        onDecision: ((AiExposureDecision) -> Unit)?
+    ) {
+        val wasEnabled = aiAeEnabled
+        aiAeEnabled = enabled && state.isVideoActive
+        aiAeDecisionCallback = onDecision
+        yuvVideoPipeline.aiSceneSamplingEnabled = aiAeEnabled
+
+        if (aiAeEnabled) {
+            yuvVideoPipeline.onSceneFeaturesSampled = { features ->
+                handleAiAeSceneSample(features)
+            }
+        } else {
+            yuvVideoPipeline.onSceneFeaturesSampled = null
+            if (wasEnabled || activeAiEvDelta != 0f || teachingOverrideEv != null) {
+                aiAeController.resetState()
+                activeAiEvDelta = 0f
+                teachingOverrideEv = null
+                lastAppliedEvIdx = null
+                applyLiveControls(state)
+                onDecision?.invoke(AiExposureDecision(sceneLabel = "Normal AE"))
+            }
+        }
+    }
+
+    /** Temporarily overrides hardware EV while the user previews their manual teaching choice live. */
+    fun setAiExposureTeachingOverride(targetEv: Float?, state: CameraUiState) {
+        teachingOverrideEv = targetEv
+        lastAppliedEvIdx = null
+        applyLiveControls(state)
+    }
+
+    private fun effectiveEvValue(state: CameraUiState): Float {
+        teachingOverrideEv?.let { return it }
+        return if (aiAeEnabled && state.isVideoActive) {
+            state.evValue + activeAiEvDelta
+        } else {
+            state.evValue
+        }
+    }
+
+    private fun handleAiAeSceneSample(features: SceneLightingFeatures) {
+        if (!aiAeEnabled || teachingOverrideEv != null) return
+        val state = latestCameraUiState ?: return
+        if (!state.isVideoActive) return
+        val caps = state.hardwareCaps
+        val evStep = caps.evStep.takeIf { it > 0f } ?: 0.33f
+        val minEv = caps.evMinIndex * evStep
+        val maxEv = caps.evMaxIndex * evStep
+        val lensKey = activeLensKeyForAiAe(state)
+
+        val decision = aiAeController.analyze(
+            features = features,
+            lensKey = lensKey,
+            baseManualEv = state.evValue,
+            minEv = minEv,
+            maxEv = maxEv
+        )
+        activeAiEvDelta = decision.smoothedDeltaEv
+
+        val targetEv = (state.evValue + decision.smoothedDeltaEv).coerceIn(minEv, maxEv)
+        val evIdx = if (caps.evMaxIndex > caps.evMinIndex) {
+            (targetEv / evStep).roundToInt().coerceIn(caps.evMinIndex, caps.evMaxIndex)
+        } else {
+            0
+        }
+
+        val shouldApplyHw = caps.evMaxIndex > caps.evMinIndex && evIdx != lastAppliedEvIdx
+        val cb = aiAeDecisionCallback
+        zoomDispatchHandler.post {
+            if (!aiAeEnabled || teachingOverrideEv != null) return@post
+            if (shouldApplyHw) {
+                lastAppliedEvIdx = evIdx
+                val liveState = latestCameraUiState ?: state
+                applyExposureIndexOnly(liveState, evIdx)
+            }
+            cb?.invoke(decision)
+        }
+    }
+
+    private fun applyExposureIndexOnly(state: CameraUiState, evIdx: Int) {
+        val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
+            (state.isVideoActive && state.flashMode == FlashMode.ON)
+        when {
+            nativeVideoRecorder.isActive -> {
+                nativeVideoRecorder.applyControls(evIdx, torchOn, state.zoomRatio)
+            }
+            usingNativeCam2Session -> {
+                specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)
+            }
+            else -> {
+                val cam = camera ?: return
+                val evState = cam.cameraInfo.exposureState
+                if (evState.isExposureCompensationSupported) {
+                    val clamped = evIdx.coerceIn(
+                        evState.exposureCompensationRange.lower,
+                        evState.exposureCompensationRange.upper
+                    )
+                    runCatching { cam.cameraControl.setExposureCompensationIndex(clamped) }
+                }
+            }
+        }
     }
 
     fun refreshLensReport() {
@@ -2689,8 +2814,9 @@ class CameraEngine(private val context: Context) {
 
         if (nativeVideoRecorder.isActive) {
             val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
-            val evIdx = (state.evValue / evStep).roundToInt()
+            val evIdx = (effectiveEvValue(state) / evStep).roundToInt()
                 .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+            lastAppliedEvIdx = evIdx
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
             nativeVideoRecorder.applyControls(evIdx, torchOn, state.zoomRatio)
@@ -2707,8 +2833,9 @@ class CameraEngine(private val context: Context) {
                 return
             }
             val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
-            val evIdx = (state.evValue / evStep).roundToInt()
+            val evIdx = (effectiveEvValue(state) / evStep).roundToInt()
                 .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+            lastAppliedEvIdx = evIdx
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
             if (specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)) {
@@ -2747,8 +2874,9 @@ class CameraEngine(private val context: Context) {
         val evState = cam.cameraInfo.exposureState
         if (evState.isExposureCompensationSupported) {
             val step = evState.exposureCompensationStep.toFloat().takeIf { it > 0f } ?: 0.33f
-            val idx = (state.evValue / step).roundToInt()
+            val idx = (effectiveEvValue(state) / step).roundToInt()
                 .coerceIn(evState.exposureCompensationRange.lower, evState.exposureCompensationRange.upper)
+            lastAppliedEvIdx = idx
             runCatching { cam.cameraControl.setExposureCompensationIndex(idx) }
         }
 
@@ -2928,13 +3056,15 @@ class CameraEngine(private val context: Context) {
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
             )
+            // Keep HAL NR/edge minimal so the user's selected GPU Video NR and Sharpness
+            // levels control the actual image output cleanly without double-processing.
             builder.setCaptureRequestOption(
                 CaptureRequest.NOISE_REDUCTION_MODE,
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             )
             builder.setCaptureRequestOption(
                 CaptureRequest.EDGE_MODE,
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                CaptureRequest.EDGE_MODE_OFF
             )
         }
 
