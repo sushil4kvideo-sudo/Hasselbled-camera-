@@ -1383,6 +1383,11 @@ class Camera2SpecialCapture(private val context: Context) {
                         appendLine("The session configured, but no valid Surface remained for a repeating request.")
                     }
                     runCatching { session.close() }
+                    if (mgcEisRequested) {
+                        markMgcEisUnavailable(
+                            "MGC EIS+ unavailable: Camera2 lost its repeating output surface before recording started."
+                        )
+                    }
                     stopNativeYuvVideoSession()
                     onError("Preview Surface became unavailable before Camera2 repeating request")
                     return
@@ -1471,6 +1476,11 @@ class Camera2SpecialCapture(private val context: Context) {
                     appendLine(t.stackTraceToString())
                 }
                 Log.e(yuvTag, "setRepeatingRequest failed on native Camera2 session", t)
+                if (mgcEisRequested) {
+                    markMgcEisUnavailable(
+                        "MGC EIS+ unavailable: Camera2 rejected the repeating request: ${t.javaClass.simpleName}: ${t.localizedMessage}"
+                    )
+                }
                 stopNativeYuvVideoSession()
                 onError(t.localizedMessage ?: "Failed starting Camera2 physical stream")
             }
@@ -1500,6 +1510,12 @@ class Camera2SpecialCapture(private val context: Context) {
                 "Camera2 HAL configureFailed: logical=$logicalId physical=${requestedPhysicalId ?: "none"} " +
                     "preview=$previewState yuv=$yuvState jpeg=$jpegState"
             )
+            if (mgcEisRequested) {
+                markMgcEisUnavailable(
+                    "MGC EIS+ unavailable: Camera2 HAL rejected the stream configuration. " +
+                        "logical=$logicalId physical=${requestedPhysicalId ?: "none"} preview=$previewState yuv=$yuvState jpeg=$jpegState"
+                )
+            }
             stopNativeYuvVideoSession()
             onError(
                 "Camera2 HAL rejected physical stream configuration " +
