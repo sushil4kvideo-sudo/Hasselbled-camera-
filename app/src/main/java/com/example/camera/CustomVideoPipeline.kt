@@ -217,12 +217,23 @@ object YuvCropCalculator {
  * Pure, JVM-testable single source of truth for Camera2 sensor -> upright display rotation
  * and optional horizontal selfie mirroring. Matches [PortraitMaskMath.fillTensorFromPackedYuv].
  *
- * - Default front preview is NON-mirrored (`mirrorPreview = false`).
- * - When `mirrorPreview = true`, mirroring happens in upright display space BEFORE un-rotating
- *   back to raw sensor coordinates, preventing upside-down flips or double mirroring.
+ * - When `mirrorPreview = true`, the live front preview is mirrored in upright display space.
+ * - The recorded output uses the equivalent source-axis flip for its MP4 orientation metadata,
+ *   so portrait and landscape clips are mirrored horizontally after playback rotation.
  */
 object PreviewTransformMath {
     fun normalizeDegrees(degrees: Int): Int = ((degrees % 360) + 360) % 360
+
+    /**
+     * Selects the raw encoder axis that becomes horizontal after MP4 orientation metadata
+     * rotates the encoded frame. A quarter-turn maps display-horizontal to source-vertical.
+     */
+    fun encoderMirrorAxesForDisplayHorizontal(rotationDegrees: Int): Pair<Boolean, Boolean> =
+        if (normalizeDegrees(rotationDegrees) == 90 || normalizeDegrees(rotationDegrees) == 270) {
+            false to true
+        } else {
+            true to false
+        }
 
     fun computeOrientationHint(
         sensorOrientation: Int,
@@ -243,10 +254,11 @@ object PreviewTransformMath {
         sx: Float,
         sy: Float,
         rotationDegrees: Int,
-        mirrorX: Boolean
+        mirrorX: Boolean,
+        mirrorY: Boolean = false
     ): Pair<Float, Float> {
         val ux = if (mirrorX) 1f - sx else sx
-        val uy = 1f - sy
+        val uy = if (mirrorY) sy else 1f - sy
         return when (normalizeDegrees(rotationDegrees)) {
             90 -> uy to ux
             180 -> (1f - ux) to uy
@@ -260,10 +272,11 @@ object PreviewTransformMath {
         yuvX: Float,
         yuvY: Float,
         rotationDegrees: Int,
-        mirrorX: Boolean
+        mirrorX: Boolean,
+        mirrorY: Boolean = false
     ): Pair<Float, Float> {
         val ux = if (mirrorX) 1f - yuvX else yuvX
-        val uy = yuvY
+        val uy = if (mirrorY) 1f - yuvY else yuvY
         return when (normalizeDegrees(rotationDegrees)) {
             90 -> uy to (1f - ux)
             180 -> (1f - ux) to (1f - uy)
@@ -794,6 +807,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bEisOffsetUniform = -1
     private var bEisZoomInvUniform = -1
     private var bMirrorXUniform = -1
+    private var bMirrorYUniform = -1
     private var bCropScaleUniform = -1
 
     // Fused single-pass YUV -> ToneMap -> Sharpen -> Log -> 3D LUT shader locations
@@ -814,6 +828,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fRotationUniform = -1
     private var fCropScaleUniform = -1
     private var fMirrorXUniform = -1
+    private var fMirrorYUniform = -1
     private var fLutTexUniform = -1
     private var fLogModeUniform = -1
     private var fUseBt2020Uniform = -1
@@ -1821,6 +1836,7 @@ class CustomVideoPipeline(private val context: Context) {
         }
         GLES20.glUniform1i(bRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (bMirrorXUniform >= 0) GLES20.glUniform1f(bMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
+        if (bMirrorYUniform >= 0) GLES20.glUniform1f(bMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("pass2_blit")
     }
@@ -1860,6 +1876,7 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
         if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
+        if (fMirrorYUniform >= 0) GLES20.glUniform1f(fMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
 
         GLES20.glUniform1i(fLogModeUniform, activeLogProfile.shaderMode)
         GLES20.glUniform1f(fUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
@@ -2760,6 +2777,7 @@ class CustomVideoPipeline(private val context: Context) {
         bTexelSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uTexelSize")
         bRotationUniform = GLES20.glGetUniformLocation(blitProgram, "uRotationDegrees")
         bMirrorXUniform = GLES20.glGetUniformLocation(blitProgram, "uMirrorX")
+        bMirrorYUniform = GLES20.glGetUniformLocation(blitProgram, "uMirrorY")
         bCropScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uCropScale")
         bMaskTexUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskTex")
         bMaskValidUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskValid")
@@ -2786,6 +2804,7 @@ class CustomVideoPipeline(private val context: Context) {
         fRotationUniform = GLES20.glGetUniformLocation(fusedProgram, "uRotationDegrees")
         fCropScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uCropScale")
         fMirrorXUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorX")
+        fMirrorYUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorY")
         fLutTexUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutTex")
         fLogModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uLogMode")
         fUseBt2020Uniform = GLES20.glGetUniformLocation(fusedProgram, "uUseBt2020")
@@ -3237,6 +3256,7 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec2 aYuvTexCoord;
             uniform int uRotationDegrees;
             uniform float uMirrorX;
+            uniform float uMirrorY;
             uniform vec2 uCropScale;
             varying vec2 vYuvCoord;
             void main() {
@@ -3244,7 +3264,7 @@ class CustomVideoPipeline(private val context: Context) {
                 // Crop in final/display coordinates before applying the sensor-to-display rotation.
                 vec2 outputUv = (aYuvTexCoord - vec2(0.5)) * uCropScale + vec2(0.5);
                 float ux = (uMirrorX > 0.5) ? (1.0 - outputUv.x) : outputUv.x;
-                float uy = outputUv.y;
+                float uy = (uMirrorY > 0.5) ? (1.0 - outputUv.y) : outputUv.y;
                 vec2 uv;
                 if (uRotationDegrees == 90) {
                     uv = vec2(uy, 1.0 - ux);
