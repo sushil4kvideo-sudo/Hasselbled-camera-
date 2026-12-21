@@ -644,6 +644,7 @@ class CameraEngine(private val context: Context) {
                         videoStabilizationEnabled = isVideo &&
                             state.settings.videoStabilization &&
                             activeRearLens.supportsVideoStabilization,
+                        initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
                         includeYuvInRepeatingRequest = false,
@@ -1042,6 +1043,7 @@ class CameraEngine(private val context: Context) {
                             targetFps = fps,
                             displayRotationDegrees = displayRot,
                             pipeline = yuvVideoPipeline,
+                            initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
                             // Digital EIS+ is applied inside the shared GPU shader using gyro motion.
                             // Do not stack HAL EIS crop on top of the software stabilization crop.
                             videoStabilizationEnabled = false,
