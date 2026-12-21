@@ -1444,9 +1444,34 @@ class CameraEngine(private val context: Context) {
     ) {
         _instantPhotoPreviewActive.value = true
         _instantNativePreviewVisible.value = false
+
+        fun fallbackToCameraX(detail: String) {
+            Log.w(lensTag, "Instant Photo dual-preview unavailable; falling back to CameraX Photo: $detail")
+            _instantPhotoPreviewActive.value = false
+            _instantNativePreviewVisible.value = false
+            scope.launch {
+                runCatching { specialCapture.stopNativeYuvVideoSession() }
+                usingNativeCam2Session = false
+                activeNativeRearLens = null
+                bindCamera(
+                    lifecycleOwner = latestLifecycleOwner ?: return@launch,
+                    previewView = latestPreviewView ?: return@launch,
+                    state = state.copy(
+                        settings = state.settings.copy(instantLensSwitchEnabled = false)
+                    ),
+                    onCapsDiscovered = onCapsCallback ?: return@launch,
+                    onError = onError,
+                    glLutPreviewView = latestGlLutPreviewView,
+                    yuvPreviewView = latestYuvPreviewView,
+                    onFacesDetected = onFacesDetectedCallback,
+                    onCameraReady = onCameraReady
+                )
+            }
+        }
+
         scope.launch {
             runCatching { unbindCameraXAndAwaitRelease(provider) }
-                .onFailure { Log.w(lensTag, "CameraX release before shared Photo YUV preview: ${it.message}") }
+                .onFailure { Log.w(lensTag, "CameraX release before instant Photo surfaces: ${it.message}") }
             camera = null
             preview = null
             imageCapture = null
@@ -1462,144 +1487,81 @@ class CameraEngine(private val context: Context) {
             releaseYuvPreviewSurface()
             gyroTracker.stop()
 
-            val displayRot = rotationEnumToDegrees(previewView.display?.rotation ?: Surface.ROTATION_0)
-            val sensorId = lens.physicalId ?: lens.cameraId
-            val orientationHint = computeOrientationHint(sensorId, false, displayRot)
-            previewView.provideOutputSurface { surface, outWidth, outHeight ->
-                latestYuvPreviewSurface = surface
-                latestYuvPreviewWidth = outWidth
-                latestYuvPreviewHeight = outHeight
-                latestYuvPreviewState = state
-                latestYuvPreviewLens = lens
-                latestYuvPreviewConfig = primaryConfig
-                latestYuvPreviewFps = 30
-                latestYuvPreviewOrientationHint = orientationHint
-                latestYuvPreviewDisplayRotation = displayRot
-                boundYuvPreviewProcessingKey = buildYuvPreviewProcessingKey(state)
+            val displayRot = rotationEnumToDegrees(
+                latestPreviewView?.display?.rotation
+                    ?: previewView.display?.rotation
+                    ?: Surface.ROTATION_0
+            )
+            prepareInstantLensPreviewSurfaces(
+                primaryLens = lens,
+                standbyLens = standbyPair.first,
+                state = state,
+                displayRotationEnum = latestPreviewView?.display?.rotation
+                    ?: previewView.display?.rotation
+                    ?: Surface.ROTATION_0
+            ) { primaryPreviewSurface, standbyPreviewSurface ->
+                if (primaryPreviewSurface?.isValid != true || standbyPreviewSurface?.isValid != true) {
+                    fallbackToCameraX("One or both native preview SurfaceTextures are unavailable")
+                    return@prepareInstantLensPreviewSurfaces
+                }
 
-                yuvVideoPipeline.startPreview(
-                    width = primaryConfig.width,
-                    height = primaryConfig.height,
-                    fps = 30,
-                    previewSurface = surface,
-                    previewWidth = outWidth,
-                    previewHeight = outHeight,
-                    previewRotationDegrees = orientationHint,
-                    isFrontCamera = false,
-                    lowLightBoost = false,
-                    logProfile = LogProfile.OFF,
-                    bakedLutData = null,
-                    bakedLutName = null,
-                    bakedLutIntensity = 0f,
-                    beautyLevel = 0f,
-                    bokehLevel = 0f,
-                    cameraId = lens.cameraId,
-                    physicalId = lens.physicalId,
-                    gyroTracker = null,
-                    enableGyroEis = false,
-                    focalLengthPx = primaryConfig.width *
-                        (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
-                    mirrorPreview = false,
-                    videoNoiseReductionLevel = 0,
-                    videoSharpnessLevel = 0,
-                    onReady = {
-                        prepareInstantLensPreviewSurfaces(
-                            primaryLens = lens,
-                            standbyLens = standbyPair.first,
-                            state = state,
-                            displayRotationEnum = previewView.display?.rotation ?: Surface.ROTATION_0
-                        ) { primaryPreviewSurface, standbyPreviewSurface ->
-                            specialCapture.startNativeYuvVideoSession(
-                            lens = lens,
-                            previewSurface = primaryPreviewSurface,
-                            standbyPreviewSurface = standbyPreviewSurface,
-                            yuvWidth = primaryConfig.width,
-                            yuvHeight = primaryConfig.height,
-                            targetFps = 30,
-                            displayRotationDegrees = displayRot,
-                            pipeline = yuvVideoPipeline,
-                            includeYuvOutput = true,
-                            includeStandbyYuvOutput = false,
-                            includeJpegOutput = true,
-                            includeYuvInRepeatingRequest = true,
-                            useRecordTemplate = false,
-                            videoStabilizationEnabled = false,
-                            initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
-                            standbyLens = standbyPair.first,
-                            standbyYuvWidth = standbyPair.second.width,
-                            standbyYuvHeight = standbyPair.second.height,
-                            onStandbyReady = {
-                                Log.i(lensTag, "Instant Photo standby ready: ${standbyPair.first.identityKey}")
-                                lastPhotoCaptureInfo = "Instant Camera2 Photo · main + ultra-wide streams ready"
-                                onCapsDiscovered(queryHardwareCapsNative(activeNativeRearLens ?: lens))
-                            },
-                            onStandbyError = { detail ->
-                                Log.w(lensTag, "Instant Photo standby unavailable; active preview remains usable: $detail")
-                            },
-                            onActivePhysicalId = { physicalId -> activePhysicalIdVerified = physicalId },
-                            onStarted = {
-                                usingNativeCam2Session = true
-                                activeNativeRearLens = lens
-                                setInstantNativePreviewSource(lens)
-                                activeLensRouteLabel = "Camera2-YUV-Photo (${lens.physicalId ?: lens.cameraId})"
-                                lastLensSwitchError = null
-                                boundLensKey = targetLensKey
-                                boundIsVideo = false
-                                boundAspectRatio = state.effectiveAspectRatio
-                                boundVideoRes = state.videoResolution
-                                boundVideoFps = state.videoFrameRate
-                                boundVideoStabilization = state.settings.videoStabilization
-                                boundHiRes = false
-                                boundUseGlLut = false
-                                boundPortraitActive = false
-                                boundNativeSurfaceMode = null
-                                boundTimeLapseIntervalSec = null
-                                boundMirrorSelfie = state.settings.mirrorSelfie
-                                boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
-                                lastYuvStageLabel = "Shared YUV Photo preview active"
-                                lastPhotoCaptureInfo = if (specialCapture.isInstantYuvInputReady()) {
-                                    "Instant Photo lens switching ready · main + ultra-wide streams active"
-                                } else {
-                                    "Photo YUV preview active · preparing ultra-wide standby"
-                                }
-                                val liveState = latestCameraUiState ?: state
-                                applyLiveControls(liveState)
-                                onCapsDiscovered(queryHardwareCapsNative(lens))
-                                onCameraReady?.invoke()
-                            },
-                            onError = { detail ->
-                                Log.e(lensTag, "Instant Photo Camera2 session rejected: $detail")
-                                usingNativeCam2Session = false
-                                activeNativeRearLens = null
-                                _instantPhotoPreviewActive.value = false
-                                yuvVideoPipeline.stopPreview()
-                                releaseYuvPreviewSurface()
-                                // Re-enter the normal Photo binding path once, without changing the
-                                // persisted preference, so devices rejecting concurrent streams still work.
-                                scope.launch {
-                                    bindCamera(
-                                        lifecycleOwner = latestLifecycleOwner ?: return@launch,
-                                        previewView = latestPreviewView ?: return@launch,
-                                        state = state.copy(
-                                            settings = state.settings.copy(instantLensSwitchEnabled = false)
-                                        ),
-                                        onCapsDiscovered = onCapsCallback ?: return@launch,
-                                        onError = onError,
-                                        glLutPreviewView = latestGlLutPreviewView,
-                                        yuvPreviewView = latestYuvPreviewView,
-                                        onFacesDetected = onFacesDetectedCallback,
-                                        onCameraReady = onCameraReady
-                                    )
-                                }
-                            }
-                        )
+                // Photo mode uses two independent PRIVATE preview outputs and two JPEG readers.
+                // There is no reason to run a standby YUV stream while the user is taking photos.
+                // Video mode keeps both YUV readers because its active sensor is also the encoder input.
+                specialCapture.startNativeYuvVideoSession(
+                    lens = lens,
+                    previewSurface = primaryPreviewSurface,
+                    standbyPreviewSurface = standbyPreviewSurface,
+                    yuvWidth = primaryConfig.width,
+                    yuvHeight = primaryConfig.height,
+                    targetFps = 30,
+                    displayRotationDegrees = displayRot,
+                    pipeline = null,
+                    includeYuvOutput = false,
+                    includeStandbyYuvOutput = false,
+                    includeJpegOutput = true,
+                    includeYuvInRepeatingRequest = false,
+                    useRecordTemplate = false,
+                    videoStabilizationEnabled = false,
+                    initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
+                    standbyLens = standbyPair.first,
+                    standbyYuvWidth = standbyPair.second.width,
+                    standbyYuvHeight = standbyPair.second.height,
+                    onStandbyReady = {
+                        if (specialCapture.isInstantYuvInputReady()) {
+                            Log.i(lensTag, "Oppo-style Photo dual preview ready: main + ultra-wide + JPEG")
+                            lastPhotoCaptureInfo =
+                                "Instant Photo · main + ultra-wide preview and JPEG streams ready"
+                            onCapsDiscovered(queryHardwareCapsNative(activeNativeRearLens ?: lens))
+                            onCameraReady?.invoke()
                         }
                     },
-                    onError = { detail ->
-                        Log.e(lensTag, "Instant Photo YUV renderer failed: $detail")
-                        _instantPhotoPreviewActive.value = false
-                        onError(detail)
-                    }
+                    onStandbyError = { detail -> fallbackToCameraX(detail) },
+                    onActivePhysicalId = { physicalId -> activePhysicalIdVerified = physicalId },
+                    onStarted = {
+                        usingNativeCam2Session = true
+                        activeNativeRearLens = lens
+                        setInstantNativePreviewSource(lens)
+                        activeLensRouteLabel = "Camera2-DualPreview-Photo (${lens.physicalId ?: lens.cameraId})"
+                        lastLensSwitchError = null
+                        boundLensKey = targetLensKey
+                        boundIsVideo = false
+                        boundAspectRatio = state.effectiveAspectRatio
+                        boundVideoRes = state.videoResolution
+                        boundVideoFps = state.videoFrameRate
+                        boundVideoStabilization = state.settings.videoStabilization
+                        boundHiRes = false
+                        boundUseGlLut = false
+                        boundPortraitActive = false
+                        boundNativeSurfaceMode = null
+                        boundTimeLapseIntervalSec = null
+                        boundMirrorSelfie = state.settings.mirrorSelfie
+                        boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+                        lastYuvStageLabel = "Native dual TextureView Photo preview active"
+                        lastPhotoCaptureInfo = "Photo preview active · warming ultra-wide JPEG session"
+                        applyLiveControls(latestCameraUiState ?: state)
+                    },
+                    onError = { detail -> fallbackToCameraX(detail) }
                 )
             }
         }
