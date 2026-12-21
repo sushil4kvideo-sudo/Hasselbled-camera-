@@ -578,6 +578,10 @@ private fun CameraMainViewport(
     val isPro = state.isProActive
     val isMoreSheet = state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null
     val selectedZoomLens = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+    var zoomInputValue by remember { mutableStateOf(state.zoomRatio) }
+    LaunchedEffect(state.zoomRatio, state.selectedRearLensIndex, state.isFrontCamera) {
+        zoomInputValue = state.zoomRatio
+    }
     val effectiveZoomMin = if (
         !state.isFrontCamera &&
         selectedZoomLens != null &&
@@ -596,6 +600,7 @@ private fun CameraMainViewport(
     var previewHandoffJob by remember { mutableStateOf<Job?>(null) }
 
     fun applyZoomFrame(zoom: Float) {
+        zoomInputValue = zoom
         viewModel.setZoomRatio(zoom)
         cameraEngine.applyLiveZoom(zoom)
     }
@@ -686,6 +691,17 @@ private fun CameraMainViewport(
             handoffLogZoomDelta = 0f
         }
 
+        // If the preset belongs to the already-active sensor there is no lens rebind and
+        // therefore no camera-ready callback to wait for. Animate that digital zoom immediately.
+        if (index == state.selectedRearLensIndex) {
+            if (option?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+                runZoomStopAnimation(state.zoomRatio, targetZoom, animationMin, animationMax)
+            } else {
+                runZoomStopAnimation(state.zoomRatio, 1.0f, 1.0f, animationMax)
+            }
+            return
+        }
+
         // Hold the matched field-of-view on the destination sensor until CameraX/Camera2
         // confirms its repeating preview is live. Only then animate to the final zoom stop.
         viewModel.selectRearLens(index, targetZoom, initialZoomRatio = targetLocalStart)
@@ -706,7 +722,6 @@ private fun CameraMainViewport(
         }
     }
 
-    val latestZoomForPinch = rememberUpdatedState(state.zoomRatio)
     val latestZoomInput = rememberUpdatedState<(Float) -> Unit> { ratio ->
         applyZoomFromUser(ratio)
     }
@@ -868,7 +883,12 @@ private fun CameraMainViewport(
                     .pointerInput(Unit) {
                         detectTransformGestures { _, _, zoomChange, _ ->
                             if (zoomChange != 1f) {
-                                latestZoomInput.value(latestZoomForPinch.value * zoomChange)
+                                val nextZoom = (zoomInputValue * zoomChange).coerceIn(
+                                    effectiveZoomMin,
+                                    state.hardwareCaps.maxZoom.coerceAtLeast(effectiveZoomMin)
+                                )
+                                zoomInputValue = nextZoom
+                                latestZoomInput.value(nextZoom)
                             }
                         }
                     }
