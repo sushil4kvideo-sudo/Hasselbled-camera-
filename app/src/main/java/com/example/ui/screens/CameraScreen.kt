@@ -188,6 +188,10 @@ fun CameraScreen(
     val yuvPreviewView = remember { YuvPreviewView(context) }
     cameraEngine.setYuvPreviewView(yuvPreviewView)
 
+    LaunchedEffect(state.isVideoActive, state.isRecording) {
+        cameraEngine.updateLatestCameraUiState(state)
+    }
+
     LaunchedEffect(previewView, glLutPreviewView, yuvPreviewView, state.useGlLutPreview, state.isVideoActive) {
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
