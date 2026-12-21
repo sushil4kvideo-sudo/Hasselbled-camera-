@@ -2665,7 +2665,11 @@ class CameraEngine(private val context: Context) {
         val c2Control = runCatching { Camera2CameraControl.from(cam.cameraControl) }.getOrNull() ?: return
         val builder = CaptureRequestOptions.Builder()
 
-        if (state.isVideoActive && state.settings.videoStabilization && caps.supportsVideoStabilization) {
+        if (state.isVideoActive && state.settings.videoStabilization &&
+            !gyroTracker.isActive && caps.supportsVideoStabilization
+        ) {
+            // CameraX/Camera2 fallback: hardware EIS is enabled only when the shared GPU
+            // gyro path did not register. Never compound HAL crop with shader EIS.
             builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
