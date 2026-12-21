@@ -69,6 +69,7 @@ import com.example.data.PhotoOrientation
 import com.example.data.SettingsTab
 import com.example.data.VolumeAction
 import com.example.ui.components.BackArrowIcon
+import com.example.ui.components.CameraLensDiagnosticsDialog
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.DarkButtonBg
 import com.example.ui.theme.InterFontFamily
@@ -88,7 +89,8 @@ private enum class ActiveSettingsDialog {
     FORMATS,
     PRESERVE_SETTINGS,
     VOLUME_ACTION,
-    PHOTO_ORIENTATION
+    PHOTO_ORIENTATION,
+    LENS_DIAGNOSTICS
 }
 
 /**
@@ -105,6 +107,7 @@ fun SettingsScreen(
     onCommitUiScale: (Int) -> Unit = { percent -> onUpdateSettings { it.copy(uiScalePercent = percent) } },
     onResetDefaults: () -> Unit,
     onBack: () -> Unit,
+    lensDiagnosticReport: String? = null,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -268,6 +271,17 @@ fun SettingsScreen(
                             testTag = "setting_quick_launch"
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(22.dp))
+                    SettingsSectionHeader("Diagnostics")
+                    SettingsGroupCard {
+                        SettingsRowValue(
+                            title = "Lens diagnostics",
+                            value = if (lensDiagnosticReport.isNullOrBlank()) "No report yet" else "View report",
+                            onClick = { activeDialog = ActiveSettingsDialog.LENS_DIAGNOSTICS },
+                            testTag = "setting_lens_diagnostics"
+                        )
+                    }
                 } else {
                     SettingsSectionHeader(stringResource(R.string.settings_section_photo))
                     SettingsGroupCard {
@@ -403,6 +417,13 @@ fun SettingsScreen(
                     onUpdateSettings { it.copy(photoOrientation = PhotoOrientation.entries[idx]) }
                     activeDialog = ActiveSettingsDialog.NONE
                 },
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.LENS_DIAGNOSTICS -> {
+            CameraLensDiagnosticsDialog(
+                report = lensDiagnosticReport?.takeIf { it.isNotBlank() }
+                    ?: "No lens diagnostic report has been captured yet. The latest Camera2 lens-switch report will appear here after a diagnostic event.",
                 onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
             )
         }
