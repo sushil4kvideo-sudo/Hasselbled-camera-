@@ -110,6 +110,7 @@ import com.example.ui.theme.ProDividerColor
 import com.example.ui.theme.PureBlack
 import com.example.ui.theme.SubtleWhite
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import kotlin.math.atan2
 import com.example.ui.theme.TickMajorColor
 import com.example.ui.theme.TickMinorColor
@@ -629,7 +630,15 @@ fun ZoomArcDialContent(
             .pointerInput(logMin, logMax, majorZoomValues) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    dialLogZoom.stop()
+                    // One conflated worker handles all pointer deltas. It always snaps to the
+                    // newest dial position and cannot accumulate one coroutine per touch event.
+                    val dragUpdateChannel = Channel<Float>(Channel.CONFLATED)
+                    scope.launch {
+                        dialLogZoom.stop()
+                        for (targetLog in dragUpdateChannel) {
+                            dialLogZoom.snapTo(targetLog)
+                        }
+                    }
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
 
@@ -681,7 +690,7 @@ fun ZoomArcDialContent(
                                 val deltaLog = RotatingZoomDialMath.logZoomDeltaFromArcDrag(dx, tickRadiusPx)
                                 localLogZoom = (localLogZoom + deltaLog).coerceIn(logMin, logMax)
                                 val targetSnap = localLogZoom
-                                dialLogZoom.snapTo(targetSnap)
+                                dragUpdateChannel.trySend(targetSnap)
                                 emitZoomFromLog(targetSnap)
                             }
                         }
@@ -744,6 +753,7 @@ fun ZoomArcDialContent(
                             }
                         }
                     } finally {
+                        dragUpdateChannel.close()
                         isUserDragging = false
                     }
                 }
