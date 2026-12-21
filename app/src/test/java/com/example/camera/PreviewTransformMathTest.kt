@@ -36,7 +36,7 @@ class PreviewTransformMathTest {
     @Test
     fun blitAndFusedShaders_matchForAllRotationsAndMirrorStates() {
         val rotations = listOf(0, 90, 180, 270)
-        val mirrorStates = listOf(false, true)
+        val mirrorStates = listOf(false to false, false to true, true to false, true to true)
         val testPoints = listOf(
             0.0f to 1.0f, // top-left of screen
             1.0f to 1.0f, // top-right of screen
@@ -47,13 +47,13 @@ class PreviewTransformMathTest {
         )
 
         for (rot in rotations) {
-            for (mirror in mirrorStates) {
+            for ((mirrorX, mirrorY) in mirrorStates) {
                 for ((sx, sy) in testPoints) {
-                    val (fboU, fboV) = PreviewTransformMath.mapScreenToFboUv(sx, sy, rot, mirror)
-                    val (yuvU, yuvV) = PreviewTransformMath.mapYuvTexCoord(sx, 1f - sy, rot, mirror)
+                    val (fboU, fboV) = PreviewTransformMath.mapScreenToFboUv(sx, sy, rot, mirrorX, mirrorY)
+                    val (yuvU, yuvV) = PreviewTransformMath.mapYuvTexCoord(sx, 1f - sy, rot, mirrorX, mirrorY)
                     // FBO stores GL Y-up (fboV = 1 - yuvV), raw YUV texture stores row-0 at V=0
-                    assertEquals("rot=$rot mirror=$mirror pt=($sx,$sy) U", yuvU, fboU, 1e-5f)
-                    assertEquals("rot=$rot mirror=$mirror pt=($sx,$sy) V", 1f - yuvV, fboV, 1e-5f)
+                    assertEquals("rot=$rot mirrorX=$mirrorX mirrorY=$mirrorY pt=($sx,$sy) U", yuvU, fboU, 1e-5f)
+                    assertEquals("rot=$rot mirrorX=$mirrorX mirrorY=$mirrorY pt=($sx,$sy) V", 1f - yuvV, fboV, 1e-5f)
                 }
             }
         }
