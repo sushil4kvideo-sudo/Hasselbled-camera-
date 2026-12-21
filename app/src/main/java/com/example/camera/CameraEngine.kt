@@ -1206,7 +1206,7 @@ class CameraEngine(private val context: Context) {
                                 boundTimeLapseIntervalSec = null
                                 lastYuvStageLabel = "YUV GPU viewfinder active"
                                 lastVideoPipelineStatus =
-                                    "Live YUV ${config.width}x${config.height} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
+                                    "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
                                 // The YUV video route bypasses CameraX's normal bind completion.
                                 // Reapply the latest zoom/EV/torch to the now-active native session
                                 // before notifying Compose that the destination lens is ready.
@@ -1503,8 +1503,10 @@ class CameraEngine(private val context: Context) {
         val bokeh = if (isPortraitVideo) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
 
         yuvVideoPipeline.startPreview(
-            width = config.width,
-            height = config.height,
+            // Render the viewfinder with the same crop/aspect as the selected recording output.
+            // The Camera2 ImageReader below still receives the verified native YUV input size.
+            width = config.outputWidth,
+            height = config.outputHeight,
             fps = fps,
             previewSurface = surface,
             previewWidth = outWidth,
