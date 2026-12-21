@@ -201,14 +201,6 @@ class Camera2SpecialCapture(private val context: Context) {
         stopNativeYuvVideoSession()
         lastNativeSessionFailureDetails = null
 
-        val usePhysicalRouting = lens.physicalId != null &&
-            !lens.isStandalonePublic &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
-            lens.physicalId
-        } else {
-            lens.cameraId
-        }
         val standbyOpenId = standbyLens?.let { candidate ->
             if (candidate.physicalId != null && candidate.isStandalonePublic) candidate.physicalId
             else candidate.cameraId
@@ -227,6 +219,14 @@ class Camera2SpecialCapture(private val context: Context) {
                         (candidate.physicalId == null || candidate.physicalId in physicalIds)
                 }.getOrDefault(false)
         } == true
+        // When both sensors are children of the same logical camera, keep the logical parent
+        // device open and route each preview/YUV/JPEG output to its physical camera ID.
+        val openCameraId = if (sameLogicalPhysicalPair) lens.cameraId
+            else if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId
+            else lens.cameraId
+        val usePhysicalRouting = lens.physicalId != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            (!lens.isStandalonePublic || sameLogicalPhysicalPair)
         // Oppo-style persistent dual-device mode: try any independently addressable rear
         // camera pair. CameraManager's concurrent list is advisory; vendor HALs may still
         // support a pair omitted from that list. A rejected standby open never tears down primary.
@@ -447,7 +447,6 @@ class Camera2SpecialCapture(private val context: Context) {
                                 if (!standbyUsesSeparateDevice && standbyPreviewSurface?.isValid == true) {
                                     outputConfigs.add(OutputConfiguration(standbyPreviewSurface).apply {
                                         effectiveStandby?.physicalId
-                                            ?.takeIf { !effectiveStandby.isStandalonePublic }
                                             ?.let(::setPhysicalCameraId)
                                     })
                                 }
@@ -462,14 +461,12 @@ class Camera2SpecialCapture(private val context: Context) {
                                     standbyReader?.let { secondaryYuvReader ->
                                         outputConfigs.add(OutputConfiguration(secondaryYuvReader.surface).apply {
                                             effectiveStandby?.physicalId
-                                                ?.takeIf { !effectiveStandby.isStandalonePublic }
                                                 ?.let(::setPhysicalCameraId)
                                         })
                                     }
                                     standbyJpegReader?.let { secondaryJpegReader ->
                                         outputConfigs.add(OutputConfiguration(secondaryJpegReader.surface).apply {
                                             effectiveStandby?.physicalId
-                                                ?.takeIf { !effectiveStandby.isStandalonePublic }
                                                 ?.let(::setPhysicalCameraId)
                                         })
                                     }
