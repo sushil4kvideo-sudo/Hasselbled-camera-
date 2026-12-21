@@ -521,11 +521,33 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             try {
                 var lastPhysReported: String? = null
+                // A repeating request must contain at least one valid output target. In Photo
+                // preview the YUV ImageReader is a session-only compatibility output, so the
+                // TextureView surface is the sole repeating target. Re-check it here because
+                // PreviewView can invalidate its TextureView while CameraX is being unbound.
+                val validPreviewTarget = previewSurface?.takeIf { it.isValid }
+                val validYuvTarget = if (includeYuvInRepeatingRequest) {
+                    yuvSurface?.takeIf { it.isValid }
+                } else null
+                if (validPreviewTarget == null && validYuvTarget == null) {
+                    lastNativeSessionFailureDetails = buildString {
+                        appendLine("Failure stage: CameraCaptureSession.onConfigured/no-valid-repeating-target")
+                        appendLine("previewSurfacePresent=${previewSurface != null}")
+                        appendLine("previewSurfaceValid=${previewSurface?.isValid == true}")
+                        appendLine("YUV surface present=${yuvSurface != null}")
+                        appendLine("YUV surface valid=${yuvSurface?.isValid == true}")
+                        appendLine("YUV in repeating request=$includeYuvInRepeatingRequest")
+                        appendLine("The session configured, but no valid Surface remained for a repeating request.")
+                    }
+                    runCatching { session.close() }
+                    onError("Preview Surface became unavailable before Camera2 repeating request")
+                    return
+                }
                 val req = device.createCaptureRequest(
                     if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
                 ).apply {
-                    if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
-                    if (includeYuvInRepeatingRequest) yuvSurface?.let { addTarget(it) }
+                    validPreviewTarget?.let { addTarget(it) }
+                    validYuvTarget?.let { addTarget(it) }
                     set(
                         CaptureRequest.CONTROL_AF_MODE,
                         if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
