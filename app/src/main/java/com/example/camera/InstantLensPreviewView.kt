@@ -59,7 +59,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
     init {
         clipChildren = true
         clipToPadding = true
-        isOpaque = true
+        isOpaque = false
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
         addView(
             mainTextureView,
