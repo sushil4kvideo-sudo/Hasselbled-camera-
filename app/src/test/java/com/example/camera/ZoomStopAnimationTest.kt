@@ -28,4 +28,19 @@ class ZoomStopAnimationTest {
     fun durationIs300Millis() {
         assertEquals(300, ZoomStopAnimationDurationMillis)
     }
+    @Test
+    fun lensHandoffKeepsFieldOfViewWhenMovingFromTeleToMain() {
+        assertEquals(2.0f, lensHandoffStartZoom(2.0f, 1.0f), 0.0001f)
+    }
+
+    @Test
+    fun lensHandoffKeepsFieldOfViewWhenMovingFromMainToUltraWide() {
+        assertEquals(1.6666667f, lensHandoffStartZoom(1.0f, 0.6f), 0.0001f)
+    }
+
+    @Test
+    fun lensHandoffClampsToTargetSensorZoomRange() {
+        assertEquals(4.0f, lensHandoffStartZoom(10.0f, 0.6f, maxLocalZoom = 4.0f), 0.0001f)
+    }
+
 }
