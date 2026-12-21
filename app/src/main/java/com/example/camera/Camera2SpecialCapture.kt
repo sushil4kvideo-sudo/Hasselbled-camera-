@@ -90,9 +90,11 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvTargetFps: Int = 30
     private var yuvLens: DetectedLensInfo? = null
     private var yuvStandbyLens: DetectedLensInfo? = null
-    @Volatile @Volatile private var activeYuvInputIdentity: String? = null
+    @Volatile private var activeYuvInputIdentity: String? = null
     private var yuvPrimaryRotHint: Int = 0
     private var yuvStandbyRotHint: Int = 0
+    private var lastNativeAfRegion: android.hardware.camera2.params.MeteringRectangle? = null
+    private var lastNativeAeRegion: android.hardware.camera2.params.MeteringRectangle? = null
     private var lastNativeDisplayRotationDegrees: Int = 0
     private var yuvFirstFrameNotified: Boolean = false
     // Preserve the exact session request topology when applying live zoom/EV/torch updates.
@@ -129,6 +131,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 yuvSession = yuvPrimarySession
                 activeYuvInputIdentity = primary.identityKey
                 activeYuvRotHint = yuvPrimaryRotHint
+                lastNativeAfRegion = null
+                lastNativeAeRegion = null
                 true
             }
             standby != null && lens.identityKey == standby.identityKey &&
@@ -139,6 +143,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 }
                 activeYuvInputIdentity = standby.identityKey
                 activeYuvRotHint = yuvStandbyRotHint
+                lastNativeAfRegion = null
+                lastNativeAeRegion = null
                 true
             }
             else -> false
@@ -1103,6 +1109,8 @@ class Camera2SpecialCapture(private val context: Context) {
             activeYuvInputIdentity = null
             yuvPrimaryRotHint = 0
             yuvStandbyRotHint = 0
+            lastNativeAfRegion = null
+            lastNativeAeRegion = null
             yuvFirstFrameNotified = false
             nativeYuvIncludeYuvInRepeatingRequest = true
             nativeYuvUseRecordTemplate = true
