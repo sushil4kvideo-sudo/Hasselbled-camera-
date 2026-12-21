@@ -186,6 +186,7 @@ fun CameraScreen(
     }
     val glLutPreviewView = remember { GlLutPreviewView(context) }
     val yuvPreviewView = remember { YuvPreviewView(context) }
+    cameraEngine.setYuvPreviewView(yuvPreviewView)
 
     LaunchedEffect(previewView, glLutPreviewView, yuvPreviewView, state.useGlLutPreview, state.isVideoActive) {
         backdropState.previewView = previewView
@@ -768,8 +769,11 @@ private fun CameraMainViewport(
                     if (state.isVideoActive) {
                         AndroidView(
                             factory = {
-                                (yuvPreviewView.parent as? android.view.ViewGroup)?.removeView(yuvPreviewView)
-                                yuvPreviewView
+                                val processedPreview = requireNotNull(cameraEngine.currentYuvPreviewView()) {
+                                    "Processed YUV preview view was not registered"
+                                }
+                                (processedPreview.parent as? android.view.ViewGroup)?.removeView(processedPreview)
+                                processedPreview
                             },
                             modifier = Modifier.fillMaxSize().graphicsLayer {
                                 scaleX = previewHandoffScale
