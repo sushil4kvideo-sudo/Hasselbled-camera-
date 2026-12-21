@@ -615,7 +615,10 @@ class CustomVideoPipeline(private val context: Context) {
         var uvLayout: YuvPlanePacker.SemiPlanarLayout = YuvPlanePacker.SemiPlanarLayout.NONE
         var width: Int = 0
         var height: Int = 0
+        // Camera timestamp is retained for MP4 PTS; motionTimestampNs is mapped into the
+        // SensorManager elapsed-realtime clock domain and is used only for gyro integration.
         var timestampNs: Long = 0L
+        var motionTimestampNs: Long = 0L
         var rotationDegrees: Int = 0
         var rawWidth: Int = 0
         var rawHeight: Int = 0
@@ -704,6 +707,8 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
     @Volatile private var gyroEisEnabled: Boolean = false
     @Volatile private var eisFocalLengthPx: Float = 0f
+    private val eisClockLock = Any()
+    @Volatile private var cameraToElapsedRealtimeOffsetNs: Long? = null
     private var lastEisTimestampNs: Long = 0L
     private var cumulativeEisX: Float = 0f
     private var cumulativeEisY: Float = 0f
@@ -1164,6 +1169,7 @@ class CustomVideoPipeline(private val context: Context) {
         "video_${activeCameraId}_${activePhysicalId ?: ""}_$activeIsFrontCamera"
 
     private fun resetEisState() {
+        synchronized(eisClockLock) { cameraToElapsedRealtimeOffsetNs = null }
         lastEisTimestampNs = 0L
         cumulativeEisX = 0f
         cumulativeEisY = 0f
@@ -1171,17 +1177,27 @@ class CustomVideoPipeline(private val context: Context) {
         smoothedEisY = 0f
     }
 
-    private fun calculateEisOffset(timestampNs: Long, width: Int, height: Int): Pair<Float, Float> {
-        if (!gyroEisEnabled || gyroTrackerForEis == null || eisFocalLengthPx <= 1f) {
-            lastEisTimestampNs = timestampNs
+    private fun calculateEisOffset(
+        motionTimestampNs: Long,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int
+    ): Pair<Float, Float> {
+        val tracker = gyroTrackerForEis
+        if (!gyroEisEnabled || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
+            lastEisTimestampNs = motionTimestampNs
             return 0f to 0f
         }
         val previous = lastEisTimestampNs
-        lastEisTimestampNs = timestampNs
-        if (previous <= 0L || timestampNs <= previous) return 0f to 0f
+        lastEisTimestampNs = motionTimestampNs
+        if (previous <= 0L || motionTimestampNs <= previous) return 0f to 0f
 
-        val delta = gyroTrackerForEis?.estimatePixelShift(previous, timestampNs, eisFocalLengthPx)
-            ?: (0f to 0f)
+        val delta = tracker.estimatePixelShift(
+            fromNs = previous,
+            toNs = motionTimestampNs,
+            focalLengthPx = eisFocalLengthPx,
+            rotationDegrees = rotationDegrees
+        )
         cumulativeEisX += delta.first
         cumulativeEisY += delta.second
         // Keep slow camera movement while cancelling high-frequency hand shake.
@@ -1464,7 +1480,8 @@ class CustomVideoPipeline(private val context: Context) {
                 rawW = rawW, rawH = rawH,
                 cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = image.imageInfo.timestamp,
-                rotationDegrees = image.imageInfo.rotationDegrees
+                rotationDegrees = image.imageInfo.rotationDegrees,
+                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos()
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -1514,7 +1531,8 @@ class CustomVideoPipeline(private val context: Context) {
                 rawW = rawW, rawH = rawH,
                 cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = image.timestamp,
-                rotationDegrees = rotationDegrees
+                rotationDegrees = rotationDegrees,
+                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos()
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -1531,9 +1549,20 @@ class CustomVideoPipeline(private val context: Context) {
         rawW: Int, rawH: Int,
         cropL: Int, cropT: Int, cropW: Int, cropH: Int,
         timestampNs: Long,
-        rotationDegrees: Int
+        rotationDegrees: Int,
+        realtimeAtIngestNs: Long
     ) {
         val packStartNs = System.nanoTime()
+        // SENSOR_INFO_TIMESTAMP_SOURCE can be UNKNOWN. Calibrate one stable epoch offset from
+        // the first image callback instead of comparing unrelated absolute nanosecond clocks.
+        val mappedMotionTimestampNs = synchronized(eisClockLock) {
+            val offset = cameraToElapsedRealtimeOffsetNs
+                ?: (realtimeAtIngestNs - timestampNs).also {
+                    cameraToElapsedRealtimeOffsetNs = it
+                    Log.i(tag, "EIS clock bridge calibrated camera->elapsedRealtime offset=${it / 1_000_000L}ms")
+                }
+            timestampNs + offset
+        }
         val uvW = cropW / 2
         val uvH = cropH / 2
         val maxSpan = maxOf(
@@ -1617,6 +1646,7 @@ class CustomVideoPipeline(private val context: Context) {
 
         slot.uvLayout = uvLayout
         slot.timestampNs = timestampNs
+        slot.motionTimestampNs = mappedMotionTimestampNs
         slot.rotationDegrees = rotationDegrees
         slot.rawWidth = rawW
         slot.rawHeight = rawH
@@ -1899,8 +1929,17 @@ class CustomVideoPipeline(private val context: Context) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
-            val eisOffset = calculateEisOffset(frame.timestampNs, frame.width, frame.height)
-            val eisZoomInv = if (gyroEisEnabled) (1f / 1.08f) else 1.0f
+            val eisOffset = calculateEisOffset(
+                motionTimestampNs = frame.motionTimestampNs,
+                width = frame.width,
+                height = frame.height,
+                rotationDegrees = frame.rotationDegrees
+            )
+            val eisZoomInv = if (gyroEisEnabled && gyroTrackerForEis?.isActive == true) {
+                1f / 1.08f
+            } else {
+                1.0f
+            }
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = SystemClock.elapsedRealtime()
             }
