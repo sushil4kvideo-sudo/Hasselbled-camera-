@@ -631,6 +631,7 @@ fun CameraScreen(
                     onResetDefaults = viewModel::resetSettingsDefaults,
                     onBack = viewModel::closeSettings,
                     lensDiagnosticReport = state.lastLensSwitchDiagnostic,
+                    mgcEisDiagnosticReport = cameraEngine.mgcEisDiagnosticsSnapshot(),
                     learnedAiExposureCount = state.aiAeLearnedCount,
                     onClearLearnedAiExposures = viewModel::clearLearnedAiExposures
                 )

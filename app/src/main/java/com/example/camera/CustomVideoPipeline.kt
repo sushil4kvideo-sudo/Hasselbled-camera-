@@ -33,6 +33,7 @@ import android.view.Surface
 import android.hardware.camera2.CameraCharacteristics
 import android.media.MediaMetadataRetriever
 import androidx.camera.core.ImageProxy
+import com.example.camera.stabilization.StabilizationFrame
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -643,6 +644,8 @@ class CustomVideoPipeline(private val context: Context) {
         var vPixelStride: Int = 0
         var ingestStartNs: Long = 0L
         var packDurationNs: Long = 0L
+        var mgcRowHomographies: FloatArray? = null
+        var mgcPoseValid: Boolean = false
 
         fun ensureCapacity(w: Int, h: Int, maxRowSpan: Int, needSemiPlanar: Boolean = false) {
             val yCap = w * h
@@ -748,6 +751,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var bokehTexHeight = 0
     private var bokehPyramidReady = false
     private var adaptiveBokehMaxSide = PortraitMaskMath.BOKEH_SIDE_HIGH
+
+    private val mgcEisMesh = MgcEisMesh()
+    private val mgcInputFrames = AtomicLong(0L)
+    private val mgcStabilizedFrames = AtomicLong(0L)
+    private val mgcFallbackFrames = AtomicLong(0L)
 
     private var processProgram = 0
     private var bokehBlurHProgram = 0
@@ -1121,6 +1129,9 @@ class CustomVideoPipeline(private val context: Context) {
         metricsTracker.reset()
         processedFrames.set(0L)
         droppedFrames.set(0L)
+        mgcInputFrames.set(0L)
+        mgcStabilizedFrames.set(0L)
+        mgcFallbackFrames.set(0L)
         encodedVideoFrames.set(0L)
         gpuErrorCount.set(0L)
         synchronized(slotLock) { pendingSlot = null }
@@ -1667,6 +1678,63 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    /**
+     * Accepts a timestamp-matched Camera2 image and MGC's 12 rolling-shutter homographies.
+     * The coordinator retains the camera image until this synchronous YUV copy completes.
+     */
+    fun submitMgcStabilizationFrame(frame: StabilizationFrame, rotationDegrees: Int) {
+        val image = frame.image.image
+        try {
+            if (!isRecording.get() || isStopping.get() || !glReady.get()) return
+            if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
+                droppedFrames.incrementAndGet()
+                return
+            }
+            val crop = image.cropRect
+            val evenCrop = YuvCropCalculator.computeEvenCrop(
+                rawWidth = image.width,
+                rawHeight = image.height,
+                cropLeft = crop.left,
+                cropTop = crop.top,
+                cropRight = crop.right,
+                cropBottom = crop.bottom
+            )
+            if (evenCrop.width < 2 || evenCrop.height < 2) {
+                droppedFrames.incrementAndGet()
+                return
+            }
+            val y = image.planes[0]
+            val u = image.planes[1]
+            val v = image.planes[2]
+            val homographies = frame.transform?.rowHomographies?.takeIf { it.size == 12 * 9 }
+                ?: MgcEisMesh.droppedFrameHomographies()
+            enqueuePackedPlanes(
+                yBufSrc = y.buffer, yRowStride = y.rowStride, yPixStride = y.pixelStride,
+                uBufSrc = u.buffer, uRowStride = u.rowStride, uPixStride = u.pixelStride,
+                vBufSrc = v.buffer, vRowStride = v.rowStride, vPixStride = v.pixelStride,
+                rawW = image.width, rawH = image.height,
+                cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
+                timestampNs = frame.timestampNs,
+                rotationDegrees = rotationDegrees,
+                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos(),
+                mgcRowHomographies = homographies,
+                mgcPoseValid = frame.transform != null
+            )
+            mgcInputFrames.incrementAndGet()
+        } catch (t: Throwable) {
+            droppedFrames.incrementAndGet()
+            Log.e(tag, "Error ingesting timestamp-matched MGC YUV frame", t)
+        } finally {
+            frame.image.close()
+        }
+    }
+
+    fun mgcDiagnosticsSnapshot(): String = listOf(
+        "pipelineMgcInputFrames=${mgcInputFrames.get()}",
+        "pipelineMgcStabilizedFrames=${mgcStabilizedFrames.get()}",
+        "pipelineMgcFallbackFrames=${mgcFallbackFrames.get()}"
+    ).joinToString("\\n")
+
     private fun enqueuePackedPlanes(
         yBufSrc: ByteBuffer, yRowStride: Int, yPixStride: Int,
         uBufSrc: ByteBuffer, uRowStride: Int, uPixStride: Int,
@@ -1676,7 +1744,9 @@ class CustomVideoPipeline(private val context: Context) {
         timestampNs: Long,
         rotationDegrees: Int,
         realtimeAtIngestNs: Long,
-        exposureTimeNs: Long = 0L
+        exposureTimeNs: Long = 0L,
+        mgcRowHomographies: FloatArray? = null,
+        mgcPoseValid: Boolean = false
     ) {
         val packStartNs = System.nanoTime()
         val mappedMotionTimestampNs = eisClockSync.mapToMotionTimestampNs(
@@ -1704,6 +1774,8 @@ class CustomVideoPipeline(private val context: Context) {
 
         // Pack completely OUTSIDE slotLock so Camera2 ingest NEVER blocks the GL render thread!
         val slot = writeSlot
+        slot.mgcRowHomographies = mgcRowHomographies
+        slot.mgcPoseValid = mgcPoseValid
         slot.ensureCapacity(cropW, cropH, maxSpan, needSemiPlanar = useSemiPlanar)
         YuvPlanePacker.packPlane(
             src = yBufSrc,
@@ -2079,7 +2151,10 @@ class CustomVideoPipeline(private val context: Context) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
-            val eis = calculateEisTransform(
+            val mgcFrame = frame.mgcRowHomographies != null
+            // MGC row homographies already contain the full motion correction; never stack the
+            // legacy global quaternion offset/roll transform on top of them.
+            val eis = if (mgcFrame) eisEngine.updateDisabled(immediate = true) else calculateEisTransform(
                 motionTimestampNs = frame.motionTimestampNs,
                 width = frame.width,
                 height = frame.height
@@ -2343,7 +2418,7 @@ class CustomVideoPipeline(private val context: Context) {
             // Select the same GPU pass structure for preview and recording. In particular,
             // low-light preview must not bypass the multi-pass spatial processing used by
             // the corresponding recorded frames.
-            val useFusedSinglePass = activeBeautyLevel <= 0.01f &&
+            val useFusedSinglePass = !mgcFrame && activeBeautyLevel <= 0.01f &&
                 activeBokehLevel <= 0.05f &&
                 lowLightBoostStrength < 0.8f
 
@@ -2387,12 +2462,22 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glViewport(0, 0, frame.width, frame.height)
                 GLES20.glUseProgram(processProgram)
 
-                GLES20.glEnableVertexAttribArray(pPosLoc)
-                GLES20.glVertexAttribPointer(pPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-                GLES20.glEnableVertexAttribArray(pYuvTexLoc)
-                GLES20.glVertexAttribPointer(pYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
-                GLES20.glEnableVertexAttribArray(pScreenTexLoc)
-                GLES20.glVertexAttribPointer(pScreenTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+                if (mgcFrame) {
+                    mgcEisMesh.draw(
+                        positionLocation = pPosLoc,
+                        textureCoordinateLocation = pYuvTexLoc,
+                        rowHomographies = requireNotNull(frame.mgcRowHomographies)
+                    )
+                } else {
+                    GLES20.glEnableVertexAttribArray(pPosLoc)
+                    GLES20.glVertexAttribPointer(pPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+                    GLES20.glEnableVertexAttribArray(pYuvTexLoc)
+                    GLES20.glVertexAttribPointer(pYuvTexLoc, 2, GLES20.GL_FLOAT, false, 0, yuvTexCoordBuffer)
+                    if (pScreenTexLoc >= 0) {
+                        GLES20.glEnableVertexAttribArray(pScreenTexLoc)
+                        GLES20.glVertexAttribPointer(pScreenTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+                    }
+                }
 
                 bindYuvTexturesExplicit(frame)
                 GLES20.glUniform1i(pYTexUniform, VideoTextureUnits.Y_PLANE)
@@ -2448,8 +2533,11 @@ class CustomVideoPipeline(private val context: Context) {
                 if (pCropScaleUniform >= 0) {
                     GLES20.glUniform2f(pCropScaleUniform, 1f, 1f)
                 }
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                if (!mgcFrame) GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 if (checkErr) checkGlError("pass1_yuv_process")
+                GLES20.glDisableVertexAttribArray(pPosLoc)
+                GLES20.glDisableVertexAttribArray(pYuvTexLoc)
+                if (pScreenTexLoc >= 0) GLES20.glDisableVertexAttribArray(pScreenTexLoc)
 
                 // Pass 1.5: Downscaled separable foreground-excluded optical bokeh pyramid (only when active)
                 if (activeBokehLevel > 0.05f && hasUploadedMask) {
@@ -2495,6 +2583,10 @@ class CustomVideoPipeline(private val context: Context) {
             val budgetNs = (1_000_000_000L / targetFps.coerceAtLeast(1))
             metricsTracker.record(frame.packDurationNs, uploadNs, gpuNs, totalNs, budgetNs)
 
+            if (mgcFrame) {
+                if (frame.mgcPoseValid) mgcStabilizedFrames.incrementAndGet()
+                else mgcFallbackFrames.incrementAndGet()
+            }
             val totalOk = processedFrames.incrementAndGet()
             if (gyroEisEnabled && (totalOk == 1L || totalOk % 120L == 0L)) {
                 val tracker = gyroTrackerForEis
@@ -3507,6 +3599,7 @@ class CustomVideoPipeline(private val context: Context) {
         videoDrainThread = null
         videoDrainHandler = null
         videoDrainPending.set(false)
+        runCatching { mgcEisMesh.release() }
         glThread?.quitSafely()
         glThread = null
         glHandler = null

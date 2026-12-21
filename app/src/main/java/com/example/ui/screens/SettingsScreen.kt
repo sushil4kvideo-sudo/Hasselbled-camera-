@@ -92,7 +92,8 @@ private enum class ActiveSettingsDialog {
     PHOTO_ORIENTATION,
     VIDEO_NOISE_REDUCTION,
     VIDEO_SHARPNESS,
-    LENS_DIAGNOSTICS
+    LENS_DIAGNOSTICS,
+    MGC_EIS_DIAGNOSTICS
 }
 
 /**
@@ -110,6 +111,7 @@ fun SettingsScreen(
     onResetDefaults: () -> Unit,
     onBack: () -> Unit,
     lensDiagnosticReport: String? = null,
+    mgcEisDiagnosticReport: String? = null,
     learnedAiExposureCount: Int = 0,
     onClearLearnedAiExposures: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -318,10 +320,23 @@ fun SettingsScreen(
                     SettingsSectionHeader(stringResource(R.string.settings_section_video))
                     SettingsGroupCard {
                         SettingsRowToggle(
-                            title = "Video stabilization",
+                            title = "MGC EIS+ stabilization",
+                            subtitle = "Camera Pro 12-strip rolling-shutter correction. Availability is verified per Camera2 sensor; unsupported states are shown in diagnostics.",
                             checked = settings.videoStabilization,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(videoStabilization = v) } },
                             testTag = "setting_video_stab"
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = "MGC EIS+ diagnostics",
+                            value = when {
+                                mgcEisDiagnosticReport.isNullOrBlank() -> "No report yet"
+                                mgcEisDiagnosticReport.contains("status=ACTIVE") -> "Active / view report"
+                                mgcEisDiagnosticReport.contains("status=UNAVAILABLE") -> "Unavailable / view reason"
+                                else -> "View live report"
+                            },
+                            onClick = { activeDialog = ActiveSettingsDialog.MGC_EIS_DIAGNOSTICS },
+                            testTag = "setting_mgc_eis_diagnostics"
                         )
                         SettingsDivider()
                         SettingsRowToggle(
@@ -542,6 +557,13 @@ fun SettingsScreen(
             CameraLensDiagnosticsDialog(
                 report = lensDiagnosticReport?.takeIf { it.isNotBlank() }
                     ?: "No lens diagnostic report has been captured yet. The latest Camera2 lens-switch report will appear here after a diagnostic event.",
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.MGC_EIS_DIAGNOSTICS -> {
+            CameraLensDiagnosticsDialog(
+                report = mgcEisDiagnosticReport?.takeIf { it.isNotBlank() }
+                    ?: "No MGC EIS+ diagnostic report is available yet. Enable MGC EIS+ and start a Camera2 video recording to collect sensor and frame-matching diagnostics.",
                 onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
             )
         }
