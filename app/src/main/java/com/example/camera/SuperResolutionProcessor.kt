@@ -1006,8 +1006,8 @@ object SuperResolutionProcessor {
         frames: List<YuvFrameBuffer>,
         gyroTracker: GyroMotionTracker?,
         focalLengthPx: Float,
-        mirrorDisplayHorizontal: Boolean = false,
-        onProgress: (String) -> Unit
+        onProgress: (String) -> Unit,
+        mirrorDisplayHorizontal: Boolean = false
     ): Result<SuperResResult> = withContext(Dispatchers.Default) {
         runCatching {
             val tTotalStart = System.currentTimeMillis()
