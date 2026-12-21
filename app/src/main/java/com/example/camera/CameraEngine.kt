@@ -484,7 +484,7 @@ class CameraEngine(private val context: Context) {
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
                         includeYuvInRepeatingRequest = false,
-                        useRecordTemplate = false,
+                        useRecordTemplate = isVideo,
                         onActivePhysicalId = { physId ->
                             if (myGen == lensSwitchGen && physId != activePhysicalIdVerified) {
                                 activePhysicalIdVerified = physId
