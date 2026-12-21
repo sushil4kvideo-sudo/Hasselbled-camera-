@@ -235,6 +235,20 @@ object PreviewTransformMath {
             true to false
         }
 
+    /**
+     * EXIF orientation that produces an upright image and, when requested, a horizontal
+     * reflection in display coordinates. EXIF codes 2/4/5/7 represent mirrored transforms.
+     */
+    fun exifOrientationForDisplayTransform(rotationDegrees: Int, mirrorHorizontal: Boolean): Int {
+        val rotation = normalizeDegrees(rotationDegrees)
+        return when (rotation) {
+            90 -> if (mirrorHorizontal) 5 else 6
+            180 -> if (mirrorHorizontal) 4 else 3
+            270 -> if (mirrorHorizontal) 7 else 8
+            else -> if (mirrorHorizontal) 2 else 1
+        }
+    }
+
     fun computeOrientationHint(
         sensorOrientation: Int,
         displayRotationDegrees: Int,
