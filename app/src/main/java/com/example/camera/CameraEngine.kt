@@ -1542,6 +1542,23 @@ class CameraEngine(private val context: Context) {
 
     @OptIn(ExperimentalCamera2Interop::class)
     fun applyLiveControls(state: CameraUiState) {
+        // Compose can publish the new lens selection a frame before the previous camera is
+        // released. Never apply the destination lens's local zoom/controls to the old sensor.
+        val requestedLens = if (state.isFrontCamera) {
+            discoveryReport.frontLens
+        } else {
+            resolveActiveRearLens(state.selectedRearLensIndex)
+        }
+        val requestedLensKey = if (state.isFrontCamera) {
+            "front_${requestedLens?.identityKey ?: "1"}"
+        } else {
+            "rear_${requestedLens?.identityKey ?: "0"}"
+        }
+        if (boundLensKey.isNotBlank() && requestedLensKey != boundLensKey) {
+            Log.d(lensTag, "Skip live controls during lens handoff: requested=$requestedLensKey bound=$boundLensKey")
+            return
+        }
+
         if (usingNativeCam2Session) {
             val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
             val evIdx = (state.evValue / evStep).roundToInt()
