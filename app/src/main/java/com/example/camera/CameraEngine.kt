@@ -653,10 +653,9 @@ class CameraEngine(private val context: Context) {
 
         val myGen = ++lensSwitchGen
 
-        // The 4K YUV stream is configured as a dedicated Camera2 ImageReader stream.
-        // Avoid binding CameraX Preview + ImageAnalysis together for 4K: CameraX can negotiate
-        // a lower YUV size (or reject the multi-use-case combination) even when Camera2 exposes
-        // the exact 3840x2160 YUV output.
+        // UHD uses a verified Camera2 YUV source stream. The source may be a genuine
+        // ~8 MP 4:3 sensor stream; the GPU encoder crops/scales it to the separate 4K output canvas.
+        // Avoid CameraX multi-use-case negotiation for rear UHD recording.
         val needsNative4kVideoSession = isVideo && videoRes == VideoResolution.RES_4K
         val needNativePhysicalSession = !state.isFrontCamera && activeRearLens != null &&
             (requiresNativeCamera2LensSession(activeRearLens) || needsNative4kVideoSession)
@@ -948,11 +947,17 @@ class CameraEngine(private val context: Context) {
         // REAL YUV_420_888 ImageAnalysis configured with exact verified YUV output size (NO competing Preview!)
         val matchedVideoCfg = resolveVerifiedVideoConfig(targetLens, videoRes)
         val targetYuvSize = matchedVideoCfg?.let { Size(it.width, it.height) } ?: Size(1920, 1080)
+        val targetYuvAspect = targetYuvSize.width.toFloat() / targetYuvSize.height.coerceAtLeast(1)
+        val targetYuvAspectRatio = if (kotlin.math.abs(targetYuvAspect - (4f / 3f)) <= 0.08f) {
+            AspectRatio.RATIO_4_3
+        } else {
+            AspectRatio.RATIO_16_9
+        }
         val yuvResSelector = ResolutionSelector.Builder()
-            // Keep the actual video input at 16:9. Without this constraint CameraX can
-            // negotiate a 4:3 YUV ImageAnalysis stream even while the UI says 16:9 video.
+            // Match the real sensor input aspect ratio. An 8 MP 4:3 YUV source is
+            // intentionally accepted for UHD; the GPU performs a centered 16:9 crop.
             .setAspectRatioStrategy(
-                AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_NONE)
+                AspectRatioStrategy(targetYuvAspectRatio, AspectRatioStrategy.FALLBACK_RULE_NONE)
             )
             .setResolutionStrategy(
                 ResolutionStrategy(targetYuvSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
@@ -3106,7 +3111,8 @@ class CameraEngine(private val context: Context) {
             requiresNativeCamera2LensSession(targetLens)
 
         // CameraX may silently negotiate a smaller YUV stream than the one requested by its
-        // ResolutionSelector. Never use that smaller size as the encoder size for a selected 4K mode.
+        // ResolutionSelector. Compare the actual sensor input against the verified YUV source,
+        // never against the encoded 4K output canvas.
         val cameraXAnalysisSize = if (!requiresPhysicalIdSession) {
             yuvImageAnalysis?.resolutionInfo?.resolution
         } else null
@@ -3128,18 +3134,20 @@ class CameraEngine(private val context: Context) {
         }
 
         val negotiatedCamXSize = if (!needNativePhysicalSession) cameraXAnalysisSize else null
-        val targetW = if (needNativePhysicalSession) matchedConfig.width
-            else negotiatedCamXSize?.width ?: matchedConfig.width
-        val targetH = if (needNativePhysicalSession) matchedConfig.height
-            else negotiatedCamXSize?.height ?: matchedConfig.height
-        val requestedResLabel = "${state.videoResolution.label} (${matchedConfig.width}x${matchedConfig.height})"
+        val inputW = matchedConfig.width
+        val inputH = matchedConfig.height
+        // The sensor input and MP4 output are deliberately separate for Camera Pro-style
+        // 8 MP 4:3 -> UHD recording. The YUV stream stays at its real sensor dimensions.
+        val targetW = matchedConfig.outputWidth
+        val targetH = matchedConfig.outputHeight
+        val requestedResLabel = "${state.videoResolution.label} (YUV ${inputW}x${inputH} -> MP4 ${targetW}x${targetH})"
         requestedVsActualVideoSummary = when {
             needNativePhysicalSession ->
-                "req=${matchedConfig.width}x${matchedConfig.height} -> Camera2-YUV-exact=${targetW}x${targetH}"
+                "YUV=${inputW}x${inputH} -> Camera2 exact; MP4=${targetW}x${targetH}"
             negotiatedCamXSize != null &&
-                (negotiatedCamXSize.width != matchedConfig.width || negotiatedCamXSize.height != matchedConfig.height) ->
-                "req=${matchedConfig.width}x${matchedConfig.height} -> camx=${negotiatedCamXSize.width}x${negotiatedCamXSize.height}"
-            else -> "req=${matchedConfig.width}x${matchedConfig.height} -> enc=${targetW}x${targetH}"
+                (negotiatedCamXSize.width != inputW || negotiatedCamXSize.height != inputH) ->
+                "YUV req=${inputW}x${inputH} -> camx=${negotiatedCamXSize.width}x${negotiatedCamXSize.height}; MP4=${targetW}x${targetH}"
+            else -> "YUV input=${inputW}x${inputH} -> MP4=${targetW}x${targetH}"
         }
 
         val targetFps = if (matchedConfig.supportedFps.contains(state.videoFrameRate)) {
@@ -3163,7 +3171,7 @@ class CameraEngine(private val context: Context) {
 
         usingYuvVideoRecording = true
         lastYuvStageLabel = "Preparing"
-        lastVideoPipelineStatus = "Starting YUV_420_888 ${targetW}x${targetH} @ ${targetFps}fps"
+        lastVideoPipelineStatus = "Starting YUV_420_888 input ${inputW}x${inputH} -> MP4 ${targetW}x${targetH} @ ${targetFps}fps"
 
         if (state.settings.shutterSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
             runCatching { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) }
@@ -3188,8 +3196,8 @@ class CameraEngine(private val context: Context) {
         Log.i(
             yuvTag,
             "Requesting YUV recording: lens=${targetLens?.identityKey} route=$activeLensRouteLabel " +
-                "nativeLensRoute=$needNativePhysicalSession req=${matchedConfig.width}x${matchedConfig.height} " +
-                "negotiated=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
+                "nativeLensRoute=$needNativePhysicalSession yuvInput=${inputW}x${inputH} " +
+                "mp4Output=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
                 "log=${logProfile.shortLabel} prefer10b=$prefer10BitHevc bakedLut=${bakedLutName ?: "none"} " +
                 "encoder=${matchedConfig.encoderName}"
         )
@@ -3234,7 +3242,7 @@ class CameraEngine(private val context: Context) {
             isFrontCamera = state.isFrontCamera,
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
-            focalLengthPx = (targetW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
+            focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
@@ -3269,8 +3277,8 @@ class CameraEngine(private val context: Context) {
                             specialCapture.startNativeYuvVideoSession(
                                 lens = targetLens,
                                 previewSurface = surf,
-                                yuvWidth = targetW,
-                                yuvHeight = targetH,
+                                yuvWidth = inputW,
+                                yuvHeight = inputH,
                                 targetFps = targetFps,
                                 displayRotationDegrees = displayRotDeg,
                                 pipeline = yuvVideoPipeline,
@@ -3327,8 +3335,9 @@ class CameraEngine(private val context: Context) {
                 if (stats != null) {
                     lastVideoPipelineStatus = stats.toSummaryLine()
                     requestedVsActualVideoSummary =
-                        "req=${matchedConfig.width}x${matchedConfig.height} in=${stats.actualInputWidth}x${stats.actualInputHeight} " +
-                            "enc=${stats.encoderWidth}x${stats.encoderHeight} mp4=${stats.finalMp4Width}x${stats.finalMp4Height}"
+                        "yuv=${inputW}x${inputH} actualIn=${stats.actualInputWidth}x${stats.actualInputHeight} " +
+                            "configuredMp4=${targetW}x${targetH} enc=${stats.encoderWidth}x${stats.encoderHeight} " +
+                            "finalMp4=${stats.finalMp4Width}x${stats.finalMp4Height}"
                     Log.i(yuvTag, "Saved clip summary: ${stats.toSummaryLine()}")
                 }
                 dispatchCapsUpdate()
