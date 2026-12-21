@@ -42,6 +42,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -195,9 +196,15 @@ class CameraEngine(private val context: Context) {
     private var boundPortraitActive: Boolean? = null
     private var boundNativeSurfaceMode: MoreSubMode? = null
     private var boundTimeLapseIntervalSec: Double? = null
+    private var boundMirrorSelfie: Boolean? = null
 
     fun setYuvPreviewView(view: YuvPreviewView) {
         latestYuvPreviewView = view
+        view.onSurfaceSizeChanged = { width, height ->
+            latestYuvPreviewWidth = width
+            latestYuvPreviewHeight = height
+            yuvVideoPipeline.updatePreviewSize(width, height)
+        }
     }
 
     fun updateLatestCameraUiState(state: CameraUiState) {
@@ -575,7 +582,8 @@ class CameraEngine(private val context: Context) {
             boundHiRes == isHiRes &&
             boundUseGlLut == useGlLut &&
             boundPortraitActive == isPortraitActive &&
-            boundYuvPreviewProcessingKey == yuvProcessingKey
+            boundYuvPreviewProcessingKey == yuvProcessingKey &&
+            boundMirrorSelfie == state.settings.mirrorSelfie
         if (alreadyBound) {
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
@@ -752,6 +760,7 @@ class CameraEngine(private val context: Context) {
                                 boundNativeSurfaceMode = null
                                 boundTimeLapseIntervalSec = null
                                 boundYuvPreviewProcessingKey = yuvProcessingKey
+                                boundMirrorSelfie = state.settings.mirrorSelfie
                                 onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
                                 val liveState = latestCameraUiState ?: state
                                 applyLiveControls(liveState)
@@ -825,8 +834,14 @@ class CameraEngine(private val context: Context) {
             )
             .build()
 
+        val displayRotEnum = previewView.display?.rotation ?: Surface.ROTATION_0
         val previewBuilder = Preview.Builder()
             .setResolutionSelector(previewResSelector)
+            .setTargetRotation(displayRotEnum)
+            .setMirrorMode(
+                if (state.settings.mirrorSelfie) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY
+                else MirrorMode.MIRROR_MODE_OFF
+            )
 
         // Refresh sensor active array & orientation for real-time normalized face rect projection
         val targetLensForMeta = if (state.isFrontCamera) discoveryReport.frontLens else activeRearLens
@@ -935,6 +950,7 @@ class CameraEngine(private val context: Context) {
 
         val imageCap = ImageCapture.Builder()
             .setResolutionSelector(photoResSelector)
+            .setTargetRotation(displayRotEnum)
             .setCaptureMode(
                 when {
                     state.actionModeEnabled -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
@@ -1007,7 +1023,7 @@ class CameraEngine(private val context: Context) {
                         }
                         portraitAiEngine.submitPreviewImageProxy(
                             image = image,
-                            mirrorHorizontal = state.isFrontCamera,
+                            mirrorHorizontal = state.isFrontCamera && state.settings.mirrorSelfie,
                             lensKey = targetLensKey
                         ) { maskFrame ->
                             glLutPreviewView?.updatePortraitMask(maskFrame)
@@ -1062,6 +1078,7 @@ class CameraEngine(private val context: Context) {
             boundNativeSurfaceMode = null
             boundTimeLapseIntervalSec = null
             boundYuvPreviewProcessingKey = yuvProcessingKey
+            boundMirrorSelfie = state.settings.mirrorSelfie
             activeLensRouteLabel = when {
                 state.isFrontCamera -> "CameraX-Front (${discoveryReport.frontLens?.cameraId ?: "1"})"
                 activeRearLens?.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO ->
@@ -1204,6 +1221,7 @@ class CameraEngine(private val context: Context) {
                                 boundPortraitActive = isPortraitActive
                                 boundNativeSurfaceMode = null
                                 boundTimeLapseIntervalSec = null
+                                boundMirrorSelfie = state.settings.mirrorSelfie
                                 lastYuvStageLabel = "YUV GPU viewfinder active"
                                 lastVideoPipelineStatus =
                                     "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · gyroEIS=${state.settings.videoStabilization}"
@@ -1368,6 +1386,7 @@ class CameraEngine(private val context: Context) {
                         boundUseGlLut = false
                         boundPortraitActive = false
                         boundYuvPreviewProcessingKey = ""
+                        boundMirrorSelfie = state.settings.mirrorSelfie
                         lastYuvStageLabel = if (isSlowMo) "Native Surface Slow-Mo (zero YUV/GL)" else "Native Surface Time-Lapse (zero YUV/GL)"
                         lastVideoPipelineStatus = if (isSlowMo && selectedSlowMo != null) {
                             "Slow-Mo ${selectedSlowMo.width}x${selectedSlowMo.height} @ ${selectedSlowMo.captureFps}fps -> ${selectedSlowMo.playbackFps}fps (${String.format(Locale.US, "%.0fx", selectedSlowMo.slowFactor)})"
@@ -1513,6 +1532,7 @@ class CameraEngine(private val context: Context) {
             previewHeight = outHeight,
             previewRotationDegrees = orientationHint,
             isFrontCamera = state.isFrontCamera,
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             lowLightBoost = state.lowLightVideoBoost,
             logProfile = profile,
             bakedLutData = lutData,
@@ -2264,7 +2284,8 @@ class CameraEngine(private val context: Context) {
         onProcessingChanged: (Boolean) -> Unit,
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit,
-        onProcessingStatus: ((Boolean, String?) -> Unit)? = null
+        onProcessingStatus: ((Boolean, String?) -> Unit)? = null,
+        onPanoProgress: ((Int, Bitmap?) -> Unit)? = null
     ) {
         if (state.isMasterMode) {
             captureMasterPhoto(state, onProcessingChanged, onSaved, onError)
@@ -2357,7 +2378,7 @@ class CameraEngine(private val context: Context) {
                 )
             }
             state.activeMoreSubMode == MoreSubMode.PANO -> {
-                capturePanoramaStep(cap, state, onProcessingChanged, onSaved, onError)
+                capturePanoramaStep(cap, state, onProcessingChanged, onSaved, onError, onPanoProgress)
             }
             else -> {
                 takeStandardPhoto(cap, state, onSaved, onError)
@@ -2850,15 +2871,21 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    fun clearPanoramaFrames() {
+        panoFrames.forEach { runCatching { it.recycle() } }
+        panoFrames.clear()
+    }
+
     private fun capturePanoramaStep(
         cap: ImageCapture,
         state: CameraUiState,
         onProcessingChanged: (Boolean) -> Unit,
         onSaved: (Uri, String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onPanoProgress: ((Int, Bitmap?) -> Unit)? = null
     ) {
         scope.launch {
-            val bmp = captureSingleBitmap(cap, mirror = false)
+            val bmp = captureSingleBitmap(cap, mirror = state.isFrontCamera && state.settings.mirrorSelfie)
             if (bmp == null) {
                 onError("Panorama frame failed")
                 return@launch
@@ -2866,14 +2893,23 @@ class CameraEngine(private val context: Context) {
             panoFrames.add(bmp)
             if (panoFrames.size < 3) {
                 playShutterSuccessSound(state.settings.shutterSound)
-                onError("Pano frame ${panoFrames.size}/3 captured — pan right & tap again")
+                val thumb = runCatching {
+                    val maxSide = 256
+                    val scale = maxSide.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
+                    val tw = (bmp.width * scale).roundToInt().coerceAtLeast(1)
+                    val th = (bmp.height * scale).roundToInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(bmp, tw, th, true)
+                }.getOrNull()
+                onPanoProgress?.invoke(panoFrames.size, thumb)
             } else {
                 onProcessingChanged(true)
-                val stitched = NightModeProcessor.stitchPanorama(panoFrames.toList())
+                val ordered = if (state.panoPanRight) panoFrames.toList() else panoFrames.asReversed().toList()
+                val stitched = NightModeProcessor.stitchPanorama(ordered)
                 val uri = saveBitmapToMediaStore(stitched, prefix = "PANO_")
                 panoFrames.forEach { it.recycle() }
                 panoFrames.clear()
                 stitched.recycle()
+                onPanoProgress?.invoke(0, null)
                 onProcessingChanged(false)
                 if (uri != null) {
                     playShutterSuccessSound(state.settings.shutterSound)
@@ -3242,6 +3278,7 @@ class CameraEngine(private val context: Context) {
             previewWidth = latestYuvPreviewWidth,
             previewHeight = latestYuvPreviewHeight,
             isFrontCamera = state.isFrontCamera,
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
@@ -3487,6 +3524,32 @@ class CameraEngine(private val context: Context) {
         FlashMode.ALWAYS_ON -> ImageCapture.FLASH_MODE_OFF
     }
 
+    fun updateDisplayRotation(displayRotEnum: Int, state: CameraUiState) {
+        preview?.targetRotation = displayRotEnum
+        imageCapture?.targetRotation = displayRotEnum
+        val displayRotDeg = rotationEnumToDegrees(displayRotEnum)
+        val activeLens = if (state.isFrontCamera) {
+            discoveryReport.frontLens
+        } else {
+            latestYuvPreviewLens ?: activeNativeRearLens ?: resolveActiveRearLens(state.selectedRearLensIndex)
+        }
+        val camId = activeLens?.physicalId ?: activeLens?.cameraId
+        val hint = computeOrientationHint(camId, state.isFrontCamera, displayRotDeg)
+        latestYuvPreviewDisplayRotation = displayRotDeg
+        latestYuvPreviewOrientationHint = hint
+        yuvVideoPipeline.updatePreviewOrientation(
+            orientationHint = hint,
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
+        )
+    }
+
+    fun updateMirrorPreference(state: CameraUiState) {
+        yuvVideoPipeline.updatePreviewOrientation(
+            orientationHint = latestYuvPreviewOrientationHint,
+            mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
+        )
+    }
+
     private fun rotationEnumToDegrees(rotation: Int): Int = when (rotation) {
         Surface.ROTATION_90 -> 90
         Surface.ROTATION_180 -> 180
@@ -3501,11 +3564,11 @@ class CameraEngine(private val context: Context) {
                 cm.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION)
             }.getOrNull()
         } else null) ?: if (isFront) 270 else 90
-        return if (isFront) {
-            (sensorOrient + displayRotDeg) % 360
-        } else {
-            (sensorOrient - displayRotDeg + 360) % 360
-        }
+        return PreviewTransformMath.computeOrientationHint(
+            sensorOrientation = sensorOrient,
+            displayRotationDegrees = displayRotDeg,
+            isFront = isFront
+        )
     }
 
     private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {

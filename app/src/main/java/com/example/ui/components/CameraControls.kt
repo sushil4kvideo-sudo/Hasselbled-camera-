@@ -76,9 +76,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.camera.LogProfile
 import com.example.data.ActivePanel
 import com.example.data.CameraUiState
 import com.example.data.FlashMode
+import com.example.data.MoreSubMode
 import com.example.data.PrimaryMode
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.AccentOrangeBright
@@ -129,8 +131,61 @@ fun TopControlBar(
 
     val isVideo = state.isVideoActive
     val isPro = state.isProActive
+    val isPano = state.activeMoreSubMode == MoreSubMode.PANO
+    val isProVideo = state.activeMoreSubMode == MoreSubMode.PRO_VIDEO
     val isQuickOpen = state.activePanel == ActivePanel.QUICK_SETTINGS
     val isFlashExpanded = state.activePanel == ActivePanel.FLASH
+
+    if (isPano) {
+        val dotsBg by animateColorAsState(
+            targetValue = if (isQuickOpen) PrimaryWhite else VideoGlassButtonBg,
+            label = "pano_quick_dots_bg"
+        )
+        val dotsColor by animateColorAsState(
+            targetValue = if (isQuickOpen) PureBlack else PrimaryWhite,
+            label = "pano_quick_dots_fg"
+        )
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .onGloballyPositioned { coords ->
+                        onQuickButtonBounds(
+                            Rect(
+                                offset = coords.positionInRoot(),
+                                size = Size(coords.size.width.toFloat(), coords.size.height.toFloat())
+                            )
+                        )
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onQuickSettingsToggle
+                    )
+                    .semantics { contentDescription = quickCd }
+                    .testTag("quick_settings_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(39.dp)
+                        .clip(CircleShape)
+                        .background(dotsBg)
+                        .border(0.55.dp, Color(0x20FFFFFF), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    SixDotMenuIcon(color = dotsColor, size = 19.dp)
+                }
+            }
+        }
+        return
+    }
 
     Box(
         modifier = modifier
@@ -370,8 +425,18 @@ fun TopControlBar(
                                     .testTag("video_quality_pill"),
                                 contentAlignment = Alignment.Center
                             ) {
+                                val videoPillText = if (isProVideo) {
+                                    val fmt = when (state.activeLogProfile) {
+                                        LogProfile.OFF -> stringResource(R.string.format_sdr)
+                                        LogProfile.O_LOG_SW -> "O-LOG"
+                                        LogProfile.PRO_LOG -> "LOG"
+                                    }
+                                    "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·$fmt"
+                                } else {
+                                    "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}"
+                                }
                                 Text(
-                                    text = "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}",
+                                    text = videoPillText,
                                     fontFamily = InterFontFamily,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 14.sp,
@@ -855,11 +920,13 @@ fun ModeSelectorRow(
     onSelectMode: (PrimaryMode) -> Unit,
     onEditModesClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onExitSubMode: (() -> Unit)? = null,
     onSwipeUpOpenMenu: () -> Unit = {},
     onSwipeDownCloseMenu: () -> Unit = {},
     onActiveModePillBounds: (Rect) -> Unit = {}
 ) {
     val editCd = stringResource(R.string.cd_edit_modes)
+    val exitSubModeCd = stringResource(R.string.cd_exit_submode)
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val swipeUpThresholdPx = with(density) { 24.dp.toPx() }
@@ -901,6 +968,72 @@ fun ModeSelectorRow(
             .testTag("mode_selector_row"),
         contentAlignment = Alignment.Center
     ) {
+        if (selectedMode == PrimaryMode.MORE && activeMoreSubMode != null && onExitSubMode != null) {
+            val subLabel = stringResource(activeMoreSubMode.labelRes)
+            Box(
+                modifier = Modifier
+                    .height(48.dp)
+                    .onGloballyPositioned { coords ->
+                        val rootPos = coords.positionInRoot()
+                        val pillH = with(density) { 36.dp.toPx() }
+                        val topOffset = (coords.size.height - pillH) / 2f
+                        latestOnPillBounds(
+                            Rect(
+                                offset = Offset(rootPos.x, rootPos.y + topOffset),
+                                size = Size(coords.size.width.toFloat(), pillH)
+                            )
+                        )
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onExitSubMode
+                    )
+                    .semantics { contentDescription = exitSubModeCd }
+                    .testTag("exit_submode_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .clip(CircleShape)
+                        .background(ModePillActiveBg)
+                        .padding(start = 18.dp, end = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = subLabel,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        letterSpacing = 0.6.sp,
+                        color = AccentOrange,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Canvas(modifier = Modifier.size(11.dp)) {
+                        val stroke = 1.8.dp.toPx()
+                        drawLine(
+                            color = AccentOrange,
+                            start = Offset(0f, 0f),
+                            end = Offset(size.width, size.height),
+                            strokeWidth = stroke,
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
+                        drawLine(
+                            color = AccentOrange,
+                            start = Offset(size.width, 0f),
+                            end = Offset(0f, size.height),
+                            strokeWidth = stroke,
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
+                    }
+                }
+            }
+            return@Box
+        }
+
         val selectedIndex = modes.indexOf(selectedMode).coerceAtLeast(0)
         val targetMetrics = itemBounds[selectedIndex]
         val targetTranslationX = if (rowContainerWidthPx > 1f && targetMetrics != null) {

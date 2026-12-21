@@ -214,44 +214,62 @@ object YuvCropCalculator {
 }
 
 /**
- * Center-crop the YUV texture to the encoder canvas aspect without stretching.
- * Coordinates preserve the existing top-left image-row orientation used by the YUV shader.
+ * Pure, JVM-testable single source of truth for Camera2 sensor -> upright display rotation
+ * and optional horizontal selfie mirroring. Matches [PortraitMaskMath.fillTensorFromPackedYuv].
+ *
+ * - Default front preview is NON-mirrored (`mirrorPreview = false`).
+ * - When `mirrorPreview = true`, mirroring happens in upright display space BEFORE un-rotating
+ *   back to raw sensor coordinates, preventing upside-down flips or double mirroring.
  */
-internal object YuvAspectCropCalculator {
-    fun textureCoordinates(
-        inputWidth: Int,
-        inputHeight: Int,
-        outputWidth: Int,
-        outputHeight: Int
-    ): FloatArray {
-        val fullFrame = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
-        if (inputWidth <= 0 || inputHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) {
-            return fullFrame
-        }
+object PreviewTransformMath {
+    fun normalizeDegrees(degrees: Int): Int = ((degrees % 360) + 360) % 360
 
-        val inputAspect = inputWidth.toFloat() / inputHeight
-        val outputAspect = outputWidth.toFloat() / outputHeight
-        if (kotlin.math.abs(inputAspect - outputAspect) < 0.0001f) return fullFrame
-
-        var left = 0f
-        var right = 1f
-        var top = 0f
-        var bottom = 1f
-        if (inputAspect > outputAspect) {
-            // Source is wider: crop equal portions from the left and right.
-            val visibleFraction = (outputAspect / inputAspect).coerceIn(0.01f, 1f)
-            val crop = (1f - visibleFraction) / 2f
-            left = crop
-            right = 1f - crop
+    fun computeOrientationHint(
+        sensorOrientation: Int,
+        displayRotationDegrees: Int,
+        isFront: Boolean
+    ): Int {
+        val sensor = normalizeDegrees(sensorOrientation)
+        val display = normalizeDegrees(displayRotationDegrees)
+        return if (isFront) {
+            (sensor + display) % 360
         } else {
-            // Source is taller: crop equal portions from the top and bottom.
-            val visibleFraction = (inputAspect / outputAspect).coerceIn(0.01f, 1f)
-            val crop = (1f - visibleFraction) / 2f
-            top = crop
-            bottom = 1f - crop
+            (sensor - display + 360) % 360
         }
+    }
 
-        return floatArrayOf(left, bottom, right, bottom, left, top, right, top)
+    /** Exact GL UV for `BLIT_VERTEX_SHADER` (FBO origin bottom-left) from screen UV `(sx, sy)`. */
+    fun mapScreenToFboUv(
+        sx: Float,
+        sy: Float,
+        rotationDegrees: Int,
+        mirrorX: Boolean
+    ): Pair<Float, Float> {
+        val ux = if (mirrorX) 1f - sx else sx
+        val uy = 1f - sy
+        return when (normalizeDegrees(rotationDegrees)) {
+            90 -> uy to ux
+            180 -> (1f - ux) to uy
+            270 -> (1f - uy) to (1f - ux)
+            else -> ux to (1f - uy)
+        }
+    }
+
+    /** Exact GL UV for `YUV_FUSED_VERTEX_SHADER` from `aYuvTexCoord = (sx, 1 - sy)`. */
+    fun mapYuvTexCoord(
+        yuvX: Float,
+        yuvY: Float,
+        rotationDegrees: Int,
+        mirrorX: Boolean
+    ): Pair<Float, Float> {
+        val ux = if (mirrorX) 1f - yuvX else yuvX
+        val uy = yuvY
+        return when (normalizeDegrees(rotationDegrees)) {
+            90 -> uy to (1f - ux)
+            180 -> (1f - ux) to (1f - uy)
+            270 -> (1f - uy) to ux
+            else -> ux to uy
+        }
     }
 }
 
@@ -731,6 +749,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bMaskValidUniform = -1
     private var bMaskRotUniform = -1
     private var bMaskMirrorUniform = -1
+    private var bMirrorXUniform = -1
 
     // Fused single-pass YUV -> ToneMap -> Sharpen -> Log -> 3D LUT shader locations
     private var fPosLoc = -1
@@ -747,6 +766,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fEisOffsetUniform = -1
     private var fEisZoomInvUniform = -1
     private var fRotationUniform = -1
+    private var fMirrorXUniform = -1
     private var fLutTexUniform = -1
     private var fLogModeUniform = -1
     private var fUseBt2020Uniform = -1
@@ -766,6 +786,7 @@ class CustomVideoPipeline(private val context: Context) {
     private val pendingMaskRef = java.util.concurrent.atomic.AtomicReference<PortraitMaskFrame?>(null)
     @Volatile private var portraitAiEngine: PortraitAiEngine? = null
     @Volatile private var activeIsFrontCamera: Boolean = false
+    @Volatile private var activeMirrorPreview: Boolean = false
     private var activeLogProfile: LogProfile = LogProfile.OFF
     private var activeUseBt2020: Boolean = false
     private var activeBitDepth: Int = 8
@@ -779,8 +800,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var encoderWidth = 1280
     private var encoderHeight = 720
     private var targetFps = 30
-    private var orientationHintDegrees = 0
-    private var previewOutputRotationDegrees = 0
+    @Volatile private var orientationHintDegrees = 0
+    @Volatile private var previewOutputRotationDegrees = 0
     private var lowLightBoostStrength = 0.65f
     private var enableAudio = false
 
@@ -876,6 +897,7 @@ class CustomVideoPipeline(private val context: Context) {
         enableGyroEis: Boolean,
         focalLengthPx: Float,
         portraitEngine: PortraitAiEngine? = null,
+        mirrorPreview: Boolean = false,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -886,8 +908,8 @@ class CustomVideoPipeline(private val context: Context) {
         encoderWidth = (width and -2).coerceAtLeast(16)
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
-        orientationHintDegrees = ((previewRotationDegrees % 360) + 360) % 360
-        previewOutputRotationDegrees = if (isFrontCamera) orientationHintDegrees else (orientationHintDegrees + 180) % 360
+        orientationHintDegrees = PreviewTransformMath.normalizeDegrees(previewRotationDegrees)
+        previewOutputRotationDegrees = orientationHintDegrees
         lowLightBoostStrength = when {
             logProfile.isLog -> 0.0f
             lowLightBoost -> 0.85f
@@ -901,6 +923,7 @@ class CustomVideoPipeline(private val context: Context) {
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         activeIsFrontCamera = isFrontCamera
+        activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
         pendingMaskRef.set(null)
         uploadedMaskSeq = -1L
@@ -997,6 +1020,22 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    /** Updates preview orientation and mirroring live (e.g. device rotation or mirror toggle). */
+    fun updatePreviewOrientation(orientationHint: Int, mirrorPreview: Boolean) {
+        val norm = PreviewTransformMath.normalizeDegrees(orientationHint)
+        previewOutputRotationDegrees = norm
+        if (previewOnly) {
+            orientationHintDegrees = norm
+        }
+        activeMirrorPreview = activeIsFrontCamera && mirrorPreview
+    }
+
+    /** Updates the live preview window dimensions after a TextureView size change. */
+    fun updatePreviewSize(width: Int, height: Int) {
+        previewOutputWidth = width.coerceAtLeast(16)
+        previewOutputHeight = height.coerceAtLeast(16)
+    }
+
     private fun resetEisState() {
         lastEisTimestampNs = 0L
         cumulativeEisX = 0f
@@ -1061,6 +1100,7 @@ class CustomVideoPipeline(private val context: Context) {
         enableGyroEis: Boolean = false,
         focalLengthPx: Float = 0f,
         portraitEngine: PortraitAiEngine? = null,
+        mirrorPreview: Boolean = false,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -1078,8 +1118,8 @@ class CustomVideoPipeline(private val context: Context) {
         encoderWidth = (width and -2).coerceAtLeast(16)
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
-        orientationHintDegrees = ((orientationHint % 360) + 360) % 360
-        previewOutputRotationDegrees = (orientationHintDegrees + 180) % 360
+        orientationHintDegrees = PreviewTransformMath.normalizeDegrees(orientationHint)
+        previewOutputRotationDegrees = orientationHintDegrees
         // Preserve un-crushed shadow latitude when encoding genuine LOG footage
         lowLightBoostStrength = when {
             logProfile.isLog -> 0.0f
@@ -1094,6 +1134,7 @@ class CustomVideoPipeline(private val context: Context) {
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         activeIsFrontCamera = isFrontCamera
+        activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
         pendingMaskRef.set(null)
         uploadedMaskSeq = -1L
@@ -1505,7 +1546,13 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    private fun drawBlitPass(outputWidth: Int, outputHeight: Int, rotationDegrees: Int, checkErr: Boolean) {
+    private fun drawBlitPass(
+        outputWidth: Int,
+        outputHeight: Int,
+        rotationDegrees: Int,
+        mirrorX: Boolean,
+        checkErr: Boolean
+    ) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, outputWidth.coerceAtLeast(1), outputHeight.coerceAtLeast(1))
         GLES20.glUseProgram(blitProgram)
@@ -1524,7 +1571,7 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(bMaskTexUniform, 2)
         GLES20.glUniform1f(bMaskValidUniform, if (hasUploadedMask) 1f else 0f)
         GLES20.glUniform1i(bMaskRotUniform, orientationHintDegrees)
-        GLES20.glUniform1f(bMaskMirrorUniform, if (activeIsFrontCamera) 1f else 0f)
+        GLES20.glUniform1f(bMaskMirrorUniform, if (activeMirrorPreview) 1f else 0f)
         GLES20.glUniform1i(bLogModeUniform, activeLogProfile.shaderMode)
         GLES20.glUniform1f(bUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
         GLES20.glUniform1f(bLutEnabledUniform, if (activeBakedLutData != null) 1f else 0f)
@@ -1541,7 +1588,8 @@ class CustomVideoPipeline(private val context: Context) {
             1f / encoderWidth.coerceAtLeast(1).toFloat(),
             1f / encoderHeight.coerceAtLeast(1).toFloat()
         )
-        GLES20.glUniform1i(bRotationUniform, ((rotationDegrees % 360) + 360) % 360)
+        GLES20.glUniform1i(bRotationUniform, PreviewTransformMath.normalizeDegrees(rotationDegrees))
+        if (bMirrorXUniform >= 0) GLES20.glUniform1f(bMirrorXUniform, if (mirrorX) 1f else 0f)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("pass2_blit")
     }
@@ -1551,6 +1599,7 @@ class CustomVideoPipeline(private val context: Context) {
         outputWidth: Int,
         outputHeight: Int,
         rotationDegrees: Int,
+        mirrorX: Boolean,
         eisOffset: Pair<Float, Float>,
         checkErr: Boolean
     ) {
@@ -1578,7 +1627,8 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
         GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
         GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
-        GLES20.glUniform1i(fRotationUniform, ((rotationDegrees % 360) + 360) % 360)
+        GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(rotationDegrees))
+        if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (mirrorX) 1f else 0f)
 
         GLES20.glUniform1i(fLogModeUniform, activeLogProfile.shaderMode)
         GLES20.glUniform1f(fUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
@@ -1601,16 +1651,6 @@ class CustomVideoPipeline(private val context: Context) {
         try {
             val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
-            // Crop the real sensor texture to the MP4 canvas aspect. This is required for
-            // UHD made from 8 MP 4:3 input and also prevents any stretch distortion.
-            yuvTexCoordBuffer?.let { buffer ->
-                val cropCoords = YuvAspectCropCalculator.textureCoordinates(
-                    frame.width, frame.height, encoderWidth, encoderHeight
-                )
-                buffer.position(0)
-                buffer.put(cropCoords)
-                buffer.position(0)
-            }
             val eisOffset = calculateEisOffset(frame.timestampNs, frame.width, frame.height)
             if (firstFrameWallMs == 0L) {
                 firstFrameWallMs = SystemClock.elapsedRealtime()
@@ -1618,8 +1658,8 @@ class CustomVideoPipeline(private val context: Context) {
             if (!nativeMatch && !loggedFirstGpuProcessed) {
                 Log.w(
                     tag,
-                    "Sensor YUV input ${frame.width}x${frame.height} differs from encoded MP4 canvas " +
-                        "${encoderWidth}x${encoderHeight}; GPU crop/scale is active. This is not native 4K sensor capture."
+                    "RESOLUTION MISMATCH: camera supplied ${frame.width}x${frame.height} while encoder is ${encoderWidth}x${encoderHeight}. " +
+                        "Do NOT report this clip as native ${encoderWidth}x${encoderHeight} sensor input!"
                 )
             }
 
@@ -1684,7 +1724,7 @@ class CustomVideoPipeline(private val context: Context) {
                     width = frame.width,
                     height = frame.height,
                     rotationDegrees = orientationHintDegrees,
-                    mirrorHorizontal = activeIsFrontCamera,
+                    mirrorHorizontal = activeMirrorPreview,
                     onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
                 )
                 val latestMask = pendingMaskRef.get()
@@ -1716,7 +1756,7 @@ class CustomVideoPipeline(private val context: Context) {
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
-                    drawFusedYuvPass(frame, encoderWidth, encoderHeight, 0, eisOffset, checkErr)
+                    drawFusedYuvPass(frame, encoderWidth, encoderHeight, 0, mirrorX = false, eisOffset = eisOffset, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -1734,7 +1774,10 @@ class CustomVideoPipeline(private val context: Context) {
                         check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                             "eglMakeCurrent(preview) failed"
                         }
-                        drawFusedYuvPass(frame, previewOutputWidth, previewOutputHeight, previewOutputRotationDegrees, eisOffset, false)
+                        drawFusedYuvPass(
+                            frame, previewOutputWidth, previewOutputHeight,
+                            previewOutputRotationDegrees, mirrorX = activeMirrorPreview, eisOffset = eisOffset, checkErr = false
+                        )
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
@@ -1742,7 +1785,10 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                     }
                 } else {
-                    drawFusedYuvPass(frame, previewOutputWidth, previewOutputHeight, previewOutputRotationDegrees, eisOffset, checkErr)
+                    drawFusedYuvPass(
+                        frame, previewOutputWidth, previewOutputHeight,
+                        previewOutputRotationDegrees, mirrorX = activeMirrorPreview, eisOffset = eisOffset, checkErr = checkErr
+                    )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
@@ -1782,7 +1828,7 @@ class CustomVideoPipeline(private val context: Context) {
                 if (checkErr) checkGlError("pass1_yuv_process")
 
                 if (videoEncoder != null) {
-                    drawBlitPass(encoderWidth, encoderHeight, 0, checkErr)
+                    drawBlitPass(encoderWidth, encoderHeight, 0, mirrorX = false, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -1799,7 +1845,10 @@ class CustomVideoPipeline(private val context: Context) {
                         check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                             "eglMakeCurrent(preview) failed"
                         }
-                        drawBlitPass(previewOutputWidth, previewOutputHeight, previewOutputRotationDegrees, false)
+                        drawBlitPass(
+                            previewOutputWidth, previewOutputHeight,
+                            previewOutputRotationDegrees, mirrorX = activeMirrorPreview, checkErr = false
+                        )
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
@@ -1807,7 +1856,10 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                     }
                 } else {
-                    drawBlitPass(previewOutputWidth, previewOutputHeight, previewOutputRotationDegrees, checkErr)
+                    drawBlitPass(
+                        previewOutputWidth, previewOutputHeight,
+                        previewOutputRotationDegrees, mirrorX = activeMirrorPreview, checkErr = checkErr
+                    )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
@@ -2402,6 +2454,7 @@ class CustomVideoPipeline(private val context: Context) {
         bBokehLevelUniform = GLES20.glGetUniformLocation(blitProgram, "uBokehLevel")
         bTexelSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uTexelSize")
         bRotationUniform = GLES20.glGetUniformLocation(blitProgram, "uRotationDegrees")
+        bMirrorXUniform = GLES20.glGetUniformLocation(blitProgram, "uMirrorX")
         bMaskTexUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskTex")
         bMaskValidUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskValid")
         bMaskRotUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskRotationDeg")
@@ -2422,6 +2475,7 @@ class CustomVideoPipeline(private val context: Context) {
         fEisOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisOffset")
         fEisZoomInvUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisZoomInv")
         fRotationUniform = GLES20.glGetUniformLocation(fusedProgram, "uRotationDegrees")
+        fMirrorXUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorX")
         fLutTexUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutTex")
         fLogModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uLogMode")
         fUseBt2020Uniform = GLES20.glGetUniformLocation(fusedProgram, "uUseBt2020")
@@ -2788,16 +2842,21 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec4 aPosition;
             attribute vec2 aYuvTexCoord;
             uniform int uRotationDegrees;
+            uniform float uMirrorX;
             varying vec2 vYuvCoord;
             void main() {
                 gl_Position = aPosition;
-                vec2 uv = aYuvTexCoord;
+                float ux = (uMirrorX > 0.5) ? (1.0 - aYuvTexCoord.x) : aYuvTexCoord.x;
+                float uy = aYuvTexCoord.y;
+                vec2 uv;
                 if (uRotationDegrees == 90) {
-                    uv = vec2(1.0 - aYuvTexCoord.y, aYuvTexCoord.x);
+                    uv = vec2(uy, 1.0 - ux);
                 } else if (uRotationDegrees == 180) {
-                    uv = vec2(1.0 - aYuvTexCoord.x, 1.0 - aYuvTexCoord.y);
+                    uv = vec2(1.0 - ux, 1.0 - uy);
                 } else if (uRotationDegrees == 270) {
-                    uv = vec2(aYuvTexCoord.y, 1.0 - aYuvTexCoord.x);
+                    uv = vec2(1.0 - uy, ux);
+                } else {
+                    uv = vec2(ux, uy);
                 }
                 vYuvCoord = uv;
             }
@@ -2920,16 +2979,21 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
             uniform int uRotationDegrees;
+            uniform float uMirrorX;
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = aPosition;
-                vec2 uv = aTexCoord;
+                float ux = (uMirrorX > 0.5) ? (1.0 - aTexCoord.x) : aTexCoord.x;
+                float uy = 1.0 - aTexCoord.y;
+                vec2 uv;
                 if (uRotationDegrees == 90) {
-                    uv = vec2(aTexCoord.y, 1.0 - aTexCoord.x);
+                    uv = vec2(uy, ux);
                 } else if (uRotationDegrees == 180) {
-                    uv = vec2(1.0 - aTexCoord.x, 1.0 - aTexCoord.y);
+                    uv = vec2(1.0 - ux, uy);
                 } else if (uRotationDegrees == 270) {
-                    uv = vec2(1.0 - aTexCoord.y, aTexCoord.x);
+                    uv = vec2(1.0 - uy, 1.0 - ux);
+                } else {
+                    uv = vec2(ux, 1.0 - uy);
                 }
                 vTexCoord = uv;
             }
@@ -3143,32 +3207,8 @@ class CustomVideoPipeline(private val context: Context) {
             setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
             setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
         }
-        // Match the encoder to the actual MP4 canvas and cadence. createEncoderByType()
-        // may select a generic AVC codec that only supports 1080p even when another installed
-        // hardware encoder supports UHD surface input.
-        val avcEncoderInfos = runCatching {
-            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
-                .filter { info ->
-                    info.isEncoder &&
-                        info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
-                        runCatching {
-                            val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                            caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
-                                caps.videoCapabilities?.areSizeAndRateSupported(
-                                    encoderWidth, encoderHeight, targetFps.toDouble()
-                                ) == true
-                        }.getOrDefault(false)
-                }
-        }.getOrDefault(emptyList())
-        val selectedAvcEncoder = avcEncoderInfos.firstOrNull {
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                (it.isHardwareAccelerated && !it.isSoftwareOnly)
-        } ?: avcEncoderInfos.firstOrNull()
-            ?: throw IllegalStateException(
-                "No AVC surface encoder supports ${encoderWidth}x${encoderHeight}@${targetFps}fps"
-            )
-        val vCodec = MediaCodec.createByCodecName(selectedAvcEncoder.name)
-        encoderCodecName = vCodec.name
+        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoderCodecName = runCatching { vCodec.name }.getOrDefault("video/avc")
         vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val encSurface = vCodec.createInputSurface()
         vCodec.start()

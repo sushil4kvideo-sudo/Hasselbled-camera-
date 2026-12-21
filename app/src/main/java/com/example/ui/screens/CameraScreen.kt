@@ -1,11 +1,16 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.Display
+import android.view.Surface
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -60,6 +65,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -115,6 +121,7 @@ import kotlinx.coroutines.launch
 import com.example.R
 import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
+import com.example.camera.LogProfile
 import com.example.camera.YuvPreviewView
 import com.example.camera.MasterControlMode
 import com.example.camera.ZoomStopAnimationDurationMillis
@@ -148,6 +155,7 @@ import com.example.ui.components.MasterTopBar
 import com.example.ui.components.ModeSelectorRow
 import com.example.ui.components.MoreModesPanelContent
 import com.example.ui.components.MorphingGlassOverlay
+import com.example.ui.components.PanoramaGuideOverlay
 import com.example.ui.components.PortraitAperturePanel
 import com.example.ui.components.PortraitBottomPreviewRow
 import com.example.ui.components.PortraitShutterDeck
@@ -195,6 +203,8 @@ fun CameraScreen(
     val yuvPreviewView = remember { YuvPreviewView(context) }
     cameraEngine.setYuvPreviewView(yuvPreviewView)
     var cameraReadyEpoch by remember { mutableStateOf(0) }
+    var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val latestState by rememberUpdatedState(state)
 
     LaunchedEffect(
         state.isVideoActive,
@@ -266,8 +276,41 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(state.activeMoreSubMode) {
+        if (state.activeMoreSubMode != MoreSubMode.PANO) {
+            cameraEngine.clearPanoramaFrames()
+            panoStripBitmap?.let { if (!it.isRecycled) it.recycle() }
+            panoStripBitmap = null
+        }
+    }
+
+    LaunchedEffect(state.settings.mirrorSelfie, state.isFrontCamera) {
+        cameraEngine.updateMirrorPreference(state)
+    }
+
+    // Track live display rotation (including 90° <-> 270° flips where Configuration.orientation doesn't change)
+    DisposableEffect(context) {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val rot = dm?.getDisplay(displayId)?.rotation ?: Surface.ROTATION_0
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    cameraEngine.updateDisplayRotation(rot, latestState)
+                }
+            }
+        }
+        dm?.registerDisplayListener(listener, null)
+        onDispose {
+            dm?.unregisterDisplayListener(listener)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            panoStripBitmap?.let { if (!it.isRecycled) it.recycle() }
+            panoStripBitmap = null
             glLutPreviewView.release()
             cameraEngine.release()
         }
@@ -297,6 +340,7 @@ fun CameraScreen(
         state.timeLapseIntervalSec,
         state.isPortraitActive,
         state.useGlLutPreview,
+        state.settings.mirrorSelfie,
         state.isRecording
     ) {
         if (hasCameraPermission && !state.isRecording) {
@@ -388,7 +432,6 @@ fun CameraScreen(
         }
     }
 
-    val latestState by rememberUpdatedState(state)
     val triggerCapture: () -> Unit = {
         val s = latestState
         if (!hasCameraPermission) {
@@ -420,7 +463,15 @@ fun CameraScreen(
                     onProcessingChanged = viewModel::setProcessingCapture,
                     onSaved = viewModel::onMediaSaved,
                     onError = viewModel::showToast,
-                    onProcessingStatus = viewModel::setProcessingStatus
+                    onProcessingStatus = viewModel::setProcessingStatus,
+                    onPanoProgress = { count, thumb ->
+                        viewModel.setPanoCapturedCount(count)
+                        val prev = panoStripBitmap
+                        panoStripBitmap = thumb
+                        if (prev != null && prev !== thumb && !prev.isRecycled) {
+                            prev.recycle()
+                        }
+                    }
                 )
             }
         }
@@ -501,6 +552,7 @@ fun CameraScreen(
                     previewView = previewView,
                     glLutPreviewView = glLutPreviewView,
                     yuvPreviewView = yuvPreviewView,
+                    panoStripBitmap = panoStripBitmap,
                     backdropState = backdropState,
                     viewModel = viewModel,
                     onImportCubeLut = {
@@ -574,6 +626,7 @@ private fun CameraMainViewport(
     previewView: PreviewView,
     glLutPreviewView: GlLutPreviewView,
     yuvPreviewView: YuvPreviewView,
+    panoStripBitmap: Bitmap?,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
     onImportCubeLut: () -> Unit,
@@ -584,6 +637,9 @@ private fun CameraMainViewport(
     onGalleryClick: () -> Unit
 ) {
     val isVideo = state.isVideoActive
+    val isPano = state.activeMoreSubMode == MoreSubMode.PANO
+    val isProVideo = state.activeMoreSubMode == MoreSubMode.PRO_VIDEO
+    val isOverlayChrome = isVideo || isPano
     val isPro = state.isProActive
     val isMoreSheet = state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null
     val rearZoomOptions = state.hardwareCaps.rearLensOptions
@@ -958,7 +1014,7 @@ private fun CameraMainViewport(
     var activeModePillBounds by remember { mutableStateOf(Rect.Zero) }
 
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val isStandardFramed = !isVideo && state.effectiveAspectRatio != AspectRatioOption.FULL
+    val isStandardFramed = !isOverlayChrome && state.effectiveAspectRatio != AspectRatioOption.FULL
 
     Box(
         modifier = Modifier
@@ -1005,7 +1061,7 @@ private fun CameraMainViewport(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
-        if (!isVideo) {
+        if (!isOverlayChrome) {
             // Pure black Top Bar above 4:3 preview (exact daytime reference vertical rhythm)
             Spacer(modifier = Modifier.height(topBarTopSpacer))
             when {
@@ -1174,6 +1230,18 @@ private fun CameraMainViewport(
                     TiltShiftOverlay(focusPos = state.tiltShiftPos)
                 }
 
+                // Panorama horizontal guide band, live start-edge preview strip, directional arrow toggle & hint pill
+                if (isPano && !isMoreSheet && state.activePanel == ActivePanel.NONE) {
+                    PanoramaGuideOverlay(
+                        panRight = state.panoPanRight,
+                        capturedCount = state.panoCapturedCount,
+                        capturedPreview = panoStripBitmap,
+                        previewView = previewView,
+                        isActive = hasCameraPermission && isPano,
+                        onToggleDirection = viewModel::togglePanoDirection
+                    )
+                }
+
                 // Watermark badge if enabled in Settings
                 if (state.settings.watermarkEnabled && !isMoreSheet) {
                     Text(
@@ -1238,8 +1306,8 @@ private fun CameraMainViewport(
                     }
                 }
 
-                // Video Top Bar stays mounted underneath while the resolution pill smoothly morphs into VideoQualityPanel!
-                if (isVideo) {
+                // Video & Panorama Top Bar stays mounted over full-bleed viewfinder
+                if (isOverlayChrome) {
                     val topBarAlpha by animateFloatAsState(
                         targetValue = if (isVideoQualityOpen) 0f else 1f,
                         animationSpec = tween(160),
@@ -1278,15 +1346,48 @@ private fun CameraMainViewport(
                         )
                     }
 
-                    if (state.activeMoreSubMode == MoreSubMode.PRO_VIDEO && !isVideoQualityOpen && !state.isRecording) {
-                        ProVideoModeControlStrip(
-                            state = state,
-                            onOpenLogPanel = { viewModel.togglePanel(ActivePanel.LOG_PANEL) },
-                            onOpenLutPanel = { viewModel.togglePanel(ActivePanel.LUT_PANEL) },
+                    // Pro Video clean top-right eye icon matching reference screenshot; toggles LOG/LUT control strip
+                    if (isProVideo && !isVideoQualityOpen && !state.isRecording) {
+                        val proVideoToolsCd = stringResource(R.string.cd_pro_video_tools)
+                        val toolsActive = state.proVideoToolsVisible ||
+                            state.activeLogProfile.isLog ||
+                            state.settings.proVideoLutEnabled
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 56.dp, end = 10.dp)
+                                .size(48.dp)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = viewModel::toggleProVideoTools
+                                )
+                                .semantics { contentDescription = proVideoToolsCd }
+                                .testTag("pro_video_eye_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Visibility,
+                                contentDescription = null,
+                                tint = if (toolsActive) AccentOrange else PrimaryWhite,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = state.proVideoToolsVisible,
+                            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.92f),
+                            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.92f),
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(top = 62.dp)
-                        )
+                                .padding(top = 62.dp, end = 52.dp)
+                        ) {
+                            ProVideoModeControlStrip(
+                                state = state,
+                                onOpenLogPanel = { viewModel.togglePanel(ActivePanel.LOG_PANEL) },
+                                onOpenLutPanel = { viewModel.togglePanel(ActivePanel.LUT_PANEL) }
+                            )
+                        }
                     }
                 }
 
@@ -1440,7 +1541,7 @@ private fun CameraMainViewport(
                             ActivePanel.PORTRAIT_BLUR_PICKER,
                             ActivePanel.NIGHT_FRAMES_PICKER
                         )
-                        if (isVideo && !videoHideDeck) {
+                        if (isOverlayChrome && !videoHideDeck) {
                             AnimatedContent(
                                 targetState = state.activePanel == ActivePanel.ZOOM_DIAL,
                                 transitionSpec = {
@@ -1504,7 +1605,7 @@ private fun CameraMainViewport(
                                 }
                             }
 
-                            if (state.activeMoreSubMode == MoreSubMode.PRO_VIDEO) {
+                            if (isProVideo) {
                                 androidx.compose.animation.AnimatedVisibility(
                                     visible = state.activePanel == ActivePanel.PRO_SLIDER,
                                     enter = fadeIn(tween(160)) + scaleIn(
@@ -1555,7 +1656,7 @@ private fun CameraMainViewport(
                                 )
                             }
                             Spacer(modifier = Modifier.height(14.dp))
-                        } else if (!isVideo) {
+                        } else if (!isOverlayChrome) {
                             // PHOTO / PRO / PORTRAIT bottom overlays inside 4:3 preview with bouncy expand transitions
                             AnimatedContent(
                                 targetState = state.activePanel,
@@ -1850,7 +1951,7 @@ private fun CameraMainViewport(
         }
 
         // Keep ShutterDeck mounted so the 4:3 viewfinder NEVER jumps vertically when menus expand/collapse!
-        if (!isVideo) {
+        if (!isOverlayChrome) {
             val shutterAlpha by animateFloatAsState(
                 targetValue = if (isMoreSheet || isQuickOpen) 0f else 1f,
                 animationSpec = tween(160),
@@ -1896,6 +1997,10 @@ private fun CameraMainViewport(
             activeMoreSubMode = state.activeMoreSubMode,
             onSelectMode = viewModel::selectPrimaryMode,
             onEditModesClick = { viewModel.togglePanel(ActivePanel.MODE_EDITOR) },
+            onExitSubMode = {
+                cameraEngine.clearPanoramaFrames()
+                viewModel.exitMoreSubMode()
+            },
             onActiveModePillBounds = { activeModePillBounds = it },
             onSwipeUpOpenMenu = {
                 viewModel.openQuickSettingsFrom(QuickMenuSource.MODE_SELECTOR)
@@ -2020,7 +2125,7 @@ private fun CameraMainViewport(
             .windowInsetsPadding(WindowInsets.statusBars)
             .padding(start = 14.dp, end = 14.dp, top = 12.dp),
         sourceCornerRadius = 20.dp,
-        targetCornerRadius = 26.dp,
+        targetCornerRadius = 28.dp,
         topTint = Color(0x5252565E),
         midTint = Color(0x8830343B),
         bottomTint = Color(0xAA26292E),
@@ -2028,8 +2133,18 @@ private fun CameraMainViewport(
         shadowElevation = 18.dp,
         modifier = Modifier.fillMaxSize(),
         collapsedContent = {
+            val pillLabel = if (isProVideo) {
+                val fmt = when (state.activeLogProfile) {
+                    LogProfile.OFF -> stringResource(R.string.format_sdr)
+                    LogProfile.O_LOG_SW -> "O-LOG"
+                    LogProfile.PRO_LOG -> "LOG"
+                }
+                "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·$fmt"
+            } else {
+                "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}"
+            }
             Text(
-                text = "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}",
+                text = pillLabel,
                 fontFamily = InterFontFamily,
                 fontWeight = FontWeight.Medium,
                 fontSize = 14.sp,
@@ -2044,6 +2159,9 @@ private fun CameraMainViewport(
                 caps = state.hardwareCaps,
                 onSelectResolution = viewModel::setVideoResolution,
                 onSelectFrameRate = viewModel::setVideoFrameRate,
+                isProVideo = isProVideo,
+                logProfile = state.activeLogProfile,
+                onSelectLogProfile = viewModel::setLogProfile,
                 onSwipeUpDismiss = viewModel::closePanel
             )
         }

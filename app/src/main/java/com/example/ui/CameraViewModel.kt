@@ -80,9 +80,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 primaryMode = mode,
                 activeMoreSubMode = null,
                 activePanel = ActivePanel.NONE,
+                panoCapturedCount = 0,
+                proVideoToolsVisible = false,
                 zoomRatio = if (mode == PrimaryMode.VIDEO) 1.0f else it.zoomRatio
             )
         }
+    }
+
+    fun exitMoreSubMode() {
+        if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
+        _uiState.update {
+            it.copy(
+                primaryMode = PrimaryMode.PHOTO,
+                activeMoreSubMode = null,
+                activePanel = ActivePanel.NONE,
+                panoCapturedCount = 0,
+                proVideoToolsVisible = false
+            )
+        }
+    }
+
+    fun togglePanoDirection() {
+        if (_uiState.value.isProcessingCapture || _uiState.value.panoCapturedCount > 0) return
+        _uiState.update { it.copy(panoPanRight = !it.panoPanRight) }
+    }
+
+    fun setPanoCapturedCount(count: Int) {
+        _uiState.update { it.copy(panoCapturedCount = count.coerceIn(0, 3)) }
+    }
+
+    fun toggleProVideoTools() {
+        _uiState.update { it.copy(proVideoToolsVisible = !it.proVideoToolsVisible) }
     }
 
     fun selectMoreSubMode(subMode: MoreSubMode) {
@@ -90,11 +118,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 primaryMode = PrimaryMode.MORE,
                 activeMoreSubMode = subMode,
-                activePanel = ActivePanel.NONE
+                activePanel = ActivePanel.NONE,
+                panoCapturedCount = 0,
+                proVideoToolsVisible = false
             )
         }
         val notice = when (subMode) {
-            MoreSubMode.PANO -> "Panorama ready — tap 3× while panning right"
+            MoreSubMode.PANO -> null
             MoreSubMode.HI_RES -> if (_uiState.value.settings.hiResMultiFrameEnabled) {
                 "50MP 4-Frame Super Resolution active"
             } else {
@@ -106,13 +136,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             MoreSubMode.TIME_LAPSE -> "Time-lapse ready"
             MoreSubMode.TEXT -> "Document clarity enhancement active"
             MoreSubMode.TILT_SHIFT -> "Drag band to focus — blur applied on capture"
-            MoreSubMode.PRO_VIDEO -> {
-                val log = LogProfile.fromStorage(_uiState.value.settings.proVideoLogProfile)
-                if (log.isLog) "PRO Video · ${log.displayName}" else "PRO Video manual + GPU low-light pipeline active"
-            }
+            MoreSubMode.PRO_VIDEO -> null
             MoreSubMode.PORTRAIT_VIDEO -> "Portrait Video — live bokeh & Face Beauty ready"
         }
-        showToast(notice)
+        if (notice != null) showToast(notice)
     }
 
     fun togglePanel(panel: ActivePanel) {

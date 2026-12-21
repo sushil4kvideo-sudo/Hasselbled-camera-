@@ -20,6 +20,7 @@ class YuvPreviewView @JvmOverloads constructor(
 
     private var outputSurface: Surface? = null
     private var pendingCallback: ((Surface, Int, Int) -> Unit)? = null
+    var onSurfaceSizeChanged: ((Int, Int) -> Unit)? = null
 
     init {
         surfaceTextureListener = this
@@ -62,7 +63,10 @@ class YuvPreviewView @JvmOverloads constructor(
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-        surface.setDefaultBufferSize(width.coerceAtLeast(16), height.coerceAtLeast(16))
+        val w = width.coerceAtLeast(16)
+        val h = height.coerceAtLeast(16)
+        surface.setDefaultBufferSize(w, h)
+        onSurfaceSizeChanged?.invoke(w, h)
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit

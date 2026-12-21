@@ -127,5 +127,15 @@
     <string name="quick_beauty">Beauty</string>
     <string name="quick_switch_cam">Switch</string>
     <string name="pro_aperture">Aperture</string>
+    <string name="label_format">Format</string>
+    <string name="format_sdr">SDR</string>
+    <string name="format_olog">O-Log</string>
+    <string name="format_pro_log">Pro Log</string>
+    <string name="pano_hint_tap_arrow">Tap the arrow to change direction</string>
+    <string name="pano_hint_pan_right">Frame %1$d/3 — pan right along the line</string>
+    <string name="pano_hint_pan_left">Frame %1$d/3 — pan left along the line</string>
+    <string name="cd_pano_direction">Toggle panorama direction</string>
+    <string name="cd_exit_submode">Exit mode</string>
+    <string name="cd_pro_video_tools">Toggle LOG and LUT controls</string>
 </resources>
 

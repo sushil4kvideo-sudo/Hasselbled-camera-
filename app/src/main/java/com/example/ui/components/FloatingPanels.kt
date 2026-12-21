@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.camera.LogProfile
 import com.example.data.AspectRatioOption
 import com.example.data.CameraHardwareCaps
 import com.example.data.CameraUiState
@@ -952,6 +953,9 @@ fun VideoQualityPanelContent(
     onSelectResolution: (VideoResolution) -> Unit,
     onSelectFrameRate: (VideoFrameRate) -> Unit,
     modifier: Modifier = Modifier,
+    isProVideo: Boolean = false,
+    logProfile: LogProfile = LogProfile.OFF,
+    onSelectLogProfile: ((LogProfile) -> Unit)? = null,
     onSwipeUpDismiss: () -> Unit = {}
 ) {
     Column(
@@ -970,16 +974,18 @@ fun VideoQualityPanelContent(
                     }
                 )
             }
-            .padding(horizontal = 24.dp, vertical = 22.dp)
+            .padding(horizontal = 24.dp, vertical = 18.dp)
             .testTag("video_quality_panel_content"),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Row 1: Device-verified Resolution list only (never show unsupported 4K)
         val availableRes = caps.supportedVideoResolutions.ifEmpty {
             listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -988,28 +994,37 @@ fun VideoQualityPanelContent(
                 fontWeight = FontWeight.Normal,
                 fontSize = 14.sp,
                 color = SubtleWhite,
-                modifier = Modifier.width(92.dp),
+                modifier = Modifier.width(96.dp),
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
             Row(
                 modifier = Modifier.weight(1f),
-                horizontalArrangement = if (availableRes.size >= 3) Arrangement.SpaceBetween else Arrangement.spacedBy(28.dp)
+                horizontalArrangement = if (availableRes.size >= 3) Arrangement.SpaceBetween else Arrangement.spacedBy(28.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 availableRes.forEach { res ->
                     val selected = res == resolution
-                    Text(
-                        text = res.label,
-                        fontFamily = InterFontFamily,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 15.sp,
-                        color = if (selected) AccentOrange else PrimaryWhite,
+                    Box(
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(CircleShape)
                             .clickable { onSelectResolution(res) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                            .testTag("video_res_${res.name.lowercase(Locale.US)}")
-                    )
+                            .padding(horizontal = 10.dp)
+                            .testTag("video_res_${res.name.lowercase(Locale.US)}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = res.label,
+                            fontFamily = InterFontFamily,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 15.sp,
+                            color = if (selected) AccentOrange else PrimaryWhite,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }
@@ -1019,7 +1034,9 @@ fun VideoQualityPanelContent(
             listOf(VideoFrameRate.FPS_30)
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -1028,28 +1045,92 @@ fun VideoQualityPanelContent(
                 fontWeight = FontWeight.Normal,
                 fontSize = 14.sp,
                 color = SubtleWhite,
-                modifier = Modifier.width(92.dp),
+                modifier = Modifier.width(96.dp),
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
             Row(
                 modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(28.dp)
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 availableFps.forEach { fps ->
                     val selected = fps == frameRate
-                    Text(
-                        text = fps.label,
-                        fontFamily = InterFontFamily,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 15.sp,
-                        color = if (selected) AccentOrange else PrimaryWhite,
+                    Box(
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(CircleShape)
                             .clickable { onSelectFrameRate(fps) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                            .testTag("video_fps_${fps.value}")
-                    )
+                            .padding(horizontal = 10.dp)
+                            .testTag("video_fps_${fps.value}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = fps.label,
+                            fontFamily = InterFontFamily,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 15.sp,
+                            color = if (selected) AccentOrange else PrimaryWhite,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        // Row 3 (Pro Video): Format row (SDR / O-Log / Pro Log) matching reference screenshot
+        if (isProVideo && onSelectLogProfile != null) {
+            val formatOptions = listOf(
+                LogProfile.OFF to stringResource(R.string.format_sdr),
+                LogProfile.O_LOG_SW to stringResource(R.string.format_olog),
+                LogProfile.PRO_LOG to stringResource(R.string.format_pro_log)
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.label_format),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 14.sp,
+                    color = SubtleWhite,
+                    modifier = Modifier.width(96.dp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    formatOptions.forEach { (profile, label) ->
+                        val selected = profile == logProfile
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(CircleShape)
+                                .clickable { onSelectLogProfile(profile) }
+                                .padding(horizontal = 10.dp)
+                                .testTag("video_format_${profile.name.lowercase(Locale.US)}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontFamily = InterFontFamily,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontSize = 15.sp,
+                                color = if (selected) AccentOrange else PrimaryWhite,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
         }
