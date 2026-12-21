@@ -540,6 +540,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         appendLine("The session configured, but no valid Surface remained for a repeating request.")
                     }
                     runCatching { session.close() }
+                    stopNativeYuvVideoSession()
                     onError("Preview Surface became unavailable before Camera2 repeating request")
                     return
                 }
