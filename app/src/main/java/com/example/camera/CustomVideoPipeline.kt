@@ -730,6 +730,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var pSharpnessUniform = -1
     private var pEisOffsetUniform = -1
     private var pEisZoomInvUniform = -1
+    private var pRotationUniform = -1
+    private var pCropScaleUniform = -1
 
     private var bPosLoc = -1
     private var bTexLoc = -1
@@ -768,6 +770,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fEisOffsetUniform = -1
     private var fEisZoomInvUniform = -1
     private var fRotationUniform = -1
+    private var fCropScaleUniform = -1
     private var fMirrorXUniform = -1
     private var fLutTexUniform = -1
     private var fLogModeUniform = -1
@@ -1231,7 +1234,8 @@ class CustomVideoPipeline(private val context: Context) {
                     ?: throw IllegalStateException("Cannot open MP4 output descriptor")
                 outputPfd = pfd
                 muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-                    setOrientationHint(orientationHintDegrees)
+                    // YUV frames are rotated into final display orientation in the GPU; do not add a second container rotation.
+                    setOrientationHint(0)
                 }
 
                 // 2. Configure hardware encoder: attempt genuine 10-bit HEVC + BT.2020 when requested & supported,
@@ -1647,6 +1651,14 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform2f(fEisOffsetUniform, eisOffset.first, eisOffset.second)
         GLES20.glUniform1f(fEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
         GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(rotationDegrees))
+        val cropScale = YuvAspectCropCalculator.textureScale(
+            inputWidth = frame.width,
+            inputHeight = frame.height,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
+            rotationDegrees = rotationDegrees
+        )
+        if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, cropScale[0], cropScale[1])
         if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (mirrorX) 1f else 0f)
 
         GLES20.glUniform1i(fLogModeUniform, activeLogProfile.shaderMode)
@@ -1775,7 +1787,7 @@ class CustomVideoPipeline(private val context: Context) {
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
-                    drawFusedYuvPass(frame, encoderWidth, encoderHeight, 0, mirrorX = false, eisOffset = eisOffset, checkErr = checkErr)
+                    drawFusedYuvPass(frame, encoderWidth, encoderHeight, frame.rotationDegrees, mirrorX = false, eisOffset = eisOffset, checkErr = checkErr)
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -1795,7 +1807,7 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                         drawFusedYuvPass(
                             frame, previewOutputWidth, previewOutputHeight,
-                            previewOutputRotationDegrees, mirrorX = activeMirrorPreview, eisOffset = eisOffset, checkErr = false
+                            frame.rotationDegrees, mirrorX = activeMirrorPreview, eisOffset = eisOffset, checkErr = false
                         )
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
@@ -1806,7 +1818,7 @@ class CustomVideoPipeline(private val context: Context) {
                 } else {
                     drawFusedYuvPass(
                         frame, previewOutputWidth, previewOutputHeight,
-                        previewOutputRotationDegrees, mirrorX = activeMirrorPreview, eisOffset = eisOffset, checkErr = checkErr
+                        frame.rotationDegrees, mirrorX = activeMirrorPreview, eisOffset = eisOffset, checkErr = checkErr
                     )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
@@ -1846,6 +1858,19 @@ class CustomVideoPipeline(private val context: Context) {
                 if (pEisZoomInvUniform >= 0) {
                     GLES20.glUniform1f(pEisZoomInvUniform, if (gyroEisEnabled) (1f / 1.08f) else 1.0f)
                 }
+                val processCropScale = YuvAspectCropCalculator.textureScale(
+                    inputWidth = frame.width,
+                    inputHeight = frame.height,
+                    outputWidth = encoderWidth,
+                    outputHeight = encoderHeight,
+                    rotationDegrees = frame.rotationDegrees
+                )
+                if (pRotationUniform >= 0) {
+                    GLES20.glUniform1i(pRotationUniform, PreviewTransformMath.normalizeDegrees(frame.rotationDegrees))
+                }
+                if (pCropScaleUniform >= 0) {
+                    GLES20.glUniform2f(pCropScaleUniform, processCropScale[0], processCropScale[1])
+                }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 if (checkErr) checkGlError("pass1_yuv_process")
 
@@ -1869,7 +1894,7 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                         drawBlitPass(
                             previewOutputWidth, previewOutputHeight,
-                            previewOutputRotationDegrees, mirrorX = activeMirrorPreview, checkErr = false
+                            0, mirrorX = activeMirrorPreview, checkErr = false
                         )
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
@@ -1880,7 +1905,7 @@ class CustomVideoPipeline(private val context: Context) {
                 } else {
                     drawBlitPass(
                         previewOutputWidth, previewOutputHeight,
-                        previewOutputRotationDegrees, mirrorX = activeMirrorPreview, checkErr = checkErr
+                        0, mirrorX = activeMirrorPreview, checkErr = checkErr
                     )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
@@ -2459,6 +2484,8 @@ class CustomVideoPipeline(private val context: Context) {
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
         pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
         pEisZoomInvUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoomInv")
+        pRotationUniform = GLES20.glGetUniformLocation(processProgram, "uRotationDegrees")
+        pCropScaleUniform = GLES20.glGetUniformLocation(processProgram, "uCropScale")
 
         blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_LOG_LUT_FRAGMENT_SHADER)
         bPosLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
@@ -2499,6 +2526,7 @@ class CustomVideoPipeline(private val context: Context) {
         fEisOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisOffset")
         fEisZoomInvUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisZoomInv")
         fRotationUniform = GLES20.glGetUniformLocation(fusedProgram, "uRotationDegrees")
+        fCropScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uCropScale")
         fMirrorXUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorX")
         fLutTexUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutTex")
         fLogModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uLogMode")
@@ -2753,11 +2781,27 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec4 aPosition;
             attribute vec2 aYuvTexCoord;
             attribute vec2 aScreenCoord;
+            uniform int uRotationDegrees;
+            uniform vec2 uCropScale;
             varying vec2 vYuvCoord;
             varying vec2 vScreenCoord;
             void main() {
                 gl_Position = aPosition;
-                vYuvCoord = aYuvTexCoord;
+                // Crop in final/display coordinates, then map those coordinates into sensor UV space.
+                vec2 outputUv = (aYuvTexCoord - vec2(0.5)) * uCropScale + vec2(0.5);
+                float ux = outputUv.x;
+                float uy = outputUv.y;
+                vec2 uv;
+                if (uRotationDegrees == 90) {
+                    uv = vec2(uy, 1.0 - ux);
+                } else if (uRotationDegrees == 180) {
+                    uv = vec2(1.0 - ux, 1.0 - uy);
+                } else if (uRotationDegrees == 270) {
+                    uv = vec2(1.0 - uy, ux);
+                } else {
+                    uv = vec2(ux, uy);
+                }
+                vYuvCoord = uv;
                 vScreenCoord = aScreenCoord;
             }
         """
@@ -2868,11 +2912,14 @@ class CustomVideoPipeline(private val context: Context) {
             attribute vec2 aYuvTexCoord;
             uniform int uRotationDegrees;
             uniform float uMirrorX;
+            uniform vec2 uCropScale;
             varying vec2 vYuvCoord;
             void main() {
                 gl_Position = aPosition;
-                float ux = (uMirrorX > 0.5) ? (1.0 - aYuvTexCoord.x) : aYuvTexCoord.x;
-                float uy = aYuvTexCoord.y;
+                // Crop in final/display coordinates before applying the sensor-to-display rotation.
+                vec2 outputUv = (aYuvTexCoord - vec2(0.5)) * uCropScale + vec2(0.5);
+                float ux = (uMirrorX > 0.5) ? (1.0 - outputUv.x) : outputUv.x;
+                float uy = outputUv.y;
                 vec2 uv;
                 if (uRotationDegrees == 90) {
                     uv = vec2(uy, 1.0 - ux);
