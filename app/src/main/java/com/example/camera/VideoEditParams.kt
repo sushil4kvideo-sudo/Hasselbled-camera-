@@ -100,12 +100,8 @@ data class VideoEditParams(
         val NEUTRAL = VideoEditParams()
 
         /**
-         * Pure reference implementation mirroring GLSL `applyVideoEdit` in
-         * `CustomVideoPipeline.kt`. Used by unit tests to verify math behavior.
-         */
-        /**
-         * Display-referred video grading reference. This mirrors the shared GLSL helper in
-         * CustomVideoPipeline.kt while keeping the existing YUV/GL render path unchanged.
+         * Display-referred grading reference mirroring the shared GLSL helper in
+         * CustomVideoPipeline.kt. Used by unit tests; the existing YUV/GL render path is unchanged.
          */
         fun applyToRgb(
             r: Float,
@@ -215,7 +211,8 @@ data class VideoEditParams(
         }
 
         /**
-         * 4-tap luminance unsharp-mask delta with Camera Pro's noise threshold and strength scale.
+         * Scalar reference for the existing unit tests. Runtime uses Camera Pro's 5x5 Gaussian
+         * kernel in the current fused/blit shader stages.
          */
         fun computeSharpnessDelta(
             centerLuma: Float,
