@@ -4779,11 +4779,8 @@ class CameraEngine(private val context: Context) {
         }
 
         val notifyRecordingStarted: () -> Unit = {
-            if (useInstantEisPreviewHandoff) {
-                // The encoder renderer is initialized and will now show the same stabilized
-                // frame stream that is being written to the MP4.
-                latestInstantLensPreviewView?.setDisplayLayerEnabled(false)
-            }
+            // Keep the live native texture visible until the recording renderer has actually
+            // rendered its first processed (gyro-stabilized) YUV frame.
             onStarted()
         }
 
@@ -4845,6 +4842,14 @@ class CameraEngine(private val context: Context) {
             bokehStyle = state.activePortraitBokehStyle,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
+                if (useInstantEisPreviewHandoff && stage == YuvPipelineStage.FIRST_YUV_PROCESSED_GPU) {
+                    val instantView = latestInstantLensPreviewView
+                    instantView?.post {
+                        if (latestInstantLensPreviewView === instantView) {
+                            instantView.setDisplayLayerEnabled(false)
+                        }
+                    }
+                }
                 dispatchCapsUpdate()
             },
             onReady = {
