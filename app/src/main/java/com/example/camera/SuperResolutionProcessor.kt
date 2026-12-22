@@ -470,11 +470,11 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     fun start(): Boolean = synchronized(lifecycleLock) {
         if (active) return@synchronized true
         val sm = sensorManager ?: run {
-            Log.w("[EIS+]", "SensorManager unavailable; software EIS cannot start")
+            Log.e("[EIS_DIAG]", "SENSOR_REGISTER_FAILED reason=SENSOR_MANAGER_UNAVAILABLE")
             return@synchronized false
         }
         val sensor = gyroSensor ?: run {
-            Log.w("[EIS+]", "Device has no calibrated or uncalibrated gyroscope")
+            Log.e("[EIS_DIAG]", "SENSOR_REGISTER_FAILED reason=NO_GYROSCOPE_SENSOR")
             return@synchronized false
         }
 
@@ -513,14 +513,14 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         var registered = runCatching {
             sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)
         }.onFailure {
-            Log.w("[EIS+]", "SENSOR_DELAY_FASTEST registration rejected; falling back to 200Hz", it)
+            Log.w("[EIS_DIAG]", "SENSOR_DELAY_FASTEST registration rejected; trying 5000us fallback", it)
         }.getOrDefault(false)
         registeredDelayLabel = if (registered) "fastest" else "fallback_200hz"
         if (!registered) {
             registered = runCatching {
                 sm.registerListener(this, sensor, 5_000, handler)
             }.onFailure {
-                Log.e("[EIS+]", "Gyroscope 200Hz listener registration threw", it)
+                Log.e("[EIS_DIAG]", "SENSOR_FALLBACK_REGISTER_THROW rateUs=5000", it)
             }.getOrDefault(false)
         }
         active = registered
