@@ -1103,6 +1103,13 @@ class CustomVideoPipeline(private val context: Context) {
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         resetEisState()
         previewOnly = true
+        Log.i(
+            "[EIS_DIAG]",
+            "PIPELINE_CONFIG mode=LIVE_PREVIEW requested=$gyroEisRequested enabled=$gyroEisEnabled " +
+                "bypass=$lastEisBypassReason focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg " +
+                "zoom=$eisZoomRatio front=$activeIsFrontCamera clock=${eisClockSync.diagnosticSummary()} " +
+                "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"}"
+        )
         previewOutputWidth = previewWidth.coerceAtLeast(16)
         previewOutputHeight = previewHeight.coerceAtLeast(16)
         outputUri = null
@@ -1485,6 +1492,14 @@ class CustomVideoPipeline(private val context: Context) {
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         resetEisState()
         previewOnly = false
+        Log.i(
+            "[EIS_DIAG]",
+            "PIPELINE_CONFIG mode=RECORDING requested=$gyroEisRequested enabled=$gyroEisEnabled " +
+                "bypass=$lastEisBypassReason cameraId=$activeCameraId physicalId=${activePhysicalId ?: "none"} " +
+                "focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg zoom=$eisZoomRatio " +
+                "front=$activeIsFrontCamera clock=${eisClockSync.diagnosticSummary()} " +
+                "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"}"
+        )
         previewOutputWidth = previewWidth.coerceAtLeast(0)
         previewOutputHeight = previewHeight.coerceAtLeast(0)
         onStageChangedCallback = onStageChanged
