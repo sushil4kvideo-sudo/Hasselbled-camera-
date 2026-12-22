@@ -56,12 +56,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.R
+import com.example.camera.AiZoomDiagnostics
+import com.example.camera.AiZoomModelStatus
 import com.example.data.CameraSettings
 import com.example.data.CompositionGrid
 import com.example.data.PhotoFormat
@@ -92,7 +95,8 @@ private enum class ActiveSettingsDialog {
     PHOTO_ORIENTATION,
     VIDEO_NOISE_REDUCTION,
     VIDEO_SHARPNESS,
-    LENS_DIAGNOSTICS
+    LENS_DIAGNOSTICS,
+    AI_ZOOM_DIAGNOSTICS
 }
 
 /**
@@ -112,6 +116,8 @@ fun SettingsScreen(
     lensDiagnosticReport: String? = null,
     learnedAiExposureCount: Int = 0,
     onClearLearnedAiExposures: () -> Unit = {},
+    aiZoomDiagnostics: AiZoomDiagnostics = AiZoomDiagnostics(),
+    onWarmUpAiZoom: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -369,6 +375,59 @@ fun SettingsScreen(
                 }
 
                 Spacer(modifier = Modifier.height(22.dp))
+                SettingsSectionHeader(stringResource(R.string.settings_section_ai_processing))
+                SettingsGroupCard {
+                    SettingsRowToggle(
+                        title = stringResource(R.string.settings_ai_zoom_enhance),
+                        subtitle = stringResource(R.string.settings_ai_zoom_enhance_desc),
+                        checked = settings.aiZoomEnhanceEnabled,
+                        onCheckedChange = { v ->
+                            onUpdateSettings { it.copy(aiZoomEnhanceEnabled = v) }
+                            if (v) onWarmUpAiZoom()
+                        },
+                        testTag = "setting_ai_zoom_enhance"
+                    )
+                    SettingsDivider()
+                    val statusText = when (aiZoomDiagnostics.modelStatus) {
+                        AiZoomModelStatus.READY -> "Ready"
+                        AiZoomModelStatus.LOADING -> "Loading…"
+                        AiZoomModelStatus.UNAVAILABLE -> "Unavailable"
+                        AiZoomModelStatus.UNINITIALIZED -> "Not loaded"
+                    }
+                    val gpuSummary = when {
+                        aiZoomDiagnostics.modelStatus == AiZoomModelStatus.READY && aiZoomDiagnostics.isGpuAccelerated ->
+                            aiZoomDiagnostics.acceleratorLabel
+                        aiZoomDiagnostics.modelStatus == AiZoomModelStatus.READY ->
+                            "${aiZoomDiagnostics.acceleratorLabel} (CPU)"
+                        aiZoomDiagnostics.vulkanSupported ->
+                            "Vulkan ${aiZoomDiagnostics.vulkanVersionLabel} · Standby"
+                        else -> "Standby"
+                    }
+                    SettingsRowValue(
+                        title = "Model status",
+                        value = statusText,
+                        onClick = { activeDialog = ActiveSettingsDialog.AI_ZOOM_DIAGNOSTICS },
+                        testTag = "setting_ai_zoom_status"
+                    )
+                    SettingsDivider()
+                    SettingsRowValue(
+                        title = "GPU acceleration",
+                        value = gpuSummary,
+                        onClick = { activeDialog = ActiveSettingsDialog.AI_ZOOM_DIAGNOSTICS },
+                        testTag = "setting_ai_zoom_gpu"
+                    )
+                    SettingsDivider()
+                    SettingsRowValue(
+                        title = "Processing diagnostics",
+                        value = if (aiZoomDiagnostics.lastOutputWidth > 0) {
+                            "${aiZoomDiagnostics.lastOutputWidth}×${aiZoomDiagnostics.lastOutputHeight}"
+                        } else "View",
+                        onClick = { activeDialog = ActiveSettingsDialog.AI_ZOOM_DIAGNOSTICS },
+                        testTag = "setting_ai_zoom_diagnostics"
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
                 SettingsSectionHeader(stringResource(R.string.settings_section_experimental))
                 SettingsGroupCard {
                     SettingsRowToggle(
@@ -542,6 +601,12 @@ fun SettingsScreen(
             CameraLensDiagnosticsDialog(
                 report = lensDiagnosticReport?.takeIf { it.isNotBlank() }
                     ?: "No lens diagnostic report has been captured yet. The latest Camera2 lens-switch report will appear here after a diagnostic event.",
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.AI_ZOOM_DIAGNOSTICS -> {
+            AiZoomDiagnosticsDialog(
+                report = aiZoomDiagnostics.toDetailedReport(),
                 onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
             )
         }
@@ -964,6 +1029,68 @@ private fun SettingsOptionDialog(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiZoomDiagnosticsDialog(
+    report: String,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(SettingsCardBg)
+                .border(0.7.dp, Color(0x28FFFFFF), RoundedCornerShape(24.dp))
+                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .testTag("ai_zoom_diagnostics_dialog")
+        ) {
+            Text(
+                text = "AI Zoom Diagnostics",
+                fontFamily = JakartaFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp,
+                color = PrimaryWhite
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF0D0D10))
+                    .border(0.5.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                    .padding(12.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = report,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = Color(0xFFE5E5EA)
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Text(
+                    text = "Close",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = AccentOrange,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("ai_zoom_diagnostics_close")
+                )
             }
         }
     }

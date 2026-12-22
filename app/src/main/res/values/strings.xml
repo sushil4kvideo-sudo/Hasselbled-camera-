@@ -150,5 +150,10 @@
     <string name="ai_ae_teach_title">Teach AI Exposure</string>
     <string name="ai_ae_teach_save">Save</string>
     <string name="ai_ae_teach_cancel">Cancel</string>
+
+    <!-- AI Processing -->
+    <string name="settings_section_ai_processing">AI Processing</string>
+    <string name="settings_ai_zoom_enhance">AI Zoom Enhance</string>
+    <string name="settings_ai_zoom_enhance_desc">Enhance zoomed photos using AI super-resolution.</string>
 </resources>
 

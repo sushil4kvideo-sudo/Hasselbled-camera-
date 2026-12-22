@@ -200,6 +200,7 @@ fun CameraScreen(
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
     val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
     val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
+    val aiZoomDiagnostics by cameraEngine.aiZoomDiagnostics.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
     val previewView = remember {
         PreviewView(context).apply {
@@ -216,6 +217,15 @@ fun CameraScreen(
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
+
+    LaunchedEffect(state.settings.aiZoomEnhanceEnabled) {
+        if (state.settings.aiZoomEnhanceEnabled) {
+            cameraEngine.warmUpAiZoomEnhance()
+        }
+    }
+    LaunchedEffect(aiZoomDiagnostics) {
+        viewModel.updateAiZoomDiagnostics(aiZoomDiagnostics)
+    }
 
     LaunchedEffect(
         state.isVideoActive,
@@ -632,7 +642,9 @@ fun CameraScreen(
                     onBack = viewModel::closeSettings,
                     lensDiagnosticReport = state.lastLensSwitchDiagnostic,
                     learnedAiExposureCount = state.aiAeLearnedCount,
-                    onClearLearnedAiExposures = viewModel::clearLearnedAiExposures
+                    onClearLearnedAiExposures = viewModel::clearLearnedAiExposures,
+                    aiZoomDiagnostics = aiZoomDiagnostics,
+                    onWarmUpAiZoom = cameraEngine::warmUpAiZoomEnhance
                 )
             } else {
                 CameraMainViewport(

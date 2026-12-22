@@ -220,7 +220,9 @@ data class CameraSettings(
     // Optical bokeh character (NATURAL or CREAMY)
     val portraitBokehStyle: String = com.example.camera.PortraitBokehStyle.NATURAL.name,
     // Experimental on-device ~5 FPS intelligent auto exposure correction
-    val aiAutoExposureEnabled: Boolean = false
+    val aiAutoExposureEnabled: Boolean = false,
+    // Real-ESRGAN General-x4v3 4x AI super-resolution for zoomed photos
+    val aiZoomEnhanceEnabled: Boolean = false
 )
 
 data class RearLensUiOption(
@@ -370,6 +372,7 @@ data class CameraUiState(
     val aiAeTeachingOriginalEv: Float = 0f,
     val aiAeTeachingTargetEv: Float = 0f,
     val aiAeLearnedCount: Int = 0,
+    val aiZoomDiagnostics: com.example.camera.AiZoomDiagnostics = com.example.camera.AiZoomDiagnostics(),
     val primaryModeOrder: List<PrimaryMode> = listOf(
         PrimaryMode.PRO,
         PrimaryMode.VIDEO,

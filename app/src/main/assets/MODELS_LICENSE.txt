@@ -38,3 +38,16 @@ applicable law or agreed to in writing, software distributed under the License
 is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
 KIND, either express or implied. See the License for the specific language
 governing permissions and limitations under the License.
+
+4. models/realesr_general_x4v3.tflite (FP16 weights / FP32 I/O, ~2.34 MB, 1,213,296 params)
+   Architecture: SRVGGNetCompact (num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=32, upscale=4, PReLU)
+   Official Repository: https://github.com/xinntao/Real-ESRGAN
+   Official Weights: https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth
+   Source PTH SHA256: 8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292
+   Converted TFLite SHA256: e7f69f9fd0b7444a97d094f61a1e87cf24688be5376649ee7bd72933815880a2
+   Input Tensor:  [1, 256, 256, 3] FLOAT32 RGB in [0.0, 1.0]
+   Output Tensor: [1, 1024, 1024, 3] FLOAT32 RGB (4x spatial upscale, 16x pixel count)
+   Authors: Xintao Wang, Liangbin Xie, Chao Dong, Ying Shan (Real-ESRGAN, 2021)
+   Usage: On-device offline AI Zoom Enhance super-resolution (LiteRT GPU / CPU fallback)
+   License: BSD 3-Clause License (https://github.com/xinntao/Real-ESRGAN/blob/master/LICENSE)
+

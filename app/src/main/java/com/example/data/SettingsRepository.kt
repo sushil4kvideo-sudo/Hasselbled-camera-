@@ -63,6 +63,7 @@ class SettingsRepository(private val context: Context) {
         val PORTRAIT_FACE_BEAUTY = floatPreferencesKey("portrait_face_beauty_level")
         val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
         val AI_AUTO_EXPOSURE_ENABLED = booleanPreferencesKey("ai_auto_exposure_enabled")
+        val AI_ZOOM_ENHANCE_ENABLED = booleanPreferencesKey("ai_zoom_enhance_enabled")
         val AI_EXPOSURE_PROFILES_V1 = stringPreferencesKey("ai_exposure_profiles_v1")
     }
 
@@ -124,7 +125,8 @@ class SettingsRepository(private val context: Context) {
             portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f),
             portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
                 ?: com.example.camera.PortraitBokehStyle.NATURAL.name,
-            aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false
+            aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false,
+            aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false
         )
     }
 
@@ -191,7 +193,8 @@ class SettingsRepository(private val context: Context) {
                 portraitFaceBeautyLevel = (prefs[Keys.PORTRAIT_FACE_BEAUTY] ?: 0.0f).coerceIn(0f, 1f),
                 portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
                     ?: com.example.camera.PortraitBokehStyle.NATURAL.name,
-                aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false
+                aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false,
+                aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -231,6 +234,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PORTRAIT_FACE_BEAUTY] = next.portraitFaceBeautyLevel.coerceIn(0f, 1f)
             prefs[Keys.PORTRAIT_BOKEH_STYLE] = next.portraitBokehStyle
             prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] = next.aiAutoExposureEnabled
+            prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] = next.aiZoomEnhanceEnabled
         }
     }
 

@@ -115,6 +115,7 @@ class CameraEngine(private val context: Context) {
     }
     private val portraitAiEngine = PortraitAiEngine(context)
     private val depthAnythingV2Engine = DepthAnythingV2Engine(context)
+    private val aiZoomEngine = RealEsrganZoomEngine(context)
     private val specialCapture = Camera2SpecialCapture(context)
     private val masterRawCapture = MasterRawCapture(context)
     private val lutRepository = LutRepository(context)
@@ -146,6 +147,12 @@ class CameraEngine(private val context: Context) {
     private var usingYuvVideoRecording = false
     private var usingNativeCam2Session = false
     private var isCapturingHiRes = false
+    private var isCapturingAiZoom = false
+    val aiZoomDiagnostics: StateFlow<AiZoomDiagnostics> = aiZoomEngine.diagnostics
+
+    fun warmUpAiZoomEnhance() {
+        aiZoomEngine.warmUpAsync()
+    }
     private var lensSwitchGen = 0L
     private var activePhysicalIdVerified: String? = null
     private var activeLensRouteLabel: String = "CameraX"
@@ -3454,10 +3461,11 @@ class CameraEngine(private val context: Context) {
     private fun captureNativeLensPhoto(
         state: CameraUiState,
         onProcessingChanged: (Boolean) -> Unit,
+        onProcessingStatus: ((Boolean, String?) -> Unit)? = null,
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
-        if (isCapturingHiRes) return
+        if (isCapturingHiRes || isCapturingAiZoom) return
         val lens = activeNativeRearLens ?: resolveActiveRearLens(state.selectedRearLensIndex)
         if (lens == null) {
             onError("No active native Camera2 lens for still capture")
@@ -3485,15 +3493,25 @@ class CameraEngine(private val context: Context) {
                         val height = size?.height ?: 0
                         val wantsPortrait = state.primaryMode == PrimaryMode.PORTRAIT &&
                             (state.portraitBlurLevel > 0.05f || state.settings.portraitFaceBeautyLevel > 0.01f)
-                        val toast = if (wantsPortrait) {
-                            postProcessSavedPortraitUri(uri, state)
+                        val aiZoomRatio = effectiveDigitalZoomForAiEnhance(state)
+                        val wantsAiZoom = state.primaryMode == PrimaryMode.PHOTO &&
+                            state.settings.aiZoomEnhanceEnabled &&
+                            RealEsrganZoomMath.isEligibleZoom(aiZoomRatio)
+                        val toast = when {
+                            wantsPortrait -> postProcessSavedPortraitUri(uri, state)
                                 ?: "Saved original (portrait blur unavailable)"
-                        } else if (width > 0 && height > 0) {
-                            "Photo saved · ${width}×${height}"
-                        } else "Photo saved"
-                        if (width > 0 && height > 0) {
-                            val mp = (width.toLong() * height.toLong()) / 1_000_000.0
-                            lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${width}×${height} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                            wantsAiZoom -> enhanceSavedPhotoUriIfEligible(
+                                uri = uri,
+                                digitalZoomRatio = aiZoomRatio,
+                                onProcessingStatus = onProcessingStatus
+                            ) ?: "Photo saved"
+                            width > 0 && height > 0 -> "Photo saved · ${width}×${height}"
+                            else -> "Photo saved"
+                        }
+                        val finalDims = if (wantsAiZoom) readSavedJpegBounds(uri) else (if (width > 0 && height > 0) width to height else null)
+                        if (finalDims != null) {
+                            val mp = (finalDims.first.toLong() * finalDims.second.toLong()) / 1_000_000.0
+                            lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${finalDims.first}×${finalDims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
                         }
                         playShutterSuccessSound(state.settings.shutterSound)
                         onSaved(uri, toast)
@@ -3540,14 +3558,23 @@ class CameraEngine(private val context: Context) {
                     val height = photo.savedHeight
                     val wantsPortrait = state.primaryMode == PrimaryMode.PORTRAIT &&
                         (state.portraitBlurLevel > 0.05f || state.settings.portraitFaceBeautyLevel > 0.01f)
-                    val toast = if (wantsPortrait) {
-                        postProcessSavedPortraitUri(photo.uri, state)
+                    val aiZoomRatio = effectiveDigitalZoomForAiEnhance(state)
+                    val wantsAiZoom = state.primaryMode == PrimaryMode.PHOTO &&
+                        state.settings.aiZoomEnhanceEnabled &&
+                        RealEsrganZoomMath.isEligibleZoom(aiZoomRatio)
+                    val toast = when {
+                        wantsPortrait -> postProcessSavedPortraitUri(photo.uri, state)
                             ?: "Saved original (portrait blur unavailable)"
-                    } else {
-                        "Photo saved · ${width}×${height}"
+                        wantsAiZoom -> enhanceSavedPhotoUriIfEligible(
+                            uri = photo.uri,
+                            digitalZoomRatio = aiZoomRatio,
+                            onProcessingStatus = onProcessingStatus
+                        ) ?: "Photo saved · ${width}×${height}"
+                        else -> "Photo saved · ${width}×${height}"
                     }
-                    val mp = (width.toLong() * height.toLong()) / 1_000_000.0
-                    lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${width}×${height} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                    val finalDims = if (wantsAiZoom) readSavedJpegBounds(photo.uri) ?: (width to height) else (width to height)
+                    val mp = (finalDims.first.toLong() * finalDims.second.toLong()) / 1_000_000.0
+                    lastPhotoCaptureInfo = "Camera2 ${lens.physicalId ?: lens.cameraId} · ${finalDims.first}×${finalDims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
                     playShutterSuccessSound(state.settings.shutterSound)
                     onSaved(photo.uri, toast)
                 }.onFailure { error ->
@@ -3603,6 +3630,7 @@ class CameraEngine(private val context: Context) {
             captureNativeLensPhoto(
                 state = state,
                 onProcessingChanged = onProcessingChanged,
+                onProcessingStatus = onProcessingStatus,
                 onSaved = onSaved,
                 onError = onError
             )
@@ -3651,6 +3679,19 @@ class CameraEngine(private val context: Context) {
             }
             state.activeMoreSubMode == MoreSubMode.PANO -> {
                 capturePanoramaStep(cap, state, onProcessingChanged, onSaved, onError, onPanoProgress)
+            }
+            state.primaryMode == PrimaryMode.PHOTO &&
+                state.settings.aiZoomEnhanceEnabled &&
+                RealEsrganZoomMath.isEligibleZoom(effectiveDigitalZoomForAiEnhance(state)) -> {
+                captureAiZoomEnhancedPhoto(
+                    cap = cap,
+                    state = state,
+                    digitalZoomRatio = effectiveDigitalZoomForAiEnhance(state),
+                    onProcessingChanged = onProcessingChanged,
+                    onProcessingStatus = onProcessingStatus,
+                    onSaved = onSaved,
+                    onError = onError
+                )
             }
             else -> {
                 takeStandardPhoto(cap, state, onSaved, onError)
@@ -4297,6 +4338,223 @@ class CameraEngine(private val context: Context) {
                 }
             }
         )
+    }
+
+    private fun effectiveDigitalZoomForAiEnhance(state: CameraUiState): Float {
+        val opt = state.hardwareCaps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+        if (state.isFrontCamera || opt == null) return state.zoomRatio
+        return if (opt.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
+            val base = opt.zoomEquivalent.coerceAtLeast(1.0f)
+            (state.zoomRatio / base).coerceAtLeast(1.0f)
+        } else {
+            state.zoomRatio.coerceAtLeast(1.0f)
+        }
+    }
+
+    /**
+     * Captures a zoomed Photo using CameraX `OnImageCapturedCallback` so ONLY the final
+     * Real-ESRGAN General-x4v3 enhanced JPEG is written to MediaStore (no duplicate unenhanced file).
+     * Falls back safely to saving the original JPEG bytes if decoding, inference, or OOM fails.
+     */
+    private fun captureAiZoomEnhancedPhoto(
+        cap: ImageCapture,
+        state: CameraUiState,
+        digitalZoomRatio: Float,
+        onProcessingChanged: (Boolean) -> Unit,
+        onProcessingStatus: ((Boolean, String?) -> Unit)?,
+        onSaved: (Uri, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (isCapturingAiZoom) return
+        isCapturingAiZoom = true
+        onProcessingChanged(true)
+        onProcessingStatus?.invoke(true, "AI Zoom Enhance…")
+        val mirror = state.isFrontCamera && state.settings.mirrorSelfie
+        cap.takePicture(
+            ContextCompat.getMainExecutor(context),
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val imgW = image.width
+                    val imgH = image.height
+                    val imgFmt = image.format
+                    val rotDeg = image.imageInfo.rotationDegrees
+                    val rawJpeg: ByteArray? = try {
+                        when (imgFmt) {
+                            ImageFormat.JPEG -> {
+                                val buf = image.planes[0].buffer.duplicate()
+                                buf.rewind()
+                                if (buf.remaining() > 0) ByteArray(buf.remaining()).also { buf.get(it) } else null
+                            }
+                            ImageFormat.YUV_420_888 -> yuvImageProxyToJpegBytes(image)
+                            else -> null
+                        }
+                    } catch (t: Throwable) {
+                        Log.e(tag, "AI Zoom buffer acquire failed (fmt=$imgFmt ${imgW}x${imgH})", t)
+                        null
+                    } finally {
+                        image.close()
+                    }
+
+                    scope.launch {
+                        var bmp: Bitmap? = null
+                        var enhancedResult: AiZoomEnhanceResult? = null
+                        var exifTags: Map<String, String> = emptyMap()
+                        try {
+                            if (rawJpeg == null || rawJpeg.isEmpty()) {
+                                onError("AI Zoom capture failed: empty image buffer")
+                                return@launch
+                            }
+                            exifTags = extractExifTags(rawJpeg)
+                            bmp = withContext(Dispatchers.Default) {
+                                decodeAndOrientBitmap(rawJpeg, rotDeg, mirror, stageTag = "AiZoom[decode]")
+                            }
+                            if (bmp == null) {
+                                val fallbackUri = saveJpegBytesToMediaStore(rawJpeg, prefix = "IMG_")
+                                if (fallbackUri != null) {
+                                    if (exifTags.isNotEmpty()) applyExifTagsToUri(fallbackUri, exifTags, normalizeOrientation = false)
+                                    playShutterSuccessSound(state.settings.shutterSound)
+                                    onSaved(fallbackUri, "Saved original (AI Zoom decode failed)")
+                                } else {
+                                    onError("Failed to decode or save zoomed photo")
+                                }
+                                return@launch
+                            }
+
+                            enhancedResult = aiZoomEngine.enhanceZoomedCapture(
+                                source = bmp!!,
+                                digitalZoomRatio = digitalZoomRatio,
+                                alreadyHalZoomed = true,
+                                onTileProgress = { done, total ->
+                                    onProcessingStatus?.invoke(true, "AI Zoom $done/$total")
+                                }
+                            )
+
+                            val outRes = enhancedResult
+                            if (outRes != null && outRes.applied) {
+                                onProcessingStatus?.invoke(true, "Saving enhanced photo…")
+                                val uri = saveBitmapToMediaStore(outRes.bitmap, prefix = "IMG_AIZOOM_")
+                                if (uri != null) {
+                                    if (exifTags.isNotEmpty()) applyExifTagsToUri(uri, exifTags, normalizeOrientation = true)
+                                    val mp = (outRes.outputWidth.toLong() * outRes.outputHeight.toLong()) / 1_000_000.0
+                                    lastPhotoCaptureInfo = "AI Zoom ${outRes.outputWidth}×${outRes.outputHeight} (${String.format(Locale.US, "%.1f", mp)} MP · ${outRes.acceleratorLabel})"
+                                    playShutterSuccessSound(state.settings.shutterSound)
+                                    onSaved(uri, outRes.statusMessage)
+                                    return@launch
+                                }
+                            }
+
+                            // Safe fallback: preserve original photo when model is unavailable, canceled, or save fails.
+                            val reason = aiZoomEngine.diagnostics.value.lastError?.takeIf { it.isNotBlank() }
+                            val fallbackUri = saveJpegBytesToMediaStore(rawJpeg, prefix = "IMG_")
+                            if (fallbackUri != null) {
+                                if (exifTags.isNotEmpty()) applyExifTagsToUri(fallbackUri, exifTags, normalizeOrientation = false)
+                                val dims = readSavedJpegBounds(fallbackUri)
+                                if (dims != null) {
+                                    val mp = (dims.first.toLong() * dims.second.toLong()) / 1_000_000.0
+                                    lastPhotoCaptureInfo = "${dims.first}×${dims.second} (${String.format(Locale.US, "%.1f", mp)} MP)"
+                                }
+                                playShutterSuccessSound(state.settings.shutterSound)
+                                onSaved(
+                                    fallbackUri,
+                                    if (reason != null) "Saved original (AI Zoom skipped)" else "Saved original photo"
+                                )
+                            } else {
+                                onError("Failed to save photo")
+                            }
+                        } catch (t: Throwable) {
+                            Log.e(tag, "AI Zoom Enhance failed; saving original JPEG fallback", t)
+                            val fallbackUri = rawJpeg?.takeIf { it.isNotEmpty() }?.let {
+                                saveJpegBytesToMediaStore(it, prefix = "IMG_")
+                            }
+                            if (fallbackUri != null) {
+                                if (exifTags.isNotEmpty()) applyExifTagsToUri(fallbackUri, exifTags, normalizeOrientation = false)
+                                playShutterSuccessSound(state.settings.shutterSound)
+                                onSaved(fallbackUri, "Saved original (AI Zoom failed)")
+                            } else {
+                                onError("AI Zoom failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                            }
+                        } finally {
+                            val outBmp = enhancedResult?.bitmap
+                            if (outBmp != null && outBmp !== bmp && !outBmp.isRecycled) outBmp.recycle()
+                            if (bmp != null && !bmp!!.isRecycled) bmp!!.recycle()
+                            isCapturingAiZoom = false
+                            onProcessingStatus?.invoke(false, null)
+                            onProcessingChanged(false)
+                        }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    isCapturingAiZoom = false
+                    onProcessingStatus?.invoke(false, null)
+                    onProcessingChanged(false)
+                    Log.e(tag, "AI Zoom capture failed in CameraX", exception)
+                    onError(exception.localizedMessage ?: "Photo capture failed")
+                }
+            }
+        )
+    }
+
+    /**
+     * Enhances a native Camera2 saved JPEG in-place so only the single final enhanced image
+     * exists in MediaStore (preserving EXIF and falling back safely on error/OOM).
+     */
+    private suspend fun enhanceSavedPhotoUriIfEligible(
+        uri: Uri,
+        digitalZoomRatio: Float,
+        onProcessingStatus: ((Boolean, String?) -> Unit)?
+    ): String? = withContext(Dispatchers.Default) {
+        var decoded: Bitmap? = null
+        var upright: Bitmap? = null
+        var enhancedResult: AiZoomEnhanceResult? = null
+        try {
+            onProcessingStatus?.invoke(true, "AI Zoom Enhance…")
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@withContext "Saved original (AI Zoom input empty)"
+            val exifTags = extractExifTags(rawBytes)
+            val orientation = runCatching {
+                android.media.ExifInterface(java.io.ByteArrayInputStream(rawBytes))
+                    .getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL
+                    )
+            }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+
+            decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                ?: return@withContext "Saved original (AI Zoom decode failed)"
+            upright = rotateBitmapForExifOrientation(decoded!!, orientation)
+            if (upright !== decoded) decoded!!.recycle()
+
+            enhancedResult = aiZoomEngine.enhanceZoomedCapture(
+                source = upright!!,
+                digitalZoomRatio = digitalZoomRatio,
+                alreadyHalZoomed = true,
+                onTileProgress = { done, total ->
+                    onProcessingStatus?.invoke(true, "AI Zoom $done/$total")
+                }
+            )
+            val outRes = enhancedResult
+            if (outRes != null && outRes.applied) {
+                onProcessingStatus?.invoke(true, "Saving enhanced photo…")
+                val written = context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                    outRes.bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                } ?: false
+                if (written) {
+                    if (exifTags.isNotEmpty()) applyExifTagsToUri(uri, exifTags, normalizeOrientation = true)
+                    return@withContext outRes.statusMessage
+                }
+            }
+            "Saved original (AI Zoom skipped)"
+        } catch (t: Throwable) {
+            Log.e(tag, "Native Camera2 AI Zoom Enhance failed; keeping original JPEG", t)
+            "Saved original (AI Zoom failed)"
+        } finally {
+            val outBmp = enhancedResult?.bitmap
+            if (outBmp != null && outBmp !== upright && !outBmp.isRecycled) outBmp.recycle()
+            if (upright != null && !upright!!.isRecycled) upright!!.recycle()
+            if (decoded != null && decoded !== upright && !decoded!!.isRecycled) decoded!!.recycle()
+            onProcessingStatus?.invoke(false, null)
+        }
     }
 
     private fun readSavedJpegBounds(uri: Uri): Pair<Int, Int>? {
@@ -5368,6 +5626,7 @@ class CameraEngine(private val context: Context) {
         runCatching { portraitAnalyzerExecutor.shutdown() }
         runCatching { portraitAiEngine.close() }
         runCatching { depthAnythingV2Engine.close() }
+        runCatching { aiZoomEngine.close() }
         runCatching { mediaActionSound?.release() }
         runCatching { cameraProvider?.unbindAll() }
     }

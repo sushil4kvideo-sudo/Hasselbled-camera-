@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.camera.AiAutoExposureController
 import com.example.camera.AiExposureDecision
 import com.example.camera.AiExposureProfileCodec
+import com.example.camera.AiZoomDiagnostics
 import com.example.camera.LearnedExposureProfile
 import com.example.camera.LogProfile
 import com.example.camera.LutRepository
@@ -986,6 +987,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             settingsRepo.clearAiExposureProfiles()
         }
         showToast("Cleared learned exposure preferences")
+    }
+
+    fun updateAiZoomDiagnostics(diag: AiZoomDiagnostics) {
+        _uiState.update { state ->
+            if (state.aiZoomDiagnostics == diag) state else state.copy(aiZoomDiagnostics = diag)
+        }
     }
 
     fun reorderPrimaryMode(fromIndex: Int, toIndex: Int) {
