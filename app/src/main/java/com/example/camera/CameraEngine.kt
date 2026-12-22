@@ -177,6 +177,7 @@ class CameraEngine(private val context: Context) {
     private var latestYuvPreviewFps: Int = 30
     private var latestYuvPreviewOrientationHint: Int = 0
     private var latestYuvPreviewDisplayRotation: Int = 0
+    @Volatile private var yuvPreviewEisStableFrameReady = false
     private var isSwitchingYuvPreviewToRecord = false
     private var onCapsCallback: ((CameraHardwareCaps) -> Unit)? = null
     private var onFacesDetectedCallback: ((List<NormalizedFaceRect>) -> Unit)? = null
@@ -2512,6 +2513,37 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    /**
+     * The native TextureView is the live fallback until the YUV renderer has presented a
+     * frame with an actually integrated gyro interval. Only then may the processed preview
+     * replace the direct sensor layer; merely receiving YUV or initializing EGL is not enough.
+     */
+    private fun maybeHideInstantPreviewAfterStableEisFrame() {
+        if (!yuvPreviewEisStableFrameReady) return
+        val state = latestCameraUiState ?: latestYuvPreviewState ?: return
+        val lens = activeNativeRearLens ?: return
+        val view = latestInstantLensPreviewView ?: return
+        if (!state.isVideoActive || state.isFrontCamera ||
+            !state.settings.videoStabilization || !state.settings.instantLensSwitchEnabled ||
+            !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady() ||
+            !view.isFrameReady(lens.lensType == LensType.ULTRA_WIDE)
+        ) return
+
+        view.post {
+            val liveState = latestCameraUiState ?: state
+            val liveLens = activeNativeRearLens
+            if (latestInstantLensPreviewView === view &&
+                yuvPreviewEisStableFrameReady &&
+                liveState.isVideoActive && !liveState.isFrontCamera &&
+                liveState.settings.videoStabilization && liveState.settings.instantLensSwitchEnabled &&
+                usingNativeCam2Session && specialCapture.isInstantYuvInputReady() &&
+                liveLens != null && view.isFrameReady(liveLens.lensType == LensType.ULTRA_WIDE)
+            ) {
+                view.setDisplayLayerEnabled(false)
+            }
+        }
+    }
+
     private fun startYuvPreviewPipeline(
         state: CameraUiState,
         lens: DetectedLensInfo,
@@ -2521,6 +2553,7 @@ class CameraEngine(private val context: Context) {
         surface: Surface,
         outWidth: Int,
         outHeight: Int,
+        onFirstStabilizedFrame: (() -> Unit)? = null,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -2573,6 +2606,7 @@ class CameraEngine(private val context: Context) {
             videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
             videoSharpnessLevel = state.settings.videoSharpnessLevel,
             bokehStyle = state.activePortraitBokehStyle,
+            onFirstStabilizedFrame = onFirstStabilizedFrame,
             onReady = onReady,
             onError = onError
         )
