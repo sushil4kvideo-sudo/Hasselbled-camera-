@@ -1279,6 +1279,11 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    /** Re-arm preview-layer handoff after an active sensor/lens transition. */
+    fun rearmFirstStabilizedFrameCallback() {
+        if (gyroEisEnabled) firstStabilizedFrameNotified.set(false)
+    }
+
     /** Updates live digital zoom ratio so gyro EIS+ scales angular pixel shifts accurately. */
     fun updateEisZoomRatio(zoomRatio: Float) {
         if (zoomRatio.isFinite() && zoomRatio > 0f) {
