@@ -144,9 +144,9 @@ class Camera2SpecialCapture(private val context: Context) {
             "CAMERA2_RESULT source=$source lens=${lens.identityKey} physicalId=${activePhysicalId ?: lens.physicalId ?: "none"} " +
                 "frameNumber=${result.frameNumber} sensorTsNs=${result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L} " +
                 "halEisRequested=$halEisRequested halEisSupported=${lens.supportsVideoStabilization} " +
-                "halEisActual=${actualEis?.let { if (it == CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE_ON) "ON" else "OFF($it)" } ?: "UNREPORTED"} " +
+                "halEisActual=${actualEis?.let { if (it == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) "ON" else "OFF($it)" } ?: "UNREPORTED"} " +
                 "oisSupported=${lens.supportsOis} oisForceOff=$forceOisOff " +
-                "oisActual=${actualOis?.let { if (it == CaptureResult.LENS_OPTICAL_STABILIZATION_MODE_OFF) "OFF" else "ON($it)" } ?: "UNREPORTED"}"
+                "oisActual=${actualOis?.let { if (it == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) "OFF" else "ON($it)" } ?: "UNREPORTED"}"
         )
     }
 
