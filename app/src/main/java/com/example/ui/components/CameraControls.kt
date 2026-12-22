@@ -4,9 +4,13 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -759,6 +763,16 @@ fun ShutterDeck(
     val galleryCd = stringResource(R.string.cd_gallery)
     val shutterCd = stringResource(if (state.isVideoActive) R.string.cd_shutter_video else R.string.cd_shutter_photo)
     val switchCd = stringResource(R.string.cd_switch_camera)
+    val nightCaptureActive = state.activeMoreSubMode == MoreSubMode.NIGHT && state.isProcessingCapture
+    val nightRingTransition = rememberInfiniteTransition(label = "night_shutter_ring")
+    val nightRingRotation by nightRingTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 950, easing = LinearEasing)
+        ),
+        label = "night_shutter_ring_rotation"
+    )
 
     val shutterInteraction = remember { MutableInteractionSource() }
     val isPressed by shutterInteraction.collectIsPressedAsState()
@@ -859,6 +873,21 @@ fun ShutterDeck(
                     radius = r - 0.8.dp.toPx(),
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.0.dp.toPx())
                 )
+                if (nightCaptureActive) {
+                    val inset = 2.0.dp.toPx()
+                    drawArc(
+                        color = AccentOrangeBright,
+                        startAngle = nightRingRotation - 90f,
+                        sweepAngle = 265f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = Size(size.width - inset * 2f, size.height - inset * 2f),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(
+                            width = 2.5.dp.toPx(),
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
+                    )
+                }
             }
 
             // Inner radiant shutter core
