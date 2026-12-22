@@ -148,6 +148,14 @@ class Camera2SpecialCapture(private val context: Context) {
                 "oisSupported=${lens.supportsOis} oisForceOff=$forceOisOff " +
                 "oisActual=${actualOis?.let { if (it == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) "OFF" else "ON($it)" } ?: "UNREPORTED"}"
         )
+        if (forceOisOff && actualOis != CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) {
+            Log.w(
+                "[EIS_DIAG]",
+                "OIS_OFF_NOT_CONFIRMED source=$source lens=${lens.identityKey} " +
+                    "capabilityAdvertised=${lens.supportsOis} actual=${actualOis ?: "UNREPORTED"} " +
+                    "requested=OFF. Camera HAL may be ignoring the OIS override."
+            )
+        }
     }
 
     fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
@@ -869,7 +877,7 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (videoStabilizationEnabled) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                     else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                 )
-                if (lens.supportsOis) {
+                if (lens.supportsOis || forceOisOffForEisPlus) {
                     set(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                         if (forceOisOffForEisPlus || videoStabilizationEnabled) {
@@ -989,7 +997,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                     }
                 )
-                if (lens.supportsOis) {
+                if (lens.supportsOis || forceOisOffForEisPlus) {
                     set(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                         if (forceOisOffForEisPlus || applyHalEis) {
@@ -1181,7 +1189,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                                                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                                             )
-                                            if (lens.supportsOis) {
+                                            if (lens.supportsOis || forceOisOffForEisPlus) {
                                                 set(
                                                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                                                     if (forceOisOffForEisPlus) {
@@ -1371,7 +1379,7 @@ class Camera2SpecialCapture(private val context: Context) {
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                         }
                     )
-                    if (lens.supportsOis) {
+                    if (lens.supportsOis || forceOisOffForEisPlus) {
                         set(
                             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                             if (forceOisOffForEisPlus || applyHalEis) {
