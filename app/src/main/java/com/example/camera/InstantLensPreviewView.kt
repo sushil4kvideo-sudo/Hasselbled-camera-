@@ -1,5 +1,8 @@
 package com.example.camera
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.util.AttributeSet
@@ -47,6 +50,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
     private var lensTransitionRunning = false
     private var lensTransitionGeneration = 0
+    private var lensTransitionAnimator: ValueAnimator? = null
     private val lensTransitionDurationMs = 300L
     private val lensTransitionInterpolator = PathInterpolator(0.22f, 0f, 0f, 1f)
 
@@ -116,71 +120,81 @@ class InstantLensPreviewView @JvmOverloads constructor(
      */
     fun setActiveUltraWide(enabled: Boolean, animate: Boolean = true) {
         val previous = activeUltraWide
-        mainTextureView.visibility = VISIBLE
-        ultraWideTextureView.visibility = VISIBLE
-
         if (previous == enabled) {
-            // Compose may call this again during recomposition. Never restart an in-flight
-            // transition; only reveal the initial sensor once its first real frame arrives.
+            // Compose can call this from both AndroidView.update and camera callbacks.
+            // Repeated updates must never cancel or restart an in-flight 300 ms handoff.
             if (!lensTransitionRunning) applyFinalLensLayer(enabled)
             return
         }
 
-        activeUltraWide = enabled
         val source = if (previous) ultraWideTextureView else mainTextureView
         val target = if (enabled) ultraWideTextureView else mainTextureView
-        source.animate().cancel()
-        target.animate().cancel()
         val generation = ++lensTransitionGeneration
+
+        // Cancel a superseded transition without snapping either TextureView to its
+        // endpoint. The current alpha/scale values become the starting point if the
+        // user reverses direction while the previous transition is still running.
+        lensTransitionAnimator?.cancel()
+        lensTransitionAnimator = null
         lensTransitionRunning = false
+        activeUltraWide = enabled
 
         if (!animate || width <= 0 || height <= 0 ||
-            !isFrameReady(previous) || !isFrameReady(enabled)
+            !source.isAvailable || !target.isAvailable || !isFrameReady(enabled)
         ) {
+            // Only the destination must have delivered a real frame. Requiring the
+            // outgoing first-frame flag caused false negatives after TextureView
+            // recreation and skipped the animation even though its last frame remained
+            // on screen.
             applyFinalLensLayer(enabled)
             return
         }
 
-        // Bring the already-warm destination above the source. Both sensor streams remain
-        // attached and advancing throughout the blend; no SurfaceTexture is recreated.
+        val alphaTotal = (source.alpha + target.alpha).coerceAtLeast(0.001f)
+        val startSourceAlpha = (source.alpha / alphaTotal).coerceIn(0f, 1f)
+        val startTargetAlpha = (target.alpha / alphaTotal).coerceIn(0f, 1f)
+        val startSourceScaleX = source.scaleX
+        val startSourceScaleY = source.scaleY
+        val startTargetScaleX = target.scaleX
+        val startTargetScaleY = target.scaleY
+
+        // One animator owns both layers. Separate ViewPropertyAnimators could finish
+        // or be cancelled independently during fast repeated taps/recomposition.
         source.translationZ = 0f
         target.translationZ = 2f
-        source.alpha = 1f
-        target.alpha = 0f
-        source.scaleX = 1f
-        source.scaleY = 1f
-        target.scaleX = 1.025f
-        target.scaleY = 1.025f
         lensTransitionRunning = true
 
-        target.animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(lensTransitionDurationMs)
-            .setInterpolator(lensTransitionInterpolator)
-            .withEndAction {
-                if (generation == lensTransitionGeneration) {
-                    lensTransitionRunning = false
-                    target.alpha = 1f
-                    target.scaleX = 1f
-                    target.scaleY = 1f
-                    source.alpha = 0f
-                    source.scaleX = 1f
-                    source.scaleY = 1f
-                }
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = lensTransitionDurationMs
+            interpolator = lensTransitionInterpolator
+            addUpdateListener { valueAnimator ->
+                val progress = (valueAnimator.animatedValue as Float).coerceIn(0f, 1f)
+                source.alpha = startSourceAlpha * (1f - progress)
+                target.alpha = startTargetAlpha + (1f - startTargetAlpha) * progress
+
+                // A subtle scale settle makes the sensor handoff read as one continuous
+                // optical transition rather than a hard source replacement.
+                val sourceScale = startSourceScaleX + (0.988f - startSourceScaleX) * progress
+                val sourceScaleY = startSourceScaleY + (0.988f - startSourceScaleY) * progress
+                val targetScale = startTargetScaleX + (1f - startTargetScaleX) * progress
+                val targetScaleY = startTargetScaleY + (1f - startTargetScaleY) * progress
+                source.scaleX = sourceScale
+                source.scaleY = sourceScaleY
+                target.scaleX = targetScale
+                target.scaleY = targetScaleY
             }
-            .start()
-
-        source.animate()
-            .alpha(0f)
-            .scaleX(0.992f)
-            .scaleY(0.992f)
-            .setDuration(lensTransitionDurationMs)
-            .setInterpolator(lensTransitionInterpolator)
-            .start()
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (generation == lensTransitionGeneration) {
+                        lensTransitionAnimator = null
+                        applyFinalLensLayer(enabled)
+                    }
+                }
+            })
+        }
+        lensTransitionAnimator = animator
+        animator.start()
     }
-
     private fun applyFinalLensLayer(enabled: Boolean) {
         val active = if (enabled) ultraWideTextureView else mainTextureView
         val inactive = if (enabled) mainTextureView else ultraWideTextureView
@@ -317,6 +331,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
         mainTextureView.animate().cancel()
         ultraWideTextureView.animate().cancel()
         lensTransitionGeneration++
+        lensTransitionAnimator?.cancel()
+        lensTransitionAnimator = null
         lensTransitionRunning = false
         mainTextureView.scaleX = 1f
         mainTextureView.scaleY = 1f
