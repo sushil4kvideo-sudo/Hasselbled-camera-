@@ -309,6 +309,7 @@ internal class EisStabilizerEngine {
                 abs(lastRollRad) < 1e-4f && currentCropZoom <= 1.001f)
         ) {
             reset()
+            lastUpdateReason = "DISABLED"
             return outputTransform
         }
         // Smooth exit over ~6 frames so toggling EIS off never causes a jarring jump.
