@@ -719,7 +719,9 @@ class CustomVideoPipeline(private val context: Context) {
 
     private var encoderInputSurface: Surface? = null
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
+    @Volatile private var gyroEisRequested: Boolean = false
     @Volatile private var gyroEisEnabled: Boolean = false
+    @Volatile private var lastEisBypassReason: String = "NOT_INITIALIZED"
     @Volatile private var eisFocalLengthPx: Float = 0f
     @Volatile private var eisSensorOrientationDeg: Int = 90
     @Volatile private var eisZoomRatio: Float = 1.0f
@@ -1015,6 +1017,7 @@ class CustomVideoPipeline(private val context: Context) {
         physicalId: String?,
         gyroTracker: GyroMotionTracker?,
         enableGyroEis: Boolean,
+        requestGyroEis: Boolean = enableGyroEis,
         focalLengthPx: Float,
         sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
         isTimestampSourceRealtime: Boolean = false,
@@ -1089,7 +1092,9 @@ class CustomVideoPipeline(private val context: Context) {
         activePhysicalId = physicalId
         requestedResLabel = "Live YUV preview"
         gyroTrackerForEis = gyroTracker
+        gyroEisRequested = requestGyroEis
         gyroEisEnabled = enableGyroEis
+        lastEisBypassReason = "PIPELINE_INITIALIZING"
         onFirstStabilizedFrameCallback = onFirstStabilizedFrame
         firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
@@ -1098,6 +1103,13 @@ class CustomVideoPipeline(private val context: Context) {
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         resetEisState()
         previewOnly = true
+        Log.i(
+            "[EIS_DIAG]",
+            "PIPELINE_CONFIG mode=LIVE_PREVIEW requested=$gyroEisRequested enabled=$gyroEisEnabled " +
+                "bypass=$lastEisBypassReason focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg " +
+                "zoom=$eisZoomRatio front=$activeIsFrontCamera clock=${eisClockSync.diagnosticSummary()} " +
+                "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"}"
+        )
         previewOutputWidth = previewWidth.coerceAtLeast(16)
         previewOutputHeight = previewHeight.coerceAtLeast(16)
         outputUri = null
@@ -1149,6 +1161,13 @@ class CustomVideoPipeline(private val context: Context) {
                     tag,
                     "Started shared YUV viewfinder renderer input=${encoderWidth}x${encoderHeight} " +
                         "output=${previewOutputWidth}x${previewOutputHeight} fps=$targetFps gyroEis=$gyroEisEnabled"
+                )
+                Log.i(
+                    "[EIS_DIAG]",
+                    "PIPELINE_READY mode=LIVE_PREVIEW requested=$gyroEisRequested enabled=$gyroEisEnabled " +
+                        "bypass=$lastEisBypassReason focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg " +
+                        "zoom=$eisZoomRatio front=$activeIsFrontCamera tsRealtime=${eisClockSync.isRealtimeSource} " +
+                        "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"}"
                 )
                 onReady()
             } catch (t: Throwable) {
@@ -1267,11 +1286,18 @@ class CustomVideoPipeline(private val context: Context) {
         "video_${activeCameraId}_${activePhysicalId ?: ""}_$activeIsFrontCamera"
 
     /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
-    fun updateEisEnabled(enabled: Boolean, tracker: GyroMotionTracker?) {
+    fun updateEisEnabled(
+        enabled: Boolean,
+        tracker: GyroMotionTracker?,
+        requested: Boolean = enabled
+    ) {
         val trackerChanged = gyroTrackerForEis !== tracker
-        val enabledChanged = gyroEisEnabled != enabled
+        val enabledChanged = gyroEisEnabled != enabled || gyroEisRequested != requested
         gyroTrackerForEis = tracker
+        gyroEisRequested = requested
         gyroEisEnabled = enabled
+        if (!requested) lastEisBypassReason = "USER_DISABLED"
+        else if (!enabled) lastEisBypassReason = "GYRO_TRACKER_NOT_READY"
         // GL owns EisStabilizerEngine state; only re-arm the handoff flag here.
         // The render thread naturally ramps/holds its transform as EIS is toggled.
         if (enabled && (enabledChanged || trackerChanged)) {
@@ -1317,7 +1343,18 @@ class CustomVideoPipeline(private val context: Context) {
         height: Int
     ): EisFrameTransform {
         val tracker = gyroTrackerForEis
-        if (!gyroEisEnabled || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
+        val bypassReason = when {
+            !gyroEisRequested -> "USER_DISABLED"
+            tracker == null -> "GYRO_TRACKER_MISSING"
+            !tracker.isAvailable -> "GYROSCOPE_SENSOR_UNAVAILABLE"
+            !tracker.isActive -> "GYRO_LISTENER_NOT_REGISTERED"
+            !gyroEisEnabled -> "TRACKER_REGISTERED_BUT_EIS_PATH_DISABLED"
+            eisFocalLengthPx <= 1f -> "INVALID_FOCAL_LENGTH"
+            motionTimestampNs <= 0L -> "INVALID_MOTION_TIMESTAMP"
+            else -> null
+        }
+        if (bypassReason != null) {
+            lastEisBypassReason = bypassReason
             return eisEngine.updateDisabled(immediate = false)
         }
         val config = EisConfig(
@@ -1328,9 +1365,11 @@ class CustomVideoPipeline(private val context: Context) {
             focalLengthPx = eisFocalLengthPx,
             zoomRatio = eisZoomRatio
         )
-        return eisEngine.update(motionTimestampNs, config) { fromNs, toNs, outDeltaRad ->
-            tracker.integrateInterval(fromNs, toNs, outDeltaRad)
+        val transform = eisEngine.update(motionTimestampNs, config) { fromNs, toNs, outDeltaRad ->
+            tracker!!.integrateInterval(fromNs, toNs, outDeltaRad)
         }
+        lastEisBypassReason = eisEngine.lastUpdateReason
+        return transform
     }
 
     fun prepareAndStart(
@@ -1358,6 +1397,7 @@ class CustomVideoPipeline(private val context: Context) {
         isFrontCamera: Boolean = false,
         gyroTracker: GyroMotionTracker? = null,
         enableGyroEis: Boolean = false,
+        requestGyroEis: Boolean = enableGyroEis,
         focalLengthPx: Float = 0f,
         sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
         isTimestampSourceRealtime: Boolean = false,
@@ -1441,7 +1481,9 @@ class CustomVideoPipeline(private val context: Context) {
         requestedResLabel = requestedResolutionLabel
         cameraCharacteristicsForProbe = cameraCharacteristics
         gyroTrackerForEis = gyroTracker
+        gyroEisRequested = requestGyroEis
         gyroEisEnabled = enableGyroEis
+        lastEisBypassReason = "PIPELINE_INITIALIZING"
         onFirstStabilizedFrameCallback = onFirstStabilizedFrame
         firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
@@ -1450,6 +1492,14 @@ class CustomVideoPipeline(private val context: Context) {
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         resetEisState()
         previewOnly = false
+        Log.i(
+            "[EIS_DIAG]",
+            "PIPELINE_CONFIG mode=RECORDING requested=$gyroEisRequested enabled=$gyroEisEnabled " +
+                "bypass=$lastEisBypassReason cameraId=$activeCameraId physicalId=${activePhysicalId ?: "none"} " +
+                "focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg zoom=$eisZoomRatio " +
+                "front=$activeIsFrontCamera clock=${eisClockSync.diagnosticSummary()} " +
+                "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"}"
+        )
         previewOutputWidth = previewWidth.coerceAtLeast(0)
         previewOutputHeight = previewHeight.coerceAtLeast(0)
         onStageChangedCallback = onStageChanged
@@ -1846,6 +1896,14 @@ class CustomVideoPipeline(private val context: Context) {
                     "raw=${rawW}x${rawH} crop=${cropW}x${cropH}@($cropL,$cropT) " +
                     "yStride=$yRowStride(px=$yPixStride) uStride=$uRowStride(px=$uPixStride) vStride=$vRowStride(px=$vPixStride) " +
                     "packMs=${String.format(Locale.US, "%.2f", slot.packDurationNs / 1_000_000.0)} tsNs=$timestampNs rot=$rotationDegrees"
+            )
+            Log.i(
+                "[EIS_DIAG]",
+                "FIRST_YUV mode=${if (previewOnly) "LIVE_PREVIEW" else "RECORDING"} " +
+                    "requested=$gyroEisRequested enabled=$gyroEisEnabled cameraId=$activeCameraId physicalId=${activePhysicalId ?: "none"} " +
+                    "input=${cropW}x${cropH} cameraTsNs=$timestampNs motionTsNs=${slot.motionTimestampNs} " +
+                    "rotation=$rotationDegrees focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg " +
+                    "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"} clock=${eisClockSync.diagnosticSummary()}"
             )
         }
 
@@ -2527,20 +2585,37 @@ class CustomVideoPipeline(private val context: Context) {
             metricsTracker.record(frame.packDurationNs, uploadNs, gpuNs, totalNs, budgetNs)
 
             val totalOk = processedFrames.incrementAndGet()
-            if (gyroEisEnabled && (totalOk == 1L || totalOk % 120L == 0L)) {
+            if (gyroEisRequested && (totalOk == 1L || totalOk % 60L == 0L)) {
                 val tracker = gyroTrackerForEis
                 val rollDeg = Math.toDegrees(eis.rollRadians.toDouble())
+                val eisState = when {
+                    !gyroEisEnabled -> "BYPASSED"
+                    !eis.active -> "INACTIVE"
+                    eis.holding -> "HOLDING"
+                    else -> "ACTIVE"
+                }
+                val rendererPath = when {
+                    previewOnly -> if (useFusedSinglePass) "LIVE_PREVIEW_FUSED_SHADER" else "LIVE_PREVIEW_MULTI_PASS"
+                    useFusedSinglePass -> "RECORD_AND_PREVIEW_FUSED_SHADER"
+                    else -> "RECORD_AND_PREVIEW_MULTI_PASS"
+                }
                 Log.i(
-                    "[EIS+]",
-                    "gpuFrame=$totalOk state=${if (!eis.active) "idle" else if (eis.holding) "hold" else "active"} " +
-                        "tsSrc=${if (eisClockSync.isRealtimeSource) "REALTIME" else "BRIDGED"} " +
-                        "sensorOrient=${eisSensorOrientationDeg} front=$activeIsFrontCamera " +
-                        "gyroHz=${"%.0f".format(Locale.US, tracker?.estimatedHz ?: 0f)} " +
-                        "samples=${tracker?.sampleCount ?: 0} zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x " +
-                        "crop=${"%.3f".format(Locale.US, eis.cropZoom)}x " +
-                        "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)}, ${"%.2f".format(Locale.US, eis.rawCorrectionPxY)}) " +
-                        "roll=${"%.2f".format(Locale.US, rollDeg)}deg " +
-                        "integrated=${eisEngine.integratedFrames} held=${eisEngine.heldFrames}"
+                    "[EIS_DIAG]",
+                    "FRAME_RENDER frame=$totalOk mode=${if (previewOnly) "LIVE_PREVIEW" else "RECORDING"} " +
+                        "requested=$gyroEisRequested enabled=$gyroEisEnabled bypass=$lastEisBypassReason state=$eisState " +
+                        "renderPath=$rendererPath input=${frame.width}x${frame.height} output=${previewOutputWidth}x${previewOutputHeight} " +
+                        "cameraId=$activeCameraId physicalId=${activePhysicalId ?: "none"} " +
+                        "cameraTsNs=${frame.timestampNs} motionTsNs=${frame.motionTimestampNs} frameGapMs=${"%.2f".format(Locale.US, eisEngine.lastFrameGapMs)} " +
+                        "clock={${eisClockSync.diagnosticSummary()}} " +
+                        "gyro={${tracker?.diagnosticSummary() ?: "MISSING"}} " +
+                        "transform={active=${eis.active},holding=${eis.holding},reason=${eisEngine.lastUpdateReason}," +
+                        "integrated=${eisEngine.integratedFrames},held=${eisEngine.heldFrames}," +
+                        "deltaRad=(${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaX)},${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaY)},${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaZ)})," +
+                        "omegaRadS=${"%.4f".format(Locale.US, eisEngine.lastIntegratedAngularSpeedRadPerSec)}," +
+                        "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)},${"%.2f".format(Locale.US, eis.rawCorrectionPxY)})," +
+                        "crop=${"%.4f".format(Locale.US, eis.cropZoom)},zoomInv=${"%.5f".format(Locale.US, eis.zoomInv)},rollDeg=${"%.3f".format(Locale.US, rollDeg)}} " +
+                        "shaderUniforms={fusedOffsetLoc=$fEisOffsetUniform,blitOffsetLoc=$bEisOffsetUniform,bokehOffsetLoc=$bvEisOffsetUniform} " +
+                        "gpuErrors=${gpuErrorCount.get()} lastGpuError=${lastGpuError ?: "none"}"
                 )
             }
             if (!loggedFirstGpuProcessed) {
