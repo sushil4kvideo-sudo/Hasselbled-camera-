@@ -1891,7 +1891,12 @@ class CameraEngine(private val context: Context) {
             val bound = if (isVideo) {
                 if (state.settings.videoStabilization) {
                     val started = gyroTracker.start()
-                    Log.i("[EIS+]", "CameraX video route gyro start=$started (${gyroTracker.status})")
+                    Log.i(
+                        "[EIS_DIAG]",
+                        "GYRO_START route=CAMERAX requested=true registerResult=$started " +
+                            "halEisSupported=${state.hardwareCaps.supportsVideoStabilization} " +
+                            "oisSupported=${state.hardwareCaps.supportsOis} tracker=${gyroTracker.diagnosticSummary()}"
+                    )
                 } else {
                     gyroTracker.stop()
                 }
@@ -3212,6 +3217,17 @@ class CameraEngine(private val context: Context) {
             yuvVideoPipeline.updateEisZoomRatio(targetZoom)
             if (state.settings.videoStabilization) {
                 val gyroActive = gyroTracker.start()
+                val halEisWillBe = !gyroActive && caps.supportsVideoStabilization
+                val oisWillBeOff = state.settings.videoStabilization && !state.isFrontCamera && caps.supportsOis
+                Log.i(
+                    "[EIS_DIAG]",
+                    "CAMERAX_REQUEST requested=${state.settings.videoStabilization} " +
+                        "gyroRegister=$gyroActive gyroGpuPath=${if (gyroActive) "ENABLED" else "BYPASSED"} " +
+                        "halEisSupported=${caps.supportsVideoStabilization} halEisWillBe=${if (halEisWillBe) "ON" else "OFF"} " +
+                        "oisSupported=${caps.supportsOis} oisWillBe=${if (oisWillBeOff) "OFF" else "ON/UNAVAILABLE"} " +
+                        "lensFront=${state.isFrontCamera} zoom=${"%.2f".format(Locale.US, targetZoom)}x " +
+                        "tracker=${gyroTracker.diagnosticSummary()}"
+                )
                 yuvVideoPipeline.updateEisEnabled(
                     enabled = gyroActive,
                     tracker = gyroTracker,
@@ -5108,7 +5124,7 @@ class CameraEngine(private val context: Context) {
                 "Recording start EIS+: enabled=true gyroActive=$ok " +
                     "tsSrc=${if (targetLens?.isTimestampSourceRealtime == true) "REALTIME" else "UNKNOWN"} " +
                     "sensorOrient=${targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90} " +
-                    "zoom=${"%.2f".format(Locale.US, state.zoomRatio)}x (${gyroTracker.status})"
+                    "zoom=${"%.2f".format(Locale.US, state.zoomRatio)}x tracker=${gyroTracker.diagnosticSummary()}"
             )
             ok
         } else {
