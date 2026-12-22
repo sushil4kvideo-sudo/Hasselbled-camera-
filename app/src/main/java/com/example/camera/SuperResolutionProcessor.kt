@@ -420,6 +420,51 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         get() = "sensor=${gyroSensor?.stringType ?: "unavailable"} active=$active " +
             "rate=${registeredDelayLabel} hz=${"%.0f".format(estimatedHz)} samples=$sampleCount"
 
+    /**
+     * Factual Logcat snapshot. Listener registration and usable frame-interval coverage
+     * are reported separately; an active listener alone is never treated as proof of EIS.
+     */
+    fun diagnosticSummary(): String = synchronized(lock) {
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val firstTs = if (count > 0) timestamps[head] else 0L
+        val newestTs = if (count > 0) timestamps[indexAt(count - 1)] else 0L
+        val lastGapNs = if (count >= 2) newestTs - timestamps[indexAt(count - 2)] else 0L
+        val newestIndex = if (count > 0) indexAt(count - 1) else 0
+        val wx = if (count > 0) wxBuf[newestIndex] else 0f
+        val wy = if (count > 0) wyBuf[newestIndex] else 0f
+        val wz = if (count > 0) wzBuf[newestIndex] else 0f
+        val latestSpeed = kotlin.math.sqrt(
+            wx.toDouble() * wx + wy.toDouble() * wy + wz.toDouble() * wz
+        ).toFloat()
+        val latestAgeMs = if (newestTs > 0L) (nowNs - newestTs) / 1_000_000f else -1f
+        val firstAgeMs = if (firstTs > 0L) (nowNs - firstTs) / 1_000_000f else -1f
+        val intervalAgeMs = if (lastIntegrationToNs > 0L) {
+            (nowNs - lastIntegrationToNs) / 1_000_000f
+        } else -1f
+        val hz = if (count >= 2) {
+            val lookback = minOf(count, 64)
+            val dtNs = newestTs - timestamps[indexAt(count - lookback)]
+            if (dtNs > 0L) ((lookback - 1) * 1_000_000_000f) / dtNs.toFloat() else 0f
+        } else 0f
+        val sensor = gyroSensor
+        "sensor=${sensor?.stringType ?: "unavailable"} name=${sensor?.name ?: "none"} " +
+            "vendor=${sensor?.vendor ?: "none"} type=${sensor?.type ?: -1} " +
+            "minDelayUs=${sensor?.minDelay ?: -1} maxRange=${"%.3f".format(Locale.US, sensor?.maximumRange ?: 0f)} " +
+            "registered=$active mode=$registeredDelayLabel accuracy=$lastAccuracy " +
+            "events=$sensorEventsReceived invalid=$sensorEventsNonFinite outOfOrder=$sensorEventsOutOfOrder " +
+            "samples=$count hz=${"%.1f".format(Locale.US, hz)} " +
+            "sampleAgeMs=${"%.1f".format(Locale.US, latestAgeMs)} firstAgeMs=${"%.1f".format(Locale.US, firstAgeMs)} " +
+            "lastGapMs=${"%.2f".format(Locale.US, lastGapNs / 1_000_000f)} " +
+            "maxGapMs=${"%.2f".format(Locale.US, maxObservedSampleGapNs / 1_000_000f)} " +
+            "omegaRadS=${"%.4f".format(Locale.US, latestSpeed)} " +
+            "integrate=$integrationSuccesses/$integrationRequests fail=$integrationFailures " +
+            "noSamples=$integrationNoSamples noLeading=$integrationMissingLeadingSample " +
+            "noTrailing=$integrationMissingTrailingSample gapFail=$integrationGapFailures invalidRange=$integrationInvalidIntervals " +
+            "lastResult=$lastIntegrationResult lastIntervalMs=${"%.2f".format(Locale.US, (lastIntegrationToNs - lastIntegrationFromNs) / 1_000_000f)} " +
+            "lastIntervalAgeMs=${"%.1f".format(Locale.US, intervalAgeMs)} " +
+            "lastDeltaRad=(${"%.6f".format(Locale.US, lastIntegratedDeltaX)},${"%.6f".format(Locale.US, lastIntegratedDeltaY)},${"%.6f".format(Locale.US, lastIntegratedDeltaZ)})"
+    }
+
     private fun indexAt(logicalIndex: Int): Int = (head + logicalIndex) % capacity
 
     fun start(): Boolean = synchronized(lifecycleLock) {
