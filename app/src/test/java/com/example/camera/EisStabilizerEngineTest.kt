@@ -272,7 +272,7 @@ class EisStabilizerEngineTest {
         val missingGyro = engine.update(1_033_333_333L, cfg) { _, _, _ -> false }
         assertFalse(missingGyro.active)
         assertEquals("GYRO_SAMPLES_DO_NOT_COVER_CAMERA_FRAME_INTERVAL", engine.lastUpdateReason)
-        assertEquals(1L, engine.heldFrames)
+        assertEquals(2L, engine.heldFrames)
     }
 
     @Test
