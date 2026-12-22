@@ -1053,9 +1053,64 @@ private fun CameraMainViewport(
             return switched
         }
 
+        fun handleRecordingLensSwitch() {
+            if (isLogicalTarget) {
+                viewModel.selectRearLens(
+                    index,
+                    targetLocalFinal,
+                    initialZoomRatio = currentLocalZoom,
+                    allowWhileRecording = true
+                )
+                runZoomStopAnimation(currentLocalZoom, targetLocalFinal, animationMin, animationMax)
+                return
+            }
+
+            // Reopen only the sensor input; the current YUV encoder and MP4 muxer stay active.
+            retainCurrentPreviewFrame()
+            val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
+                index = index,
+                initialZoomRatio = targetLocalStart
+            ) { switched ->
+                lensHandoffSnapshotVisible = false
+                lensHandoffSnapshot = null
+                lensHandoffSnapshotRequestedEpoch = null
+                if (switched) {
+                    viewModel.selectRearLens(
+                        index,
+                        targetLocalFinal,
+                        initialZoomRatio = targetLocalStart,
+                        allowWhileRecording = true
+                    )
+                    pendingLensZoomTransition = null
+                    runZoomStopAnimation(
+                        targetLocalStart,
+                        targetLocalFinal,
+                        animationMin,
+                        animationMax
+                    )
+                    startPreviewHandoffPulse()
+                } else {
+                    viewModel.showToast(
+                        "Lens switch failed — recording continued on the previous camera"
+                    )
+                }
+            }
+            if (!handoffAccepted) {
+                lensHandoffSnapshotVisible = false
+                lensHandoffSnapshot = null
+                lensHandoffSnapshotRequestedEpoch = null
+                viewModel.showToast(
+                    "Lens switching is unavailable for this recording mode or video format"
+                )
+            }
+        }
+
         val instantSessionReady = latestState.settings.instantLensSwitchEnabled &&
             cameraEngine.isInstantLensSessionReady()
-        if (latestState.isRecording && !instantSessionReady) return
+        if (latestState.isRecording && (!instantSessionReady || isLogicalTarget)) {
+            handleRecordingLensSwitch()
+            return
+        }
 
         if (canPreZoomOnSource) {
             // 0.7x -> 1x: first animate the currently active ultra-wide sensor to
@@ -1091,12 +1146,10 @@ private fun CameraMainViewport(
                     if (started) return@launch
                 }
 
-                // A recording must never be torn down just because its standby stream
-                // could not be selected. Keep the current sensor/session intact.
+                // If an instant handoff is rejected, use a controlled Camera2 reopen
+                // rather than leaving the active recording stuck on its original lens.
                 if (afterZoomState.isRecording) {
-                    // A rejected standby switch must not leave the recording on the
-                    // original sensor with the temporary matched-FOV digital crop.
-                    applyZoomFrame(currentLocalZoom)
+                    handleRecordingLensSwitch()
                     return@launch
                 }
                 bindLensWithHandoff(targetLocalFinal, animateAfterReady = false)
@@ -1118,7 +1171,10 @@ private fun CameraMainViewport(
             if (started) return
         }
 
-        if (latestState.isRecording) return
+        if (latestState.isRecording) {
+            handleRecordingLensSwitch()
+            return
+        }
 
         // Safe Camera2 rebind fallback when an always-warm instant stream is unavailable.
         // It preserves the same matched-framing start and 300 ms settle animation.
