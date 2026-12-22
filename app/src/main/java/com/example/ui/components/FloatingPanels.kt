@@ -1309,7 +1309,6 @@ fun QuickSettingsPanel(
     onTimerClick: () -> Unit,
     onShootingMethodsClick: () -> Unit,
     onStabilizationToggle: () -> Unit,
-    onLowLightVideoToggle: () -> Unit,
     onGridCycle: () -> Unit,
     onAudioToggle: () -> Unit,
     onRawToggle: () -> Unit,
@@ -1340,7 +1339,6 @@ fun QuickSettingsPanel(
             onTimerClick = onTimerClick,
             onShootingMethodsClick = onShootingMethodsClick,
             onStabilizationToggle = onStabilizationToggle,
-            onLowLightVideoToggle = onLowLightVideoToggle,
             onGridCycle = onGridCycle,
             onAudioToggle = onAudioToggle,
             onRawToggle = onRawToggle,
@@ -1362,7 +1360,6 @@ fun QuickSettingsPanelContent(
     onTimerClick: () -> Unit,
     onShootingMethodsClick: () -> Unit,
     onStabilizationToggle: () -> Unit,
-    onLowLightVideoToggle: () -> Unit,
     onGridCycle: () -> Unit,
     onAudioToggle: () -> Unit,
     onRawToggle: () -> Unit,
@@ -1559,13 +1556,6 @@ fun QuickSettingsPanelContent(
         testTag = "quick_stabilization",
         onClick = onStabilizationToggle
     ) { tint -> Icon(Icons.Rounded.VideoStable, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp)) }
-
-    val lowLightItem = QuickSettingEntry(
-        label = stringResource(R.string.quick_low_light),
-        active = state.lowLightVideoBoost,
-        testTag = "quick_low_light_video",
-        onClick = onLowLightVideoToggle
-    ) { tint -> Icon(Icons.Rounded.NightlightRound, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp)) }
 
     val gridItem = QuickSettingEntry(
         label = stringResource(R.string.quick_grid),
@@ -1783,7 +1773,7 @@ fun QuickSettingsPanelContent(
             beautyItem, blurItem, stabItem, gridItem, audioItem, timerItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.PRO_VIDEO -> listOf(
-            logItem, lutItem, stabItem, lowLightItem, gridItem, audioItem, timerItem, settingsItem
+            logItem, lutItem, stabItem, gridItem, audioItem, timerItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.SLO_MO || state.activeMoreSubMode == MoreSubMode.TIME_LAPSE -> listOf(
             stabItem, gridItem, timerItem, settingsItem
@@ -1798,7 +1788,7 @@ fun QuickSettingsPanelContent(
             aspectItem, gridItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.VIDEO -> listOf(
-            stabItem, lowLightItem, gridItem, audioItem, timerItem, settingsItem
+            stabItem, gridItem, audioItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.PORTRAIT -> listOf(
             beautyItem, blurItem, aspectItem, hdrItem, timerItem, gridItem, settingsItem

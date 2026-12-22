@@ -342,13 +342,61 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     private fun stopRenderer() {
         val handler = renderHandler
         val thread = renderThread
+        val oldCameraSurface = cameraSurface
+        val oldCameraSt = cameraSurfaceTexture
+        val oldOutSurface = outputSurface
+        val oldDisplay = eglDisplay
+        val oldContext = eglContext
+        val oldSurface = eglSurface
+        val oldOesTex = oesTexId
+        val oldLutTex = lutTexId
+        val oldMaskTex = maskTexId
+        val oldProgram = program
         renderHandler = null
         renderThread = null
+        cameraSurface = null
+        cameraSurfaceTexture = null
+        outputSurface = null
+        eglDisplay = EGL14.EGL_NO_DISPLAY
+        eglContext = EGL14.EGL_NO_CONTEXT
+        eglSurface = EGL14.EGL_NO_SURFACE
+        oesTexId = 0
+        lutTexId = 0
+        maskTexId = 0
+        program = 0
+        uploadedLutKey = null
+        hasUploadedMask = false
+        uploadedMaskSeq = -1L
+        hasCameraFrame.set(false)
         if (handler != null && thread != null) {
             handler.post {
-                releaseGlInternal()
+                releaseGlHandles(
+                    camSurf = oldCameraSurface,
+                    camSt = oldCameraSt,
+                    outSurf = oldOutSurface,
+                    display = oldDisplay,
+                    context = oldContext,
+                    surface = oldSurface,
+                    oesTex = oldOesTex,
+                    lutTex = oldLutTex,
+                    maskTex = oldMaskTex,
+                    prog = oldProgram
+                )
                 thread.quitSafely()
             }
+        } else {
+            releaseGlHandles(
+                camSurf = oldCameraSurface,
+                camSt = oldCameraSt,
+                outSurf = oldOutSurface,
+                display = oldDisplay,
+                context = oldContext,
+                surface = oldSurface,
+                oesTex = oldOesTex,
+                lutTex = oldLutTex,
+                maskTex = oldMaskTex,
+                prog = oldProgram
+            )
         }
     }
 
@@ -383,6 +431,11 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     }
 
     private fun initGlResources() {
+        val glRenderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: "unknown"
+        val glVendor = GLES20.glGetString(GLES20.GL_VENDOR) ?: "unknown"
+        val glVersion = GLES20.glGetString(GLES20.GL_VERSION) ?: "unknown"
+        Log.i(tag, "Photo/Preview GPU pipeline active: renderer='$glRenderer' vendor='$glVendor' version='$glVersion'")
+
         val quad = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
         val tex = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
         quadBuffer = ByteBuffer.allocateDirect(quad.size * 4).order(ByteOrder.nativeOrder())
@@ -626,28 +679,71 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
     }
 
     private fun releaseGlInternal() {
-        runCatching { cameraSurface?.release() }; cameraSurface = null
-        runCatching { cameraSurfaceTexture?.release() }; cameraSurfaceTexture = null
-        uploadedLutKey = null
-        hasCameraFrame.set(false)
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            runCatching {
-                if (oesTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
-                if (lutTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
-                if (maskTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexId), 0)
-                if (program != 0) GLES20.glDeleteProgram(program)
-                oesTexId = 0; lutTexId = 0; maskTexId = 0; program = 0
-                hasUploadedMask = false; uploadedMaskSeq = -1L
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                EGL14.eglDestroySurface(eglDisplay, eglSurface)
-                EGL14.eglDestroyContext(eglDisplay, eglContext)
-                EGL14.eglTerminate(eglDisplay)
-            }
-        }
-        runCatching { outputSurface?.release() }; outputSurface = null
+        val oldCameraSurface = cameraSurface
+        val oldCameraSt = cameraSurfaceTexture
+        val oldOutSurface = outputSurface
+        val oldDisplay = eglDisplay
+        val oldContext = eglContext
+        val oldSurface = eglSurface
+        val oldOesTex = oesTexId
+        val oldLutTex = lutTexId
+        val oldMaskTex = maskTexId
+        val oldProgram = program
+        cameraSurface = null
+        cameraSurfaceTexture = null
+        outputSurface = null
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT
         eglSurface = EGL14.EGL_NO_SURFACE
+        oesTexId = 0
+        lutTexId = 0
+        maskTexId = 0
+        program = 0
+        uploadedLutKey = null
+        hasUploadedMask = false
+        uploadedMaskSeq = -1L
+        hasCameraFrame.set(false)
+        releaseGlHandles(
+            camSurf = oldCameraSurface,
+            camSt = oldCameraSt,
+            outSurf = oldOutSurface,
+            display = oldDisplay,
+            context = oldContext,
+            surface = oldSurface,
+            oesTex = oldOesTex,
+            lutTex = oldLutTex,
+            maskTex = oldMaskTex,
+            prog = oldProgram
+        )
+    }
+
+    private fun releaseGlHandles(
+        camSurf: Surface?,
+        camSt: SurfaceTexture?,
+        outSurf: Surface?,
+        display: EGLDisplay,
+        context: EGLContext,
+        surface: EGLSurface,
+        oesTex: Int,
+        lutTex: Int,
+        maskTex: Int,
+        prog: Int
+    ) {
+        runCatching { camSurf?.release() }
+        runCatching { camSt?.release() }
+        if (display != EGL14.EGL_NO_DISPLAY) {
+            runCatching {
+                if (oesTex != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTex), 0)
+                if (lutTex != 0) GLES20.glDeleteTextures(1, intArrayOf(lutTex), 0)
+                if (maskTex != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTex), 0)
+                if (prog != 0) GLES20.glDeleteProgram(prog)
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+                EGL14.eglTerminate(display)
+            }
+        }
+        runCatching { outSurf?.release() }
     }
 
     private fun buildProgram(vs: String, fs: String): Int {

@@ -1421,13 +1421,9 @@ class CameraEngine(private val context: Context) {
             return
         }
 
-        val useInstantPhotoPreview = !state.isFrontCamera &&
-            state.primaryMode == PrimaryMode.PHOTO &&
-            state.activeMoreSubMode == null &&
-            !state.isMasterMode &&
-            state.settings.instantLensSwitchEnabled &&
-            yuvPreviewView != null
-        if (useInstantPhotoPreview && activeRearLens != null) {
+        // Photo mode renders through the GPU GlLutPreviewView shader pipeline just like Video mode.
+        val useInstantPhotoPreview = false
+        if (useInstantPhotoPreview && activeRearLens != null && yuvPreviewView != null) {
             val photoState = state.copy(
                 videoResolution = VideoResolution.RES_1080P,
                 videoFrameRate = VideoFrameRate.FPS_30
@@ -2626,7 +2622,6 @@ class CameraEngine(private val context: Context) {
             isFrontCamera = state.isFrontCamera,
             // Match the front-camera viewfinder to the saved mirror-style selfie output.
             mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
-            lowLightBoost = state.lowLightVideoBoost,
             logProfile = profile,
             bakedLutData = lutData,
             bakedLutName = if (lutData != null) preset?.name else null,
@@ -2827,8 +2822,7 @@ class CameraEngine(private val context: Context) {
         state.settings.proVideoLutIntensity,
         state.settings.proVideoMonitoringLut,
         state.settings.proVideoBakedLut,
-        state.settings.proVideo10BitHevc,
-        state.lowLightVideoBoost
+        state.settings.proVideo10BitHevc
     ).joinToString("|")
 
     private fun resolveVerifiedVideoConfig(
@@ -3379,12 +3373,37 @@ class CameraEngine(private val context: Context) {
                 runCatching { cm.getCameraCharacteristics(lookupId) }.getOrNull()
                     ?: runCatching { cm.getCameraCharacteristics(l.cameraId) }.getOrNull()
             }
+            val isHighResVideo = state.videoResolution == VideoResolution.RES_4K
             AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
-                lensChars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                lensChars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                targetFps = fps,
+                isHighRes = isHighResVideo
             )?.let { builder.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, it) }
             AeFpsRangeSelector.chooseBestVideoEdgeMode(
                 lensChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
             )?.let { builder.setCaptureRequestOption(CaptureRequest.EDGE_MODE, it) }
+            val hwLevel = lensChars?.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+            val supportsManualCc = hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+                hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
+            AeFpsRangeSelector.chooseBestVideoColorCorrectionMode(
+                if (supportsManualCc) {
+                    intArrayOf(
+                        CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY,
+                        CaptureRequest.COLOR_CORRECTION_MODE_FAST
+                    )
+                } else {
+                    intArrayOf(CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+                },
+                targetFps = fps
+            )?.let { builder.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_MODE, it) }
+            AeFpsRangeSelector.chooseBestVideoTonemapMode(
+                lensChars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
+                targetFps = fps
+            )?.let { builder.setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, it) }
+            AeFpsRangeSelector.chooseBestVideoShadingMode(
+                lensChars?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES),
+                targetFps = fps
+            )?.let { builder.setCaptureRequestOption(CaptureRequest.SHADING_MODE, it) }
         }
 
         runCatching { c2Control.setCaptureRequestOptions(builder.build()) }
@@ -3404,15 +3423,15 @@ class CameraEngine(private val context: Context) {
         }
         if (usingNativeCam2Session) {
             val yuvView = latestYuvPreviewView
-            val width = yuvView?.width?.takeIf { it > 0 }
-                ?: activeView?.width?.takeIf { it > 0 }
+            val width = activeView?.width?.takeIf { it > 0 }
+                ?: yuvView?.width?.takeIf { it > 0 }
                 ?: previewView.width
-            val height = yuvView?.height?.takeIf { it > 0 }
-                ?: activeView?.height?.takeIf { it > 0 }
+            val height = activeView?.height?.takeIf { it > 0 }
+                ?: yuvView?.height?.takeIf { it > 0 }
                 ?: previewView.height
             if (width > 0 && height > 0) {
                 val displayRotation = rotationEnumToDegrees(
-                    yuvView?.display?.rotation ?: previewView.display?.rotation ?: Surface.ROTATION_0
+                    activeView?.display?.rotation ?: yuvView?.display?.rotation ?: previewView.display?.rotation ?: Surface.ROTATION_0
                 )
                 val state = latestCameraUiState
                 if (specialCapture.focusAt(
@@ -5349,7 +5368,6 @@ class CameraEngine(private val context: Context) {
             bitrateBps = bitrate,
             orientationHint = orientationHint,
             recordAudio = hasAudioPermission && state.settings.recordAudio,
-            lowLightBoost = state.lowLightVideoBoost,
             logProfile = logProfile,
             prefer10BitHevc = prefer10BitHevc,
             bakedLutData = bakedLutData,

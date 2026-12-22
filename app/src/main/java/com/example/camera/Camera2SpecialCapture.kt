@@ -100,21 +100,41 @@ object AeFpsRangeSelector {
     }
 
     /**
-     * Prefers the hardware ISP's natural FAST video noise reduction mode so real-time
-     * video keeps original texture and full frame rate without custom GPU denoise overhead.
+     * Prefers HIGH_QUALITY ISP noise reduction for 4K/high-res video at <= 30fps (where 4x less
+     * spatial downscaling makes sensor noise more visible than 1080p), while keeping FAST at
+     * 1080p and 60fps to preserve natural 1080p look and real-time frame pacing.
      */
-    fun chooseBestVideoNoiseReductionMode(availableModes: IntArray?): Int? {
+    fun chooseBestVideoNoiseReductionMode(
+        availableModes: IntArray?,
+        targetFps: Int = 30,
+        isHighRes: Boolean = false
+    ): Int? {
         if (availableModes == null || availableModes.isEmpty()) return null
-        return when {
-            CaptureRequest.NOISE_REDUCTION_MODE_FAST in availableModes ->
-                CaptureRequest.NOISE_REDUCTION_MODE_FAST
-            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY in availableModes ->
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableModes ->
-                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-            CaptureRequest.NOISE_REDUCTION_MODE_OFF in availableModes ->
-                CaptureRequest.NOISE_REDUCTION_MODE_OFF
-            else -> availableModes.first()
+        val preferHighQuality = isHighRes && targetFps <= 30
+        return if (preferHighQuality) {
+            when {
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                CaptureRequest.NOISE_REDUCTION_MODE_OFF in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                else -> availableModes.first()
+            }
+        } else {
+            when {
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                CaptureRequest.NOISE_REDUCTION_MODE_OFF in availableModes ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                else -> availableModes.first()
+            }
         }
     }
 
@@ -126,6 +146,75 @@ object AeFpsRangeSelector {
             CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
             CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
             else -> availableModes.first()
+        }
+    }
+
+    /** Locks consistent ISP color correction across 1080p and 4K stream modes. */
+    fun chooseBestVideoColorCorrectionMode(availableModes: IntArray?, targetFps: Int = 30): Int? {
+        if (availableModes == null || availableModes.isEmpty()) return null
+        val preferHq = targetFps <= 30
+        return if (preferHq) {
+            when {
+                CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY
+                CaptureRequest.COLOR_CORRECTION_MODE_FAST in availableModes ->
+                    CaptureRequest.COLOR_CORRECTION_MODE_FAST
+                else -> null
+            }
+        } else {
+            when {
+                CaptureRequest.COLOR_CORRECTION_MODE_FAST in availableModes ->
+                    CaptureRequest.COLOR_CORRECTION_MODE_FAST
+                CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY
+                else -> null
+            }
+        }
+    }
+
+    /** Locks consistent ISP tonemap curve across 1080p and 4K stream modes. */
+    fun chooseBestVideoTonemapMode(availableModes: IntArray?, targetFps: Int = 30): Int? {
+        if (availableModes == null || availableModes.isEmpty()) return null
+        val preferHq = targetFps <= 30
+        return if (preferHq) {
+            when {
+                CaptureRequest.TONEMAP_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+                CaptureRequest.TONEMAP_MODE_FAST in availableModes ->
+                    CaptureRequest.TONEMAP_MODE_FAST
+                else -> null
+            }
+        } else {
+            when {
+                CaptureRequest.TONEMAP_MODE_FAST in availableModes ->
+                    CaptureRequest.TONEMAP_MODE_FAST
+                CaptureRequest.TONEMAP_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+                else -> null
+            }
+        }
+    }
+
+    /** Locks consistent lens shading correction across 1080p and 4K stream modes. */
+    fun chooseBestVideoShadingMode(availableModes: IntArray?, targetFps: Int = 30): Int? {
+        if (availableModes == null || availableModes.isEmpty()) return null
+        val preferHq = targetFps <= 30
+        return if (preferHq) {
+            when {
+                CaptureRequest.SHADING_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                CaptureRequest.SHADING_MODE_FAST in availableModes ->
+                    CaptureRequest.SHADING_MODE_FAST
+                else -> null
+            }
+        } else {
+            when {
+                CaptureRequest.SHADING_MODE_FAST in availableModes ->
+                    CaptureRequest.SHADING_MODE_FAST
+                CaptureRequest.SHADING_MODE_HIGH_QUALITY in availableModes ->
+                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                else -> null
+            }
         }
     }
 }
@@ -153,6 +242,7 @@ class Camera2SpecialCapture(private val context: Context) {
         builder: CaptureRequest.Builder,
         lens: DetectedLensInfo,
         targetFps: Int,
+        isHighRes: Boolean = false,
         logMismatch: Boolean
     ) {
         val chars = getCharacteristicsForLens(lens)
@@ -169,13 +259,40 @@ class Camera2SpecialCapture(private val context: Context) {
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
         )
         val nrMode = AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
-            chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+            targetFps = targetFps,
+            isHighRes = isHighRes
         )
         nrMode?.let { builder.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
         val edgeMode = AeFpsRangeSelector.chooseBestVideoEdgeMode(
             chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
         )
         edgeMode?.let { builder.set(CaptureRequest.EDGE_MODE, it) }
+        val hwLevel = chars?.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        val supportsManualCc = hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+            hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
+        val ccMode = AeFpsRangeSelector.chooseBestVideoColorCorrectionMode(
+            if (supportsManualCc) {
+                intArrayOf(
+                    CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY,
+                    CaptureRequest.COLOR_CORRECTION_MODE_FAST
+                )
+            } else {
+                intArrayOf(CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+            },
+            targetFps = targetFps
+        )
+        ccMode?.let { builder.set(CaptureRequest.COLOR_CORRECTION_MODE, it) }
+        val tonemapMode = AeFpsRangeSelector.chooseBestVideoTonemapMode(
+            chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
+            targetFps = targetFps
+        )
+        tonemapMode?.let { builder.set(CaptureRequest.TONEMAP_MODE, it) }
+        val shadingMode = AeFpsRangeSelector.chooseBestVideoShadingMode(
+            chars?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES),
+            targetFps = targetFps
+        )
+        shadingMode?.let { builder.set(CaptureRequest.SHADING_MODE, it) }
 
         if (logMismatch) {
             val isExactFixed = chosenRange.lower == targetFps && chosenRange.upper == targetFps
@@ -183,14 +300,15 @@ class Camera2SpecialCapture(private val context: Context) {
             if (!isExactFixed) {
                 Log.w(
                     yuvTag,
-                    "[YUV_FPS] lens=${lens.identityKey} exact [$targetFps,$targetFps] unsupported; " +
-                        "selected=$chosenRange supported=$supportedText nrMode=$nrMode edgeMode=$edgeMode"
+                    "[YUV_FPS] lens=${lens.identityKey} highRes=$isHighRes exact [$targetFps,$targetFps] unsupported; " +
+                        "selected=$chosenRange supported=$supportedText nrMode=$nrMode edgeMode=$edgeMode " +
+                        "ccMode=$ccMode tonemapMode=$tonemapMode shadingMode=$shadingMode"
                 )
             } else {
                 Log.i(
                     yuvTag,
-                    "[YUV_FPS] lens=${lens.identityKey} locked AE range=$chosenRange " +
-                        "nrMode=$nrMode edgeMode=$edgeMode"
+                    "[YUV_FPS] lens=${lens.identityKey} highRes=$isHighRes locked AE range=$chosenRange " +
+                        "nrMode=$nrMode edgeMode=$edgeMode ccMode=$ccMode tonemapMode=$tonemapMode shadingMode=$shadingMode"
                 )
             }
         }
@@ -841,6 +959,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val useRecordTemplate: Boolean
         val videoStabilizationEnabled: Boolean
         val fps: Int
+        val isHighRes: Boolean
         synchronized(sessionLock) {
             val selectedStandby = yuvStandbyLens != null &&
                 activeYuvInputIdentity == yuvStandbyLens?.identityKey
@@ -850,8 +969,9 @@ class Camera2SpecialCapture(private val context: Context) {
             handler = if (separateStandbyActive) yuvStandbyHandler ?: return false
                 else yuvHandler ?: return false
             lens = if (selectedStandby) yuvStandbyLens ?: return false else yuvLens ?: return false
-            yuvSurface = (if (separateStandbyActive) yuvStandbyReader else yuvReader)
-                ?.surface?.takeIf { it.isValid }
+            val activeReader = if (separateStandbyActive) yuvStandbyReader else yuvReader
+            isHighRes = activeReader != null && (activeReader.width >= 3200 || activeReader.height >= 1800)
+            yuvSurface = activeReader?.surface?.takeIf { it.isValid }
             standbyYuvSurface = if (!yuvStandbyUsesSeparateDevice) {
                 yuvStandbyReader?.surface?.takeIf { it.isValid }
             } else null
@@ -933,7 +1053,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, lastNativeEvIndex)
                 if (useRecordTemplate) {
-                    applyVideoRecordRequestOptions(this, lens, fps, logMismatch = false)
+                    applyVideoRecordRequestOptions(this, lens, fps, isHighRes = isHighRes, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(
@@ -980,6 +1100,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val videoStabilizationEnabled: Boolean
         val afRegion: android.hardware.camera2.params.MeteringRectangle?
         val aeRegion: android.hardware.camera2.params.MeteringRectangle?
+        val isHighRes: Boolean
         synchronized(sessionLock) {
             val selectedStandby = yuvStandbyLens != null &&
                 activeYuvInputIdentity == yuvStandbyLens?.identityKey
@@ -988,9 +1109,10 @@ class Camera2SpecialCapture(private val context: Context) {
             session = yuvSession ?: return false
             useRecordTemplate = nativeYuvUseRecordTemplate
             videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
+            val activeReader = if (separateStandbyActive) yuvStandbyReader else yuvReader
+            isHighRes = activeReader != null && (activeReader.width >= 3200 || activeReader.height >= 1800)
             yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
-                (if (separateStandbyActive) yuvStandbyReader else yuvReader)
-                    ?.surface?.takeIf { it.isValid }
+                activeReader?.surface?.takeIf { it.isValid }
             } else null
             // Logical multi-camera sessions must keep BOTH physical ImageReaders in the
             // repeating request after selection changes; only the ingest identity is swapped.
@@ -1029,7 +1151,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
                 aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 if (useRecordTemplate) {
-                    applyVideoRecordRequestOptions(this, lens, fps, logMismatch = false)
+                    applyVideoRecordRequestOptions(this, lens, fps, isHighRes = isHighRes, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization
@@ -1209,12 +1331,41 @@ class Camera2SpecialCapture(private val context: Context) {
                                                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                                                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
                                                 )
+                                                val standbyIsHighRes = reader != null &&
+                                                    (reader.width >= 3200 || reader.height >= 1800)
                                                 AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
-                                                    standbyChars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                                                    standbyChars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                                                    targetFps = targetFps,
+                                                    isHighRes = standbyIsHighRes
                                                 )?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                                                 AeFpsRangeSelector.chooseBestVideoEdgeMode(
                                                     standbyChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
                                                 )?.let { set(CaptureRequest.EDGE_MODE, it) }
+                                                val standbyHwLevel = standbyChars?.get(
+                                                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL
+                                                )
+                                                val standbySupportsManualCc =
+                                                    standbyHwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+                                                    standbyHwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
+                                                AeFpsRangeSelector.chooseBestVideoColorCorrectionMode(
+                                                    if (standbySupportsManualCc) {
+                                                        intArrayOf(
+                                                            CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY,
+                                                            CaptureRequest.COLOR_CORRECTION_MODE_FAST
+                                                        )
+                                                    } else {
+                                                        intArrayOf(CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+                                                    },
+                                                    targetFps = targetFps
+                                                )?.let { set(CaptureRequest.COLOR_CORRECTION_MODE, it) }
+                                                AeFpsRangeSelector.chooseBestVideoTonemapMode(
+                                                    standbyChars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
+                                                    targetFps = targetFps
+                                                )?.let { set(CaptureRequest.TONEMAP_MODE, it) }
+                                                AeFpsRangeSelector.chooseBestVideoShadingMode(
+                                                    standbyChars?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES),
+                                                    targetFps = targetFps
+                                                )?.let { set(CaptureRequest.SHADING_MODE, it) }
                                             }
                                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
@@ -1387,7 +1538,16 @@ class Camera2SpecialCapture(private val context: Context) {
                     )
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     if (useRecordTemplate) {
-                        applyVideoRecordRequestOptions(this, lens, targetFps, logMismatch = true)
+                        val sessionIsHighRes = synchronized(sessionLock) {
+                            yuvReader?.let { it.width >= 3200 || it.height >= 1800 } == true
+                        }
+                        applyVideoRecordRequestOptions(
+                            this,
+                            lens,
+                            targetFps,
+                            isHighRes = sessionIsHighRes,
+                            logMismatch = true
+                        )
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                     // Apply hardware EIS to the actual native recording request; the CameraX

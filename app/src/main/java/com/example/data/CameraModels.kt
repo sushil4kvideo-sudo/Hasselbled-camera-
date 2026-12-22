@@ -316,7 +316,6 @@ data class CameraUiState(
     val videoResolution: VideoResolution = VideoResolution.RES_1080P,
     val videoFrameRate: VideoFrameRate = VideoFrameRate.FPS_30,
     val timeLapseIntervalSec: Double = 1.0,
-    val lowLightVideoBoost: Boolean = false,
     val portraitBlurLevel: Float = 0.55f,
     val nightBurstFrames: Int = 5,
     val nightTripodMode: Boolean = false,
@@ -434,6 +433,5 @@ data class CameraUiState(
     val useGlLutPreview: Boolean
         get() = (activeMoreSubMode == MoreSubMode.PRO_VIDEO &&
             (activeLogProfile.isLog || (settings.proVideoLutEnabled && (settings.proVideoMonitoringLut || settings.proVideoBakedLut)))) ||
-            (isMasterMode && !activeMasterStyle.isIdentityNeutral) ||
-            (isPortraitActive && (settings.portraitFaceBeautyLevel > 0.01f || portraitBlurLevel > 0.05f))
+            (!isVideoActive && !isNativeSurfaceVideoActive)
 }

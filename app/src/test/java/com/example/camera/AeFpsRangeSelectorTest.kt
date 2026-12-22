@@ -83,4 +83,75 @@ class AeFpsRangeSelectorTest {
         assertNull(AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(null))
         assertNull(AeFpsRangeSelector.chooseBestVideoEdgeMode(intArrayOf()))
     }
+
+    @Test
+    fun video4kNrSelection_prefersHighQualityAt30FpsAndFastAt1080pOr60Fps() {
+        val modes = intArrayOf(
+            CaptureRequest.NOISE_REDUCTION_MODE_OFF,
+            CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+            CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+        )
+        assertEquals(
+            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+            AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(modes, targetFps = 30, isHighRes = true)
+        )
+        assertEquals(
+            CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+            AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(modes, targetFps = 60, isHighRes = true)
+        )
+        assertEquals(
+            CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+            AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(modes, targetFps = 30, isHighRes = false)
+        )
+    }
+
+    @Test
+    fun videoColorTonemapAndShadingHelpers_lockConsistentModes() {
+        assertEquals(
+            CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY,
+            AeFpsRangeSelector.chooseBestVideoColorCorrectionMode(
+                intArrayOf(CaptureRequest.COLOR_CORRECTION_MODE_FAST, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY),
+                targetFps = 30
+            )
+        )
+        assertEquals(
+            CaptureRequest.COLOR_CORRECTION_MODE_FAST,
+            AeFpsRangeSelector.chooseBestVideoColorCorrectionMode(
+                intArrayOf(CaptureRequest.COLOR_CORRECTION_MODE_FAST, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY),
+                targetFps = 60
+            )
+        )
+        assertEquals(
+            CaptureRequest.TONEMAP_MODE_HIGH_QUALITY,
+            AeFpsRangeSelector.chooseBestVideoTonemapMode(
+                intArrayOf(CaptureRequest.TONEMAP_MODE_FAST, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY),
+                targetFps = 30
+            )
+        )
+        assertEquals(
+            CaptureRequest.TONEMAP_MODE_FAST,
+            AeFpsRangeSelector.chooseBestVideoTonemapMode(
+                intArrayOf(CaptureRequest.TONEMAP_MODE_FAST, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY),
+                targetFps = 60
+            )
+        )
+        assertEquals(
+            CaptureRequest.SHADING_MODE_HIGH_QUALITY,
+            AeFpsRangeSelector.chooseBestVideoShadingMode(
+                intArrayOf(CaptureRequest.SHADING_MODE_FAST, CaptureRequest.SHADING_MODE_HIGH_QUALITY),
+                targetFps = 30
+            )
+        )
+        assertEquals(
+            CaptureRequest.SHADING_MODE_FAST,
+            AeFpsRangeSelector.chooseBestVideoShadingMode(
+                intArrayOf(CaptureRequest.SHADING_MODE_FAST, CaptureRequest.SHADING_MODE_HIGH_QUALITY),
+                targetFps = 60
+            )
+        )
+        assertNull(AeFpsRangeSelector.chooseBestVideoColorCorrectionMode(null))
+        assertNull(AeFpsRangeSelector.chooseBestVideoTonemapMode(intArrayOf()))
+        assertNull(AeFpsRangeSelector.chooseBestVideoShadingMode(null))
+    }
 }

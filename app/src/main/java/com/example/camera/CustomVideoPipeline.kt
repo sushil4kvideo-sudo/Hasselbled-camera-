@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Rect
+import android.hardware.DataSpace
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.Image
@@ -625,6 +626,8 @@ class CustomVideoPipeline(private val context: Context) {
         var rowScratch: ByteArray = ByteArray(0)
         var dstRowScratch: ByteArray = ByteArray(0)
         var uvLayout: YuvPlanePacker.SemiPlanarLayout = YuvPlanePacker.SemiPlanarLayout.NONE
+        var colorMatrixMode: Int = 0 // 0 = BT.709, 1 = BT.601
+        var colorRangeLimited: Int = 0 // 0 = FULL, 1 = LIMITED
         var width: Int = 0
         var height: Int = 0
         // Camera timestamp is retained for MP4 PTS; motionTimestampNs is mapped into the
@@ -765,7 +768,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var pVTexUniform = -1
     private var pUvTexUniform = -1
     private var pUvPackedModeUniform = -1
-    private var pLowLightUniform = -1
+    private var pColorRangeLimitedUniform = -1
     private var pEisOffsetUniform = -1
     private var pEisZoomInvUniform = -1
     private var pEisRotUniform = -1
@@ -838,8 +841,8 @@ class CustomVideoPipeline(private val context: Context) {
     private var fVTexUniform = -1
     private var fUvTexUniform = -1
     private var fUvPackedModeUniform = -1
-    private var fLowLightUniform = -1
     private var fColorMatrixModeUniform = -1
+    private var fColorRangeLimitedUniform = -1
     private var fEisOffsetUniform = -1
     private var fEisZoomInvUniform = -1
     private var fEisRotUniform = -1
@@ -898,7 +901,6 @@ class CustomVideoPipeline(private val context: Context) {
     private var targetFps = 30
     @Volatile private var orientationHintDegrees = 0
     @Volatile private var previewOutputRotationDegrees = 0
-    private var lowLightBoostStrength = 0.0f
     private var enableAudio = false
 
     private val ptsTracker = MonotonicPtsTracker()
@@ -919,6 +921,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bRotationUniform = -1
     private var pColorMatrixModeUniform = -1
     private var activeColorMatrixMode = 0 // 0 = BT.709 full-range, 1 = BT.601 fallback
+    private var lastLoggedDataSpaceKey: String? = null
     private var loggedFirstReceived = false
     private var loggedFirstGpuProcessed = false
     private var loggedFirstEncoded = false
@@ -980,7 +983,6 @@ class CustomVideoPipeline(private val context: Context) {
         previewHeight: Int,
         previewRotationDegrees: Int,
         isFrontCamera: Boolean,
-        lowLightBoost: Boolean,
         logProfile: LogProfile,
         bakedLutData: Lut3DData?,
         bakedLutName: String?,
@@ -1011,11 +1013,6 @@ class CustomVideoPipeline(private val context: Context) {
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = PreviewTransformMath.normalizeDegrees(previewRotationDegrees)
         previewOutputRotationDegrees = orientationHintDegrees
-        lowLightBoostStrength = when {
-            logProfile.isLog -> 0.0f
-            lowLightBoost -> 0.85f
-            else -> 0.0f
-        }
         enableAudio = false
         activeLogProfile = logProfile
         activeBakedLutData = bakedLutData
@@ -1304,7 +1301,6 @@ class CustomVideoPipeline(private val context: Context) {
         bitrateBps: Int,
         orientationHint: Int,
         recordAudio: Boolean,
-        lowLightBoost: Boolean,
         logProfile: LogProfile = LogProfile.OFF,
         prefer10BitHevc: Boolean = false,
         bakedLutData: Lut3DData? = null,
@@ -1349,12 +1345,6 @@ class CustomVideoPipeline(private val context: Context) {
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = PreviewTransformMath.normalizeDegrees(orientationHint)
         previewOutputRotationDegrees = orientationHintDegrees
-        // Preserve un-crushed shadow latitude when encoding genuine LOG footage
-        lowLightBoostStrength = when {
-            logProfile.isLog -> 0.0f
-            lowLightBoost -> 0.85f
-            else -> 0.0f
-        }
         enableAudio = recordAudio
         activeLogProfile = logProfile
         activeBakedLutData = bakedLutData
@@ -1621,6 +1611,37 @@ class CustomVideoPipeline(private val context: Context) {
             val uPlane = image.planes[1]
             val vPlane = image.planes[2]
 
+            var frameColorMatrixMode = 0
+            var frameColorRangeLimited = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val ds = runCatching { image.dataSpace }.getOrDefault(DataSpace.DATASPACE_UNKNOWN)
+                val std = DataSpace.getStandard(ds)
+                val rng = DataSpace.getRange(ds)
+                frameColorMatrixMode = when (std) {
+                    DataSpace.STANDARD_BT601_625,
+                    DataSpace.STANDARD_BT601_625_UNADJUSTED,
+                    DataSpace.STANDARD_BT601_525,
+                    DataSpace.STANDARD_BT601_525_UNADJUSTED -> 1
+                    DataSpace.STANDARD_BT709 -> 0
+                    else -> 0
+                }
+                frameColorRangeLimited = when (rng) {
+                    DataSpace.RANGE_LIMITED -> 1
+                    DataSpace.RANGE_FULL -> 0
+                    else -> 0
+                }
+                val dsKey = "${evenCrop.width}x${evenCrop.height}:$frameColorMatrixMode:$frameColorRangeLimited:$ds"
+                if (dsKey != lastLoggedDataSpaceKey) {
+                    lastLoggedDataSpaceKey = dsKey
+                    Log.i(
+                        tag,
+                        "[YUV_COLOR] size=${evenCrop.width}x${evenCrop.height} dataSpace=$ds " +
+                            "matrix=${if (frameColorMatrixMode == 0) "BT.709" else "BT.601"} " +
+                            "range=${if (frameColorRangeLimited == 1) "LIMITED" else "FULL"}"
+                    )
+                }
+            }
+
             enqueuePackedPlanes(
                 yBufSrc = yPlane.buffer, yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
                 uBufSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
@@ -1630,7 +1651,9 @@ class CustomVideoPipeline(private val context: Context) {
                 timestampNs = image.timestamp,
                 rotationDegrees = rotationDegrees,
                 realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos(),
-                exposureTimeNs = exposureTimeNs
+                exposureTimeNs = exposureTimeNs,
+                colorMatrixMode = frameColorMatrixMode,
+                colorRangeLimited = frameColorRangeLimited
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -1649,7 +1672,9 @@ class CustomVideoPipeline(private val context: Context) {
         timestampNs: Long,
         rotationDegrees: Int,
         realtimeAtIngestNs: Long,
-        exposureTimeNs: Long = 0L
+        exposureTimeNs: Long = 0L,
+        colorMatrixMode: Int = 0,
+        colorRangeLimited: Int = 0
     ) {
         val packStartNs = System.nanoTime()
         val mappedMotionTimestampNs = eisClockSync.mapToMotionTimestampNs(
@@ -1734,6 +1759,8 @@ class CustomVideoPipeline(private val context: Context) {
         }
 
         slot.uvLayout = uvLayout
+        slot.colorMatrixMode = colorMatrixMode
+        slot.colorRangeLimited = colorRangeLimited
         slot.timestampNs = timestampNs
         slot.motionTimestampNs = mappedMotionTimestampNs
         slot.rotationDegrees = rotationDegrees
@@ -2010,8 +2037,10 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
         GLES20.glUniform1i(fLutTexUniform, VideoTextureUnits.LUT_3D)
 
-        GLES20.glUniform1f(fLowLightUniform, lowLightBoostStrength)
-        GLES20.glUniform1i(fColorMatrixModeUniform, activeColorMatrixMode)
+        GLES20.glUniform1i(fColorMatrixModeUniform, frame.colorMatrixMode)
+        if (fColorRangeLimitedUniform >= 0) {
+            GLES20.glUniform1i(fColorRangeLimitedUniform, frame.colorRangeLimited)
+        }
         GLES20.glUniform2f(fEisOffsetUniform, eis.offsetU, eis.offsetV)
         GLES20.glUniform1f(fEisZoomInvUniform, eis.zoomInv)
         if (fEisRotUniform >= 0) GLES20.glUniform2f(fEisRotUniform, eis.cosRoll, eis.sinRoll)
@@ -2303,10 +2332,8 @@ class CustomVideoPipeline(private val context: Context) {
                 )
             }
 
-            // Keep non-beauty, non-bokeh frames on the fused 1-pass shader even when low-light
-            // boost is enabled: YUV_FUSED_FRAGMENT_SHADER already performs the identical 9-tap
-            // luma/chroma bilateral denoise, halo-clamped sharpening, shadow lift, highlight knee,
-            // log curve, and 3D LUT without allocating/copying a 33 MB 4K RGBA FBO per frame.
+            // Keep non-beauty, non-bokeh frames on the fused 1-pass shader to avoid allocating/copying
+            // a 33 MB 4K RGBA FBO per frame.
             val useFusedSinglePass = activeBeautyLevel <= 0.01f &&
                 activeBokehLevel <= 0.05f
 
@@ -2363,9 +2390,11 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glUniform1i(pVTexUniform, VideoTextureUnits.V_PLANE)
                 GLES20.glUniform1i(pUvTexUniform, VideoTextureUnits.UV_PACKED)
                 GLES20.glUniform1i(pUvPackedModeUniform, frame.uvLayout.shaderMode)
-                GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
                 if (pColorMatrixModeUniform >= 0) {
-                    GLES20.glUniform1i(pColorMatrixModeUniform, activeColorMatrixMode)
+                    GLES20.glUniform1i(pColorMatrixModeUniform, frame.colorMatrixMode)
+                }
+                if (pColorRangeLimitedUniform >= 0) {
+                    GLES20.glUniform1i(pColorRangeLimitedUniform, frame.colorRangeLimited)
                 }
                 if (pEisOffsetUniform >= 0) {
                     GLES20.glUniform2f(pEisOffsetUniform, eis.offsetU, eis.offsetV)
@@ -2455,7 +2484,8 @@ class CustomVideoPipeline(private val context: Context) {
                     YuvPipelineStage.FIRST_YUV_PROCESSED_GPU,
                     "input=${frame.width}x${frame.height} enc=${encoderWidth}x${encoderHeight} " +
                         "nativeMatch=$nativeMatch path=${frame.uvLayout.label}/${if (useFusedSinglePass) "1pass" else "2pass"} " +
-                        "matrix=${if (activeColorMatrixMode == 0) "BT.709" else "BT.601"} " +
+                        "matrix=${if (frame.colorMatrixMode == 0) "BT.709" else "BT.601"} " +
+                        "range=${if (frame.colorRangeLimited == 1) "LIMITED" else "FULL"} " +
                         "glErr=${gpuErrorCount.get()} ptsMs=${relativePtsNs / 1_000_000L}"
                 )
             }
@@ -3036,8 +3066,8 @@ class CustomVideoPipeline(private val context: Context) {
         pVTexUniform = GLES20.glGetUniformLocation(processProgram, "uVTex")
         pUvTexUniform = GLES20.glGetUniformLocation(processProgram, "uUvTex")
         pUvPackedModeUniform = GLES20.glGetUniformLocation(processProgram, "uUvPackedMode")
-        pLowLightUniform = GLES20.glGetUniformLocation(processProgram, "uLowLightBoost")
         pColorMatrixModeUniform = GLES20.glGetUniformLocation(processProgram, "uColorMatrixMode")
+        pColorRangeLimitedUniform = GLES20.glGetUniformLocation(processProgram, "uColorRangeLimited")
         pEisOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisOffset")
         pEisZoomInvUniform = GLES20.glGetUniformLocation(processProgram, "uEisZoomInv")
         pEisRotUniform = GLES20.glGetUniformLocation(processProgram, "uEisRot")
@@ -3114,8 +3144,8 @@ class CustomVideoPipeline(private val context: Context) {
         fVTexUniform = GLES20.glGetUniformLocation(fusedProgram, "uVTex")
         fUvTexUniform = GLES20.glGetUniformLocation(fusedProgram, "uUvTex")
         fUvPackedModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uUvPackedMode")
-        fLowLightUniform = GLES20.glGetUniformLocation(fusedProgram, "uLowLightBoost")
         fColorMatrixModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uColorMatrixMode")
+        fColorRangeLimitedUniform = GLES20.glGetUniformLocation(fusedProgram, "uColorRangeLimited")
         fEisOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisOffset")
         fEisZoomInvUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisZoomInv")
         fEisRotUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisRot")
@@ -3486,10 +3516,9 @@ class CustomVideoPipeline(private val context: Context) {
 
         /**
          * Lean GPU GLSL shader operating directly on real YUV_420_888 planes:
-         * - Full-range BT.709 (or BT.601 fallback) YUV -> RGB conversion on the GPU
+         * - DataSpace-aware BT.709 / BT.601 and full / limited-range YUV -> RGB conversion on the GPU
          * - EIS+ gyro warp when enabled
-         * - Natural passthrough by default; shadow lift + soft-knee highlight protection
-         *   apply only when the user enables Low-Light Video Boost (uLowLightBoost > 0.001)
+         * - Pure natural passthrough preserving original sensor detail, color, and texture
          */
         private const val YUV_LOW_LIGHT_FRAGMENT_SHADER = """
             precision highp float;
@@ -3498,18 +3527,14 @@ class CustomVideoPipeline(private val context: Context) {
             uniform sampler2D uVTex;
             uniform sampler2D uUvTex;
             uniform int uUvPackedMode;
-            uniform float uLowLightBoost;
             uniform int uColorMatrixMode;
+            uniform int uColorRangeLimited;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
             uniform vec2 uEisRot;
             uniform vec2 uFrameSize;
             varying vec2 vYuvCoord;
             varying vec2 vScreenCoord;
-
-            float luma(vec3 c) {
-                return dot(c, vec3(0.2126, 0.7152, 0.0722));
-            }
 
             vec3 sampleYuvRaw(vec2 uv) {
                 float y = texture2D(uYTex, uv).r;
@@ -3534,14 +3559,19 @@ class CustomVideoPipeline(private val context: Context) {
                 float y = yuv.x;
                 float u = yuv.y;
                 float v = yuv.z;
+                if (uColorRangeLimited == 1) {
+                    y = (y - (16.0 / 255.0)) * (255.0 / 219.0);
+                    u = u * (255.0 / 224.0);
+                    v = v * (255.0 / 224.0);
+                }
                 vec3 rgb;
                 if (uColorMatrixMode == 0) {
-                    // Full-range BT.709 (matches COLOR_STANDARD_BT709 + COLOR_RANGE_FULL)
+                    // BT.709 (matches COLOR_STANDARD_BT709)
                     rgb.r = y + 1.5748 * v;
                     rgb.g = y - 0.187324 * u - 0.468124 * v;
                     rgb.b = y + 1.8556 * u;
                 } else {
-                    // Full-range BT.601 fallback
+                    // BT.601
                     rgb.r = y + 1.402 * v;
                     rgb.g = y - 0.344136 * u - 0.714136 * v;
                     rgb.b = y + 1.772 * u;
@@ -3557,13 +3587,6 @@ class CustomVideoPipeline(private val context: Context) {
                 sampleCoord = clamp(sampleCoord, vec2(0.001), vec2(0.999));
 
                 vec3 rgb = yuvToRgb(sampleYuvRaw(sampleCoord));
-                if (uLowLightBoost > 0.001) {
-                    float tL = luma(rgb);
-                    float darkWeight = 1.0 - smoothstep(0.04, 0.36, tL);
-                    float shadowGain = 1.0 + darkWeight * uLowLightBoost * 0.42;
-                    vec3 lifted = rgb * shadowGain;
-                    rgb = lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65);
-                }
                 gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
             }
         """
@@ -3596,7 +3619,7 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
-        // Single-pass GPU YUV -> Optional Low-Light Lift -> Log -> 3D LUT shader
+        // Single-pass GPU YUV -> Log -> 3D LUT shader
         private const val YUV_FUSED_FRAGMENT_SHADER = """
             precision highp float;
             uniform sampler2D uYTex;
@@ -3605,8 +3628,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform sampler2D uUvTex;
             uniform int uUvPackedMode;
             uniform sampler2D uLutTex;
-            uniform float uLowLightBoost;
             uniform int uColorMatrixMode;
+            uniform int uColorRangeLimited;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
             uniform vec2 uEisRot;
@@ -3634,10 +3657,6 @@ class CustomVideoPipeline(private val context: Context) {
                 return mix(texture2D(lutTex, uv0).rgb, texture2D(lutTex, uv1).rgb, bFrac);
             }
 
-            float lumaF(vec3 c) {
-                return dot(c, vec3(0.2126, 0.7152, 0.0722));
-            }
-
             vec3 sampleYuvRawF(vec2 uv) {
                 float y = texture2D(uYTex, uv).r;
                 float u;
@@ -3661,6 +3680,11 @@ class CustomVideoPipeline(private val context: Context) {
                 float y = yuv.x;
                 float u = yuv.y;
                 float v = yuv.z;
+                if (uColorRangeLimited == 1) {
+                    y = (y - (16.0 / 255.0)) * (255.0 / 219.0);
+                    u = u * (255.0 / 224.0);
+                    v = v * (255.0 / 224.0);
+                }
                 vec3 rgb;
                 if (uColorMatrixMode == 0) {
                     rgb.r = y + 1.5748 * v;
@@ -3681,12 +3705,6 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 sampleCoord = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
 
                 vec3 workRgb = yuvToRgbF(sampleYuvRawF(sampleCoord));
-                if (uLowLightBoost > 0.001) {
-                    float tL = lumaF(workRgb);
-                    float darkWeight = 1.0 - smoothstep(0.04, 0.36, tL);
-                    vec3 lifted = workRgb * (1.0 + darkWeight * uLowLightBoost * 0.42);
-                    workRgb = clamp(lifted / (vec3(1.0) + max(lifted - vec3(0.72), vec3(0.0)) * 0.65), 0.0, 1.0);
-                }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
                 vec3 finalRgb = logRgb;

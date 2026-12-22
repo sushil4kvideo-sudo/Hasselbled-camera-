@@ -433,14 +433,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showToast("Time-Lapse: ${chosen.label} interval (${speed.toInt()}×)")
     }
 
-    fun toggleLowLightVideoBoost() {
-        _uiState.update {
-            val next = !it.lowLightVideoBoost
-            showToast(if (next) "Low-light GPU temporal boost on" else "Low-light GPU boost balanced")
-            it.copy(lowLightVideoBoost = next)
-        }
-    }
-
     fun toggleVideoStabilization() {
         updateSettings { it.copy(videoStabilization = !it.videoStabilization) }
     }
