@@ -231,6 +231,14 @@ fun CameraScreen(
         cameraEngine.updateLatestCameraUiState(state)
     }
 
+    LaunchedEffect(state.isVideoActive, state.settings.videoStabilization) {
+        // Keep both native TextureViews streaming for instant handoff, but do not let
+        // the raw Camera2 layer cover the GPU-processed YUV preview while EIS+ is active.
+        instantLensPreviewView.setDisplayLayerEnabled(
+            enabled = !state.isVideoActive || !state.settings.videoStabilization
+        )
+    }
+
     LaunchedEffect(learnedAiProfiles) {
         cameraEngine.aiAeController.loadProfiles(learnedAiProfiles)
     }
@@ -242,7 +250,9 @@ fun CameraScreen(
     ) {
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
-            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+            (state.isVideoActive || instantPhotoPreviewActive) &&
+                instantNativePreviewVisible &&
+                !(state.isVideoActive && state.settings.videoStabilization) ->
                 instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
@@ -833,7 +843,9 @@ private fun CameraMainViewport(
 
     fun retainCurrentPreviewFrame() {
         val textureView: TextureView? = when {
-            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+            (state.isVideoActive || instantPhotoPreviewActive) &&
+                instantNativePreviewVisible &&
+                !(state.isVideoActive && state.settings.videoStabilization) ->
                 instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
