@@ -107,11 +107,48 @@ class Camera2SpecialCapture(private val context: Context) {
     private var nativeYuvUseRecordTemplate: Boolean = true
     private var nativeYuvVideoStabilizationEnabled: Boolean = false
     private var nativeYuvForceOisOffForEisPlus: Boolean = false
+    private var lastDiagResultLensKey: String? = null
+    private var lastDiagResultEisMode: Int? = null
+    private var lastDiagResultOisMode: Int? = null
     private var lastNativeEvIndex: Int = 0
     private var lastNativeTorchOn: Boolean = false
     @Volatile private var lastCapturedExposureTimeNs: Long = 0L
     @Volatile var lastNativeSessionFailureDetails: String? = null
         private set
+
+    private fun logEisCaptureResult(
+        result: TotalCaptureResult,
+        lens: DetectedLensInfo,
+        source: String,
+        halEisRequested: Boolean,
+        forceOisOff: Boolean
+    ) {
+        val actualEis = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+        val actualOis = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+        val changed = synchronized(sessionLock) {
+            val lensKey = lens.identityKey
+            val shouldLog = lastDiagResultLensKey != lensKey ||
+                lastDiagResultEisMode != actualEis ||
+                lastDiagResultOisMode != actualOis
+            lastDiagResultLensKey = lensKey
+            lastDiagResultEisMode = actualEis
+            lastDiagResultOisMode = actualOis
+            shouldLog
+        }
+        if (!changed) return
+        val activePhysicalId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        } else null
+        Log.i(
+            "[EIS_DIAG]",
+            "CAMERA2_RESULT source=$source lens=${lens.identityKey} physicalId=${activePhysicalId ?: lens.physicalId ?: "none"} " +
+                "frameNumber=${result.frameNumber} sensorTsNs=${result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L} " +
+                "halEisRequested=$halEisRequested halEisSupported=${lens.supportsVideoStabilization} " +
+                "halEisActual=${actualEis?.let { if (it == CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE_ON) "ON" else "OFF($it)" } ?: "UNREPORTED"} " +
+                "oisSupported=${lens.supportsOis} oisForceOff=$forceOisOff " +
+                "oisActual=${actualOis?.let { if (it == CaptureResult.LENS_OPTICAL_STABILIZATION_MODE_OFF) "OFF" else "ON($it)" } ?: "UNREPORTED"}"
+        )
+    }
 
     fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
         yuvDevice != null && yuvPrimarySession != null
@@ -279,6 +316,16 @@ class Camera2SpecialCapture(private val context: Context) {
         // Each native preview surface has its own sensor transform; YUV frames keep their
         // own rotation hint. Different rear sensor mounting orientations are supported.
         val effectiveStandby = requestedStandby
+        Log.i(
+            "[EIS_DIAG]",
+            "CAMERA2_CONFIG mode=PRIMARY lens=${lens.identityKey} cameraId=$openCameraId " +
+                "physicalRouting=$usePhysicalRouting videoStabilizationRequest=$videoStabilizationEnabled " +
+                "halEisSupported=${lens.supportsVideoStabilization} halEisWillBe=${if (videoStabilizationEnabled && lens.supportsVideoStabilization) "ON" else "OFF"} " +
+                "oisSupported=${lens.supportsOis} forceOisOffForEisPlus=$forceOisOffForEisPlus " +
+                "oisWillBe=${if (forceOisOffForEisPlus || videoStabilizationEnabled) "OFF" else "ON"} " +
+                "template=${if (useRecordTemplate) "RECORD" else "PREVIEW"} fps=$targetFps " +
+                "sensorOrientation=$sensorOrientation rotationHint=$rotHint standby=${effectiveStandby?.identityKey ?: "none"}"
+        )
 
         val reader = if (includeYuvOutput) {
             ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
@@ -336,6 +383,9 @@ class Camera2SpecialCapture(private val context: Context) {
             nativeYuvUseRecordTemplate = useRecordTemplate
             nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
             nativeYuvForceOisOffForEisPlus = forceOisOffForEisPlus
+            lastDiagResultLensKey = null
+            lastDiagResultEisMode = null
+            lastDiagResultOisMode = null
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
             activeYuvRotHint = rotHint
@@ -955,7 +1005,25 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
                 )
             }
-            session.setRepeatingRequest(req.build(), null, handler)
+            session.setRepeatingRequest(
+                req.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        logEisCaptureResult(
+                            result = result,
+                            lens = lens,
+                            source = "LIVE_CONTROLS",
+                            halEisRequested = videoStabilizationEnabled,
+                            forceOisOff = forceOisOffForEisPlus
+                        )
+                    }
+                },
+                handler
+            )
             true
         }.onFailure {
             Log.w(yuvTag, "Failed applying live Camera2 controls", it)
@@ -1329,6 +1397,13 @@ class Camera2SpecialCapture(private val context: Context) {
                             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
                                 if (expNs > 0L) lastCapturedExposureTimeNs = expNs
                             }
+                            logEisCaptureResult(
+                                result = result,
+                                lens = lens,
+                                source = "INITIAL_REPEATING",
+                                halEisRequested = videoStabilizationEnabled,
+                                forceOisOff = forceOisOffForEisPlus
+                            )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                                 if (phys != null && phys != lastPhysReported) {
