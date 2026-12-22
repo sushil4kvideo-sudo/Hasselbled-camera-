@@ -319,7 +319,7 @@ class Camera2SpecialCapture(private val context: Context) {
         Log.i(
             "[EIS_DIAG]",
             "CAMERA2_CONFIG mode=PRIMARY lens=${lens.identityKey} cameraId=$openCameraId " +
-                "physicalRouting=$usePhysicalRouting videoStabilizationRequest=$videoStabilizationEnabled " +
+                "physicalRouting=$usePhysicalRouting halEisRequested=$videoStabilizationEnabled " +
                 "halEisSupported=${lens.supportsVideoStabilization} halEisWillBe=${if (videoStabilizationEnabled && lens.supportsVideoStabilization) "ON" else "OFF"} " +
                 "oisSupported=${lens.supportsOis} forceOisOffForEisPlus=$forceOisOffForEisPlus " +
                 "oisWillBe=${if (forceOisOffForEisPlus || videoStabilizationEnabled) "OFF" else "ON"} " +
