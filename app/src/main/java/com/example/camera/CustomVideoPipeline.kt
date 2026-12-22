@@ -719,7 +719,9 @@ class CustomVideoPipeline(private val context: Context) {
 
     private var encoderInputSurface: Surface? = null
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
+    @Volatile private var gyroEisRequested: Boolean = false
     @Volatile private var gyroEisEnabled: Boolean = false
+    @Volatile private var lastEisBypassReason: String = "NOT_INITIALIZED"
     @Volatile private var eisFocalLengthPx: Float = 0f
     @Volatile private var eisSensorOrientationDeg: Int = 90
     @Volatile private var eisZoomRatio: Float = 1.0f
@@ -1015,6 +1017,7 @@ class CustomVideoPipeline(private val context: Context) {
         physicalId: String?,
         gyroTracker: GyroMotionTracker?,
         enableGyroEis: Boolean,
+        requestGyroEis: Boolean = enableGyroEis,
         focalLengthPx: Float,
         sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
         isTimestampSourceRealtime: Boolean = false,
@@ -1089,7 +1092,9 @@ class CustomVideoPipeline(private val context: Context) {
         activePhysicalId = physicalId
         requestedResLabel = "Live YUV preview"
         gyroTrackerForEis = gyroTracker
+        gyroEisRequested = requestGyroEis
         gyroEisEnabled = enableGyroEis
+        lastEisBypassReason = "PIPELINE_INITIALIZING"
         onFirstStabilizedFrameCallback = onFirstStabilizedFrame
         firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
@@ -1358,6 +1363,7 @@ class CustomVideoPipeline(private val context: Context) {
         isFrontCamera: Boolean = false,
         gyroTracker: GyroMotionTracker? = null,
         enableGyroEis: Boolean = false,
+        requestGyroEis: Boolean = enableGyroEis,
         focalLengthPx: Float = 0f,
         sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
         isTimestampSourceRealtime: Boolean = false,
@@ -1441,7 +1447,9 @@ class CustomVideoPipeline(private val context: Context) {
         requestedResLabel = requestedResolutionLabel
         cameraCharacteristicsForProbe = cameraCharacteristics
         gyroTrackerForEis = gyroTracker
+        gyroEisRequested = requestGyroEis
         gyroEisEnabled = enableGyroEis
+        lastEisBypassReason = "PIPELINE_INITIALIZING"
         onFirstStabilizedFrameCallback = onFirstStabilizedFrame
         firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
