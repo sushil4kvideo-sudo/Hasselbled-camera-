@@ -3743,40 +3743,99 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uEditSaturation;
             uniform float uEditWarmth;
 
-            vec3 applyVideoEdit(vec3 rgb) {
-                vec3 c = clamp(rgb, 0.0, 1.0);
-                float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            const vec3 VIDEO_EDIT_LUMA_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
 
-                // Shadows lift/recovery
-                float invLum = 1.0 - lum;
-                float shadowW = invLum * invLum * invLum;
-                c += vec3(uEditShadows * 0.28 * shadowW);
+            float videoEditLuma(vec3 rgb) {
+                return dot(rgb, VIDEO_EDIT_LUMA_WEIGHTS);
+            }
 
-                // Highlights recovery/boost
-                float hiW = lum * lum * (3.0 - 2.0 * lum);
-                c += vec3(uEditHighlights * 0.28 * hiW);
+            vec3 videoEditSetLumaPreservingChroma(vec3 rgb, float targetLuma) {
+                float sourceLuma = videoEditLuma(max(rgb, vec3(0.0)));
+                if (sourceLuma <= 0.0001) {
+                    return vec3(max(targetLuma, 0.0));
+                }
+                return max(rgb, vec3(0.0)) * (max(targetLuma, 0.0) / sourceLuma);
+            }
 
-                // Shadow contrast (pivot around 0.22 inside shadow mask)
-                float scMask = smoothstep(0.60, 0.05, lum);
-                float scScale = 1.0 + uEditShadowContrast * 0.90 * scMask;
-                c = (c - vec3(0.22)) * scScale + vec3(0.22);
+            // Camera Pro's endpoint-preserving sigmoid S-curve. UI -1..+1 maps to
+            // Camera Pro's contrast slope 0.5..1.5; black, 50% gray and white remain stable.
+            vec3 applyVideoContrastSCurve(vec3 color, float amount) {
+                float slope = clamp(1.0 + amount * 0.5, 0.5, 1.5);
+                if (abs(slope - 1.0) < 0.0001) return color;
 
-                // Tonality (smooth quadratic midtone bend around 0.5)
-                float toneAmt = uEditTonality * 0.22 * 4.0;
-                vec3 cc = clamp(c, 0.0, 1.0);
-                c = cc + toneAmt * cc * (vec3(1.0) - cc);
+                vec3 bounded = clamp(color, 0.0, 1.0);
+                vec3 centered = bounded * 2.0 - 1.0;
+                float slopeSquared = slope * slope;
+                vec3 curved = vec3(0.5) + 0.5 * slope * centered *
+                    inversesqrt(vec3(1.0) + (slopeSquared - 1.0) * centered * centered);
+                return curved + (color - bounded) / slopeSquared;
+            }
 
-                // Global contrast (pivot around 0.5)
-                c = (c - vec3(0.5)) * (1.0 + uEditContrast * 0.65) + vec3(0.5);
+            // Camera Pro BasicTone endpoints. The upstream checkout does not package its optional
+            // binary LUTs, so its documented fallback is a luma power curve (0.82 / 1.22).
+            // Scale all RGB channels together to preserve hue/chroma instead of bending channels separately.
+            vec3 applyVideoBasicTone(vec3 color, float amount) {
+                float strength = clamp(abs(amount), 0.0, 1.0);
+                if (strength < 0.001) return color;
 
-                // Warmth (cool <-> warm)
-                c.r += uEditWarmth * 0.08;
-                c.g += uEditWarmth * 0.015;
-                c.b -= uEditWarmth * 0.08;
+                vec3 bounded = clamp(color, 0.0, 1.0);
+                float sourceLuma = clamp(videoEditLuma(bounded), 0.0, 1.0);
+                if (sourceLuma <= 0.00001) return color;
 
-                // Saturation around post-grade luminance
-                float finalLum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-                c = mix(vec3(finalLum), c, 1.0 + uEditSaturation * 0.85);
+                float exponent = amount > 0.0 ? 0.82 : 1.22;
+                float adjustedLuma = pow(sourceLuma, exponent);
+                float gain = adjustedLuma / sourceLuma;
+                vec3 endpoint = clamp(bounded * gain, 0.0, 1.0);
+                return mix(color, endpoint, strength);
+            }
+
+            vec3 applyVideoEdit(vec3 inputRgb) {
+                vec3 c = inputRgb;
+                float lum = videoEditLuma(c);
+
+                // Camera Pro preview highlight/shadow masks and restrained tonal response.
+                if (abs(uEditHighlights) > 0.001) {
+                    float highlightMask = smoothstep(0.5, 1.0, lum);
+                    float highlightFactor = 1.0 + uEditHighlights *
+                        (uEditHighlights > 0.0 ? 0.7 : 0.3);
+                    c = mix(c, c * highlightFactor, highlightMask);
+                }
+
+                if (abs(uEditShadows) > 0.001) {
+                    lum = videoEditLuma(c);
+                    float shadowMask = 1.0 - smoothstep(0.0, 0.5, lum);
+                    vec3 shadowTarget;
+                    if (uEditShadows > 0.0) {
+                        shadowTarget = mix(c, vec3(lum), uEditShadows * 0.2) +
+                            c * uEditShadows * 0.5;
+                    } else {
+                        shadowTarget = c * (1.0 + uEditShadows * 0.5);
+                    }
+                    c = mix(c, shadowTarget, shadowMask);
+                }
+
+                // Order matches Camera Pro: shadows/highlights -> contrast -> BasicTone.
+                c = applyVideoContrastSCurve(c, uEditContrast);
+                c = applyVideoBasicTone(c, uEditTonality);
+
+                // Shadow contrast uses a well-formed ascending mask and changes luma only.
+                float toneLuma = clamp(videoEditLuma(max(c, vec3(0.0))), 0.0, 1.0);
+                if (abs(uEditShadowContrast) > 0.001) {
+                    float shadowMask = (1.0 - smoothstep(0.10, 0.58, toneLuma)) *
+                        smoothstep(0.005, 0.055, toneLuma);
+                    float contrastedLuma = clamp(
+                        0.20 + (toneLuma - 0.20) * (1.0 + uEditShadowContrast * 0.90),
+                        0.0, 1.0
+                    );
+                    float outputLuma = mix(toneLuma, contrastedLuma, shadowMask);
+                    c = videoEditSetLumaPreservingChroma(c, outputLuma);
+                }
+
+                // Camera Pro temperature and saturation scale semantics.
+                c.r += uEditWarmth * 0.1;
+                c.b -= uEditWarmth * 0.1;
+                float finalLuma = videoEditLuma(c);
+                c = mix(vec3(finalLuma), c, clamp(1.0 + uEditSaturation, 0.0, 2.0));
 
                 return clamp(c, 0.0, 1.0);
             }
@@ -3876,7 +3935,8 @@ class CustomVideoPipeline(private val context: Context) {
                     float yW = texture2D(uYTex, clamp(sampleCoord - vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
                     float yAvg = (yN + yS + yE + yW) * 0.25;
                     float yDetail = clamp(rawYuv.x - yAvg, -0.22, 0.22);
-                    rawYuv.x = clamp(rawYuv.x + yDetail * uEditSharpness * 1.8, 0.0, 1.0);
+                    float thresholdedDetail = sign(yDetail) * max(abs(yDetail) - 0.005, 0.0);
+                    rawYuv.x = clamp(rawYuv.x + thresholdedDetail * uEditSharpness * 2.0, 0.0, 1.0);
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
                 if (uEditEnabled > 0.5) {
@@ -4342,7 +4402,9 @@ class CustomVideoPipeline(private val context: Context) {
                         float eL = dot(texture2D(uTex, clamp(vTexCoord + vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
                         float wL = dot(texture2D(uTex, clamp(vTexCoord - vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
                         float detail = clamp(cL - (nL + sL + eL + wL) * 0.25, -0.22, 0.22);
-                        workRgb = clamp(workRgb + vec3(detail * uEditSharpness * 1.8), 0.0, 1.0);
+                        float thresholdedDetail = sign(detail) * max(abs(detail) - 0.005, 0.0);
+                        float sharpenGain = 1.0 + thresholdedDetail / max(cL, 0.00001) * (uEditSharpness * 2.0);
+                        workRgb = clamp(workRgb * max(sharpenGain, 0.0), 0.0, 1.0);
                     }
                     workRgb = applyVideoEdit(workRgb);
                 }
