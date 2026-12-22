@@ -986,7 +986,7 @@ class CameraEngine(private val context: Context) {
     ): Boolean {
         val state = latestCameraUiState ?: return false
         if (!state.isVideoActive || !state.isRecording || state.isFrontCamera ||
-            !usingYuvVideoRecording || !yuvVideoPipeline.isRecording ||
+            !usingYuvVideoRecording || !yuvVideoPipeline.isActive ||
             isCapturingHiRes || recordingLensSwitchPending
         ) return false
 
@@ -1124,7 +1124,7 @@ class CameraEngine(private val context: Context) {
 
             try {
                 if (generation != recordingLensSwitchGeneration ||
-                    !yuvVideoPipeline.isRecording
+                    !yuvVideoPipeline.isActive
                 ) return@launch
 
                 // CameraX cannot be retargeted to a different physical camera while its
@@ -1145,7 +1145,7 @@ class CameraEngine(private val context: Context) {
                 }
 
                 if (generation != recordingLensSwitchGeneration ||
-                    !yuvVideoPipeline.isRecording
+                    !yuvVideoPipeline.isActive
                 ) return@launch
 
                 switched = openRecordingInput(targetLens, targetConfig, startZoom)
