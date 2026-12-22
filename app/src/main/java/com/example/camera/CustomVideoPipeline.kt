@@ -1882,6 +1882,14 @@ class CustomVideoPipeline(private val context: Context) {
                     "yStride=$yRowStride(px=$yPixStride) uStride=$uRowStride(px=$uPixStride) vStride=$vRowStride(px=$vPixStride) " +
                     "packMs=${String.format(Locale.US, "%.2f", slot.packDurationNs / 1_000_000.0)} tsNs=$timestampNs rot=$rotationDegrees"
             )
+            Log.i(
+                "[EIS_DIAG]",
+                "FIRST_YUV mode=${if (previewOnly) "LIVE_PREVIEW" else "RECORDING"} " +
+                    "requested=$gyroEisRequested enabled=$gyroEisEnabled cameraId=$activeCameraId physicalId=${activePhysicalId ?: "none"} " +
+                    "input=${cropW}x${cropH} cameraTsNs=$timestampNs motionTsNs=${slot.motionTimestampNs} " +
+                    "rotation=$rotationDegrees focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg " +
+                    "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"} clock=${eisClockSync.diagnosticSummary()}"
+            )
         }
 
         if (needSchedule) {
@@ -2562,20 +2570,37 @@ class CustomVideoPipeline(private val context: Context) {
             metricsTracker.record(frame.packDurationNs, uploadNs, gpuNs, totalNs, budgetNs)
 
             val totalOk = processedFrames.incrementAndGet()
-            if (gyroEisEnabled && (totalOk == 1L || totalOk % 120L == 0L)) {
+            if (gyroEisRequested && (totalOk == 1L || totalOk % 60L == 0L)) {
                 val tracker = gyroTrackerForEis
                 val rollDeg = Math.toDegrees(eis.rollRadians.toDouble())
+                val eisState = when {
+                    !gyroEisEnabled -> "BYPASSED"
+                    !eis.active -> "INACTIVE"
+                    eis.holding -> "HOLDING"
+                    else -> "ACTIVE"
+                }
+                val rendererPath = when {
+                    previewOnly -> if (useFusedSinglePass) "LIVE_PREVIEW_FUSED_SHADER" else "LIVE_PREVIEW_MULTI_PASS"
+                    useFusedSinglePass -> "RECORD_AND_PREVIEW_FUSED_SHADER"
+                    else -> "RECORD_AND_PREVIEW_MULTI_PASS"
+                }
                 Log.i(
-                    "[EIS+]",
-                    "gpuFrame=$totalOk state=${if (!eis.active) "idle" else if (eis.holding) "hold" else "active"} " +
-                        "tsSrc=${if (eisClockSync.isRealtimeSource) "REALTIME" else "BRIDGED"} " +
-                        "sensorOrient=${eisSensorOrientationDeg} front=$activeIsFrontCamera " +
-                        "gyroHz=${"%.0f".format(Locale.US, tracker?.estimatedHz ?: 0f)} " +
-                        "samples=${tracker?.sampleCount ?: 0} zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x " +
-                        "crop=${"%.3f".format(Locale.US, eis.cropZoom)}x " +
-                        "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)}, ${"%.2f".format(Locale.US, eis.rawCorrectionPxY)}) " +
-                        "roll=${"%.2f".format(Locale.US, rollDeg)}deg " +
-                        "integrated=${eisEngine.integratedFrames} held=${eisEngine.heldFrames}"
+                    "[EIS_DIAG]",
+                    "FRAME_RENDER frame=$totalOk mode=${if (previewOnly) "LIVE_PREVIEW" else "RECORDING"} " +
+                        "requested=$gyroEisRequested enabled=$gyroEisEnabled bypass=$lastEisBypassReason state=$eisState " +
+                        "renderPath=$rendererPath input=${frame.width}x${frame.height} output=${previewOutputWidth}x${previewOutputHeight} " +
+                        "cameraId=$activeCameraId physicalId=${activePhysicalId ?: "none"} " +
+                        "cameraTsNs=${frame.timestampNs} motionTsNs=${frame.motionTimestampNs} frameGapMs=${"%.2f".format(Locale.US, eisEngine.lastFrameGapMs)} " +
+                        "clock={${eisClockSync.diagnosticSummary()}} " +
+                        "gyro={${tracker?.diagnosticSummary() ?: "MISSING"}} " +
+                        "transform={active=${eis.active},holding=${eis.holding},reason=${eisEngine.lastUpdateReason}," +
+                        "integrated=${eisEngine.integratedFrames},held=${eisEngine.heldFrames}," +
+                        "deltaRad=(${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaX)},${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaY)},${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaZ)})," +
+                        "omegaRadS=${"%.4f".format(Locale.US, eisEngine.lastIntegratedAngularSpeedRadPerSec)}," +
+                        "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)},${"%.2f".format(Locale.US, eis.rawCorrectionPxY)})," +
+                        "crop=${"%.4f".format(Locale.US, eis.cropZoom)},zoomInv=${"%.5f".format(Locale.US, eis.zoomInv)},rollDeg=${"%.3f".format(Locale.US, rollDeg)}} " +
+                        "shaderUniforms={fusedOffsetLoc=$fEisOffsetUniform,blitOffsetLoc=$bEisOffsetUniform,bokehOffsetLoc=$bvEisOffsetUniform} " +
+                        "gpuErrors=${gpuErrorCount.get()} lastGpuError=${lastGpuError ?: "none"}"
                 )
             }
             if (!loggedFirstGpuProcessed) {
