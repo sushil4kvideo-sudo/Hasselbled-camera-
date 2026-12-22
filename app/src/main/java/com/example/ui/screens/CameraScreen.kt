@@ -216,9 +216,6 @@ fun CameraScreen(
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
-    val hideViewfinderStatusText = state.isMasterMode ||
-        state.activeMoreSubMode == MoreSubMode.NIGHT ||
-        state.activeMoreSubMode == MoreSubMode.HI_RES
 
     LaunchedEffect(
         state.isVideoActive,
@@ -748,6 +745,9 @@ private fun CameraMainViewport(
     val isOverlayChrome = isVideo || isPano
     val isPro = state.isProActive
     val isMoreSheet = state.primaryMode == PrimaryMode.MORE && state.activeMoreSubMode == null
+    val hideViewfinderStatusText = state.isMasterMode ||
+        state.activeMoreSubMode == MoreSubMode.NIGHT ||
+        state.activeMoreSubMode == MoreSubMode.HI_RES
     val rearZoomOptions = state.hardwareCaps.rearLensOptions
     val selectedZoomLens = rearZoomOptions.getOrNull(state.selectedRearLensIndex)
     val ultraWideZoomLens = rearZoomOptions.firstOrNull { it.isUltraWide }
