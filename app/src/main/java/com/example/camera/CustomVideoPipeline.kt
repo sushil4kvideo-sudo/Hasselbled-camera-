@@ -2577,7 +2577,19 @@ class CustomVideoPipeline(private val context: Context) {
             ) {
                 runCatching { onFirstStabilizedFrameCallback?.invoke() }
                     .onFailure { Log.w("EIS+", "First stabilized-frame callback failed", it) }
-                Log.i("EIS+", "First gyro-corrected frame rendered; preview handoff is now safe")
+                Log.i(
+                    "[EIS_DIAG]",
+                    "FIRST_STABILIZED_GPU_FRAME mode=${if (previewOnly) "LIVE_PREVIEW" else "RECORDING"} " +
+                        "frame=${processedFrames.get() + 1L} state=ACTIVE reason=${eisEngine.lastUpdateReason} " +
+                        "integrated=${eisEngine.integratedFrames} deltaRad=(" +
+                        "${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaX)}," +
+                        "${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaY)}," +
+                        "${"%.6f".format(Locale.US, eisEngine.lastIntegratedDeltaZ)}) " +
+                        "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)}," +
+                        "${"%.2f".format(Locale.US, eis.rawCorrectionPxY)}) " +
+                        "crop=${"%.4f".format(Locale.US, eis.cropZoom)} rollRad=${eis.rollRadians} " +
+                        "clock=${eisClockSync.diagnosticSummary()}"
+                )
             }
             val gpuNs = System.nanoTime() - gpuStartNs
             val totalNs = System.nanoTime() - frame.ingestStartNs
