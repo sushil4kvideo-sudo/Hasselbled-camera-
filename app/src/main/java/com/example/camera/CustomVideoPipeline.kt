@@ -3749,6 +3749,40 @@ class CustomVideoPipeline(private val context: Context) {
                 return dot(rgb, VIDEO_EDIT_LUMA_WEIGHTS);
             }
 
+            // Camera Pro's 5x5 Gaussian detail reference (radius=1, sigma=0.5).
+            // yPlane=1 samples the existing Y texture; yPlane=0 samples display RGB.
+            // This runs inline in the current draw shader: it does not add a render pass.
+            float videoEditGaussianBlurLuma5x5(
+                sampler2D sourceTexture,
+                vec2 uv,
+                vec2 texelSize,
+                float yPlane
+            ) {
+                float blurLuma = 0.0;
+                float weightSum = 0.0;
+                for (int y = -2; y <= 2; y++) {
+                    for (int x = -2; x <= 2; x++) {
+                        vec2 offset = vec2(float(x), float(y));
+                        float distanceSquared = dot(offset, offset);
+                        float weight = exp(-distanceSquared / 0.5);
+                        vec2 sampleUv = clamp(
+                            uv + offset * texelSize,
+                            vec2(0.001),
+                            vec2(0.999)
+                        );
+                        vec3 sampleRgb = texture2D(sourceTexture, sampleUv).rgb;
+                        float sampleLuma = mix(
+                            videoEditLuma(sampleRgb),
+                            sampleRgb.r,
+                            yPlane
+                        );
+                        blurLuma += sampleLuma * weight;
+                        weightSum += weight;
+                    }
+                }
+                return blurLuma / max(weightSum, 0.00001);
+            }
+
             vec3 videoEditSetLumaPreservingChroma(vec3 rgb, float targetLuma) {
                 float sourceLuma = videoEditLuma(max(rgb, vec3(0.0)));
                 if (sourceLuma <= 0.0001) {
@@ -3927,16 +3961,15 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 sampleCoord = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
 
                 vec3 rawYuv = sampleYuvRawF(sampleCoord);
-                if (uEditEnabled > 0.5 && uEditSharpness > 0.005) {
+                if (uEditEnabled > 0.5 && abs(uEditSharpness) > 0.005) {
                     vec2 yTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
-                    float yN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, yTexel.y), vec2(0.001), vec2(0.999))).r;
-                    float yS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, yTexel.y), vec2(0.001), vec2(0.999))).r;
-                    float yE = texture2D(uYTex, clamp(sampleCoord + vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
-                    float yW = texture2D(uYTex, clamp(sampleCoord - vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
-                    float yAvg = (yN + yS + yE + yW) * 0.25;
-                    float yDetail = clamp(rawYuv.x - yAvg, -0.22, 0.22);
-                    float thresholdedDetail = sign(yDetail) * max(abs(yDetail) - 0.005, 0.0);
-                    rawYuv.x = clamp(rawYuv.x + thresholdedDetail * uEditSharpness * 2.0, 0.0, 1.0);
+                    float blurredY = videoEditGaussianBlurLuma5x5(uYTex, sampleCoord, yTexel, 1.0);
+                    float detail = rawYuv.x - blurredY;
+                    float thresholdedDetail = sign(detail) * max(abs(detail) - 0.005, 0.0);
+                    float sharpeningStrength = uEditSharpness > 0.0
+                        ? uEditSharpness * 2.0
+                        : uEditSharpness;
+                    rawYuv.x = clamp(rawYuv.x + thresholdedDetail * sharpeningStrength, 0.0, 1.0);
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
                 if (uEditEnabled > 0.5) {
@@ -4394,17 +4427,17 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 if (uEditEnabled > 0.5) {
-                    if (uEditSharpness > 0.005) {
-                        vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
-                        float cL = dot(workRgb, lumaW);
-                        float nL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, uTexelSize.y), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float sL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, uTexelSize.y), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float eL = dot(texture2D(uTex, clamp(vTexCoord + vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float wL = dot(texture2D(uTex, clamp(vTexCoord - vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float detail = clamp(cL - (nL + sL + eL + wL) * 0.25, -0.22, 0.22);
+                    if (abs(uEditSharpness) > 0.005) {
+                        float centerLuma = videoEditLuma(workRgb);
+                        float blurredLuma = videoEditGaussianBlurLuma5x5(uTex, vTexCoord, uTexelSize, 0.0);
+                        float detail = centerLuma - blurredLuma;
                         float thresholdedDetail = sign(detail) * max(abs(detail) - 0.005, 0.0);
-                        float sharpenGain = 1.0 + thresholdedDetail / max(cL, 0.00001) * (uEditSharpness * 2.0);
-                        workRgb = clamp(workRgb * max(sharpenGain, 0.0), 0.0, 1.0);
+                        float sharpeningStrength = uEditSharpness > 0.0
+                            ? uEditSharpness * 2.0
+                            : uEditSharpness;
+                        float chromaPreservingGain = thresholdedDetail /
+                            max(centerLuma, 0.00001) * sharpeningStrength;
+                        workRgb = clamp(workRgb + workRgb * chromaPreservingGain, 0.0, 1.0);
                     }
                     workRgb = applyVideoEdit(workRgb);
                 }
