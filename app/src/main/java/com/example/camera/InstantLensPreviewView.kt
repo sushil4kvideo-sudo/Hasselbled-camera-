@@ -54,6 +54,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var displayLayerEnabled = true
 
     private var lensTransitionRunning = false
+    val isLensTransitionRunning: Boolean get() = lensTransitionRunning
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
     private val lensTransitionDurationMs = 300L
@@ -61,6 +62,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
     var onPreviewFrameAvailable: ((isUltraWide: Boolean) -> Unit)? = null
     var onPreviewSurfaceDestroyed: ((isUltraWide: Boolean) -> Unit)? = null
+    var onLensTransitionFinished: (() -> Unit)? = null
 
     val isMainFrameReady: Boolean get() = mainFirstFrame
     val isUltraWideFrameReady: Boolean get() = ultraWideFirstFrame
@@ -168,6 +170,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
             // recreation and skipped the animation even though its last frame remained
             // on screen.
             applyFinalLensLayer(enabled)
+            onLensTransitionFinished?.invoke()
             return
         }
 
@@ -211,6 +214,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
                     if (generation == lensTransitionGeneration) {
                         lensTransitionAnimator = null
                         applyFinalLensLayer(enabled)
+                        onLensTransitionFinished?.invoke()
                     }
                 }
             })
