@@ -903,6 +903,13 @@ class CameraEngine(private val context: Context) {
         fun commitTargetLens() {
             activeNativeRearLens = target
             latestYuvPreviewLens = target
+            if (state.isVideoActive && state.settings.videoStabilization) {
+                // Reveal both warm native layers for the 300 ms sensor transition, then
+                // let the new sensor's first gyro-corrected frame hand preview back to GPU.
+                yuvPreviewEisStableFrameReady = false
+                latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+                yuvVideoPipeline.rearmFirstStabilizedFrameCallback()
+            }
             setInstantNativePreviewSource(target)
             activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
             boundLensKey = "rear_${target.identityKey}"
