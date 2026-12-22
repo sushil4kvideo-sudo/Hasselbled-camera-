@@ -216,6 +216,9 @@ fun CameraScreen(
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
+    val hideViewfinderStatusText = state.isMasterMode ||
+        state.activeMoreSubMode == MoreSubMode.NIGHT ||
+        state.activeMoreSubMode == MoreSubMode.HI_RES
 
     LaunchedEffect(
         state.isVideoActive,
@@ -1772,7 +1775,7 @@ private fun CameraMainViewport(
 
                 // Subtle transient status toast pill
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = state.statusToast != null,
+                    visible = state.statusToast != null && !hideViewfinderStatusText,
                     enter = fadeIn(tween(160)),
                     exit = fadeOut(tween(180)),
                     modifier = Modifier
@@ -1807,7 +1810,8 @@ private fun CameraMainViewport(
 
                 // Optional top-center subject guidance hint pill (matches "Move further away" in Reference Screenshots)
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = state.subjectHint != null && state.statusToast == null && !isMoreSheet,
+                    visible = state.subjectHint != null && state.statusToast == null &&
+                        !isMoreSheet && !hideViewfinderStatusText,
                     enter = fadeIn(tween(180)),
                     exit = fadeOut(tween(180)),
                     modifier = Modifier
@@ -1835,7 +1839,7 @@ private fun CameraMainViewport(
 
                 // Multi-frame / computational capture processing indicator
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = state.isProcessingCapture,
+                    visible = state.isProcessingCapture && !hideViewfinderStatusText,
                     enter = fadeIn(tween(120)),
                     exit = fadeOut(tween(150)),
                     modifier = Modifier
