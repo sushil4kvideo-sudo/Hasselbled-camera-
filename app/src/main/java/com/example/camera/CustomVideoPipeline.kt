@@ -1268,8 +1268,14 @@ class CustomVideoPipeline(private val context: Context) {
 
     /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
     fun updateEisEnabled(enabled: Boolean, tracker: GyroMotionTracker?) {
+        val trackerChanged = gyroTrackerForEis !== tracker
+        val enabledChanged = gyroEisEnabled != enabled
         gyroTrackerForEis = tracker
         gyroEisEnabled = enabled
+        if (enabledChanged || trackerChanged) {
+            if (enabled) firstStabilizedFrameNotified.set(false)
+            resetEisState()
+        }
     }
 
     /** Updates live digital zoom ratio so gyro EIS+ scales angular pixel shifts accurately. */
