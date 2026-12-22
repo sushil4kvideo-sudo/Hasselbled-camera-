@@ -1034,7 +1034,6 @@ class CameraEngine(private val context: Context) {
             var switched = false
             var rollbackSucceeded = false
             val displayRotation = latestYuvPreviewDisplayRotation
-            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
             suspend fun openRecordingInput(
                 lens: DetectedLensInfo,
@@ -1043,7 +1042,6 @@ class CameraEngine(private val context: Context) {
             ): Boolean {
                 val firstFrame = CompletableDeferred<Boolean>()
                 val sensorId = lens.physicalId ?: lens.cameraId
-                val orientation = computeOrientationHint(sensorId, false, displayRotation)
                 specialCapture.startNativeYuvVideoSession(
                     lens = lens,
                     previewSurface = null,
@@ -1109,6 +1107,14 @@ class CameraEngine(private val context: Context) {
                     isTimestampSourceRealtime = lens.isTimestampSourceRealtime
                 )
                 yuvVideoPipeline.updateEisZoomRatio(zoom)
+                val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+                val evIndex = (state.evValue / evStep).roundToInt()
+                    .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+                val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
+                    (state.isVideoActive && state.flashMode == FlashMode.ON)
+                if (!specialCapture.applyNativeControls(evIndex, torchOn, zoom)) {
+                    Log.w(lensTag, "Live EV/torch/zoom controls were not accepted after lens handoff")
+                }
                 Log.i(
                     lensTag,
                     "Recording lens handoff committed: ${lens.identityKey}; " +
@@ -1165,8 +1171,6 @@ class CameraEngine(private val context: Context) {
                     }
                 } else {
                     commitRecordingLens(targetLens, targetConfig, startZoom)
-                    val liveState = latestCameraUiState ?: state
-                    applyLiveControls(liveState)
                     runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(targetLens)) }
                     lastVideoPipelineStatus =
                         "Recording lens changed · ${targetLens.identityKey} · encoder ${outputWidth}x${outputHeight}@${recordingFps}fps"
