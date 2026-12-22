@@ -535,9 +535,13 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     }
 
     fun stop() {
+        val wasActive = active
         synchronized(lifecycleLock) {
             active = false
             runCatching { sensorManager?.unregisterListener(this) }
+        }
+        if (wasActive) {
+            Log.i("[EIS_DIAG]", "SENSOR_STOP ${diagnosticSummary()}")
         }
     }
 
@@ -773,6 +777,7 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
             return
         }
 
+        var firstSampleReceived = false
         synchronized(lock) {
             sensorEventsReceived++
             val timestamp = event.timestamp
@@ -795,12 +800,21 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
             wyBuf[writeIdx] = wy
             wzBuf[writeIdx] = wz
             count++
+            if (count == 1) firstSampleReceived = true
 
             val cutoff = timestamp - historyWindowNs
             while (count > 2 && timestamps[head] < cutoff) {
                 head = (head + 1) % capacity
                 count--
             }
+        }
+        if (firstSampleReceived) {
+            Log.i(
+                "[EIS_DIAG]",
+                "SENSOR_FIRST_SAMPLE timestampNs=${event.timestamp} type=${event.sensor.stringType} " +
+                    "omegaRadS=(${"%.4f".format(Locale.US, wx)},${"%.4f".format(Locale.US, wy)},${"%.4f".format(Locale.US, wz)}) " +
+                    "tracker=${diagnosticSummary()}"
+            )
         }
     }
 
