@@ -854,7 +854,12 @@ class Camera2SpecialCapture(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f): Boolean {
+    fun applyNativeControls(
+        evIndex: Int,
+        torchOn: Boolean,
+        zoomRatio: Float = 1.0f,
+        forceOisOffForEisPlusOverride: Boolean? = null
+    ): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
         val yuvSurface: Surface?
@@ -870,6 +875,9 @@ class Camera2SpecialCapture(private val context: Context) {
         val afRegion: android.hardware.camera2.params.MeteringRectangle?
         val aeRegion: android.hardware.camera2.params.MeteringRectangle?
         synchronized(sessionLock) {
+            forceOisOffForEisPlusOverride?.let {
+                nativeYuvForceOisOffForEisPlus = it
+            }
             val selectedStandby = yuvStandbyLens != null &&
                 activeYuvInputIdentity == yuvStandbyLens?.identityKey
             val separateStandbyActive = selectedStandby && yuvStandbyUsesSeparateDevice
