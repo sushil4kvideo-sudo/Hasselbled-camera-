@@ -4428,7 +4428,7 @@ class CustomVideoPipeline(private val context: Context) {
 
                 if (uEditEnabled > 0.5) {
                     if (abs(uEditSharpness) > 0.005) {
-                        float centerLuma = videoEditLuma(workRgb);
+                        float centerLuma = videoEditLuma(texture2D(uTex, vTexCoord).rgb);
                         float blurredLuma = videoEditGaussianBlurLuma5x5(uTex, vTexCoord, uTexelSize, 0.0);
                         float detail = centerLuma - blurredLuma;
                         float thresholdedDetail = sign(detail) * max(abs(detail) - 0.005, 0.0);
