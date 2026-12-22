@@ -122,8 +122,8 @@ class VideoEditPipelineTest {
 
         val brightTone = VideoEditParams(tonality = 0.75f)
         val input = VideoEditParams.applyToRgb(0.80f, 0.30f, 0.20f, brightTone)
-        assertEquals(4f, input[0] / input[1], 0.01f)
-        assertEquals(4f, input[1] / input[2], 0.01f)
+        assertEquals(0.80f / 0.30f, input[0] / input[1], 0.01f)
+        assertEquals(0.30f / 0.20f, input[1] / input[2], 0.01f)
 
         val darkTone = VideoEditParams(tonality = -0.75f)
         val outputLuma = VideoEditParams.applyToRgb(0.80f, 0.30f, 0.20f, brightTone)
