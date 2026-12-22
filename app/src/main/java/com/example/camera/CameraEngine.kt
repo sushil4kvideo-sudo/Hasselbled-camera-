@@ -3256,7 +3256,12 @@ class CameraEngine(private val context: Context) {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             )
         }
-        if (state.isVideoActive && caps.supportsOis) {
+        // A number of logical/physical main-lens profiles under-report OIS capability.
+        // Still send an explicit OFF request when rear EIS+ is active; do not let the HAL's
+        // default OIS mode silently remain ON just because the capability bit is missing.
+        val forceRearOisOffForEisPlus =
+            state.isVideoActive && state.settings.videoStabilization && !state.isFrontCamera
+        if (state.isVideoActive && (caps.supportsOis || forceRearOisOffForEisPlus)) {
             builder.setCaptureRequestOption(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 if (state.settings.videoStabilization && !state.isFrontCamera) {
