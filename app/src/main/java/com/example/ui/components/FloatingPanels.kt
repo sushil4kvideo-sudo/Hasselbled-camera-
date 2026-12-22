@@ -1,11 +1,16 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -49,6 +54,7 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.NightlightRound
 import androidx.compose.material.icons.rounded.RawOn
 import androidx.compose.material.icons.rounded.TripOrigin
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoStable
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -1380,16 +1386,21 @@ fun QuickSettingsPanelContent(
     onSelectTimer: ((TimerOption) -> Unit)? = null,
     onSelectShootingMethod: ((ShootingMethod) -> Unit)? = null,
     onSelectNightFrames: ((Int) -> Unit)? = null,
-    onSelectPortraitBlur: ((Float) -> Unit)? = null
+    onSelectPortraitBlur: ((Float) -> Unit)? = null,
+    onVideoEditParamChange: (com.example.camera.VideoEditParam, Float) -> Unit = { _, _ -> },
+    onVideoEditResetParam: (com.example.camera.VideoEditParam) -> Unit = {},
+    onVideoEditResetAll: () -> Unit = {}
 ) {
     var expandedItemKey by remember { mutableStateOf<String?>(null) }
+    var showVideoEditControls by remember { mutableStateOf(false) }
 
     LaunchedEffect(inlinePickerResetKey, state.primaryMode, state.activeMoreSubMode) {
         expandedItemKey = null
+        showVideoEditControls = false
     }
 
-    LaunchedEffect(expandedItemKey) {
-        onInlinePickerExpandedChanged?.invoke(expandedItemKey != null)
+    LaunchedEffect(expandedItemKey, showVideoEditControls) {
+        onInlinePickerExpandedChanged?.invoke(expandedItemKey != null || showVideoEditControls)
     }
 
     val aspectLabel = stringResource(R.string.quick_aspect_ratio)
@@ -1765,15 +1776,32 @@ fun QuickSettingsPanelContent(
         onClick = onSwitchCamera
     ) { tint -> CameraSwitchIcon(color = tint, size = 22.dp) }
 
+    val videoEditItem = QuickSettingEntry(
+        label = stringResource(R.string.video_edit_button),
+        active = state.videoEdit.isActive,
+        testTag = "quick_video_edit",
+        onClick = {
+            expandedItemKey = null
+            showVideoEditControls = true
+        }
+    ) { tint ->
+        Icon(
+            imageVector = Icons.Rounded.Tune,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(24.dp)
+        )
+    }
+
     val items: List<QuickSettingEntry> = when {
         state.activeMoreSubMode == MoreSubMode.NIGHT -> listOf(
             nightFramesItem, tripodItem, aspectItem, timerItem, gridItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO -> listOf(
-            beautyItem, blurItem, stabItem, gridItem, audioItem, timerItem, settingsItem
+            beautyItem, blurItem, stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.PRO_VIDEO -> listOf(
-            logItem, lutItem, stabItem, gridItem, audioItem, timerItem, settingsItem
+            logItem, lutItem, stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
         )
         state.activeMoreSubMode == MoreSubMode.SLO_MO || state.activeMoreSubMode == MoreSubMode.TIME_LAPSE -> listOf(
             stabItem, gridItem, timerItem, settingsItem
@@ -1788,7 +1816,7 @@ fun QuickSettingsPanelContent(
             aspectItem, gridItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.VIDEO -> listOf(
-            stabItem, gridItem, audioItem, timerItem, settingsItem
+            stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.PORTRAIT -> listOf(
             beautyItem, blurItem, aspectItem, hdrItem, timerItem, gridItem, settingsItem
@@ -1801,45 +1829,72 @@ fun QuickSettingsPanelContent(
         )
     }
 
-    Column(
+    AnimatedContent(
+        targetState = showVideoEditControls && state.isYuvVideoActive,
+        transitionSpec = {
+            fadeIn(tween(180)) togetherWith fadeOut(tween(130))
+        },
         modifier = modifier
             .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                enabled = expandedItemKey != null,
-                onClick = { expandedItemKey = null }
-            )
-            .pointerInput(Unit) {
-                var accumY = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { accumY = 0f },
-                    onVerticalDrag = { _, dragAmount ->
-                        accumY += dragAmount
-                        if (accumY > 56f) {
-                            accumY = 0f
-                            if (expandedItemKey != null) {
-                                expandedItemKey = null
-                            } else {
-                                onSwipeDownDismiss()
-                            }
-                        }
-                    }
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = Spring.StiffnessMediumLow
                 )
-            }
-            .padding(horizontal = 16.dp, vertical = 22.dp)
-            .testTag("quick_settings_panel_content"),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
-    ) {
-        items.chunked(4).forEach { rowItems ->
-            QuickSettingsRowWithInlinePicker(
-                rowItems = rowItems,
-                expandedItemKey = expandedItemKey,
-                onRequestExpand = { key ->
-                    expandedItemKey = if (expandedItemKey == key) null else key
-                },
-                onCollapse = { expandedItemKey = null }
+            ),
+        label = "quick_settings_video_edit_morph"
+    ) { showingEdit ->
+        if (showingEdit) {
+            VideoEditControlsContent(
+                params = state.videoEdit,
+                onParamChange = onVideoEditParamChange,
+                onResetParam = onVideoEditResetParam,
+                onResetAll = onVideoEditResetAll,
+                onBack = { showVideoEditControls = false },
+                onDismiss = onSwipeDownDismiss
             )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        enabled = expandedItemKey != null,
+                        onClick = { expandedItemKey = null }
+                    )
+                    .pointerInput(Unit) {
+                        var accumY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { accumY = 0f },
+                            onVerticalDrag = { _, dragAmount ->
+                                accumY += dragAmount
+                                if (accumY > 56f) {
+                                    accumY = 0f
+                                    if (expandedItemKey != null) {
+                                        expandedItemKey = null
+                                    } else {
+                                        onSwipeDownDismiss()
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    .padding(horizontal = 16.dp, vertical = 22.dp)
+                    .testTag("quick_settings_panel_content"),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                items.chunked(4).forEach { rowItems ->
+                    QuickSettingsRowWithInlinePicker(
+                        rowItems = rowItems,
+                        expandedItemKey = expandedItemKey,
+                        onRequestExpand = { key ->
+                            expandedItemKey = if (expandedItemKey == key) null else key
+                        },
+                        onCollapse = { expandedItemKey = null }
+                    )
+                }
+            }
         }
     }
 }

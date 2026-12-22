@@ -163,8 +163,6 @@ import com.example.ui.components.MorphingGlassOverlay
 import com.example.ui.components.PanoramaGuideOverlay
 import com.example.ui.components.PortraitAperturePanel
 import com.example.ui.components.PortraitBottomPreviewRow
-import com.example.ui.components.VideoEditFloatingButton
-import com.example.ui.components.VideoEditFloatingPanel
 import com.example.ui.components.PortraitShutterDeck
 import com.example.ui.components.PortraitTopBar
 import com.example.ui.components.ProControlStrip
@@ -1697,20 +1695,6 @@ private fun CameraMainViewport(
                         }
                     }
 
-                    // Floating Video Edit pill (opens live GPU grading & sharpness floating window)
-                    val showVideoEditButton = state.isYuvVideoActive && !isVideoQualityOpen && !isMoreSheet && !isQuickOpen
-                    val videoEditTopPad = if (isProVideo && !state.isRecording) 106.dp else 58.dp
-                    if (showVideoEditButton) {
-                        VideoEditFloatingButton(
-                            isOpen = state.activePanel == ActivePanel.VIDEO_EDIT_PANEL,
-                            hasActiveEdits = state.videoEdit.isActive,
-                            onClick = { viewModel.togglePanel(ActivePanel.VIDEO_EDIT_PANEL) },
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = videoEditTopPad, end = 12.dp)
-                        )
-                    }
-
                     // Small unobtrusive AI Auto Exposure teaching button in video viewfinder
                     if (state.settings.aiAutoExposureEnabled && state.isVideoActive && !isVideoQualityOpen) {
                         AiExposureViewfinderButton(
@@ -1727,13 +1711,7 @@ private fun CameraMainViewport(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(
-                                    top = if (showVideoEditButton) {
-                                        videoEditTopPad + 54.dp
-                                    } else if (isProVideo && !state.isRecording) {
-                                        106.dp
-                                    } else {
-                                        56.dp
-                                    },
+                                    top = if (isProVideo && !state.isRecording) 106.dp else 56.dp,
                                     end = 10.dp
                                 )
                         )
@@ -2398,25 +2376,6 @@ private fun CameraMainViewport(
                     onBokehStyleChange = viewModel::setPortraitBokehStyle
                 )
             }
-
-            // VIDEO live Edit frosted glass floating window (shares the exact CustomVideoPipeline GPU shader)
-            androidx.compose.animation.AnimatedVisibility(
-                visible = state.activePanel == ActivePanel.VIDEO_EDIT_PANEL && state.isYuvVideoActive,
-                enter = bouncyEnter,
-                exit = snappyExit,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 176.dp)
-            ) {
-                VideoEditFloatingPanel(
-                    params = state.videoEdit,
-                    backdropState = backdropState,
-                    onParamChange = viewModel::setVideoEditParam,
-                    onResetParam = viewModel::resetVideoEditParam,
-                    onResetAll = viewModel::resetAllVideoEdit,
-                    onDismiss = viewModel::closePanel
-                )
-            }
         }
 
         // Keep ShutterDeck mounted so the 4:3 viewfinder NEVER jumps vertically when menus expand/collapse!
@@ -2578,7 +2537,10 @@ private fun CameraMainViewport(
                 onSelectTimer = { viewModel.setTimerOption(it, closePanel = false) },
                 onSelectShootingMethod = { viewModel.setShootingMethod(it, closePanel = false) },
                 onSelectNightFrames = { viewModel.setNightBurstFrames(it, closePanel = false) },
-                onSelectPortraitBlur = viewModel::setPortraitBlurLevel
+                onSelectPortraitBlur = viewModel::setPortraitBlurLevel,
+                onVideoEditParamChange = viewModel::setVideoEditParam,
+                onVideoEditResetParam = viewModel::resetVideoEditParam,
+                onVideoEditResetAll = viewModel::resetAllVideoEdit
             )
         }
     )

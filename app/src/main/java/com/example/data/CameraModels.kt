@@ -137,8 +137,7 @@ enum class ActivePanel {
     MASTER_STYLE_PICKER,
     MASTER_FORMAT_PICKER,
     FACE_BEAUTY_PANEL,
-    PORTRAIT_STYLE_PICKER,
-    VIDEO_EDIT_PANEL
+    PORTRAIT_STYLE_PICKER
 }
 
 enum class CompositionGrid(val label: String) {

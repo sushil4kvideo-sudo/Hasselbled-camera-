@@ -163,11 +163,21 @@ class VideoEditPipelineTest {
             )
         }
 
+        val panelsSrc = readProjectFile("app/src/main/java/com/example/ui/components/FloatingPanels.kt")
+        assertTrue(panelsSrc.contains("testTag = \"quick_video_edit\""))
+        assertTrue(panelsSrc.contains("stabItem, gridItem, audioItem, videoEditItem"))
+        assertTrue(panelsSrc.contains("VideoEditControlsContent("))
+        assertTrue(panelsSrc.contains("showVideoEditControls = true"))
+        assertTrue(panelsSrc.contains("onInlinePickerExpandedChanged?.invoke(expandedItemKey != null || showVideoEditControls)"))
+
         val screenSrc = readProjectFile("app/src/main/java/com/example/ui/screens/CameraScreen.kt")
-        assertTrue(screenSrc.contains("VideoEditFloatingButton("))
-        assertTrue(screenSrc.contains("VideoEditFloatingPanel("))
+        assertFalse(screenSrc.contains("VideoEditFloatingButton("))
+        assertFalse(screenSrc.contains("VideoEditFloatingPanel("))
+        assertFalse(screenSrc.contains("ActivePanel.VIDEO_EDIT_PANEL"))
         assertTrue(screenSrc.contains("cameraEngine.updateVideoEdit(state)"))
-        assertTrue(screenSrc.contains("ActivePanel.VIDEO_EDIT_PANEL"))
+        assertTrue(screenSrc.contains("onVideoEditParamChange = viewModel::setVideoEditParam"))
+        assertTrue(screenSrc.contains("onVideoEditResetParam = viewModel::resetVideoEditParam"))
+        assertTrue(screenSrc.contains("onVideoEditResetAll = viewModel::resetAllVideoEdit"))
     }
 
     private fun readProjectFile(relativePath: String): String {
