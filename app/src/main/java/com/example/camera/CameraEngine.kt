@@ -2652,6 +2652,7 @@ class CameraEngine(private val context: Context) {
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
             bokehStyle = state.activePortraitBokehStyle,
+            videoEdit = if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL,
             onReady = onReady,
             onError = onError
         )
@@ -2789,6 +2790,16 @@ class CameraEngine(private val context: Context) {
                 useBt2020 = useBt2020
             )
         }
+    }
+
+    /**
+     * Pushes live Video Edit slider adjustments (contrast, shadow contrast, tonality, shadows,
+     * highlights, sharpness, saturation, warmth) to the shared GPU video pipeline with zero rebind.
+     */
+    fun updateVideoEdit(state: CameraUiState) {
+        yuvVideoPipeline.updateVideoEdit(
+            if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL
+        )
     }
 
     /**
@@ -5407,6 +5418,7 @@ class CameraEngine(private val context: Context) {
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
             bokehStyle = state.activePortraitBokehStyle,
+            videoEdit = if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
                 dispatchCapsUpdate()

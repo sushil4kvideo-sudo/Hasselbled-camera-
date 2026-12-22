@@ -1130,4 +1130,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             VolumeAction.VOLUME -> false
         }
     }
+
+    fun setVideoEditParam(param: com.example.camera.VideoEditParam, value: Float) {
+        _uiState.update { state ->
+            state.copy(videoEdit = state.videoEdit.withParam(param, value))
+        }
+    }
+
+    fun resetVideoEditParam(param: com.example.camera.VideoEditParam) {
+        _uiState.update { state ->
+            state.copy(videoEdit = state.videoEdit.resetParam(param))
+        }
+    }
+
+    fun resetAllVideoEdit() {
+        _uiState.update { state ->
+            state.copy(videoEdit = com.example.camera.VideoEditParams.NEUTRAL)
+        }
+    }
 }

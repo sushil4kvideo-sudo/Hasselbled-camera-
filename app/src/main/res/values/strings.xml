@@ -154,5 +154,23 @@
     <string name="settings_section_ai_processing">AI Processing</string>
     <string name="settings_ai_zoom_enhance">AI Zoom Enhance</string>
     <string name="settings_ai_zoom_enhance_desc">Enhance zoomed photos using AI super-resolution.</string>
+
+    <!-- Video Edit floating panel -->
+    <string name="video_edit_button">Edit</string>
+    <string name="cd_video_edit_button">Open live video edit controls</string>
+    <string name="video_edit_title">Video Edit</string>
+    <string name="video_edit_live_badge">Live · GPU</string>
+    <string name="video_edit_adjusted_count">%1$d adjusted</string>
+    <string name="video_edit_reset_all">Reset</string>
+    <string name="video_edit_reset_param">Reset %1$s</string>
+    <string name="cd_video_edit_close">Close video edit panel</string>
+    <string name="video_edit_param_contrast">Contrast</string>
+    <string name="video_edit_param_shadow_contrast">Shadow Contrast</string>
+    <string name="video_edit_param_tonality">Tonality</string>
+    <string name="video_edit_param_shadows">Shadow</string>
+    <string name="video_edit_param_sharpness">Sharpness</string>
+    <string name="video_edit_param_highlights">Highlights</string>
+    <string name="video_edit_param_saturation">Saturation</string>
+    <string name="video_edit_param_warmth">Warmth</string>
 </resources>
 

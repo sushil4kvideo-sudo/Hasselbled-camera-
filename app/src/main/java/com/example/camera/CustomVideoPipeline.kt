@@ -832,6 +832,15 @@ class CustomVideoPipeline(private val context: Context) {
     private var bMirrorXUniform = -1
     private var bMirrorYUniform = -1
     private var bCropScaleUniform = -1
+    private var bEditEnabledUniform = -1
+    private var bEditContrastUniform = -1
+    private var bEditShadowContrastUniform = -1
+    private var bEditTonalityUniform = -1
+    private var bEditShadowsUniform = -1
+    private var bEditHighlightsUniform = -1
+    private var bEditSharpnessUniform = -1
+    private var bEditSaturationUniform = -1
+    private var bEditWarmthUniform = -1
 
     // Fused single-pass YUV -> Optional Low-Light Lift -> Log -> 3D LUT shader locations
     private var fPosLoc = -1
@@ -860,6 +869,15 @@ class CustomVideoPipeline(private val context: Context) {
     private var fLutMaxIdxUniform = -1
     private var fLutInvSizeUniform = -1
     private var fLutInvAtlasWUniform = -1
+    private var fEditEnabledUniform = -1
+    private var fEditContrastUniform = -1
+    private var fEditShadowContrastUniform = -1
+    private var fEditTonalityUniform = -1
+    private var fEditShadowsUniform = -1
+    private var fEditHighlightsUniform = -1
+    private var fEditSharpnessUniform = -1
+    private var fEditSaturationUniform = -1
+    private var fEditWarmthUniform = -1
 
     private var lutTexId = 0
     private var lutTexSize = 2
@@ -892,6 +910,7 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var activeBeautyLevel: Float = 0.0f
     @Volatile private var activeBokehLevel: Float = 0.0f
     @Volatile private var activeBokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL
+    @Volatile private var activeVideoEdit: VideoEditParams = VideoEditParams.NEUTRAL
     @Volatile var aiSceneSamplingEnabled: Boolean = false
     @Volatile var onSceneFeaturesSampled: ((SceneLightingFeatures) -> Unit)? = null
     @Volatile private var lastSceneSampleMs: Long = 0L
@@ -1001,6 +1020,7 @@ class CustomVideoPipeline(private val context: Context) {
         depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
         bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
+        videoEdit: VideoEditParams = VideoEditParams.NEUTRAL,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1021,6 +1041,7 @@ class CustomVideoPipeline(private val context: Context) {
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         activeBokehStyle = bokehStyle
+        activeVideoEdit = videoEdit
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
@@ -1163,6 +1184,15 @@ class CustomVideoPipeline(private val context: Context) {
     fun updatePreviewSize(width: Int, height: Int) {
         previewOutputWidth = width.coerceAtLeast(16)
         previewOutputHeight = height.coerceAtLeast(16)
+    }
+
+    /**
+     * Lock-free live update for the floating Video Edit sliders (contrast, shadow contrast,
+     * tonality, shadows, highlights, sharpness, saturation, warmth). Applies directly in the
+     * shared GPU shaders so live preview and recorded MP4 stay identical with zero rebind.
+     */
+    fun updateVideoEdit(params: VideoEditParams) {
+        activeVideoEdit = params
     }
 
     /**
@@ -1326,6 +1356,7 @@ class CustomVideoPipeline(private val context: Context) {
         depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
         bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
+        videoEdit: VideoEditParams = activeVideoEdit,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
@@ -1353,6 +1384,7 @@ class CustomVideoPipeline(private val context: Context) {
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
         activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
         activeBokehStyle = bokehStyle
+        activeVideoEdit = videoEdit
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
@@ -2008,6 +2040,17 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(bRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (bMirrorXUniform >= 0) GLES20.glUniform1f(bMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
         if (bMirrorYUniform >= 0) GLES20.glUniform1f(bMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+        uploadVideoEditUniforms(
+            enabledLoc = bEditEnabledUniform,
+            contrastLoc = bEditContrastUniform,
+            shadowContrastLoc = bEditShadowContrastUniform,
+            tonalityLoc = bEditTonalityUniform,
+            shadowsLoc = bEditShadowsUniform,
+            highlightsLoc = bEditHighlightsUniform,
+            sharpnessLoc = bEditSharpnessUniform,
+            saturationLoc = bEditSaturationUniform,
+            warmthLoc = bEditWarmthUniform
+        )
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("pass2_blit")
     }
@@ -2059,9 +2102,45 @@ class CustomVideoPipeline(private val context: Context) {
         if (fLutMaxIdxUniform >= 0) GLES20.glUniform1f(fLutMaxIdxUniform, fLutSize - 1f)
         if (fLutInvSizeUniform >= 0) GLES20.glUniform1f(fLutInvSizeUniform, 1f / fLutSize)
         if (fLutInvAtlasWUniform >= 0) GLES20.glUniform1f(fLutInvAtlasWUniform, 1f / (fLutSize * fLutSize))
+        uploadVideoEditUniforms(
+            enabledLoc = fEditEnabledUniform,
+            contrastLoc = fEditContrastUniform,
+            shadowContrastLoc = fEditShadowContrastUniform,
+            tonalityLoc = fEditTonalityUniform,
+            shadowsLoc = fEditShadowsUniform,
+            highlightsLoc = fEditHighlightsUniform,
+            sharpnessLoc = fEditSharpnessUniform,
+            saturationLoc = fEditSaturationUniform,
+            warmthLoc = fEditWarmthUniform
+        )
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("fused_yuv_pass")
+    }
+
+    private fun uploadVideoEditUniforms(
+        enabledLoc: Int,
+        contrastLoc: Int,
+        shadowContrastLoc: Int,
+        tonalityLoc: Int,
+        shadowsLoc: Int,
+        highlightsLoc: Int,
+        sharpnessLoc: Int,
+        saturationLoc: Int,
+        warmthLoc: Int
+    ) {
+        val edit = activeVideoEdit
+        val enabled = edit.isActive
+        if (enabledLoc >= 0) GLES20.glUniform1f(enabledLoc, if (enabled) 1f else 0f)
+        if (!enabled) return
+        if (contrastLoc >= 0) GLES20.glUniform1f(contrastLoc, edit.contrast)
+        if (shadowContrastLoc >= 0) GLES20.glUniform1f(shadowContrastLoc, edit.shadowContrast)
+        if (tonalityLoc >= 0) GLES20.glUniform1f(tonalityLoc, edit.tonality)
+        if (shadowsLoc >= 0) GLES20.glUniform1f(shadowsLoc, edit.shadows)
+        if (highlightsLoc >= 0) GLES20.glUniform1f(highlightsLoc, edit.highlights)
+        if (sharpnessLoc >= 0) GLES20.glUniform1f(sharpnessLoc, edit.sharpness)
+        if (saturationLoc >= 0) GLES20.glUniform1f(saturationLoc, edit.saturation)
+        if (warmthLoc >= 0) GLES20.glUniform1f(warmthLoc, edit.warmth)
     }
 
     private fun renderAndEncodeFrame(frame: YuvFrameSlot) {
@@ -3149,6 +3228,15 @@ class CustomVideoPipeline(private val context: Context) {
         bEisZoomInvUniform = GLES20.glGetUniformLocation(blitProgram, "uEisZoomInv")
         bEisRotUniform = GLES20.glGetUniformLocation(blitProgram, "uEisRot")
         bFrameSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uFrameSize")
+        bEditEnabledUniform = GLES20.glGetUniformLocation(blitProgram, "uEditEnabled")
+        bEditContrastUniform = GLES20.glGetUniformLocation(blitProgram, "uEditContrast")
+        bEditShadowContrastUniform = GLES20.glGetUniformLocation(blitProgram, "uEditShadowContrast")
+        bEditTonalityUniform = GLES20.glGetUniformLocation(blitProgram, "uEditTonality")
+        bEditShadowsUniform = GLES20.glGetUniformLocation(blitProgram, "uEditShadows")
+        bEditHighlightsUniform = GLES20.glGetUniformLocation(blitProgram, "uEditHighlights")
+        bEditSharpnessUniform = GLES20.glGetUniformLocation(blitProgram, "uEditSharpness")
+        bEditSaturationUniform = GLES20.glGetUniformLocation(blitProgram, "uEditSaturation")
+        bEditWarmthUniform = GLES20.glGetUniformLocation(blitProgram, "uEditWarmth")
 
         fusedProgram = buildProgram(YUV_FUSED_VERTEX_SHADER, YUV_FUSED_FRAGMENT_SHADER)
         fPosLoc = GLES20.glGetAttribLocation(fusedProgram, "aPosition")
@@ -3177,6 +3265,15 @@ class CustomVideoPipeline(private val context: Context) {
         fLutMaxIdxUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutMaxIdx")
         fLutInvSizeUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutInvSize")
         fLutInvAtlasWUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutInvAtlasW")
+        fEditEnabledUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditEnabled")
+        fEditContrastUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditContrast")
+        fEditShadowContrastUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditShadowContrast")
+        fEditTonalityUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditTonality")
+        fEditShadowsUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditShadows")
+        fEditHighlightsUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditHighlights")
+        fEditSharpnessUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditSharpness")
+        fEditSaturationUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditSaturation")
+        fEditWarmthUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditWarmth")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val extraTexIds = IntArray(3)
@@ -3633,6 +3730,58 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
+        // Shared GLSL ES 1.00 video grading & software sharpness uniforms/helper.
+        // Zero-cost when uEditEnabled <= 0.5; safe against pow(0)/NaN on all GPUs.
+        private const val GLSL_VIDEO_EDIT_FUNCTIONS = """
+            uniform float uEditEnabled;
+            uniform float uEditContrast;
+            uniform float uEditShadowContrast;
+            uniform float uEditTonality;
+            uniform float uEditShadows;
+            uniform float uEditHighlights;
+            uniform float uEditSharpness;
+            uniform float uEditSaturation;
+            uniform float uEditWarmth;
+
+            vec3 applyVideoEdit(vec3 rgb) {
+                vec3 c = clamp(rgb, 0.0, 1.0);
+                float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+
+                // Shadows lift/recovery
+                float invLum = 1.0 - lum;
+                float shadowW = invLum * invLum * invLum;
+                c += vec3(uEditShadows * 0.28 * shadowW);
+
+                // Highlights recovery/boost
+                float hiW = lum * lum * (3.0 - 2.0 * lum);
+                c += vec3(uEditHighlights * 0.28 * hiW);
+
+                // Shadow contrast (pivot around 0.22 inside shadow mask)
+                float scMask = smoothstep(0.60, 0.05, lum);
+                float scScale = 1.0 + uEditShadowContrast * 0.90 * scMask;
+                c = (c - vec3(0.22)) * scScale + vec3(0.22);
+
+                // Tonality (smooth quadratic midtone bend around 0.5)
+                float toneAmt = uEditTonality * 0.22 * 4.0;
+                vec3 cc = clamp(c, 0.0, 1.0);
+                c = cc + toneAmt * cc * (vec3(1.0) - cc);
+
+                // Global contrast (pivot around 0.5)
+                c = (c - vec3(0.5)) * (1.0 + uEditContrast * 0.65) + vec3(0.5);
+
+                // Warmth (cool <-> warm)
+                c.r += uEditWarmth * 0.08;
+                c.g += uEditWarmth * 0.015;
+                c.b -= uEditWarmth * 0.08;
+
+                // Saturation around post-grade luminance
+                float finalLum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                c = mix(vec3(finalLum), c, 1.0 + uEditSaturation * 0.85);
+
+                return clamp(c, 0.0, 1.0);
+            }
+        """
+
         // Single-pass GPU YUV -> Log -> 3D LUT shader
         private const val YUV_FUSED_FRAGMENT_SHADER = """
             precision highp float;
@@ -3657,7 +3806,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uLutInvSize;
             uniform float uLutInvAtlasW;
             varying vec2 vYuvCoord;
-        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + """
+        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -3718,7 +3867,21 @@ class CustomVideoPipeline(private val context: Context) {
                                  pEis.x * uEisRot.y + pEis.y * uEisRot.x);
                 vec2 sampleCoord = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
 
-                vec3 workRgb = yuvToRgbF(sampleYuvRawF(sampleCoord));
+                vec3 rawYuv = sampleYuvRawF(sampleCoord);
+                if (uEditEnabled > 0.5 && uEditSharpness > 0.005) {
+                    vec2 yTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
+                    float yN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, yTexel.y), vec2(0.001), vec2(0.999))).r;
+                    float yS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, yTexel.y), vec2(0.001), vec2(0.999))).r;
+                    float yE = texture2D(uYTex, clamp(sampleCoord + vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
+                    float yW = texture2D(uYTex, clamp(sampleCoord - vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
+                    float yAvg = (yN + yS + yE + yW) * 0.25;
+                    float yDetail = clamp(rawYuv.x - yAvg, -0.22, 0.22);
+                    rawYuv.x = clamp(rawYuv.x + yDetail * uEditSharpness * 1.8, 0.0, 1.0);
+                }
+                vec3 workRgb = yuvToRgbF(rawYuv);
+                if (uEditEnabled > 0.5) {
+                    workRgb = applyVideoEdit(workRgb);
+                }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
                 vec3 finalRgb = logRgb;
@@ -3985,7 +4148,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uFrameSize;
             uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
-        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + """
+        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -4168,6 +4331,20 @@ class CustomVideoPipeline(private val context: Context) {
                         float finalBgBlend = clamp(bgMask * bokehSample.a * onset * uMaskConfidence, 0.0, 1.0);
                         workRgb = mix(workRgb, bokehSample.rgb, finalBgBlend);
                     }
+                }
+
+                if (uEditEnabled > 0.5) {
+                    if (uEditSharpness > 0.005) {
+                        vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
+                        float cL = dot(workRgb, lumaW);
+                        float nL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, uTexelSize.y), vec2(0.001), vec2(0.999))).rgb, lumaW);
+                        float sL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, uTexelSize.y), vec2(0.001), vec2(0.999))).rgb, lumaW);
+                        float eL = dot(texture2D(uTex, clamp(vTexCoord + vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
+                        float wL = dot(texture2D(uTex, clamp(vTexCoord - vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
+                        float detail = clamp(cL - (nL + sL + eL + wL) * 0.25, -0.22, 0.22);
+                        workRgb = clamp(workRgb + vec3(detail * uEditSharpness * 1.8), 0.0, 1.0);
+                    }
+                    workRgb = applyVideoEdit(workRgb);
                 }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);

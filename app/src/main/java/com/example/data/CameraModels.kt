@@ -137,7 +137,8 @@ enum class ActivePanel {
     MASTER_STYLE_PICKER,
     MASTER_FORMAT_PICKER,
     FACE_BEAUTY_PANEL,
-    PORTRAIT_STYLE_PICKER
+    PORTRAIT_STYLE_PICKER,
+    VIDEO_EDIT_PANEL
 }
 
 enum class CompositionGrid(val label: String) {
@@ -368,6 +369,7 @@ data class CameraUiState(
     val aiAeTeachingOriginalEv: Float = 0f,
     val aiAeTeachingTargetEv: Float = 0f,
     val aiAeLearnedCount: Int = 0,
+    val videoEdit: com.example.camera.VideoEditParams = com.example.camera.VideoEditParams.NEUTRAL,
     val aiZoomDiagnostics: com.example.camera.AiZoomDiagnostics = com.example.camera.AiZoomDiagnostics(),
     val primaryModeOrder: List<PrimaryMode> = listOf(
         PrimaryMode.PRO,
