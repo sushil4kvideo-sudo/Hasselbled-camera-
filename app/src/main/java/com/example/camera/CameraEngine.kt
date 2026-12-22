@@ -144,7 +144,7 @@ class CameraEngine(private val context: Context) {
     private var portraitImageAnalysis: ImageAnalysis? = null
 
     private var usingYuvVideoRecording = false
-    private var usingNativeCam2Session = false
+    @Volatile private var usingNativeCam2Session = false
     private var isCapturingHiRes = false
     private var lensSwitchGen = 0L
     private var activePhysicalIdVerified: String? = null
@@ -184,8 +184,8 @@ class CameraEngine(private val context: Context) {
     private var lastFaceDispatchMs: Long = 0L
     private var activeSensorArrayRect: android.graphics.Rect? = null
     private var activeSensorOrientation: Int = 90
-    private var activeNativeRearLens: DetectedLensInfo? = null
-    private var latestInstantLensPreviewView: InstantLensPreviewView? = null
+    @Volatile private var activeNativeRearLens: DetectedLensInfo? = null
+    @Volatile private var latestInstantLensPreviewView: InstantLensPreviewView? = null
     private val _instantPhotoPreviewActive = MutableStateFlow(false)
     val instantPhotoPreviewActive: StateFlow<Boolean> = _instantPhotoPreviewActive.asStateFlow()
     private val _instantNativePreviewVisible = MutableStateFlow(false)
