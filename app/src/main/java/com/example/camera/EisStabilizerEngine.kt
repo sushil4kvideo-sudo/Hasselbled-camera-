@@ -137,7 +137,7 @@ internal class EisClockSynchronizer(
             "sanityFallback=$realtimeSanityFallbackCount invalidTs=$invalidCameraTimestampCount rebases=$rebaseCount " +
             "lastCameraTs=$lastImageTimestampNs lastMappedNs=$lastMappedTimestampNs " +
             "lastIngestNs=$lastIngestRealtimeNs offsetMs=${"%.3f".format(java.util.Locale.US, lastOffsetNs / 1_000_000.0)} " +
-            "cameraArrivalMs=${"%.3f".format(java.util.Locale.US, lastCameraToIngestMs)}"
+            "estimatedHalCallbackLatencyMs=${"%.3f".format(java.util.Locale.US, lastCameraToIngestMs)}"
     }
 
     /**
@@ -166,7 +166,6 @@ internal class EisClockSynchronizer(
         synchronized(lock) {
             lastImageTimestampNs = imageTimestampNs
             lastIngestRealtimeNs = realtimeAtIngestNs
-            lastCameraToIngestMs = (realtimeAtIngestNs - imageTimestampNs) / 1_000_000f
             if (timestampSourceRealtime) {
                 // Verify clock sanity: if a buggy HAL claims REALTIME but uses a totally unrelated
                 // epoch (>5s away from elapsedRealtimeNanos), fall back cleanly to bridged mode.
@@ -176,6 +175,7 @@ internal class EisClockSynchronizer(
                     lastMappingMode = "REALTIME"
                     lastMappedTimestampNs = imageTimestampNs + exposureHalfNs
                     lastOffsetNs = exposureHalfNs
+                    lastCameraToIngestMs = diff / 1_000_000f
                     return lastMappedTimestampNs
                 } else {
                     realtimeSanityFallbackCount++
@@ -213,6 +213,10 @@ internal class EisClockSynchronizer(
             lastMappingMode = if (timestampSourceRealtime) "REALTIME_SANITY_BRIDGED" else "BRIDGED"
             lastOffsetNs = chosenOffset + exposureHalfNs
             lastMappedTimestampNs = imageTimestampNs + chosenOffset + exposureHalfNs
+            // Estimate callback latency in the mapped elapsed-realtime domain. Raw camera
+            // timestamps cannot be directly subtracted from elapsedRealtime when epochs differ.
+            lastCameraToIngestMs =
+                (realtimeAtIngestNs - (imageTimestampNs + chosenOffset)) / 1_000_000f
             return lastMappedTimestampNs
         }
     }
