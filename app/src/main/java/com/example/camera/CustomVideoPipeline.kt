@@ -1272,11 +1272,18 @@ class CustomVideoPipeline(private val context: Context) {
         "video_${activeCameraId}_${activePhysicalId ?: ""}_$activeIsFrontCamera"
 
     /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
-    fun updateEisEnabled(enabled: Boolean, tracker: GyroMotionTracker?) {
+    fun updateEisEnabled(
+        enabled: Boolean,
+        tracker: GyroMotionTracker?,
+        requested: Boolean = enabled
+    ) {
         val trackerChanged = gyroTrackerForEis !== tracker
-        val enabledChanged = gyroEisEnabled != enabled
+        val enabledChanged = gyroEisEnabled != enabled || gyroEisRequested != requested
         gyroTrackerForEis = tracker
+        gyroEisRequested = requested
         gyroEisEnabled = enabled
+        if (!requested) lastEisBypassReason = "USER_DISABLED"
+        else if (!enabled) lastEisBypassReason = "GYRO_TRACKER_NOT_READY"
         // GL owns EisStabilizerEngine state; only re-arm the handoff flag here.
         // The render thread naturally ramps/holds its transform as EIS is toggled.
         if (enabled && (enabledChanged || trackerChanged)) {
@@ -1322,7 +1329,18 @@ class CustomVideoPipeline(private val context: Context) {
         height: Int
     ): EisFrameTransform {
         val tracker = gyroTrackerForEis
-        if (!gyroEisEnabled || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
+        val bypassReason = when {
+            !gyroEisRequested -> "USER_DISABLED"
+            tracker == null -> "GYRO_TRACKER_MISSING"
+            !tracker.isAvailable -> "GYROSCOPE_SENSOR_UNAVAILABLE"
+            !tracker.isActive -> "GYRO_LISTENER_NOT_REGISTERED"
+            !gyroEisEnabled -> "TRACKER_REGISTERED_BUT_EIS_PATH_DISABLED"
+            eisFocalLengthPx <= 1f -> "INVALID_FOCAL_LENGTH"
+            motionTimestampNs <= 0L -> "INVALID_MOTION_TIMESTAMP"
+            else -> null
+        }
+        if (bypassReason != null) {
+            lastEisBypassReason = bypassReason
             return eisEngine.updateDisabled(immediate = false)
         }
         val config = EisConfig(
@@ -1333,9 +1351,11 @@ class CustomVideoPipeline(private val context: Context) {
             focalLengthPx = eisFocalLengthPx,
             zoomRatio = eisZoomRatio
         )
-        return eisEngine.update(motionTimestampNs, config) { fromNs, toNs, outDeltaRad ->
-            tracker.integrateInterval(fromNs, toNs, outDeltaRad)
+        val transform = eisEngine.update(motionTimestampNs, config) { fromNs, toNs, outDeltaRad ->
+            tracker!!.integrateInterval(fromNs, toNs, outDeltaRad)
         }
+        lastEisBypassReason = eisEngine.lastUpdateReason
+        return transform
     }
 
     fun prepareAndStart(
