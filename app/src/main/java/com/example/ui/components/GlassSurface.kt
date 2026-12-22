@@ -83,6 +83,9 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private const val FLOATING_GLASS_DARK_OPACITY_BOOST = 1.20f
+private const val FLOATING_GLASS_BLUR_SCALE = 1.20f
+
 /**
  * Exact reference-video animation specs matched frame-by-frame:
  * - Open: fluid bottom-center expansion with subtle spring overshoot (~360ms to settle).
@@ -126,7 +129,7 @@ private class LiveCoordsRef {
  * Root-cause architecture:
  * - API 31+ (Android 12–16): Records the live camera preview TextureView straight into a
  *   1/4-scale reusable GPU [RenderNode] with a chained [RenderEffect] matching the exact
- *   Gaussian variance (sigma ≈ 13px at 1/4 scale == 3-pass radius-6 box blur at 1/8 scale)
+ *   Gaussian variance (sigma ≈ 15.6px at 1/4 scale == stronger 3-pass box blur fallback)
  *   and exact 72%/28% luma desaturation matrix. Executed directly on HWUI RenderThread with
  *   ZERO CPU readback, ZERO Bitmap allocations, ZERO coroutine hops, and 100% same-frame
  *   VSYNC synchronization. Shared across all open panels per frame (single blur pass/frame).
@@ -348,7 +351,7 @@ class LiveBackdropState {
                     ?: IntArray(neededLen).also { scratchPixels = it }
                 val tmp = scratchTemp?.takeIf { it.size == neededLen }
                     ?: IntArray(neededLen).also { scratchTemp = it }
-                fastBoxBlurInPlace(raw, px, tmp, radius = 6, passes = 3)
+                fastBoxBlurInPlace(raw, px, tmp, radius = 7, passes = 3)
                 raw
             }
             useBufferA = !useBufferA
@@ -379,9 +382,9 @@ class LiveBackdropState {
 /**
  * Hardware-accelerated API 31+ RenderNode blur helper.
  *
- * Exact optical match to the legacy `fastBoxBlur(radius = 6, passes = 3)` on a 1/8-scale frame:
- * - Box variance = (13² - 1) / 12 = 14 → 3 passes = 42 → σ = sqrt(42) ≈ 6.48 at 1/8 scale.
- * - At 1/4 scale (2× sharper intermediate), exact matching Gaussian σ = 6.48 × 2 ≈ 13.0f.
+ * Shared 20%-stronger backdrop blur for every floating glass surface:
+ * - API 31+ uses sigma 15.6px at 1/4 scale (20% above the previous 13px value).
+ * - API 24–30 uses radius 7 over 3 passes; the integer-radius fallback approximates the same stronger blur.
  * - Exact luma desaturation: `r*0.72 + luma*0.28` with `luma = (77R + 150G + 29B) / 256`.
  */
 @RequiresApi(Build.VERSION_CODES.S)
@@ -394,7 +397,7 @@ private class GpuBlurNodeHelper {
 
     companion object {
         const val DOWNSAMPLE = 4f
-        const val BLUR_SIGMA_AT_QUARTER_SCALE = 13.0f
+        const val BLUR_SIGMA_AT_QUARTER_SCALE = 13.0f * FLOATING_GLASS_BLUR_SCALE
     }
 
     init {
@@ -556,7 +559,7 @@ fun FrostedGlassPanel(
     borderBottomColor: Color = GlassBorderBottom,
     borderWidth: Dp = 0.85.dp,
     shadowElevation: Dp = 14.dp,
-    darkOpacityBoost: Float = 1.0f,
+    darkOpacityBoost: Float = FLOATING_GLASS_DARK_OPACITY_BOOST,
     baseColor: Color = Color(0xCA1B1D21),
     backdropAlpha: Float = 0.85f,
     sheenAlpha: Float = 1.0f,
@@ -836,6 +839,7 @@ fun MorphingGlassOverlay(
     baseColor: Color = Color(0xCA1B1D21),
     backdropAlpha: Float = 0.85f,
     sheenAlpha: Float = 1.0f,
+    darkOpacityBoost: Float = FLOATING_GLASS_DARK_OPACITY_BOOST,
     modifier: Modifier = Modifier,
     collapsedContent: @Composable (BoxScope.() -> Unit)? = null,
     expandedContent: @Composable BoxScope.() -> Unit
@@ -891,11 +895,24 @@ fun MorphingGlassOverlay(
         )
     }
 
-    val tintBrush = remember(topTint, midTint, bottomTint) {
+    // Increase only the smoked tint opacity; keep base/backdrop alpha and glass transparency intact.
+    val boostedTopTint = topTint.copy(
+        alpha = (topTint.alpha * darkOpacityBoost).coerceIn(0f, 1f)
+    )
+    val boostedMidTint = midTint.copy(
+        alpha = (midTint.alpha * darkOpacityBoost).coerceIn(0f, 1f)
+    )
+    val boostedBottomTint = bottomTint.copy(
+        alpha = (bottomTint.alpha * darkOpacityBoost).coerceIn(0f, 1f)
+    )
+    val boostedSourceTint = sourceTint?.copy(
+        alpha = (sourceTint.alpha * darkOpacityBoost).coerceIn(0f, 1f)
+    )
+    val tintBrush = remember(boostedTopTint, boostedMidTint, boostedBottomTint) {
         Brush.verticalGradient(
-            0.0f to topTint,
-            0.48f to midTint,
-            1.0f to bottomTint
+            0.0f to boostedTopTint,
+            0.48f to boostedMidTint,
+            1.0f to boostedBottomTint
         )
     }
 
@@ -1070,12 +1087,12 @@ fun MorphingGlassOverlay(
                             }
 
                             // 3. Exact smoked glass gradient tint (+ optional smooth blend from source pill tint)
-                            val sourceBlend = if (sourceTint != null) (1f - pClamped * 2.1f).coerceIn(0f, 1f) else 0f
-                            if (sourceTint != null && sourceBlend > 0.01f) {
+                            val sourceBlend = if (boostedSourceTint != null) (1f - pClamped * 2.1f).coerceIn(0f, 1f) else 0f
+                            if (boostedSourceTint != null && sourceBlend > 0.01f) {
                                 val morphedBrush = Brush.verticalGradient(
-                                    0.0f to androidx.compose.ui.graphics.lerp(topTint, sourceTint, sourceBlend),
-                                    0.48f to androidx.compose.ui.graphics.lerp(midTint, sourceTint, sourceBlend),
-                                    1.0f to androidx.compose.ui.graphics.lerp(bottomTint, sourceTint, sourceBlend),
+                                    0.0f to androidx.compose.ui.graphics.lerp(boostedTopTint, boostedSourceTint, sourceBlend),
+                                    0.48f to androidx.compose.ui.graphics.lerp(boostedMidTint, boostedSourceTint, sourceBlend),
+                                    1.0f to androidx.compose.ui.graphics.lerp(boostedBottomTint, boostedSourceTint, sourceBlend),
                                     startY = mr.top,
                                     endY = mr.bottom
                                 )
