@@ -87,6 +87,17 @@ internal class EisClockSynchronizer(
     private var unknownEpochOffsetNs: Long? = null
     private var minLatencyAnchorNs: Long = Long.MAX_VALUE
     private var framesSinceReset: Int = 0
+    private var realtimeFastPathCount = 0L
+    private var bridgedFrameCount = 0L
+    private var realtimeSanityFallbackCount = 0L
+    private var invalidCameraTimestampCount = 0L
+    private var rebaseCount = 0L
+    private var lastMappingMode = "NOT_MAPPED"
+    private var lastImageTimestampNs = 0L
+    private var lastIngestRealtimeNs = 0L
+    private var lastMappedTimestampNs = 0L
+    private var lastOffsetNs = 0L
+    private var lastCameraToIngestMs = 0f
 
     val isRealtimeSource: Boolean get() = timestampSourceRealtime
 
@@ -106,7 +117,27 @@ internal class EisClockSynchronizer(
             unknownEpochOffsetNs = null
             minLatencyAnchorNs = Long.MAX_VALUE
             framesSinceReset = 0
+            realtimeFastPathCount = 0L
+            bridgedFrameCount = 0L
+            realtimeSanityFallbackCount = 0L
+            invalidCameraTimestampCount = 0L
+            rebaseCount = 0L
+            lastMappingMode = "RESET"
+            lastImageTimestampNs = 0L
+            lastIngestRealtimeNs = 0L
+            lastMappedTimestampNs = 0L
+            lastOffsetNs = 0L
+            lastCameraToIngestMs = 0f
         }
+    }
+
+    fun diagnosticSummary(): String = synchronized(lock) {
+        "requestedSource=${if (timestampSourceRealtime) "REALTIME" else "UNKNOWN"} " +
+            "lastMode=$lastMappingMode realtime=$realtimeFastPathCount bridged=$bridgedFrameCount " +
+            "sanityFallback=$realtimeSanityFallbackCount invalidTs=$invalidCameraTimestampCount rebases=$rebaseCount " +
+            "lastCameraTs=$lastImageTimestampNs lastMappedNs=$lastMappedTimestampNs " +
+            "lastIngestNs=$lastIngestRealtimeNs offsetMs=${"%.3f".format(java.util.Locale.US, lastOffsetNs / 1_000_000.0)} " +
+            "cameraArrivalMs=${"%.3f".format(java.util.Locale.US, lastCameraToIngestMs)}"
     }
 
     /**
@@ -119,15 +150,35 @@ internal class EisClockSynchronizer(
         realtimeAtIngestNs: Long,
         exposureTimeNs: Long = 0L
     ): Long {
-        if (imageTimestampNs <= 0L) return realtimeAtIngestNs
+        if (imageTimestampNs <= 0L) {
+            synchronized(lock) {
+                invalidCameraTimestampCount++
+                lastMappingMode = "INVALID_CAMERA_TS_USING_INGEST"
+                lastImageTimestampNs = imageTimestampNs
+                lastIngestRealtimeNs = realtimeAtIngestNs
+                lastMappedTimestampNs = realtimeAtIngestNs
+                lastOffsetNs = 0L
+                lastCameraToIngestMs = 0f
+            }
+            return realtimeAtIngestNs
+        }
         val exposureHalfNs = if (exposureTimeNs in 1L..50_000_000L) exposureTimeNs / 2L else 0L
         synchronized(lock) {
+            lastImageTimestampNs = imageTimestampNs
+            lastIngestRealtimeNs = realtimeAtIngestNs
+            lastCameraToIngestMs = (realtimeAtIngestNs - imageTimestampNs) / 1_000_000f
             if (timestampSourceRealtime) {
                 // Verify clock sanity: if a buggy HAL claims REALTIME but uses a totally unrelated
                 // epoch (>5s away from elapsedRealtimeNanos), fall back cleanly to bridged mode.
                 val diff = realtimeAtIngestNs - imageTimestampNs
                 if (diff in -500_000_000L..5_000_000_000L) {
-                    return imageTimestampNs + exposureHalfNs
+                    realtimeFastPathCount++
+                    lastMappingMode = "REALTIME"
+                    lastMappedTimestampNs = imageTimestampNs + exposureHalfNs
+                    lastOffsetNs = exposureHalfNs
+                    return lastMappedTimestampNs
+                } else {
+                    realtimeSanityFallbackCount++
                 }
             }
 
@@ -138,6 +189,7 @@ internal class EisClockSynchronizer(
                 abs(currentMapped - realtimeAtIngestNs) > 250_000_000L
 
             val chosenOffset = if (needsRebase) {
+                rebaseCount++
                 minLatencyAnchorNs = candidateOffset
                 framesSinceReset = 1
                 candidateOffset
@@ -157,7 +209,11 @@ internal class EisClockSynchronizer(
                 effective
             }
             unknownEpochOffsetNs = chosenOffset
-            return imageTimestampNs + chosenOffset + exposureHalfNs
+            bridgedFrameCount++
+            lastMappingMode = if (timestampSourceRealtime) "REALTIME_SANITY_BRIDGED" else "BRIDGED"
+            lastOffsetNs = chosenOffset + exposureHalfNs
+            lastMappedTimestampNs = imageTimestampNs + chosenOffset + exposureHalfNs
+            return lastMappedTimestampNs
         }
     }
 }
