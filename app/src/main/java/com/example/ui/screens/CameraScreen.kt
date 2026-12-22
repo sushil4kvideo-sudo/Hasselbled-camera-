@@ -1093,7 +1093,12 @@ private fun CameraMainViewport(
 
                 // A recording must never be torn down just because its standby stream
                 // could not be selected. Keep the current sensor/session intact.
-                if (afterZoomState.isRecording) return@launch
+                if (afterZoomState.isRecording) {
+                    // A rejected standby switch must not leave the recording on the
+                    // original sensor with the temporary matched-FOV digital crop.
+                    applyZoomFrame(currentLocalZoom)
+                    return@launch
+                }
                 bindLensWithHandoff(targetLocalFinal, animateAfterReady = false)
             }
             return
