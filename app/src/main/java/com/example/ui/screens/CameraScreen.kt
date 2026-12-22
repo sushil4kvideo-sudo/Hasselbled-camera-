@@ -1088,7 +1088,7 @@ private fun CameraMainViewport(
                         fallbackStartZoom = targetLocalFinal,
                         animateFallbackAfterReady = false
                     )
-                    if (started || cameraEngine.isInstantLensSessionReady()) return@launch
+                    if (started) return@launch
                 }
 
                 // A recording must never be torn down just because its standby stream
@@ -1110,7 +1110,7 @@ private fun CameraMainViewport(
                 fallbackStartZoom = targetLocalStart,
                 animateFallbackAfterReady = true
             )
-            if (started || cameraEngine.isInstantLensSessionReady()) return
+            if (started) return
         }
 
         if (latestState.isRecording) return
