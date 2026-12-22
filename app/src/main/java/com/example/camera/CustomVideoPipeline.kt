@@ -726,6 +726,8 @@ class CustomVideoPipeline(private val context: Context) {
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
     private val eisEngine = EisStabilizerEngine()
     @Volatile private var eisLastTransform: EisFrameTransform = EisFrameTransform()
+    @Volatile private var onFirstStabilizedFrameCallback: (() -> Unit)? = null
+    private val firstStabilizedFrameNotified = AtomicBoolean(false)
     // Separate GL_TEXTURE_2D planes for genuine YUV_420_888 upload
     private val yuvTexIds = IntArray(3)
     private var uvPackedTexId = 0
@@ -1023,6 +1025,7 @@ class CustomVideoPipeline(private val context: Context) {
         videoNoiseReductionLevel: Int = 2,
         videoSharpnessLevel: Int = 1,
         bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
+        onFirstStabilizedFrame: (() -> Unit)? = null,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1087,6 +1090,8 @@ class CustomVideoPipeline(private val context: Context) {
         requestedResLabel = "Live YUV preview"
         gyroTrackerForEis = gyroTracker
         gyroEisEnabled = enableGyroEis
+        onFirstStabilizedFrameCallback = onFirstStabilizedFrame
+        firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
@@ -1352,6 +1357,7 @@ class CustomVideoPipeline(private val context: Context) {
         videoSharpnessLevel: Int = 1,
         bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
         onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
+        onFirstStabilizedFrame: (() -> Unit)? = null,
         onReady: () -> Unit,
         onSaved: (Uri, YuvPipelineStats?) -> Unit,
         onError: (String) -> Unit
@@ -1424,6 +1430,8 @@ class CustomVideoPipeline(private val context: Context) {
         cameraCharacteristicsForProbe = cameraCharacteristics
         gyroTrackerForEis = gyroTracker
         gyroEisEnabled = enableGyroEis
+        onFirstStabilizedFrameCallback = onFirstStabilizedFrame
+        firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
@@ -2490,6 +2498,17 @@ class CustomVideoPipeline(private val context: Context) {
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
             }
+            // Do not hand the visible preview over to the processed layer just because
+            // the EGL renderer is initialized or has received a YUV frame. Wait until the
+            // stabilizer has integrated a valid gyro interval and this corrected frame has
+            // actually been submitted to the preview surface.
+            if (gyroEisEnabled && eis.active &&
+                firstStabilizedFrameNotified.compareAndSet(false, true)
+            ) {
+                runCatching { onFirstStabilizedFrameCallback?.invoke() }
+                    .onFailure { Log.w("EIS+", "First stabilized-frame callback failed", it) }
+                Log.i("EIS+", "First gyro-corrected frame rendered; preview handoff is now safe")
+            }
             val gpuNs = System.nanoTime() - gpuStartNs
             val totalNs = System.nanoTime() - frame.ingestStartNs
             val budgetNs = (1_000_000_000L / targetFps.coerceAtLeast(1))
@@ -3492,6 +3511,8 @@ class CustomVideoPipeline(private val context: Context) {
         previewOutputHeight = 0
         gyroTrackerForEis = null
         gyroEisEnabled = false
+        onFirstStabilizedFrameCallback = null
+        firstStabilizedFrameNotified.set(false)
         eisFocalLengthPx = 0f
         resetEisState()
 
