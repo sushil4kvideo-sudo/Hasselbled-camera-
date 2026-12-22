@@ -556,11 +556,25 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
      * Writes integrated `(rx, ry, rz)` radians into [outDeltaRad] (length >= 3).
      * Returns `false` if bracketing samples are missing or any gap exceeds [maxGapNs].
      */
-    fun integrateInterval(fromNs: Long, toNs: Long, outDeltaRad: DoubleArray): Boolean {
-        if (fromNs <= 0L || toNs <= fromNs || outDeltaRad.size < 3) return false
+    fun integrateInterval(fromNs: Long, toNs: Long, outDeltaRad: DoubleArray): Boolean =
         synchronized(lock) {
-            if (count < 2) return false
-            // Binary search last logical index with timestamp <= fromNs
+            integrationRequests++
+            lastIntegrationFromNs = fromNs
+            lastIntegrationToNs = toNs
+            if (outDeltaRad.size >= 3) {
+                outDeltaRad[0] = 0.0
+                outDeltaRad[1] = 0.0
+                outDeltaRad[2] = 0.0
+            }
+            if (fromNs <= 0L || toNs <= fromNs || outDeltaRad.size < 3) {
+                integrationInvalidIntervals++
+                return@synchronized failIntegrationLocked("INVALID_INTERVAL")
+            }
+            if (count < 2) {
+                integrationNoSamples++
+                return@synchronized failIntegrationLocked("NEED_TWO_GYRO_SAMPLES")
+            }
+            // Binary search last logical index with timestamp <= fromNs.
             var low = 0
             var high = count
             while (low < high) {
@@ -569,13 +583,27 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
                 if (ts <= fromNs) low = mid + 1 else high = mid
             }
             var leftLog = low - 1
-            if (leftLog < 0 || leftLog >= count - 1) return false
+            if (leftLog < 0) {
+                integrationMissingLeadingSample++
+                return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_BEFORE_FRAME_START")
+            }
+            if (leftLog >= count - 1) {
+                integrationMissingTrailingSample++
+                return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_AFTER_FRAME_START")
+            }
 
             var lIdx = indexAt(leftLog)
             var rIdx = indexAt(leftLog + 1)
             var lt = timestamps[lIdx]
             var rt = timestamps[rIdx]
-            if (lt > fromNs || rt < fromNs || rt - lt > maxGapNs) return false
+            if (lt > fromNs || rt < fromNs) {
+                integrationMissingLeadingSample++
+                return@synchronized failIntegrationLocked("FRAME_START_NOT_BRACKETED")
+            }
+            if (rt - lt > maxGapNs) {
+                integrationGapFailures++
+                return@synchronized failIntegrationLocked("GYRO_GAP_AT_FRAME_START")
+            }
 
             val startSpan = (rt - lt).toDouble()
             val startT = if (startSpan > 0.0) ((fromNs - lt).toDouble() / startSpan).coerceIn(0.0, 1.0) else 0.0
@@ -589,11 +617,17 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
             var accZ = 0.0
 
             while (cursorNs < toNs) {
-                if (rt - lt > maxGapNs) return false
+                if (rt - lt > maxGapNs) {
+                    integrationGapFailures++
+                    return@synchronized failIntegrationLocked("GYRO_GAP_INSIDE_FRAME_INTERVAL")
+                }
                 val segEndNs = if (rt < toNs) rt else toNs
                 if (segEndNs <= cursorNs) {
                     leftLog++
-                    if (leftLog >= count - 1) return false
+                    if (leftLog >= count - 1) {
+                        integrationMissingTrailingSample++
+                        return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_AFTER_FRAME_END")
+                    }
                     lIdx = indexAt(leftLog)
                     rIdx = indexAt(leftLog + 1)
                     lt = timestamps[lIdx]
@@ -616,18 +650,38 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
                 prevZ = nextZ
                 if (cursorNs < toNs) {
                     leftLog++
-                    if (leftLog >= count - 1) return false
+                    if (leftLog >= count - 1) {
+                        integrationMissingTrailingSample++
+                        return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_AFTER_FRAME_END")
+                    }
                     lIdx = indexAt(leftLog)
                     rIdx = indexAt(leftLog + 1)
                     lt = timestamps[lIdx]
                     rt = timestamps[rIdx]
                 }
             }
+            if (cursorNs != toNs) {
+                integrationMissingTrailingSample++
+                return@synchronized failIntegrationLocked("INCOMPLETE_GYRO_COVERAGE")
+            }
             outDeltaRad[0] = accX
             outDeltaRad[1] = accY
             outDeltaRad[2] = accZ
-            return cursorNs == toNs
+            integrationSuccesses++
+            lastIntegrationResult = "INTEGRATED"
+            lastIntegratedDeltaX = accX
+            lastIntegratedDeltaY = accY
+            lastIntegratedDeltaZ = accZ
+            true
         }
+
+    private fun failIntegrationLocked(reason: String): Boolean {
+        integrationFailures++
+        lastIntegrationResult = reason
+        lastIntegratedDeltaX = 0.0
+        lastIntegratedDeltaY = 0.0
+        lastIntegratedDeltaZ = 0.0
+        return false
     }
 
     /**
