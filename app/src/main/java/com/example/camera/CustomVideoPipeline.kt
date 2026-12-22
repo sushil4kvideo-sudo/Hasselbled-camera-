@@ -1155,6 +1155,13 @@ class CustomVideoPipeline(private val context: Context) {
                     "Started shared YUV viewfinder renderer input=${encoderWidth}x${encoderHeight} " +
                         "output=${previewOutputWidth}x${previewOutputHeight} fps=$targetFps gyroEis=$gyroEisEnabled"
                 )
+                Log.i(
+                    "[EIS_DIAG]",
+                    "PIPELINE_READY mode=LIVE_PREVIEW requested=$gyroEisRequested enabled=$gyroEisEnabled " +
+                        "bypass=$lastEisBypassReason focalPx=$eisFocalLengthPx orientation=$eisSensorOrientationDeg " +
+                        "zoom=$eisZoomRatio front=$activeIsFrontCamera tsRealtime=${eisClockSync.isRealtimeSource} " +
+                        "tracker=${gyroTrackerForEis?.diagnosticSummary() ?: "MISSING"}"
+                )
                 onReady()
             } catch (t: Throwable) {
                 Log.e(tag, "Failed to initialize YUV live preview renderer", t)
