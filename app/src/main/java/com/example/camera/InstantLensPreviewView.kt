@@ -119,6 +119,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
      * animate=false is reserved for initial session setup; live lens changes use the animation.
      */
     fun setActiveUltraWide(enabled: Boolean, animate: Boolean = true) {
+        mainTextureView.visibility = VISIBLE
+        ultraWideTextureView.visibility = VISIBLE
         val previous = activeUltraWide
         if (previous == enabled) {
             // Compose can call this from both AndroidView.update and camera callbacks.
@@ -155,8 +157,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val startTargetAlpha = (target.alpha / alphaTotal).coerceIn(0f, 1f)
         val startSourceScaleX = source.scaleX
         val startSourceScaleY = source.scaleY
-        val startTargetScaleX = target.scaleX
-        val startTargetScaleY = target.scaleY
+        val startTargetScaleX = if (target.alpha <= 0.001f) 1.035f else target.scaleX
+        val startTargetScaleY = if (target.alpha <= 0.001f) 1.035f else target.scaleY
+        target.scaleX = startTargetScaleX
+        target.scaleY = startTargetScaleY
 
         // One animator owns both layers. Separate ViewPropertyAnimators could finish
         // or be cancelled independently during fast repeated taps/recomposition.
@@ -174,8 +178,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
                 // A subtle scale settle makes the sensor handoff read as one continuous
                 // optical transition rather than a hard source replacement.
-                val sourceScale = startSourceScaleX + (0.988f - startSourceScaleX) * progress
-                val sourceScaleY = startSourceScaleY + (0.988f - startSourceScaleY) * progress
+                val sourceScale = startSourceScaleX + (1f - startSourceScaleX) * progress
+                val sourceScaleY = startSourceScaleY + (1f - startSourceScaleY) * progress
                 val targetScale = startTargetScaleX + (1f - startTargetScaleX) * progress
                 val targetScaleY = startTargetScaleY + (1f - startTargetScaleY) * progress
                 source.scaleX = sourceScale
