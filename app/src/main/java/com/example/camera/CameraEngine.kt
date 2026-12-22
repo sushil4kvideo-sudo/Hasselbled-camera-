@@ -2555,21 +2555,16 @@ class CameraEngine(private val context: Context) {
      */
     private fun maybeHideInstantPreviewAfterStableEisFrame() {
         if (!yuvPreviewEisStableFrameReady) return
-        val state = latestCameraUiState ?: latestYuvPreviewState ?: return
-        val lens = activeNativeRearLens ?: return
         val view = latestInstantLensPreviewView ?: return
-        if (!state.isVideoActive || state.isFrontCamera ||
-            !state.settings.videoStabilization || !state.settings.instantLensSwitchEnabled ||
-            !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady() ||
-            !view.isFrameReady(lens.lensType == LensType.ULTRA_WIDE)
-        ) return
 
+        // This callback can originate on the GL or Camera2 handler thread. Read all
+        // camera/UI state on the main thread immediately before applying the layer change.
         view.post {
-            val liveState = latestCameraUiState ?: state
+            val liveState = latestCameraUiState ?: latestYuvPreviewState
             val liveLens = activeNativeRearLens
             if (latestInstantLensPreviewView === view &&
                 yuvPreviewEisStableFrameReady &&
-                liveState.isVideoActive && !liveState.isFrontCamera &&
+                liveState?.isVideoActive == true && !liveState.isFrontCamera &&
                 liveState.settings.videoStabilization && liveState.settings.instantLensSwitchEnabled &&
                 usingNativeCam2Session && specialCapture.isInstantYuvInputReady() &&
                 liveLens != null && view.isFrameReady(liveLens.lensType == LensType.ULTRA_WIDE)
