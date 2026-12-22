@@ -255,6 +255,64 @@ class EisStabilizerEngineTest {
     }
 
     @Test
+    fun diagnostics_distinguishFirstFrameFromRealGyroIntegration() {
+        val engine = EisStabilizerEngine()
+        val cfg = EisConfig(
+            width = 1920,
+            height = 1080,
+            sensorOrientationDegrees = 90,
+            isFrontCamera = false,
+            focalLengthPx = 1280f
+        )
+
+        val first = engine.update(1_000_000_000L, cfg) { _, _, _ -> false }
+        assertFalse(first.active)
+        assertEquals("WAITING_FOR_SECOND_CAMERA_FRAME", engine.lastUpdateReason)
+
+        val missingGyro = engine.update(1_033_333_333L, cfg) { _, _, _ -> false }
+        assertFalse(missingGyro.active)
+        assertEquals("GYRO_SAMPLES_DO_NOT_COVER_CAMERA_FRAME_INTERVAL", engine.lastUpdateReason)
+        assertEquals(1L, engine.heldFrames)
+    }
+
+    @Test
+    fun diagnostics_markFrameActiveOnlyAfterSuccessfulGyroIntegration() {
+        val engine = EisStabilizerEngine()
+        val cfg = EisConfig(
+            width = 1920,
+            height = 1080,
+            sensorOrientationDegrees = 90,
+            isFrontCamera = false,
+            focalLengthPx = 1280f
+        )
+
+        engine.update(1_000_000_000L, cfg) { _, _, _ -> false }
+        val active = engine.update(1_033_333_333L, cfg) { _, _, out ->
+            out[0] = 0.012
+            out[1] = -0.004
+            out[2] = 0.006
+            true
+        }
+
+        assertTrue(active.active)
+        assertFalse(active.holding)
+        assertEquals("GYRO_INTERVAL_INTEGRATED", engine.lastUpdateReason)
+        assertEquals(1L, engine.integratedFrames)
+        assertTrue(engine.lastIntegratedAngularSpeedRadPerSec > 0f)
+        assertTrue(engine.lastIntegratedDeltaX > 0.0)
+        assertEquals(-0.004, engine.lastIntegratedDeltaY, 1e-9)
+        assertEquals(0.006, engine.lastIntegratedDeltaZ, 1e-9)
+    }
+
+    @Test
+    fun diagnostics_keepDisabledStateExplicitAfterIdentityReset() {
+        val engine = EisStabilizerEngine()
+        val disabled = engine.updateDisabled(immediate = true)
+        assertFalse(disabled.active)
+        assertEquals("DISABLED", engine.lastUpdateReason)
+    }
+
+    @Test
     fun disableTransitionReturnsSmoothlyToIdentity() {
         val engine = EisStabilizerEngine()
         val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
