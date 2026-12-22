@@ -2124,6 +2124,8 @@ class CameraEngine(private val context: Context) {
             activeNativeRearLens = null
             releaseTempNativeSurface()
             releaseYuvPreviewSurface()
+            yuvPreviewEisStableFrameReady = false
+            latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
 
             if (state.settings.videoStabilization) {
                 val gyroStarted = gyroTracker.start()
@@ -2162,6 +2164,10 @@ class CameraEngine(private val context: Context) {
                     surface = surface,
                     outWidth = outWidth,
                     outHeight = outHeight,
+                    onFirstStabilizedFrame = {
+                        yuvPreviewEisStableFrameReady = true
+                        maybeHideInstantPreviewAfterStableEisFrame()
+                    },
                     onReady = {
                         activeLensRouteLabel = "Camera2-YUV-Preview (${lens.physicalId ?: lens.cameraId})"
                         val startNativeSession: (Surface?, Surface?) -> Unit = { primaryPreviewSurface, standbyPreviewSurface ->
@@ -2179,6 +2185,7 @@ class CameraEngine(private val context: Context) {
                             standbyYuvWidth = instantStandbyPair?.second?.width,
                             standbyYuvHeight = instantStandbyPair?.second?.height,
                             onStandbyReady = {
+                                maybeHideInstantPreviewAfterStableEisFrame()
                                 if (boundLensKey == targetLensKey && specialCapture.isInstantYuvInputReady()) {
                                     lastVideoPipelineStatus =
                                         "Instant lens switching ready · ${instantStandbyPair?.first?.identityKey}"
@@ -2233,6 +2240,7 @@ class CameraEngine(private val context: Context) {
                                 // before notifying Compose that the destination lens is ready.
                                 val liveState = latestCameraUiState ?: state
                                 applyLiveControls(liveState)
+                                maybeHideInstantPreviewAfterStableEisFrame()
                                 updateGlLutPreview(latestGlLutPreviewView, liveState)
                                 onCapsDiscovered(enrichCapsForActiveMode(buildCapsFromLensConfigs(state.hardwareCaps, lens), lens, liveState))
                                 onCameraReady?.invoke()
