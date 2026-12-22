@@ -106,11 +106,57 @@ class Camera2SpecialCapture(private val context: Context) {
     private var nativeYuvIncludeYuvInRepeatingRequest: Boolean = true
     private var nativeYuvUseRecordTemplate: Boolean = true
     private var nativeYuvVideoStabilizationEnabled: Boolean = false
+    private var nativeYuvForceOisOffForEisPlus: Boolean = false
+    private var lastDiagResultLensKey: String? = null
+    private var lastDiagResultEisMode: Int? = null
+    private var lastDiagResultOisMode: Int? = null
     private var lastNativeEvIndex: Int = 0
     private var lastNativeTorchOn: Boolean = false
     @Volatile private var lastCapturedExposureTimeNs: Long = 0L
     @Volatile var lastNativeSessionFailureDetails: String? = null
         private set
+
+    private fun logEisCaptureResult(
+        result: TotalCaptureResult,
+        lens: DetectedLensInfo,
+        source: String,
+        halEisRequested: Boolean,
+        forceOisOff: Boolean
+    ) {
+        val actualEis = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+        val actualOis = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+        val changed = synchronized(sessionLock) {
+            val lensKey = lens.identityKey
+            val shouldLog = lastDiagResultLensKey != lensKey ||
+                lastDiagResultEisMode != actualEis ||
+                lastDiagResultOisMode != actualOis
+            lastDiagResultLensKey = lensKey
+            lastDiagResultEisMode = actualEis
+            lastDiagResultOisMode = actualOis
+            shouldLog
+        }
+        if (!changed) return
+        val activePhysicalId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        } else null
+        Log.i(
+            "[EIS_DIAG]",
+            "CAMERA2_RESULT source=$source lens=${lens.identityKey} physicalId=${activePhysicalId ?: lens.physicalId ?: "none"} " +
+                "frameNumber=${result.frameNumber} sensorTsNs=${result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L} " +
+                "halEisRequested=$halEisRequested halEisSupported=${lens.supportsVideoStabilization} " +
+                "halEisActual=${actualEis?.let { if (it == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) "ON" else "OFF($it)" } ?: "UNREPORTED"} " +
+                "oisSupported=${lens.supportsOis} oisForceOff=$forceOisOff " +
+                "oisActual=${actualOis?.let { if (it == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) "OFF" else "ON($it)" } ?: "UNREPORTED"}"
+        )
+        if (forceOisOff && actualOis != CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) {
+            Log.w(
+                "[EIS_DIAG]",
+                "OIS_OFF_NOT_CONFIRMED source=$source lens=${lens.identityKey} " +
+                    "capabilityAdvertised=${lens.supportsOis} actual=${actualOis ?: "UNREPORTED"} " +
+                    "requested=OFF. Camera HAL may be ignoring the OIS override."
+            )
+        }
+    }
 
     fun isNativePhysicalSessionActive(): Boolean = synchronized(sessionLock) {
         yuvDevice != null && yuvPrimarySession != null
@@ -199,6 +245,7 @@ class Camera2SpecialCapture(private val context: Context) {
         includeYuvInRepeatingRequest: Boolean = true,
         useRecordTemplate: Boolean = true,
         videoStabilizationEnabled: Boolean = false,
+        forceOisOffForEisPlus: Boolean = false,
         initialZoomRatio: Float = 1.0f,
         standbyLens: DetectedLensInfo? = null,
         standbyYuvWidth: Int? = null,
@@ -277,6 +324,16 @@ class Camera2SpecialCapture(private val context: Context) {
         // Each native preview surface has its own sensor transform; YUV frames keep their
         // own rotation hint. Different rear sensor mounting orientations are supported.
         val effectiveStandby = requestedStandby
+        Log.i(
+            "[EIS_DIAG]",
+            "CAMERA2_CONFIG mode=PRIMARY lens=${lens.identityKey} cameraId=$openCameraId " +
+                "physicalRouting=$usePhysicalRouting halEisRequested=$videoStabilizationEnabled " +
+                "halEisSupported=${lens.supportsVideoStabilization} halEisWillBe=${if (videoStabilizationEnabled && lens.supportsVideoStabilization) "ON" else "OFF"} " +
+                "oisSupported=${lens.supportsOis} forceOisOffForEisPlus=$forceOisOffForEisPlus " +
+                "oisWillBe=${if (forceOisOffForEisPlus || videoStabilizationEnabled) "OFF" else "ON"} " +
+                "template=${if (useRecordTemplate) "RECORD" else "PREVIEW"} fps=$targetFps " +
+                "sensorOrientation=$sensorOrientation rotationHint=$rotHint standby=${effectiveStandby?.identityKey ?: "none"}"
+        )
 
         val reader = if (includeYuvOutput) {
             ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
@@ -333,6 +390,10 @@ class Camera2SpecialCapture(private val context: Context) {
             nativeYuvIncludeYuvInRepeatingRequest = includeYuvInRepeatingRequest
             nativeYuvUseRecordTemplate = useRecordTemplate
             nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
+            nativeYuvForceOisOffForEisPlus = forceOisOffForEisPlus
+            lastDiagResultLensKey = null
+            lastDiagResultEisMode = null
+            lastDiagResultOisMode = null
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
             activeYuvRotHint = rotHint
@@ -418,6 +479,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         targetFps = targetFps,
                         initialZoomRatio = initialZoomRatio,
                         useRecordTemplate = useRecordTemplate,
+                        forceOisOffForEisPlus = forceOisOffForEisPlus,
                         onReady = {
                             synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
                             onStandbyReady?.invoke()
@@ -516,6 +578,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
                                         useRecordTemplate = useRecordTemplate,
                                         videoStabilizationEnabled = videoStabilizationEnabled,
+                                        forceOisOffForEisPlus = forceOisOffForEisPlus,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
@@ -548,6 +611,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
                                         useRecordTemplate = useRecordTemplate,
                                         videoStabilizationEnabled = videoStabilizationEnabled,
+                                        forceOisOffForEisPlus = forceOisOffForEisPlus,
                                         targetFps = targetFps,
                                         handler = handler,
                                         requestedPhysicalId = null,
@@ -710,6 +774,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val standbyPreviewSurface: Surface?
         val useRecordTemplate: Boolean
         val videoStabilizationEnabled: Boolean
+        val forceOisOffForEisPlus: Boolean
         val fps: Int
         synchronized(sessionLock) {
             val selectedStandby = yuvStandbyLens != null &&
@@ -729,6 +794,7 @@ class Camera2SpecialCapture(private val context: Context) {
             standbyPreviewSurface = yuvStandbyPreviewSurface?.takeUnless { yuvStandbyUsesSeparateDevice }
             useRecordTemplate = nativeYuvUseRecordTemplate
             videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
+            forceOisOffForEisPlus = nativeYuvForceOisOffForEisPlus
             fps = yuvTargetFps
         }
 
@@ -811,6 +877,16 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (videoStabilizationEnabled) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                     else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                 )
+                if (lens.supportsOis || forceOisOffForEisPlus) {
+                    set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        if (forceOisOffForEisPlus || videoStabilizationEnabled) {
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                        } else {
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        }
+                    )
+                }
                 set(
                     CaptureRequest.FLASH_MODE,
                     if (lastNativeTorchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
@@ -836,7 +912,12 @@ class Camera2SpecialCapture(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    fun applyNativeControls(evIndex: Int, torchOn: Boolean, zoomRatio: Float = 1.0f): Boolean {
+    fun applyNativeControls(
+        evIndex: Int,
+        torchOn: Boolean,
+        zoomRatio: Float = 1.0f,
+        forceOisOffForEisPlusOverride: Boolean? = null
+    ): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
         val yuvSurface: Surface?
@@ -848,9 +929,13 @@ class Camera2SpecialCapture(private val context: Context) {
         val lens: DetectedLensInfo
         val useRecordTemplate: Boolean
         val videoStabilizationEnabled: Boolean
+        val forceOisOffForEisPlus: Boolean
         val afRegion: android.hardware.camera2.params.MeteringRectangle?
         val aeRegion: android.hardware.camera2.params.MeteringRectangle?
         synchronized(sessionLock) {
+            forceOisOffForEisPlusOverride?.let {
+                nativeYuvForceOisOffForEisPlus = it
+            }
             val selectedStandby = yuvStandbyLens != null &&
                 activeYuvInputIdentity == yuvStandbyLens?.identityKey
             val separateStandbyActive = selectedStandby && yuvStandbyUsesSeparateDevice
@@ -858,6 +943,7 @@ class Camera2SpecialCapture(private val context: Context) {
             session = yuvSession ?: return false
             useRecordTemplate = nativeYuvUseRecordTemplate
             videoStabilizationEnabled = nativeYuvVideoStabilizationEnabled
+            forceOisOffForEisPlus = nativeYuvForceOisOffForEisPlus
             yuvSurface = if (nativeYuvIncludeYuvInRepeatingRequest) {
                 (if (separateStandbyActive) yuvStandbyReader else yuvReader)
                     ?.surface?.takeIf { it.isValid }
@@ -911,11 +997,14 @@ class Camera2SpecialCapture(private val context: Context) {
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                     }
                 )
-                if (lens.supportsOis) {
+                if (lens.supportsOis || forceOisOffForEisPlus) {
                     set(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        if (applyHalEis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                        else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        if (forceOisOffForEisPlus || applyHalEis) {
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                        } else {
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        }
                     )
                 }
                 applyZoomToRequest(this, lens, zoomRatio)
@@ -924,7 +1013,25 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
                 )
             }
-            session.setRepeatingRequest(req.build(), null, handler)
+            session.setRepeatingRequest(
+                req.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        logEisCaptureResult(
+                            result = result,
+                            lens = lens,
+                            source = "LIVE_CONTROLS",
+                            halEisRequested = videoStabilizationEnabled,
+                            forceOisOff = forceOisOffForEisPlus
+                        )
+                    }
+                },
+                handler
+            )
             true
         }.onFailure {
             Log.w(yuvTag, "Failed applying live Camera2 controls", it)
@@ -993,6 +1100,7 @@ class Camera2SpecialCapture(private val context: Context) {
         targetFps: Int,
         initialZoomRatio: Float,
         useRecordTemplate: Boolean,
+        forceOisOffForEisPlus: Boolean,
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1081,6 +1189,16 @@ class Camera2SpecialCapture(private val context: Context) {
                                                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                                                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                                             )
+                                            if (lens.supportsOis || forceOisOffForEisPlus) {
+                                                set(
+                                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                                    if (forceOisOffForEisPlus) {
+                                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                                                    } else {
+                                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                                                    }
+                                                )
+                                            }
                                         }.build()
                                         session.setRepeatingRequest(request, null, handler)
                                         if (reader == null) {
@@ -1184,6 +1302,7 @@ class Camera2SpecialCapture(private val context: Context) {
         includeYuvInRepeatingRequest: Boolean,
         useRecordTemplate: Boolean,
         videoStabilizationEnabled: Boolean,
+        forceOisOffForEisPlus: Boolean,
         targetFps: Int,
         handler: Handler,
         requestedPhysicalId: String?,
@@ -1260,11 +1379,14 @@ class Camera2SpecialCapture(private val context: Context) {
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                         }
                     )
-                    if (lens.supportsOis) {
+                    if (lens.supportsOis || forceOisOffForEisPlus) {
                         set(
                             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                            if (applyHalEis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                            else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                            if (forceOisOffForEisPlus || applyHalEis) {
+                                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                            } else {
+                                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                            }
                         )
                     }
                     // Start the first repeating request at the requested zoom. This matters
@@ -1283,6 +1405,13 @@ class Camera2SpecialCapture(private val context: Context) {
                             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
                                 if (expNs > 0L) lastCapturedExposureTimeNs = expNs
                             }
+                            logEisCaptureResult(
+                                result = result,
+                                lens = lens,
+                                source = "INITIAL_REPEATING",
+                                halEisRequested = videoStabilizationEnabled,
+                                forceOisOff = forceOisOffForEisPlus
+                            )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                                 if (phys != null && phys != lastPhysReported) {
@@ -1392,6 +1521,7 @@ class Camera2SpecialCapture(private val context: Context) {
             nativeYuvIncludeYuvInRepeatingRequest = true
             nativeYuvUseRecordTemplate = true
             nativeYuvVideoStabilizationEnabled = false
+            nativeYuvForceOisOffForEisPlus = false
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
         }

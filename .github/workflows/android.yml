@@ -47,6 +47,7 @@ jobs:
             --tests com.example.camera.PreviewTransformMathTest \
             --tests com.example.camera.VideoPipelinePerfTest \
             --tests com.example.camera.GyroMotionMathTest \
+            --tests com.example.camera.EisStabilizerEngineTest \
             --tests com.example.camera.VideoTextureUnitsTest \
             --tests com.example.camera.PortraitMaskMathTest \
             --tests com.example.camera.PortraitAssetsTest \

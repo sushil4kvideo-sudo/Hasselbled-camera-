@@ -87,6 +87,17 @@ internal class EisClockSynchronizer(
     private var unknownEpochOffsetNs: Long? = null
     private var minLatencyAnchorNs: Long = Long.MAX_VALUE
     private var framesSinceReset: Int = 0
+    private var realtimeFastPathCount = 0L
+    private var bridgedFrameCount = 0L
+    private var realtimeSanityFallbackCount = 0L
+    private var invalidCameraTimestampCount = 0L
+    private var rebaseCount = 0L
+    private var lastMappingMode = "NOT_MAPPED"
+    private var lastImageTimestampNs = 0L
+    private var lastIngestRealtimeNs = 0L
+    private var lastMappedTimestampNs = 0L
+    private var lastOffsetNs = 0L
+    private var lastCameraToIngestMs = 0f
 
     val isRealtimeSource: Boolean get() = timestampSourceRealtime
 
@@ -106,7 +117,27 @@ internal class EisClockSynchronizer(
             unknownEpochOffsetNs = null
             minLatencyAnchorNs = Long.MAX_VALUE
             framesSinceReset = 0
+            realtimeFastPathCount = 0L
+            bridgedFrameCount = 0L
+            realtimeSanityFallbackCount = 0L
+            invalidCameraTimestampCount = 0L
+            rebaseCount = 0L
+            lastMappingMode = "RESET"
+            lastImageTimestampNs = 0L
+            lastIngestRealtimeNs = 0L
+            lastMappedTimestampNs = 0L
+            lastOffsetNs = 0L
+            lastCameraToIngestMs = 0f
         }
+    }
+
+    fun diagnosticSummary(): String = synchronized(lock) {
+        "requestedSource=${if (timestampSourceRealtime) "REALTIME" else "UNKNOWN"} " +
+            "lastMode=$lastMappingMode realtime=$realtimeFastPathCount bridged=$bridgedFrameCount " +
+            "sanityFallback=$realtimeSanityFallbackCount invalidTs=$invalidCameraTimestampCount rebases=$rebaseCount " +
+            "lastCameraTs=$lastImageTimestampNs lastMappedNs=$lastMappedTimestampNs " +
+            "lastIngestNs=$lastIngestRealtimeNs offsetMs=${"%.3f".format(java.util.Locale.US, lastOffsetNs / 1_000_000.0)} " +
+            "estimatedHalCallbackLatencyMs=${"%.3f".format(java.util.Locale.US, lastCameraToIngestMs)}"
     }
 
     /**
@@ -119,15 +150,35 @@ internal class EisClockSynchronizer(
         realtimeAtIngestNs: Long,
         exposureTimeNs: Long = 0L
     ): Long {
-        if (imageTimestampNs <= 0L) return realtimeAtIngestNs
+        if (imageTimestampNs <= 0L) {
+            synchronized(lock) {
+                invalidCameraTimestampCount++
+                lastMappingMode = "INVALID_CAMERA_TS_USING_INGEST"
+                lastImageTimestampNs = imageTimestampNs
+                lastIngestRealtimeNs = realtimeAtIngestNs
+                lastMappedTimestampNs = realtimeAtIngestNs
+                lastOffsetNs = 0L
+                lastCameraToIngestMs = 0f
+            }
+            return realtimeAtIngestNs
+        }
         val exposureHalfNs = if (exposureTimeNs in 1L..50_000_000L) exposureTimeNs / 2L else 0L
         synchronized(lock) {
+            lastImageTimestampNs = imageTimestampNs
+            lastIngestRealtimeNs = realtimeAtIngestNs
             if (timestampSourceRealtime) {
                 // Verify clock sanity: if a buggy HAL claims REALTIME but uses a totally unrelated
                 // epoch (>5s away from elapsedRealtimeNanos), fall back cleanly to bridged mode.
                 val diff = realtimeAtIngestNs - imageTimestampNs
                 if (diff in -500_000_000L..5_000_000_000L) {
-                    return imageTimestampNs + exposureHalfNs
+                    realtimeFastPathCount++
+                    lastMappingMode = "REALTIME"
+                    lastMappedTimestampNs = imageTimestampNs + exposureHalfNs
+                    lastOffsetNs = exposureHalfNs
+                    lastCameraToIngestMs = diff / 1_000_000f
+                    return lastMappedTimestampNs
+                } else {
+                    realtimeSanityFallbackCount++
                 }
             }
 
@@ -138,6 +189,7 @@ internal class EisClockSynchronizer(
                 abs(currentMapped - realtimeAtIngestNs) > 250_000_000L
 
             val chosenOffset = if (needsRebase) {
+                rebaseCount++
                 minLatencyAnchorNs = candidateOffset
                 framesSinceReset = 1
                 candidateOffset
@@ -157,7 +209,15 @@ internal class EisClockSynchronizer(
                 effective
             }
             unknownEpochOffsetNs = chosenOffset
-            return imageTimestampNs + chosenOffset + exposureHalfNs
+            bridgedFrameCount++
+            lastMappingMode = if (timestampSourceRealtime) "REALTIME_SANITY_BRIDGED" else "BRIDGED"
+            lastOffsetNs = chosenOffset + exposureHalfNs
+            lastMappedTimestampNs = imageTimestampNs + chosenOffset + exposureHalfNs
+            // Estimate callback latency in the mapped elapsed-realtime domain. Raw camera
+            // timestamps cannot be directly subtracted from elapsedRealtime when epochs differ.
+            lastCameraToIngestMs =
+                (realtimeAtIngestNs - (imageTimestampNs + chosenOffset)) / 1_000_000f
+            return lastMappedTimestampNs
         }
     }
 }
@@ -204,6 +264,18 @@ internal class EisStabilizerEngine {
         private set
     var lastFrameGapMs: Float = 0f
         private set
+    var lastUpdateReason: String = "RESET"
+        private set
+    var lastInputTimestampNs: Long = 0L
+        private set
+    var lastIntegratedDeltaX: Double = 0.0
+        private set
+    var lastIntegratedDeltaY: Double = 0.0
+        private set
+    var lastIntegratedDeltaZ: Double = 0.0
+        private set
+    var lastIntegratedAngularSpeedRadPerSec: Float = 0f
+        private set
 
     fun reset() {
         qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
@@ -217,6 +289,12 @@ internal class EisStabilizerEngine {
         integratedFrames = 0L
         heldFrames = 0L
         lastFrameGapMs = 0f
+        lastUpdateReason = "RESET"
+        lastInputTimestampNs = 0L
+        lastIntegratedDeltaX = 0.0
+        lastIntegratedDeltaY = 0.0
+        lastIntegratedDeltaZ = 0.0
+        lastIntegratedAngularSpeedRadPerSec = 0f
         outputTransform.setIdentity()
     }
 
@@ -225,10 +303,17 @@ internal class EisStabilizerEngine {
      * or snaps instantly when [immediate] is true).
      */
     fun updateDisabled(immediate: Boolean = false): EisFrameTransform {
+        lastUpdateReason = "DISABLED"
+        lastInputTimestampNs = 0L
+        lastIntegratedDeltaX = 0.0
+        lastIntegratedDeltaY = 0.0
+        lastIntegratedDeltaZ = 0.0
+        lastIntegratedAngularSpeedRadPerSec = 0f
         if (immediate || (abs(lastOffsetU) < 1e-4f && abs(lastOffsetV) < 1e-4f &&
                 abs(lastRollRad) < 1e-4f && currentCropZoom <= 1.001f)
         ) {
             reset()
+            lastUpdateReason = "DISABLED"
             return outputTransform
         }
         // Smooth exit over ~6 frames so toggling EIS off never causes a jarring jump.
@@ -270,7 +355,15 @@ internal class EisStabilizerEngine {
             .coerceAtLeast(1f)
 
         val prevNs = lastTimestampNs
-        if (prevNs <= 0L || motionTimestampNs <= prevNs) {
+        lastInputTimestampNs = motionTimestampNs
+        if (prevNs <= 0L) {
+            lastUpdateReason = "WAITING_FOR_SECOND_CAMERA_FRAME"
+            lastTimestampNs = motionTimestampNs
+            // First frame: stay smoothly at current crop/offset without jumping.
+            return applyHeldTransform(w, h, config, rampTowardBaseCrop = false)
+        }
+        if (motionTimestampNs <= prevNs) {
+            lastUpdateReason = "CAMERA_TIMESTAMP_NOT_MONOTONIC"
             lastTimestampNs = motionTimestampNs
             // First frame: stay smoothly at current crop/offset without jumping.
             return applyHeldTransform(w, h, config, rampTowardBaseCrop = false)
@@ -279,6 +372,7 @@ internal class EisStabilizerEngine {
         val dtNs = motionTimestampNs - prevNs
         lastFrameGapMs = dtNs / 1_000_000f
         if (dtNs > config.maxFrameDeltaNs) {
+            lastUpdateReason = "CAMERA_FRAME_GAP_EXCEEDED_LIMIT"
             // Long pause/stall: reset orientation accumulator gently, decay offset smoothly.
             lastTimestampNs = motionTimestampNs
             qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
@@ -293,6 +387,7 @@ internal class EisStabilizerEngine {
         lastTimestampNs = motionTimestampNs
 
         if (!ok) {
+            lastUpdateReason = "GYRO_SAMPLES_DO_NOT_COVER_CAMERA_FRAME_INTERVAL"
             // Brief delayed gyro batch or dropped sensor sample: HOLD & gently decay
             // instead of snapping offset to (0,0) and pumping zoom 1.08x <-> 1.00x!
             return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
@@ -303,11 +398,17 @@ internal class EisStabilizerEngine {
         var ry = deltaAngleScratch[1]
         var rz = deltaAngleScratch[2]
         if (!rx.isFinite() || !ry.isFinite() || !rz.isFinite()) {
+            lastUpdateReason = "NON_FINITE_GYRO_INTEGRAL"
             return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
         }
 
         val angMag = sqrt(rx * rx + ry * ry + rz * rz)
         val angSpeedRadPerSec = angMag / dtSec
+        lastIntegratedDeltaX = rx
+        lastIntegratedDeltaY = ry
+        lastIntegratedDeltaZ = rz
+        lastIntegratedAngularSpeedRadPerSec = angSpeedRadPerSec.toFloat()
+        lastUpdateReason = "GYRO_INTERVAL_INTEGRATED"
 
         // Suppress tiny sensor thermal bias when camera is stationary.
         if (angSpeedRadPerSec < config.deadzoneRadPerSec) {
