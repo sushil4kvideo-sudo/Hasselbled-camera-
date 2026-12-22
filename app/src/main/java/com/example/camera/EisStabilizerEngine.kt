@@ -204,6 +204,18 @@ internal class EisStabilizerEngine {
         private set
     var lastFrameGapMs: Float = 0f
         private set
+    var lastUpdateReason: String = "RESET"
+        private set
+    var lastInputTimestampNs: Long = 0L
+        private set
+    var lastIntegratedDeltaX: Double = 0.0
+        private set
+    var lastIntegratedDeltaY: Double = 0.0
+        private set
+    var lastIntegratedDeltaZ: Double = 0.0
+        private set
+    var lastIntegratedAngularSpeedRadPerSec: Float = 0f
+        private set
 
     fun reset() {
         qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
@@ -217,6 +229,12 @@ internal class EisStabilizerEngine {
         integratedFrames = 0L
         heldFrames = 0L
         lastFrameGapMs = 0f
+        lastUpdateReason = "RESET"
+        lastInputTimestampNs = 0L
+        lastIntegratedDeltaX = 0.0
+        lastIntegratedDeltaY = 0.0
+        lastIntegratedDeltaZ = 0.0
+        lastIntegratedAngularSpeedRadPerSec = 0f
         outputTransform.setIdentity()
     }
 
@@ -225,6 +243,12 @@ internal class EisStabilizerEngine {
      * or snaps instantly when [immediate] is true).
      */
     fun updateDisabled(immediate: Boolean = false): EisFrameTransform {
+        lastUpdateReason = "DISABLED"
+        lastInputTimestampNs = 0L
+        lastIntegratedDeltaX = 0.0
+        lastIntegratedDeltaY = 0.0
+        lastIntegratedDeltaZ = 0.0
+        lastIntegratedAngularSpeedRadPerSec = 0f
         if (immediate || (abs(lastOffsetU) < 1e-4f && abs(lastOffsetV) < 1e-4f &&
                 abs(lastRollRad) < 1e-4f && currentCropZoom <= 1.001f)
         ) {
@@ -270,7 +294,15 @@ internal class EisStabilizerEngine {
             .coerceAtLeast(1f)
 
         val prevNs = lastTimestampNs
-        if (prevNs <= 0L || motionTimestampNs <= prevNs) {
+        lastInputTimestampNs = motionTimestampNs
+        if (prevNs <= 0L) {
+            lastUpdateReason = "WAITING_FOR_SECOND_CAMERA_FRAME"
+            lastTimestampNs = motionTimestampNs
+            // First frame: stay smoothly at current crop/offset without jumping.
+            return applyHeldTransform(w, h, config, rampTowardBaseCrop = false)
+        }
+        if (motionTimestampNs <= prevNs) {
+            lastUpdateReason = "CAMERA_TIMESTAMP_NOT_MONOTONIC"
             lastTimestampNs = motionTimestampNs
             // First frame: stay smoothly at current crop/offset without jumping.
             return applyHeldTransform(w, h, config, rampTowardBaseCrop = false)
@@ -279,6 +311,7 @@ internal class EisStabilizerEngine {
         val dtNs = motionTimestampNs - prevNs
         lastFrameGapMs = dtNs / 1_000_000f
         if (dtNs > config.maxFrameDeltaNs) {
+            lastUpdateReason = "CAMERA_FRAME_GAP_EXCEEDED_LIMIT"
             // Long pause/stall: reset orientation accumulator gently, decay offset smoothly.
             lastTimestampNs = motionTimestampNs
             qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
@@ -293,6 +326,7 @@ internal class EisStabilizerEngine {
         lastTimestampNs = motionTimestampNs
 
         if (!ok) {
+            lastUpdateReason = "GYRO_SAMPLES_DO_NOT_COVER_CAMERA_FRAME_INTERVAL"
             // Brief delayed gyro batch or dropped sensor sample: HOLD & gently decay
             // instead of snapping offset to (0,0) and pumping zoom 1.08x <-> 1.00x!
             return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
@@ -303,11 +337,17 @@ internal class EisStabilizerEngine {
         var ry = deltaAngleScratch[1]
         var rz = deltaAngleScratch[2]
         if (!rx.isFinite() || !ry.isFinite() || !rz.isFinite()) {
+            lastUpdateReason = "NON_FINITE_GYRO_INTEGRAL"
             return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
         }
 
         val angMag = sqrt(rx * rx + ry * ry + rz * rz)
         val angSpeedRadPerSec = angMag / dtSec
+        lastIntegratedDeltaX = rx
+        lastIntegratedDeltaY = ry
+        lastIntegratedDeltaZ = rz
+        lastIntegratedAngularSpeedRadPerSec = angSpeedRadPerSec.toFloat()
+        lastUpdateReason = "GYRO_INTERVAL_INTEGRATED"
 
         // Suppress tiny sensor thermal bias when camera is stationary.
         if (angSpeedRadPerSec < config.deadzoneRadPerSec) {
