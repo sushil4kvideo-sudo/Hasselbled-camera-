@@ -4881,8 +4881,25 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        val instantPreviewLens = activeNativeRearLens ?: latestYuvPreviewLens
+        val useInstantEisPreviewHandoff =
+            state.isVideoActive &&
+                !state.isFrontCamera &&
+                state.settings.videoStabilization &&
+                state.settings.instantLensSwitchEnabled &&
+                usingNativeCam2Session &&
+                specialCapture.isInstantYuvInputReady() &&
+                instantPreviewLens?.let {
+                    latestInstantLensPreviewView?.isFrameReady(it.lensType == LensType.ULTRA_WIDE) == true
+                } == true
+
         if (yuvVideoPipeline.isPreviewing) {
             if (isSwitchingYuvPreviewToRecord) return
+            if (useInstantEisPreviewHandoff) {
+                // Keep the warmed native preview visible while the preview-only EGL context
+                // is replaced by the recording renderer. Never expose a blank transition frame.
+                latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+            }
             isSwitchingYuvPreviewToRecord = true
             yuvVideoPipeline.stopPreview {
                 scope.launch {
@@ -4973,6 +4990,10 @@ class CameraEngine(private val context: Context) {
         }
 
         usingYuvVideoRecording = true
+        if (useInstantEisPreviewHandoff) {
+            yuvPreviewEisStableFrameReady = false
+            latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+        }
         activeYuvRecordingFps = targetFps
         activeYuvRecordingOutputWidth = targetW
         activeYuvRecordingOutputHeight = targetH
@@ -5080,6 +5101,10 @@ class CameraEngine(private val context: Context) {
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
                 dispatchCapsUpdate()
             },
+            onFirstStabilizedFrame = {
+                yuvPreviewEisStableFrameReady = true
+                maybeHideInstantPreviewAfterStableEisFrame()
+            },
             onReady = {
                 scope.launch {
                     if (needNativePhysicalSession && targetLens != null && specialCapture.isNativePhysicalSessionActive()) {
@@ -5091,6 +5116,7 @@ class CameraEngine(private val context: Context) {
                         )
                         usingNativeCam2Session = true
                         activeNativeRearLens = targetLens
+                        maybeHideInstantPreviewAfterStableEisFrame()
                         onStarted()
                     } else if (needNativePhysicalSession && targetLens != null) {
                         specialCapture.stopNativeYuvVideoSession()
@@ -5130,6 +5156,7 @@ class CameraEngine(private val context: Context) {
                                 onStarted = {
                                     usingNativeCam2Session = true
                                     activeNativeRearLens = targetLens
+                                    maybeHideInstantPreviewAfterStableEisFrame()
                                     onStarted()
                                 },
                                 onError = { err ->
@@ -5189,6 +5216,9 @@ class CameraEngine(private val context: Context) {
             },
             onError = { err ->
                 usingYuvVideoRecording = false
+                if (useInstantEisPreviewHandoff) {
+                    latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+                }
                 lastVideoPipelineStatus = "ERROR: $err"
                 Log.e(yuvTag, "YUV video recording failed: $err")
                 dispatchCapsUpdate()
