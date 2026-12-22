@@ -40,9 +40,9 @@ class AeFpsRangeSelectorTest {
     }
 
     @Test
-    fun videoNrAndEdgeModeSelection_matchesCameraXBaseline() {
+    fun videoNrAndEdgeModeSelection_prefersNaturalHardwareFastModes() {
         assertEquals(
-            CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL,
+            CaptureRequest.NOISE_REDUCTION_MODE_FAST,
             AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
                 intArrayOf(
                     CaptureRequest.NOISE_REDUCTION_MODE_OFF,
@@ -53,21 +53,30 @@ class AeFpsRangeSelectorTest {
             )
         )
         assertEquals(
-            CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
             AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
                 intArrayOf(
-                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
-                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL,
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                 )
             )
         )
         assertEquals(
-            CaptureRequest.EDGE_MODE_OFF,
+            CaptureRequest.EDGE_MODE_FAST,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(
                 intArrayOf(
                     CaptureRequest.EDGE_MODE_FAST,
                     CaptureRequest.EDGE_MODE_HIGH_QUALITY,
                     CaptureRequest.EDGE_MODE_OFF
+                )
+            )
+        )
+        assertEquals(
+            CaptureRequest.EDGE_MODE_HIGH_QUALITY,
+            AeFpsRangeSelector.chooseBestVideoEdgeMode(
+                intArrayOf(
+                    CaptureRequest.EDGE_MODE_OFF,
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
                 )
             )
         )

@@ -415,21 +415,6 @@ fun CameraScreen(
         }
     }
 
-    // Video NR and sharpness are real-time GPU shader controls; update them without
-    // rebinding Camera2 or restarting an active MediaCodec/MediaMuxer recording.
-    LaunchedEffect(
-        hasCameraPermission,
-        state.settings.videoNoiseReductionLevel,
-        state.settings.videoSharpnessLevel
-    ) {
-        if (hasCameraPermission) {
-            cameraEngine.updateVideoImageQualitySettings(
-                state.settings.videoNoiseReductionLevel,
-                state.settings.videoSharpnessLevel
-            )
-        }
-    }
-
     // Experimental ~5 FPS on-device AI Auto Exposure loop (Video modes only).
     LaunchedEffect(
         hasCameraPermission,

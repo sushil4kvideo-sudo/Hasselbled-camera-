@@ -100,28 +100,31 @@ object AeFpsRangeSelector {
     }
 
     /**
-     * Keeps HAL noise reduction minimal during video recording so the GPU resolution-scaled
-     * denoiser acts as the single clean NR stage (matching CameraX 1080p behavior on 4K Camera2).
+     * Prefers the hardware ISP's natural FAST video noise reduction mode so real-time
+     * video keeps original texture and full frame rate without custom GPU denoise overhead.
      */
     fun chooseBestVideoNoiseReductionMode(availableModes: IntArray?): Int? {
         if (availableModes == null || availableModes.isEmpty()) return null
         return when {
-            CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableModes ->
-                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             CaptureRequest.NOISE_REDUCTION_MODE_FAST in availableModes ->
                 CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY in availableModes ->
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableModes ->
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             CaptureRequest.NOISE_REDUCTION_MODE_OFF in availableModes ->
                 CaptureRequest.NOISE_REDUCTION_MODE_OFF
             else -> availableModes.first()
         }
     }
 
-    /** Disables HAL edge over-sharpening during video recording to match CameraX 1080p behavior. */
+    /** Prefers the hardware ISP's natural FAST video edge mode instead of forcing OFF. */
     fun chooseBestVideoEdgeMode(availableModes: IntArray?): Int? {
         if (availableModes == null || availableModes.isEmpty()) return null
         return when {
-            CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
             CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
+            CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+            CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
             else -> availableModes.first()
         }
     }
@@ -144,8 +147,7 @@ class Camera2SpecialCapture(private val context: Context) {
 
     /**
      * Applies consistent video recording AE target FPS range, capture intent, antibanding,
-     * and minimal HAL NR/edge modes so 4K native Camera2 matches 1080p CameraX behavior without
-     * silently dropping 30 FPS to 24 FPS or double-processing noise reduction.
+     * and natural hardware ISP NR/edge modes for 4K/1080p Camera2 video sessions.
      */
     private fun applyVideoRecordRequestOptions(
         builder: CaptureRequest.Builder,

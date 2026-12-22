@@ -193,9 +193,6 @@ data class CameraSettings(
     val videoStabilization: Boolean = true,
     val recordAudio: Boolean = true,
     val hapticFeedback: Boolean = true,
-    // Real-time YUV video image quality controls: 0=Off, 1=Low, 2=Standard, 3=High, 4=Maximum.
-    val videoNoiseReductionLevel: Int = 2,
-    val videoSharpnessLevel: Int = 1,
     // Keep the alternate rear ultra-wide/main sensor streaming for instant Photo and Video handoff when hardware permits.
     val instantLensSwitchEnabled: Boolean = true,
     val uiScalePercent: Int = 100,
@@ -319,7 +316,7 @@ data class CameraUiState(
     val videoResolution: VideoResolution = VideoResolution.RES_1080P,
     val videoFrameRate: VideoFrameRate = VideoFrameRate.FPS_30,
     val timeLapseIntervalSec: Double = 1.0,
-    val lowLightVideoBoost: Boolean = true,
+    val lowLightVideoBoost: Boolean = false,
     val portraitBlurLevel: Float = 0.55f,
     val nightBurstFrames: Int = 5,
     val nightTripodMode: Boolean = false,

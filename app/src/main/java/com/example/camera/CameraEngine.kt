@@ -453,11 +453,6 @@ class CameraEngine(private val context: Context) {
         }
     }
 
-    /** Apply Video NR and sharpness live to both the preview and active recording shader. */
-    fun updateVideoImageQualitySettings(noiseReductionLevel: Int, sharpnessLevel: Int) {
-        yuvVideoPipeline.updateVideoImageQualitySettings(noiseReductionLevel, sharpnessLevel)
-    }
-
     /** Returns a stable per-lens identifier for learned AI Auto Exposure profiles. */
     fun activeLensKeyForAiAe(state: CameraUiState? = latestCameraUiState): String {
         val s = state ?: return "rear_main"
@@ -2648,8 +2643,6 @@ class CameraEngine(private val context: Context) {
             initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
-            videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
-            videoSharpnessLevel = state.settings.videoSharpnessLevel,
             bokehStyle = state.activePortraitBokehStyle,
             onReady = onReady,
             onError = onError
@@ -3381,16 +3374,17 @@ class CameraEngine(private val context: Context) {
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
             )
-            // Keep HAL NR/edge minimal so the user's selected GPU Video NR and Sharpness
-            // levels control the actual image output cleanly without double-processing.
-            builder.setCaptureRequestOption(
-                CaptureRequest.NOISE_REDUCTION_MODE,
-                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-            )
-            builder.setCaptureRequestOption(
-                CaptureRequest.EDGE_MODE,
-                CaptureRequest.EDGE_MODE_OFF
-            )
+            val lensChars = activeLens?.let { l ->
+                val lookupId = l.physicalId ?: l.cameraId
+                runCatching { cm.getCameraCharacteristics(lookupId) }.getOrNull()
+                    ?: runCatching { cm.getCameraCharacteristics(l.cameraId) }.getOrNull()
+            }
+            AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
+                lensChars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            )?.let { builder.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+            AeFpsRangeSelector.chooseBestVideoEdgeMode(
+                lensChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+            )?.let { builder.setCaptureRequestOption(CaptureRequest.EDGE_MODE, it) }
         }
 
         runCatching { c2Control.setCaptureRequestOptions(builder.build()) }
@@ -5381,8 +5375,6 @@ class CameraEngine(private val context: Context) {
             initialZoomRatio = state.zoomRatio,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
-            videoNoiseReductionLevel = state.settings.videoNoiseReductionLevel,
-            videoSharpnessLevel = state.settings.videoSharpnessLevel,
             bokehStyle = state.activePortraitBokehStyle,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
