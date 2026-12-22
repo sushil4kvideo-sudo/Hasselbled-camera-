@@ -251,6 +251,9 @@ class CameraEngine(private val context: Context) {
                 _instantNativePreviewVisible.value = false
             }
         }
+        view.onLensTransitionFinished = {
+            maybeHideInstantPreviewAfterStableEisFrame()
+        }
         view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
     }
 
