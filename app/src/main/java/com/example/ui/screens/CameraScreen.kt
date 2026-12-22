@@ -1055,6 +1055,7 @@ private fun CameraMainViewport(
 
         val instantSessionReady = latestState.settings.instantLensSwitchEnabled &&
             cameraEngine.isInstantLensSessionReady()
+        if (latestState.isRecording && !instantSessionReady) return
 
         if (canPreZoomOnSource) {
             // 0.7x -> 1x: first animate the currently active ultra-wide sensor to
