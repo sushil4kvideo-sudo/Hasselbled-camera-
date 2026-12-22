@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -379,6 +380,27 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     @Volatile private var registeredDelayLabel = "none"
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
+
+    // Updated under [lock]. String formatting is done only when a diagnostic snapshot is requested.
+    private var sensorEventsReceived = 0L
+    private var sensorEventsNonFinite = 0L
+    private var sensorEventsOutOfOrder = 0L
+    private var maxObservedSampleGapNs = 0L
+    private var lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+    private var integrationRequests = 0L
+    private var integrationSuccesses = 0L
+    private var integrationFailures = 0L
+    private var integrationNoSamples = 0L
+    private var integrationMissingLeadingSample = 0L
+    private var integrationMissingTrailingSample = 0L
+    private var integrationGapFailures = 0L
+    private var integrationInvalidIntervals = 0L
+    private var lastIntegrationResult = "NOT_RUN"
+    private var lastIntegrationFromNs = 0L
+    private var lastIntegrationToNs = 0L
+    private var lastIntegratedDeltaX = 0.0
+    private var lastIntegratedDeltaY = 0.0
+    private var lastIntegratedDeltaZ = 0.0
 
     val sampleCount: Int get() = synchronized(lock) { count }
     val isActive: Boolean get() = active
