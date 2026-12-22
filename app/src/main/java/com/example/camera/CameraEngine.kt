@@ -972,7 +972,8 @@ class CameraEngine(private val context: Context) {
         if (!specialCapture.applyNativeControls(
                 evIndex = evIndex,
                 torchOn = torchOn,
-                zoomRatio = zoom
+                zoomRatio = zoom,
+                forceOisOffForEisPlusOverride = state.settings.videoStabilization && !state.isFrontCamera
             )
         ) {
             // Do not show a destination TextureView if its active Camera2 request was rejected.
@@ -2856,7 +2857,14 @@ class CameraEngine(private val context: Context) {
             lastAppliedEvIdx = evIdx
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
-            if (specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)) {
+            if (specialCapture.applyNativeControls(
+                    evIdx,
+                    torchOn,
+                    state.zoomRatio,
+                    forceOisOffForEisPlusOverride =
+                        state.isVideoActive && state.settings.videoStabilization && !state.isFrontCamera
+                )
+            ) {
                 lastAppliedZoomRatio = state.zoomRatio
             } else {
                 lastAppliedZoomRatio = null
