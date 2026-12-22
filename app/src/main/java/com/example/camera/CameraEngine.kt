@@ -252,7 +252,9 @@ class CameraEngine(private val context: Context) {
     fun setInstantLensPreviewView(view: InstantLensPreviewView) {
         latestInstantLensPreviewView = view
         view.onPreviewFrameAvailable = { isUltraWide ->
-            if (isUltraWide == _instantNativePreviewIsUltraWide.value) {
+            if (isUltraWide == _instantNativePreviewIsUltraWide.value &&
+                latestCameraUiState?.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO
+            ) {
                 _instantNativePreviewVisible.value = true
             }
         }
@@ -342,7 +344,9 @@ class CameraEngine(private val context: Context) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         _instantNativePreviewIsUltraWide.value = isUltraWide
         val view = latestInstantLensPreviewView
-        _instantNativePreviewVisible.value = view?.isFrameReady(isUltraWide) == true
+        _instantNativePreviewVisible.value =
+            latestCameraUiState?.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
+                view?.isFrameReady(isUltraWide) == true
         if (view != null) {
             // The normal selector action runs on the main thread. Flip alpha/Z immediately
             // in that same frame; only marshal when a Camera2 callback invokes this method.
@@ -602,7 +606,10 @@ class CameraEngine(private val context: Context) {
         state: CameraUiState,
         primaryConfig: SupportedVideoConfig
     ): Pair<DetectedLensInfo, SupportedVideoConfig>? {
-        if (!state.settings.instantLensSwitchEnabled || state.isFrontCamera) return null
+        if (!state.settings.instantLensSwitchEnabled ||
+            state.isFrontCamera ||
+            state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+        ) return null
         val standbyType = when (selectedLens.lensType) {
             LensType.ULTRA_WIDE -> LensType.WIDE_MAIN
             LensType.WIDE_MAIN -> LensType.ULTRA_WIDE
@@ -1307,7 +1314,9 @@ class CameraEngine(private val context: Context) {
 
         // Oppo-style handoff: when both YUV readers are already receiving frames, switch the
         // active source/device/session pointers before any teardown or CameraX rebind can run.
-        if (!state.isFrontCamera &&
+        if (state.settings.instantLensSwitchEnabled &&
+            state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
+            !state.isFrontCamera &&
             usingNativeCam2Session &&
             activeNativeRearLens?.identityKey != activeRearLens?.identityKey &&
             activeRearLens != null &&
@@ -2257,7 +2266,11 @@ class CameraEngine(private val context: Context) {
                             onStarted = {
                                 usingNativeCam2Session = true
                                 activeNativeRearLens = lens
-                                setInstantNativePreviewSource(lens)
+                                if (instantStandbyPair != null && state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                                    setInstantNativePreviewSource(lens)
+                                } else {
+                                    _instantNativePreviewVisible.value = false
+                                }
                                 lastLensSwitchError = null
                                 boundLensKey = targetLensKey
                                 boundIsVideo = true

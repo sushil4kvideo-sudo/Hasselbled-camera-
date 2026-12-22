@@ -194,7 +194,7 @@ data class CameraSettings(
     val recordAudio: Boolean = true,
     val hapticFeedback: Boolean = true,
     // Keep the alternate rear ultra-wide/main sensor streaming for instant Photo and Video handoff when hardware permits.
-    val instantLensSwitchEnabled: Boolean = true,
+    val instantLensSwitchEnabled: Boolean = false,
     val uiScalePercent: Int = 100,
     // Pro Video LOG / 10-bit HEVC / BT.2020 settings
     val proVideoLogProfile: String = LogProfile.OFF.name,

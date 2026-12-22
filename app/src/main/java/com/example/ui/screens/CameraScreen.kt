@@ -1456,20 +1456,23 @@ private fun CameraMainViewport(
                                     alpha = previewHandoffAlpha
                                 }
                             )
-                            // Both native sensor TextureViews stay mounted and streaming. The
-                            // inactive one is transparent; a lens tap only flips its alpha/z order.
-                            AndroidView(
-                                factory = {
-                                    (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
-                                    instantLensPreviewView
-                                },
-                                update = {
-                                    it.setActiveUltraWide(instantNativePreviewIsUltraWide)
-                                },
-                                // Keep the parent drawn from the first frame. Each child
-                                // TextureView hides itself until its own first real sensor frame.
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            // Both native sensor TextureViews stay mounted and streaming outside
+                            // Portrait Video. Portrait Video always displays the GPU-blurred
+                            // yuvPreviewView directly so raw/stale frames never cover bokeh.
+                            if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                                AndroidView(
+                                    factory = {
+                                        (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
+                                        instantLensPreviewView
+                                    },
+                                    update = {
+                                        it.setActiveUltraWide(instantNativePreviewIsUltraWide)
+                                    },
+                                    // Keep the parent drawn from the first frame. Each child
+                                    // TextureView hides itself until its own first real sensor frame.
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                         }
                     } else if (state.useGlLutPreview) {
                         AndroidView(

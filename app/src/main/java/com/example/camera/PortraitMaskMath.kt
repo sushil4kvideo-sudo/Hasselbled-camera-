@@ -331,7 +331,8 @@ object PortraitMaskMath {
     ) {
         val n = min(count, min(rawMask.size, dstMask.size))
         for (i in 0 until n) {
-            val p = rawMask[i].coerceIn(0f, 1f)
+            val raw = rawMask[i]
+            val p = if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
             // Keep delicate hair wisps (0.2..0.8) smooth; suppress faint background mist (<0.12)
             dstMask[i] = softConfidenceCurve(p, lo = 0.12f, hi = 0.86f)
         }

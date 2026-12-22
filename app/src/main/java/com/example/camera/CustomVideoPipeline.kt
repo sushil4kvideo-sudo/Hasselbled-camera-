@@ -2250,6 +2250,16 @@ class CustomVideoPipeline(private val context: Context) {
                     if (conf <= 0.001f) {
                         hasUploadedMask = false
                         bokehPyramidReady = false
+                        if (portraitDiagFrames == 0L || portraitDiagFrames % 60L == 0L) {
+                            val ageMs = if (latestMask.frameTimestampNs > 0L && frame.timestampNs > 0L) {
+                                (frame.timestampNs - latestMask.frameTimestampNs) / 1_000_000f
+                            } else -1f
+                            Log.w(
+                                "[PORTRAIT_VIDEO]",
+                                "Mask rejected by freshness/lens check: ageMs=${"%.1f".format(Locale.US, ageMs)} " +
+                                    "maskLens=${latestMask.lensKey} expectedLens=$lensKey"
+                            )
+                        }
                     } else if (latestMask.sequence != uploadedMaskSeq) {
                         val pixelN = latestMask.width * latestMask.height
                         val expectedLaBytes = pixelN * 2
@@ -2303,6 +2313,10 @@ class CustomVideoPipeline(private val context: Context) {
                                     "conf=${"%.2f".format(Locale.US, conf)}"
                             )
                         }
+                    } else if (!hasUploadedMask && latestMask.lensKey == uploadedMaskLensKey) {
+                        // Recover cleanly if a transient freshness dip cleared hasUploadedMask while
+                        // the matching texture is already resident on the GPU.
+                        hasUploadedMask = true
                     }
                 }
                 portraitDiagFrames++

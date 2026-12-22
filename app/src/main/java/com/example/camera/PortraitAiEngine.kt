@@ -84,6 +84,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private var realtimeSession: ModelSession? = null
     private var captureSession: ModelSession? = null
     private var realtimeInitFailed = false
+    private var realtimeInitFailCount = 0
+    private var realtimeInitLastFailMs = 0L
     private var captureInitFailed = false
 
     // Double-buffered pending/active YUV frame slots: prevents the GL/ingest thread from
@@ -398,6 +400,10 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         executor.execute {
             try {
                 while (!isClosed.get()) {
+                    // Ensure LiteRT session is compiled BEFORE popping the latest frame slot so
+                    // cold-start compilation time never ages the first mask past the freshness cutoff.
+                    val session = ensureRealtimeSession() ?: return@execute
+
                     val slot: PendingYuvSlot
                     synchronized(pendingLock) {
                         if (!hasPendingRealtime) return@execute
@@ -416,7 +422,6 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         lastCameraLensKey = lensKey
                     }
 
-                    val session = ensureRealtimeSession() ?: return@execute
                     val t0 = SystemClock.elapsedRealtimeNanos()
 
                     // 1. Zero-Bitmap bilinear upright letterboxed sampling directly from YUV_420_888
@@ -452,6 +457,10 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
 
                     // 2. Real LiteRT GPU/CPU inference (selfie_segmenter.tflite)
                     val rawOutput = session.run(inputTensorBuf)
+                    if (rawOutput.size < pixelCount) {
+                        Log.w(tag, "Unexpected realtime mask output size=${rawOutput.size} (expected >= $pixelCount)")
+                        continue
+                    }
 
                     // 3. Zero-GC alpha shaping + Guided Filter (tighter edge eps & wider O(W*H) window) + hair/ear/shoulder matte
                     PortraitMaskMath.refineSelfieAlpha(rawOutput, rawAlphaBuf, pixelCount)
@@ -886,12 +895,23 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
 
     private fun ensureRealtimeSession(): ModelSession? {
         realtimeSession?.let { return it }
-        if (realtimeInitFailed || isClosed.get()) return null
+        if (isClosed.get()) return null
+        if (realtimeInitFailed) {
+            val nowMs = SystemClock.uptimeMillis()
+            if (realtimeInitFailCount >= 3 || nowMs - realtimeInitLastFailMs < 3_000L) {
+                return null
+            }
+            realtimeInitFailed = false
+        }
         val created = createSessionWithFallback(MODEL_REALTIME_ASSET, REALTIME_VERSION, "Realtime")
         if (created != null) {
             realtimeSession = created
+            realtimeInitFailCount = 0
+            realtimeInitFailed = false
             lastRealtimeAccelerator = created.label
         } else {
+            realtimeInitFailCount++
+            realtimeInitLastFailMs = SystemClock.uptimeMillis()
             realtimeInitFailed = true
             lastRealtimeAccelerator = "Unavailable"
         }
@@ -912,18 +932,47 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         return created
     }
 
+    private fun fillWarmupInput(target: FloatArray, zeroToOne: Boolean) {
+        for (y in 0 until side) {
+            val gy = y.toFloat() / (side - 1).coerceAtLeast(1)
+            for (x in 0 until side) {
+                val gx = x.toFloat() / (side - 1).coerceAtLeast(1)
+                val dx = gx - 0.5f
+                val dy = gy - 0.45f
+                val inside = if (dx * dx + dy * dy < 0.08f) 0.78f else 0.18f + 0.5f * gy
+                val base = (y * side + x) * 3
+                val r = (inside * 0.95f).coerceIn(0f, 1f)
+                val g = (inside * 0.85f).coerceIn(0f, 1f)
+                val b = (inside * 0.75f).coerceIn(0f, 1f)
+                if (zeroToOne) {
+                    target[base] = r
+                    target[base + 1] = g
+                    target[base + 2] = b
+                } else {
+                    target[base] = r * 2f - 1f
+                    target[base + 1] = g * 2f - 1f
+                    target[base + 2] = b * 2f - 1f
+                }
+            }
+        }
+    }
+
+    private fun isWarmupOutputFinite(output: FloatArray, expectedCount: Int): Boolean {
+        if (output.size < expectedCount) return false
+        val step = (expectedCount / 256).coerceAtLeast(1)
+        var i = 0
+        while (i < expectedCount) {
+            if (!output[i].isFinite()) return false
+            i += step
+        }
+        return true
+    }
+
     private fun createSessionWithFallback(
         assetName: String,
         version: String,
         role: String
     ): ModelSession? {
-        val stagedFile = try {
-            stageModelAsset(context, assetName, version)
-        } catch (t: Throwable) {
-            Log.e(tag, "Failed staging bundled model $assetName", t)
-            return null
-        }
-
         val env = try {
             ensureEnvironment()
         } catch (t: Throwable) {
@@ -931,26 +980,49 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             return null
         }
 
-        // 1. Try GPU acceleration first for ultra-fast mid-range & flagship inference
-        try {
-            val model = CompiledModel.create(
-                stagedFile.path,
-                CompiledModel.Options(Accelerator.GPU),
-                env
-            )
-            val inputs = model.createInputBuffers()
-            val outputs = model.createOutputBuffers()
-            val session = ModelSession(assetName, model, inputs, outputs, Accelerator.GPU)
-            // Warm-up run compiles OpenCL/GLES kernels off the preview path
-            session.run(inputTensorBuf)
-            Log.i(tag, "[$role] Loaded $assetName on GPU (LiteRT 2.3.0)")
-            return session
-        } catch (t: Throwable) {
-            Log.w(tag, "[$role] GPU accelerator unavailable for $assetName (${t.message}); falling back to CPU/XNNPACK")
+        val stagedFile = runCatching {
+            stageModelAsset(context, assetName, version)
+        }.onFailure { t ->
+            Log.w(tag, "[$role] Could not stage $assetName to noBackupFilesDir (${t.message}); trying assets directly")
+        }.getOrNull()
+
+        val zeroToOne = assetName == MODEL_REALTIME_ASSET
+        val expectedOutputCount = if (zeroToOne) pixelCount else pixelCount * PortraitMaskMath.MULTICLASS_CHANNELS
+        fillWarmupInput(inputTensorBuf, zeroToOne = zeroToOne)
+
+        // 1. Try GPU acceleration first (prefer assets overload matching LiteRT 2.3.0 engines,
+        //    then staged file path) and verify warm-up output is finite so broken GPU drivers
+        //    never silently produce NaN/corrupt masks.
+        val gpuAttempts = listOf(
+            "GPU-assets" to {
+                CompiledModel.create(context.assets, assetName, CompiledModel.Options(Accelerator.GPU), env)
+            },
+            "GPU-file" to {
+                checkNotNull(stagedFile) { "No staged file" }
+                CompiledModel.create(stagedFile.path, CompiledModel.Options(Accelerator.GPU), env)
+            }
+        )
+        for ((label, creator) in gpuAttempts) {
+            try {
+                val model = creator()
+                val inputs = model.createInputBuffers()
+                val outputs = model.createOutputBuffers()
+                val session = ModelSession(assetName, model, inputs, outputs, Accelerator.GPU)
+                val warmOut = session.run(inputTensorBuf)
+                if (!isWarmupOutputFinite(warmOut, expectedOutputCount)) {
+                    Log.w(tag, "[$role] $label returned non-finite/short output for $assetName; trying next backend")
+                    session.close()
+                    continue
+                }
+                Log.i(tag, "[$role] Loaded $assetName on $label (LiteRT 2.3.0)")
+                return session
+            } catch (t: Throwable) {
+                Log.w(tag, "[$role] $label unavailable for $assetName (${t.message})")
+            }
         }
 
         // 2. Fallback to multi-threaded CPU with XNNPACK weight cache (0x23 preserves default 0x3 + 0x20!)
-        return try {
+        try {
             val cacheFile = prepareWeightCache(context, assetName, version)
             val opts = CompiledModel.Options(Accelerator.CPU).apply {
                 cpuOptions = CompiledModel.CpuOptions(
@@ -959,15 +1031,44 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     xnnPackWeightCachePath = cacheFile.path
                 )
             }
-            val model = CompiledModel.create(stagedFile.path, opts, env)
+            val model = if (stagedFile != null) {
+                CompiledModel.create(stagedFile.path, opts, env)
+            } else {
+                CompiledModel.create(context.assets, assetName, opts, env)
+            }
             val inputs = model.createInputBuffers()
             val outputs = model.createOutputBuffers()
             val session = ModelSession(assetName, model, inputs, outputs, Accelerator.CPU)
-            session.run(inputTensorBuf)
-            Log.i(tag, "[$role] Loaded $assetName on CPU/XNNPACK (4 threads, cached)")
+            val warmOut = session.run(inputTensorBuf)
+            if (isWarmupOutputFinite(warmOut, expectedOutputCount)) {
+                Log.i(tag, "[$role] Loaded $assetName on CPU/XNNPACK (4 threads, cached)")
+                return session
+            }
+            Log.w(tag, "[$role] CPU/XNNPACK cached output invalid for $assetName; trying plain CPU")
+            session.close()
+        } catch (t: Throwable) {
+            Log.w(tag, "[$role] CPU/XNNPACK cached load failed for $assetName (${t.message}); trying plain CPU")
+        }
+
+        // 3. Final fallback: plain CPU without weight cache/flags (protects against corrupt cache files)
+        return try {
+            val plainOpts = CompiledModel.Options(Accelerator.CPU).apply {
+                cpuOptions = CompiledModel.CpuOptions(numThreads = 4)
+            }
+            val model = CompiledModel.create(context.assets, assetName, plainOpts, env)
+            val inputs = model.createInputBuffers()
+            val outputs = model.createOutputBuffers()
+            val session = ModelSession(assetName, model, inputs, outputs, Accelerator.CPU)
+            val warmOut = session.run(inputTensorBuf)
+            if (!isWarmupOutputFinite(warmOut, expectedOutputCount)) {
+                Log.e(tag, "[$role] Plain CPU output invalid for $assetName")
+                session.close()
+                return null
+            }
+            Log.i(tag, "[$role] Loaded $assetName on CPU (4 threads, uncached fallback)")
             session
         } catch (t: Throwable) {
-            Log.e(tag, "[$role] Failed loading bundled model $assetName on both GPU and CPU", t)
+            Log.e(tag, "[$role] Failed loading bundled model $assetName on GPU, XNNPACK, and plain CPU", t)
             null
         }
     }
