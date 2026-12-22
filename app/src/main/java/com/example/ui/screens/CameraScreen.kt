@@ -231,6 +231,12 @@ fun CameraScreen(
         cameraEngine.updateLatestCameraUiState(state)
     }
 
+    LaunchedEffect(instantLensPreviewView, state.isVideoActive, state.settings.videoStabilization) {
+        // Keep the raw sensor preview visible as a safe fallback. CameraEngine hides it
+        // only after CustomVideoPipeline reports a genuinely gyro-corrected preview frame.
+        instantLensPreviewView.setDisplayLayerEnabled(true)
+    }
+
     LaunchedEffect(learnedAiProfiles) {
         cameraEngine.aiAeController.loadProfiles(learnedAiProfiles)
     }
