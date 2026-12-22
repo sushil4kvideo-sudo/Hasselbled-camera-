@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -380,6 +381,27 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
 
+    // Updated under [lock]. String formatting is done only when a diagnostic snapshot is requested.
+    private var sensorEventsReceived = 0L
+    private var sensorEventsNonFinite = 0L
+    private var sensorEventsOutOfOrder = 0L
+    private var maxObservedSampleGapNs = 0L
+    private var lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+    private var integrationRequests = 0L
+    private var integrationSuccesses = 0L
+    private var integrationFailures = 0L
+    private var integrationNoSamples = 0L
+    private var integrationMissingLeadingSample = 0L
+    private var integrationMissingTrailingSample = 0L
+    private var integrationGapFailures = 0L
+    private var integrationInvalidIntervals = 0L
+    private var lastIntegrationResult = "NOT_RUN"
+    private var lastIntegrationFromNs = 0L
+    private var lastIntegrationToNs = 0L
+    private var lastIntegratedDeltaX = 0.0
+    private var lastIntegratedDeltaY = 0.0
+    private var lastIntegratedDeltaZ = 0.0
+
     val sampleCount: Int get() = synchronized(lock) { count }
     val isActive: Boolean get() = active
     val isAvailable: Boolean get() = gyroSensor != null
@@ -398,6 +420,51 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         get() = "sensor=${gyroSensor?.stringType ?: "unavailable"} active=$active " +
             "rate=${registeredDelayLabel} hz=${"%.0f".format(estimatedHz)} samples=$sampleCount"
 
+    /**
+     * Factual Logcat snapshot. Listener registration and usable frame-interval coverage
+     * are reported separately; an active listener alone is never treated as proof of EIS.
+     */
+    fun diagnosticSummary(): String = synchronized(lock) {
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val firstTs = if (count > 0) timestamps[head] else 0L
+        val newestTs = if (count > 0) timestamps[indexAt(count - 1)] else 0L
+        val lastGapNs = if (count >= 2) newestTs - timestamps[indexAt(count - 2)] else 0L
+        val newestIndex = if (count > 0) indexAt(count - 1) else 0
+        val wx = if (count > 0) wxBuf[newestIndex] else 0f
+        val wy = if (count > 0) wyBuf[newestIndex] else 0f
+        val wz = if (count > 0) wzBuf[newestIndex] else 0f
+        val latestSpeed = kotlin.math.sqrt(
+            wx.toDouble() * wx + wy.toDouble() * wy + wz.toDouble() * wz
+        ).toFloat()
+        val latestAgeMs = if (newestTs > 0L) (nowNs - newestTs) / 1_000_000f else -1f
+        val firstAgeMs = if (firstTs > 0L) (nowNs - firstTs) / 1_000_000f else -1f
+        val intervalAgeMs = if (lastIntegrationToNs > 0L) {
+            (nowNs - lastIntegrationToNs) / 1_000_000f
+        } else -1f
+        val hz = if (count >= 2) {
+            val lookback = minOf(count, 64)
+            val dtNs = newestTs - timestamps[indexAt(count - lookback)]
+            if (dtNs > 0L) ((lookback - 1) * 1_000_000_000f) / dtNs.toFloat() else 0f
+        } else 0f
+        val sensor = gyroSensor
+        "sensor=${sensor?.stringType ?: "unavailable"} name=${sensor?.name ?: "none"} " +
+            "vendor=${sensor?.vendor ?: "none"} type=${sensor?.type ?: -1} " +
+            "minDelayUs=${sensor?.minDelay ?: -1} maxRange=${"%.3f".format(Locale.US, sensor?.maximumRange ?: 0f)} " +
+            "registered=$active mode=$registeredDelayLabel accuracy=$lastAccuracy " +
+            "events=$sensorEventsReceived invalid=$sensorEventsNonFinite outOfOrder=$sensorEventsOutOfOrder " +
+            "samples=$count hz=${"%.1f".format(Locale.US, hz)} " +
+            "sampleAgeMs=${"%.1f".format(Locale.US, latestAgeMs)} firstAgeMs=${"%.1f".format(Locale.US, firstAgeMs)} " +
+            "lastGapMs=${"%.2f".format(Locale.US, lastGapNs / 1_000_000f)} " +
+            "maxGapMs=${"%.2f".format(Locale.US, maxObservedSampleGapNs / 1_000_000f)} " +
+            "omegaRadS=${"%.4f".format(Locale.US, latestSpeed)} " +
+            "integrate=$integrationSuccesses/$integrationRequests fail=$integrationFailures " +
+            "noSamples=$integrationNoSamples noLeading=$integrationMissingLeadingSample " +
+            "noTrailing=$integrationMissingTrailingSample gapFail=$integrationGapFailures invalidRange=$integrationInvalidIntervals " +
+            "lastResult=$lastIntegrationResult lastIntervalMs=${"%.2f".format(Locale.US, (lastIntegrationToNs - lastIntegrationFromNs) / 1_000_000f)} " +
+            "lastIntervalAgeMs=${"%.1f".format(Locale.US, intervalAgeMs)} " +
+            "lastDeltaRad=(${"%.6f".format(Locale.US, lastIntegratedDeltaX)},${"%.6f".format(Locale.US, lastIntegratedDeltaY)},${"%.6f".format(Locale.US, lastIntegratedDeltaZ)})"
+    }
+
     private fun indexAt(logicalIndex: Int): Int = (head + logicalIndex) % capacity
 
     fun start(): Boolean = synchronized(lifecycleLock) {
@@ -414,6 +481,25 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         synchronized(lock) {
             head = 0
             count = 0
+            sensorEventsReceived = 0L
+            sensorEventsNonFinite = 0L
+            sensorEventsOutOfOrder = 0L
+            maxObservedSampleGapNs = 0L
+            lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+            integrationRequests = 0L
+            integrationSuccesses = 0L
+            integrationFailures = 0L
+            integrationNoSamples = 0L
+            integrationMissingLeadingSample = 0L
+            integrationMissingTrailingSample = 0L
+            integrationGapFailures = 0L
+            integrationInvalidIntervals = 0L
+            lastIntegrationResult = "WAITING_FOR_FIRST_FRAME_PAIR"
+            lastIntegrationFromNs = 0L
+            lastIntegrationToNs = 0L
+            lastIntegratedDeltaX = 0.0
+            lastIntegratedDeltaY = 0.0
+            lastIntegratedDeltaZ = 0.0
         }
         val thread = sensorThread?.takeIf { it.isAlive } ?: HandlerThread("ProCamGyroscope").also {
             it.start()
@@ -439,9 +525,11 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         }
         active = registered
         Log.i(
-            "[EIS+]",
-            "Gyroscope registration=${if (registered) "success" else "failed"} " +
-                "sensor=${sensor.stringType} mode=$registeredDelayLabel"
+            "[EIS_DIAG]",
+            "SENSOR_REGISTER result=${if (registered) "SUCCESS" else "FAILED"} " +
+                "sensor=${sensor.stringType} name=${sensor.name} vendor=${sensor.vendor} " +
+                "type=${sensor.type} minDelayUs=${sensor.minDelay} maxRange=${sensor.maximumRange} " +
+                "requested=FASTEST fallbackUs=5000 mode=$registeredDelayLabel active=$active"
         )
         registered
     }
@@ -468,11 +556,25 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
      * Writes integrated `(rx, ry, rz)` radians into [outDeltaRad] (length >= 3).
      * Returns `false` if bracketing samples are missing or any gap exceeds [maxGapNs].
      */
-    fun integrateInterval(fromNs: Long, toNs: Long, outDeltaRad: DoubleArray): Boolean {
-        if (fromNs <= 0L || toNs <= fromNs || outDeltaRad.size < 3) return false
+    fun integrateInterval(fromNs: Long, toNs: Long, outDeltaRad: DoubleArray): Boolean =
         synchronized(lock) {
-            if (count < 2) return false
-            // Binary search last logical index with timestamp <= fromNs
+            integrationRequests++
+            lastIntegrationFromNs = fromNs
+            lastIntegrationToNs = toNs
+            if (outDeltaRad.size >= 3) {
+                outDeltaRad[0] = 0.0
+                outDeltaRad[1] = 0.0
+                outDeltaRad[2] = 0.0
+            }
+            if (fromNs <= 0L || toNs <= fromNs || outDeltaRad.size < 3) {
+                integrationInvalidIntervals++
+                return@synchronized failIntegrationLocked("INVALID_INTERVAL")
+            }
+            if (count < 2) {
+                integrationNoSamples++
+                return@synchronized failIntegrationLocked("NEED_TWO_GYRO_SAMPLES")
+            }
+            // Binary search last logical index with timestamp <= fromNs.
             var low = 0
             var high = count
             while (low < high) {
@@ -481,13 +583,27 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
                 if (ts <= fromNs) low = mid + 1 else high = mid
             }
             var leftLog = low - 1
-            if (leftLog < 0 || leftLog >= count - 1) return false
+            if (leftLog < 0) {
+                integrationMissingLeadingSample++
+                return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_BEFORE_FRAME_START")
+            }
+            if (leftLog >= count - 1) {
+                integrationMissingTrailingSample++
+                return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_AFTER_FRAME_START")
+            }
 
             var lIdx = indexAt(leftLog)
             var rIdx = indexAt(leftLog + 1)
             var lt = timestamps[lIdx]
             var rt = timestamps[rIdx]
-            if (lt > fromNs || rt < fromNs || rt - lt > maxGapNs) return false
+            if (lt > fromNs || rt < fromNs) {
+                integrationMissingLeadingSample++
+                return@synchronized failIntegrationLocked("FRAME_START_NOT_BRACKETED")
+            }
+            if (rt - lt > maxGapNs) {
+                integrationGapFailures++
+                return@synchronized failIntegrationLocked("GYRO_GAP_AT_FRAME_START")
+            }
 
             val startSpan = (rt - lt).toDouble()
             val startT = if (startSpan > 0.0) ((fromNs - lt).toDouble() / startSpan).coerceIn(0.0, 1.0) else 0.0
@@ -501,11 +617,17 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
             var accZ = 0.0
 
             while (cursorNs < toNs) {
-                if (rt - lt > maxGapNs) return false
+                if (rt - lt > maxGapNs) {
+                    integrationGapFailures++
+                    return@synchronized failIntegrationLocked("GYRO_GAP_INSIDE_FRAME_INTERVAL")
+                }
                 val segEndNs = if (rt < toNs) rt else toNs
                 if (segEndNs <= cursorNs) {
                     leftLog++
-                    if (leftLog >= count - 1) return false
+                    if (leftLog >= count - 1) {
+                        integrationMissingTrailingSample++
+                        return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_AFTER_FRAME_END")
+                    }
                     lIdx = indexAt(leftLog)
                     rIdx = indexAt(leftLog + 1)
                     lt = timestamps[lIdx]
@@ -528,18 +650,38 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
                 prevZ = nextZ
                 if (cursorNs < toNs) {
                     leftLog++
-                    if (leftLog >= count - 1) return false
+                    if (leftLog >= count - 1) {
+                        integrationMissingTrailingSample++
+                        return@synchronized failIntegrationLocked("NO_GYRO_SAMPLE_AFTER_FRAME_END")
+                    }
                     lIdx = indexAt(leftLog)
                     rIdx = indexAt(leftLog + 1)
                     lt = timestamps[lIdx]
                     rt = timestamps[rIdx]
                 }
             }
+            if (cursorNs != toNs) {
+                integrationMissingTrailingSample++
+                return@synchronized failIntegrationLocked("INCOMPLETE_GYRO_COVERAGE")
+            }
             outDeltaRad[0] = accX
             outDeltaRad[1] = accY
             outDeltaRad[2] = accZ
-            return cursorNs == toNs
+            integrationSuccesses++
+            lastIntegrationResult = "INTEGRATED"
+            lastIntegratedDeltaX = accX
+            lastIntegratedDeltaY = accY
+            lastIntegratedDeltaZ = accZ
+            true
         }
+
+    private fun failIntegrationLocked(reason: String): Boolean {
+        integrationFailures++
+        lastIntegrationResult = reason
+        lastIntegratedDeltaX = 0.0
+        lastIntegratedDeltaY = 0.0
+        lastIntegratedDeltaZ = 0.0
+        return false
     }
 
     /**
@@ -616,18 +758,32 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         val type = event.sensor.type
         if (type != Sensor.TYPE_GYROSCOPE && type != Sensor.TYPE_GYROSCOPE_UNCALIBRATED) return
         val values = event.values
-        if (values.size < 3) return
+        if (values.size < 3) {
+            synchronized(lock) { sensorEventsNonFinite++ }
+            return
+        }
         val biasX = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[3] else 0f
         val biasY = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[4] else 0f
         val biasZ = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[5] else 0f
         val wx = values[0] - biasX
         val wy = values[1] - biasY
         val wz = values[2] - biasZ
-        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) return
+        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) {
+            synchronized(lock) { sensorEventsNonFinite++ }
+            return
+        }
 
         synchronized(lock) {
+            sensorEventsReceived++
             val timestamp = event.timestamp
-            if (count > 0 && timestamp <= timestamps[indexAt(count - 1)]) return
+            if (count > 0 && timestamp <= timestamps[indexAt(count - 1)]) {
+                sensorEventsOutOfOrder++
+                return
+            }
+            if (count > 0) {
+                val gapNs = timestamp - timestamps[indexAt(count - 1)]
+                if (gapNs > maxObservedSampleGapNs) maxObservedSampleGapNs = gapNs
+            }
 
             if (count == capacity) {
                 head = (head + 1) % capacity
@@ -648,7 +804,10 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        synchronized(lock) { lastAccuracy = accuracy }
+        Log.i("[EIS_DIAG]", "SENSOR_ACCURACY sensor=${sensor?.stringType ?: "unknown"} accuracy=$accuracy")
+    }
 }
 /**
  * Pure, unit-testable, LUT-accelerated mathematical core for subpixel alignment,
