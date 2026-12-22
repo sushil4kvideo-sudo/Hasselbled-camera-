@@ -2639,6 +2639,7 @@ class CameraEngine(private val context: Context) {
             physicalId = lens.physicalId,
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
+            requestGyroEis = state.settings.videoStabilization,
             focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
             sensorOrientationDegrees = lens.sensorOrientation,
             isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
@@ -3163,9 +3164,17 @@ class CameraEngine(private val context: Context) {
                 yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio)
                 if (state.settings.videoStabilization) {
                     val active = gyroTracker.start()
-                    yuvVideoPipeline.updateEisEnabled(active, gyroTracker)
+                    yuvVideoPipeline.updateEisEnabled(
+                        enabled = active,
+                        tracker = gyroTracker,
+                        requested = state.settings.videoStabilization
+                    )
                 } else {
-                    yuvVideoPipeline.updateEisEnabled(false, gyroTracker)
+                    yuvVideoPipeline.updateEisEnabled(
+                        enabled = false,
+                        tracker = gyroTracker,
+                        requested = state.settings.videoStabilization
+                    )
                 }
             }
             return
@@ -3203,9 +3212,17 @@ class CameraEngine(private val context: Context) {
             yuvVideoPipeline.updateEisZoomRatio(targetZoom)
             if (state.settings.videoStabilization) {
                 val gyroActive = gyroTracker.start()
-                yuvVideoPipeline.updateEisEnabled(gyroActive, gyroTracker)
+                yuvVideoPipeline.updateEisEnabled(
+                    enabled = gyroActive,
+                    tracker = gyroTracker,
+                    requested = state.settings.videoStabilization
+                )
             } else {
-                yuvVideoPipeline.updateEisEnabled(false, gyroTracker)
+                yuvVideoPipeline.updateEisEnabled(
+                        enabled = false,
+                        tracker = gyroTracker,
+                        requested = state.settings.videoStabilization
+                    )
             }
         }
         if (state.isVideoActive && state.settings.videoStabilization &&
@@ -5127,6 +5144,7 @@ class CameraEngine(private val context: Context) {
             mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             gyroTracker = gyroTracker,
             enableGyroEis = gyroActiveForRecording,
+            requestGyroEis = state.settings.videoStabilization,
             focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
             sensorOrientationDegrees = targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90,
             isTimestampSourceRealtime = targetLens?.isTimestampSourceRealtime == true,
