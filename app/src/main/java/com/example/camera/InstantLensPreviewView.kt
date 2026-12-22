@@ -45,6 +45,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
     @Volatile
     private var activeUltraWide = false
 
+    // Keep both Camera2 TextureViews and their SurfaceTextures alive for instant handoff,
+    // but let the processed YUV/EIS preview own the visible layer when stabilization is active.
+    @Volatile
+    private var displayLayerEnabled = true
+
     private var lensTransitionRunning = false
     private var lensTransitionGeneration = 0
     private val lensTransitionDurationMs = 300L
@@ -114,6 +119,23 @@ class InstantLensPreviewView @JvmOverloads constructor(
      *
      * animate=false is reserved for initial session setup; live lens changes use the animation.
      */
+    /**
+     * Controls only presentation, never TextureView visibility or SurfaceTexture lifetime.
+     * Camera2 therefore keeps both standby sensors warm while the processed YUV preview is shown.
+     */
+    fun setDisplayLayerEnabled(enabled: Boolean) {
+        if (displayLayerEnabled == enabled) {
+            if (!lensTransitionRunning) applyFinalLensLayer(activeUltraWide)
+            return
+        }
+        displayLayerEnabled = enabled
+        lensTransitionGeneration++
+        mainTextureView.animate().cancel()
+        ultraWideTextureView.animate().cancel()
+        lensTransitionRunning = false
+        applyFinalLensLayer(activeUltraWide)
+    }
+
     fun setActiveUltraWide(enabled: Boolean, animate: Boolean = true) {
         val previous = activeUltraWide
         mainTextureView.visibility = VISIBLE
@@ -134,7 +156,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val generation = ++lensTransitionGeneration
         lensTransitionRunning = false
 
-        if (!animate || width <= 0 || height <= 0 ||
+        if (!displayLayerEnabled || !animate || width <= 0 || height <= 0 ||
             !isFrameReady(previous) || !isFrameReady(enabled)
         ) {
             applyFinalLensLayer(enabled)
@@ -186,7 +208,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val inactive = if (enabled) mainTextureView else ultraWideTextureView
         active.animate().cancel()
         inactive.animate().cancel()
-        active.alpha = if (isFrameReady(enabled)) 1f else 0f
+        active.alpha = if (displayLayerEnabled && isFrameReady(enabled)) 1f else 0f
         inactive.alpha = 0f
         active.scaleX = 1f
         active.scaleY = 1f
