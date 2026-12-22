@@ -25,8 +25,8 @@ internal data class EisConfig(
     val isFrontCamera: Boolean,
     val focalLengthPx: Float,
     val zoomRatio: Float = 1.0f,
-    val baseCropZoom: Float = 1.10f,
-    val maxCropZoom: Float = 1.15f,
+    val baseCropZoom: Float = 1.25f,
+    val maxCropZoom: Float = 1.25f,
     val enableRollCompensation: Boolean = true,
     val maxRollRadians: Float = Math.toRadians(3.8).toFloat(),
     /** Pan-follow time constant in seconds (frame-rate independent). */
