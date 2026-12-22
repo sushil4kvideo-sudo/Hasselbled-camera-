@@ -227,147 +227,92 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
                 outputBmp = outBitmap
 
                 val tileOut = RealEsrganZoomMath.TILE_OUT
-                val overlapOut = RealEsrganZoomMath.OVERLAP_OUT
-
-                // Memory-safe streaming overlap buffers (~3.4 MB total for 12 MP output!)
-                val prevRowOverlap = FloatArray(overlapOut * outW * 3)
-                val curRowOverlap = FloatArray(overlapOut * outW * 3)
-                val prevColOverlap = FloatArray(tileOut * overlapOut * 3)
-                val curColOverlap = FloatArray(tileOut * overlapOut * 3)
+                val rowPixelsExisting = IntArray(tileOut)
                 val rowPixelsOut = IntArray(tileOut)
-                var prevRowDstY = -1
-                var prevRowValidH = 0
-                var prevColDstX = -1
-                var prevColValidW = 0
 
-                val tilesByRow = tiles.groupBy { it.row }.toSortedMap()
                 var totalInferenceMs = 0L
                 var completedTiles = 0
 
-                for ((rowIdx, rowTiles) in tilesByRow) {
-                    var rowDstY = 0
-                    var rowValidH = 0
-                    prevColDstX = -1
-                    prevColValidW = 0
-
-                    for (tile in rowTiles) {
-                        if (activeCancelFlag.get() || isClosed.get()) {
-                            Log.i(tag, "AI Zoom Enhance cancelled at tile $completedTiles/${tiles.size}")
-                            outBitmap.recycle()
-                            outputBmp = null
-                            deferred.complete(null)
-                            return@execute
-                        }
-
-                        rowDstY = tile.dstY
-                        rowValidH = tile.validOutH
-
-                        // Fill tileInputBuf with edge-replicated padding for border tiles
-                        fillTileInput(modelInput, tile, tileInputBuf)
-
-                        val tInf0 = SystemClock.elapsedRealtime()
-                        val tileResult = activeSession.run(tileInputBuf)
-                        totalInferenceMs += (SystemClock.elapsedRealtime() - tInf0)
-
-                        if (tileResult.size < RealEsrganZoomMath.OUTPUT_FLOATS) {
-                            throw IllegalStateException("Unexpected output tensor size: ${tileResult.size}")
-                        }
-
-                        val hOverlap = if (tile.col > 0 && prevColDstX >= 0) {
-                            RealEsrganZoomMath.computeOverlapWidth(prevColDstX, prevColValidW, tile.dstX)
-                                .coerceAtMost(overlapOut)
-                        } else 0
-                        val vOverlap = if (rowIdx > 0 && prevRowDstY >= 0) {
-                            RealEsrganZoomMath.computeOverlapWidth(prevRowDstY, prevRowValidH, tile.dstY)
-                                .coerceAtMost(overlapOut)
-                        } else 0
-
-                        // Seamless separable 2D cosine feather blend:
-                        // 1) Horizontal blend against left tile's saved right edge (in float space).
-                        // 2) Save this tile's raw right edge for next tile in the same row.
-                        // 3) Vertical blend against previous row's saved horizontally-blended bottom edge.
-                        // 4) Save horizontally-blended bottom edge into curRowOverlap for next row.
-                        val validOutW = tile.validOutW
-                        val validOutH = tile.validOutH
-                        val nextColStart = max(0, validOutW - overlapOut)
-                        val rowSaveStart = max(0, validOutH - overlapOut)
-
-                        for (y in 0 until validOutH) {
-                            val srcRowBase = y * tileOut * 3
-                            val dstXStart = tile.dstX
-                            val dstYAbs = tile.dstY + y
-                            val wy = if (y < vOverlap) {
-                                RealEsrganZoomMath.smoothFeatherWeight(y, vOverlap)
-                            } else 1f
-                            val invWy = 1f - wy
-
-                            for (x in 0 until validOutW) {
-                                val p = srcRowBase + x * 3
-                                var r = tileResult[p]
-                                var g = tileResult[p + 1]
-                                var b = tileResult[p + 2]
-
-                                // Save unblended right edge of current tile for the next tile to its right
-                                if (x >= nextColStart) {
-                                    val cx = x - nextColStart
-                                    val cp = (y * overlapOut + cx) * 3
-                                    curColOverlap[cp] = r
-                                    curColOverlap[cp + 1] = g
-                                    curColOverlap[cp + 2] = b
-                                }
-
-                                // Horizontal cosine blend with left tile's saved right edge
-                                if (x < hOverlap) {
-                                    val prevColOffset = prevColValidW - hOverlap + x
-                                    val lp = (y * overlapOut + prevColOffset.coerceIn(0, overlapOut - 1)) * 3
-                                    val wx = RealEsrganZoomMath.smoothFeatherWeight(x, hOverlap)
-                                    val invWx = 1f - wx
-                                    r = prevColOverlap[lp] * invWx + r * wx
-                                    g = prevColOverlap[lp + 1] * invWx + g * wx
-                                    b = prevColOverlap[lp + 2] * invWx + b * wx
-                                }
-
-                                // Save horizontally-blended bottom edge for next row's vertical blend
-                                if (y >= rowSaveStart) {
-                                    val ry = y - rowSaveStart
-                                    val rp = (ry * outW + dstXStart + x) * 3
-                                    curRowOverlap[rp] = r
-                                    curRowOverlap[rp + 1] = g
-                                    curRowOverlap[rp + 2] = b
-                                }
-
-                                // Vertical cosine blend with previous row's saved bottom edge
-                                if (y < vOverlap) {
-                                    val prevRowOffset = prevRowValidH - vOverlap + y
-                                    val tp = (prevRowOffset.coerceIn(0, overlapOut - 1) * outW + dstXStart + x) * 3
-                                    r = prevRowOverlap[tp] * invWy + r * wy
-                                    g = prevRowOverlap[tp + 1] * invWy + g * wy
-                                    b = prevRowOverlap[tp + 2] * invWy + b * wy
-                                }
-
-                                val ri = RealEsrganZoomMath.clampByte(r)
-                                val gi = RealEsrganZoomMath.clampByte(g)
-                                val bi = RealEsrganZoomMath.clampByte(b)
-                                rowPixelsOut[x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
-                            }
-
-                            outBitmap.setPixels(rowPixelsOut, 0, validOutW, dstXStart, dstYAbs, validOutW, 1)
-                        }
-
-                        // Swap horizontal overlap buffer for next tile in this row
-                        System.arraycopy(curColOverlap, 0, prevColOverlap, 0, validOutH * overlapOut * 3)
-                        prevColDstX = tile.dstX
-                        prevColValidW = validOutW
-
-                        completedTiles++
-                        onTileProgress?.invoke(completedTiles, tiles.size)
+                for (tile in tiles) {
+                    if (activeCancelFlag.get() || isClosed.get()) {
+                        Log.i(tag, "AI Zoom Enhance cancelled at tile $completedTiles/${tiles.size}")
+                        outBitmap.recycle()
+                        outputBmp = null
+                        deferred.complete(null)
+                        return@execute
                     }
 
-                    // Copy this row's bottom strip into prevRowOverlap for the next row
-                    val stripLen = min(overlapOut, rowValidH) * outW * 3
-                    System.arraycopy(curRowOverlap, 0, prevRowOverlap, 0, stripLen)
-                    prevRowDstY = rowDstY
-                    prevRowValidH = rowValidH
+                    // Fill tileInputBuf using exact reflect-padded context around tile core
+                    fillTileInput(modelInput, tile, tileInputBuf)
+
+                    val tInf0 = SystemClock.elapsedRealtime()
+                    val tileResult = activeSession.run(tileInputBuf)
+                    totalInferenceMs += (SystemClock.elapsedRealtime() - tInf0)
+
+                    if (tileResult.size < RealEsrganZoomMath.OUTPUT_FLOATS) {
+                        throw IllegalStateException("Unexpected output tensor size: ${tileResult.size}")
+                    }
+
+                    // Exact global-coordinate placement + raised-cosine blend inside the valid 64 px halo.
+                    // ZERO separate ring buffers -> mathematically impossible to misalign or streak columns/rows.
+                    val writeX0 = tile.writeX0
+                    val writeX1 = tile.writeX1
+                    val writeY0 = tile.writeY0
+                    val writeY1 = tile.writeY1
+                    val writeW = writeX1 - writeX0
+                    val leftFeather = tile.leftFeatherPx
+                    val topFeather = tile.topFeatherPx
+
+                    for (gy in writeY0 until writeY1) {
+                        val ly = gy - tile.dstOriginY
+                        val srcRowBase = ly * tileOut * 3
+                        val rowOffset = gy - writeY0
+                        val inTopOverlap = rowOffset < topFeather
+                        val wy = if (inTopOverlap) {
+                            RealEsrganZoomMath.smoothFeatherWeight(rowOffset, topFeather)
+                        } else 1f
+
+                        if (inTopOverlap || leftFeather > 0) {
+                            outBitmap.getPixels(rowPixelsExisting, 0, writeW, writeX0, gy, writeW, 1)
+                        }
+
+                        for (i in 0 until writeW) {
+                            val gx = writeX0 + i
+                            val lx = gx - tile.dstOriginX
+                            val p = srcRowBase + lx * 3
+                            val r = tileResult[p]
+                            val g = tileResult[p + 1]
+                            val b = tileResult[p + 2]
+
+                            val ri = RealEsrganZoomMath.clampByte(r)
+                            val gi = RealEsrganZoomMath.clampByte(g)
+                            val bi = RealEsrganZoomMath.clampByte(b)
+
+                            val inLeftOverlap = i < leftFeather
+                            if (!inLeftOverlap && !inTopOverlap) {
+                                rowPixelsOut[i] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                            } else {
+                                val wx = if (inLeftOverlap) {
+                                    RealEsrganZoomMath.smoothFeatherWeight(i, leftFeather)
+                                } else 1f
+                                val alpha = wx * wy
+                                val invA = 1f - alpha
+                                val prev = rowPixelsExisting[i]
+                                val pr = (prev ushr 16) and 0xFF
+                                val pg = (prev ushr 8) and 0xFF
+                                val pb = prev and 0xFF
+                                val br = (pr * invA + ri * alpha + 0.5f).toInt().coerceIn(0, 255)
+                                val bg = (pg * invA + gi * alpha + 0.5f).toInt().coerceIn(0, 255)
+                                val bb = (pb * invA + bi * alpha + 0.5f).toInt().coerceIn(0, 255)
+                                rowPixelsOut[i] = (0xFF shl 24) or (br shl 16) or (bg shl 8) or bb
+                            }
+                        }
+
+                        outBitmap.setPixels(rowPixelsOut, 0, writeW, writeX0, gy, writeW, 1)
+                    }
+
+                    completedTiles++
+                    onTileProgress?.invoke(completedTiles, tiles.size)
                 }
 
                 val totalMs = SystemClock.elapsedRealtime() - tTotalStart
@@ -435,20 +380,29 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
 
     private fun fillTileInput(src: Bitmap, tile: EsrganTile, dst: FloatArray) {
         val tileIn = RealEsrganZoomMath.TILE_IN
-        val validW = tile.validInW
-        val validH = tile.validInH
+        val srcW = src.width
+        val srcH = src.height
+        val winX0 = tile.inputOriginX
+        val winY0 = tile.inputOriginY
+        val validX0 = winX0.coerceIn(0, (srcW - tileIn).coerceAtLeast(0))
+        val validY0 = winY0.coerceIn(0, (srcH - tileIn).coerceAtLeast(0))
+        val validW = min(tileIn, srcW - validX0)
+        val validH = min(tileIn, srcH - validY0)
+
         if (tilePixelsScratch.size < tileIn * tileIn) {
             tilePixelsScratch = IntArray(tileIn * tileIn)
         }
-        src.getPixels(tilePixelsScratch, 0, tileIn, tile.srcX, tile.srcY, validW, validH)
+        src.getPixels(tilePixelsScratch, 0, tileIn, validX0, validY0, validW, validH)
 
         var outIdx = 0
         for (y in 0 until tileIn) {
-            val clampedY = min(y, validH - 1)
-            val rowOff = clampedY * tileIn
+            val gy = RealEsrganZoomMath.mirrorIndex(winY0 + y, srcH)
+            val localY = (gy - validY0).coerceIn(0, validH - 1)
+            val rowOff = localY * tileIn
             for (x in 0 until tileIn) {
-                val clampedX = min(x, validW - 1)
-                val px = tilePixelsScratch[rowOff + clampedX]
+                val gx = RealEsrganZoomMath.mirrorIndex(winX0 + x, srcW)
+                val localX = (gx - validX0).coerceIn(0, validW - 1)
+                val px = tilePixelsScratch[rowOff + localX]
                 dst[outIdx++] = ((px ushr 16) and 0xFF) / 255f
                 dst[outIdx++] = ((px ushr 8) and 0xFF) / 255f
                 dst[outIdx++] = (px and 0xFF) / 255f

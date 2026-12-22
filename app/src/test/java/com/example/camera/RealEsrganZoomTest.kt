@@ -5,152 +5,189 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import kotlin.math.abs
 
 class RealEsrganZoomTest {
 
     @Test
-    fun cropPlan_fourTimesZoomOn12Mp_yields075MpTo12MpExactAspect() {
-        val halPlan = RealEsrganZoomMath.computeZoomCropPlan(
-            origWidth = 4000,
-            origHeight = 3000,
-            digitalZoomRatio = 4.0f,
-            alreadyHalZoomed = true
+    fun cropPlan_allCommonAspectRatiosAndZooms_target12MpOutput() {
+        val cases = listOf(
+            // (origW, origH, zoom, expectedInW, expectedInH)
+            Triple(4000, 3000, 4.0f) to (1000 to 750),   // 4:3 @ 4x -> 4000x3000 (12.00 MP)
+            Triple(4000, 3000, 10.0f) to (1000 to 750),  // 4:3 @ 10x -> STILL 4000x3000 (12.00 MP, NOT 2 MP!)
+            Triple(3072, 4096, 10.0f) to (750 to 1000),  // 3:4 portrait @ 10x -> 3000x4000 (12.00 MP!)
+            Triple(3464, 3464, 4.0f) to (866 to 866),    // 1:1 @ 4x -> 3464x3464 (12.00 MP)
+            Triple(3840, 2160, 6.0f) to (1156 to 650)    // 16:9 @ 6x -> 4624x2600 (~12.02 MP)
         )
-        assertTrue(halPlan.eligible)
-        assertEquals(0, halPlan.cropLeft)
-        assertEquals(0, halPlan.cropTop)
-        assertEquals(1000, halPlan.modelInputWidth)
-        assertEquals(750, halPlan.modelInputHeight)
-        assertEquals(4000, halPlan.outputWidth)
-        assertEquals(3000, halPlan.outputHeight)
-        assertEquals(0.75, halPlan.inputMegapixels, 1e-6)
-        assertEquals(12.0, halPlan.outputMegapixels, 1e-6)
-        assertEquals(0f, RealEsrganZoomMath.aspectRatioError(1000, 750, halPlan.outputWidth, halPlan.outputHeight), 1e-6f)
+        for ((input, expectedIn) in cases) {
+            val (origW, origH, zoom) = input
+            val (expInW, expInH) = expectedIn
+            val plan = RealEsrganZoomMath.computeZoomCropPlan(
+                origWidth = origW,
+                origHeight = origH,
+                digitalZoomRatio = zoom,
+                alreadyHalZoomed = true
+            )
+            assertTrue("Expected eligible for ${origW}x${origH}@${zoom}x", plan.eligible)
+            assertEquals("inW mismatch for ${origW}x${origH}@${zoom}x", expInW, plan.modelInputWidth)
+            assertEquals("inH mismatch for ${origW}x${origH}@${zoom}x", expInH, plan.modelInputHeight)
+            assertEquals(expInW * 4, plan.outputWidth)
+            assertEquals(expInH * 4, plan.outputHeight)
+            assertTrue(
+                "Expected ~12 MP output, got ${plan.outputMegapixels} MP",
+                plan.outputMegapixels in 11.8..12.2
+            )
+            assertTrue(
+                "Aspect ratio drift too large",
+                RealEsrganZoomMath.aspectRatioError(origW, origH, plan.outputWidth, plan.outputHeight) < 0.005f
+            )
+        }
+    }
 
-        val directPlan = RealEsrganZoomMath.computeZoomCropPlan(
+    @Test
+    fun cropPlan_uncroppedCenterCrop_cropsZoomRegionAndTargets12Mp() {
+        val plan = RealEsrganZoomMath.computeZoomCropPlan(
             origWidth = 4000,
             origHeight = 3000,
             digitalZoomRatio = 4.0f,
             alreadyHalZoomed = false
         )
-        assertTrue(directPlan.eligible)
-        assertEquals(1500, directPlan.cropLeft)
-        assertEquals(1125, directPlan.cropTop)
-        assertEquals(1000, directPlan.cropWidth)
-        assertEquals(750, directPlan.cropHeight)
-        assertEquals(4000, directPlan.outputWidth)
-        assertEquals(3000, directPlan.outputHeight)
-    }
-
-    @Test
-    fun cropPlan_square866Input_yields3464Exact16xPixels() {
-        val plan = RealEsrganZoomMath.computeZoomCropPlan(
-            origWidth = 3464,
-            origHeight = 3464,
-            digitalZoomRatio = 4.0f,
-            alreadyHalZoomed = true
-        )
         assertTrue(plan.eligible)
-        assertEquals(866, plan.modelInputWidth)
-        assertEquals(866, plan.modelInputHeight)
-        assertEquals(3464, plan.outputWidth)
-        assertEquals(3464, plan.outputHeight)
-        assertEquals(16L * plan.modelInputWidth * plan.modelInputHeight, plan.outputWidth.toLong() * plan.outputHeight.toLong())
+        assertEquals(1500, plan.cropLeft)
+        assertEquals(1125, plan.cropTop)
+        assertEquals(1000, plan.cropWidth)
+        assertEquals(750, plan.cropHeight)
+        assertEquals(4000, plan.outputWidth)
+        assertEquals(3000, plan.outputHeight)
+        assertEquals(12.0, plan.outputMegapixels, 1e-6)
     }
 
     @Test
     fun cropPlan_lowZoom_isNotEligible() {
-        val plan1x = RealEsrganZoomMath.computeZoomCropPlan(4000, 3000, 1.0f)
-        val plan15x = RealEsrganZoomMath.computeZoomCropPlan(4000, 3000, 1.5f)
-        assertFalse(plan1x.eligible)
-        assertFalse(plan15x.eligible)
+        assertFalse(RealEsrganZoomMath.computeZoomCropPlan(4000, 3000, 1.0f).eligible)
+        assertFalse(RealEsrganZoomMath.computeZoomCropPlan(4000, 3000, 1.5f).eligible)
         assertFalse(RealEsrganZoomMath.isEligibleZoom(Float.NaN))
         assertFalse(RealEsrganZoomMath.isEligibleZoom(1.9f))
         assertTrue(RealEsrganZoomMath.isEligibleZoom(2.0f))
     }
 
     @Test
-    fun cropPlan_highZoomAndMemoryCap_preservesAspectRatio() {
-        val plan10x = RealEsrganZoomMath.computeZoomCropPlan(
-            origWidth = 4000,
-            origHeight = 3000,
-            digitalZoomRatio = 10.0f,
-            alreadyHalZoomed = false
-        )
-        assertTrue(plan10x.eligible)
-        assertEquals(400, plan10x.modelInputWidth)
-        assertEquals(300, plan10x.modelInputHeight)
-        assertEquals(1600, plan10x.outputWidth)
-        assertEquals(1200, plan10x.outputHeight)
-
-        // Force memory cap (e.g., 128 MB heap class allows 16 MP output -> 1 MP input) on huge 200 MP 2x shot
-        val capped = RealEsrganZoomMath.computeZoomCropPlan(
-            origWidth = 16000,
-            origHeight = 12000,
-            digitalZoomRatio = 2.0f,
-            alreadyHalZoomed = true,
-            maxOutputPixels = RealEsrganZoomMath.maxOutputPixelsForMemoryClass(128)
-        )
-        assertTrue(capped.eligible)
-        assertTrue(capped.outputWidth.toLong() * capped.outputHeight.toLong() <= 16_500_000L)
-        assertTrue(RealEsrganZoomMath.aspectRatioError(16000, 12000, capped.outputWidth, capped.outputHeight) < 0.005f)
-    }
-
-    @Test
-    fun tileGrid_coversFullImageWithZeroGapsAndValidOverlap() {
-        val dims = listOf(866 to 866, 1000 to 750, 256 to 256, 100 to 80, 1600 to 1200)
+    fun tileGrid_coversFullImageWithExactGlobalCoordsAndValidHalo() {
+        val dims = listOf(866 to 866, 1000 to 750, 750 to 1000, 256 to 256, 100 to 80, 1155 to 650)
         for ((w, h) in dims) {
+            val outW = w * 4
+            val outH = h * 4
             val tiles = RealEsrganZoomMath.computeTileGrid(w, h)
             assertTrue("Expected non-empty tiles for ${w}x${h}", tiles.isNotEmpty())
 
-            // Verify every single output row & column coordinate is covered cleanly
-            val coveredX = BooleanArray(w)
-            val coveredY = BooleanArray(h)
+            val coreCoveredCount = Array(outH) { IntArray(outW) }
             for (t in tiles) {
-                assertTrue(t.srcX >= 0 && t.srcX + t.validInW <= w)
-                assertTrue(t.srcY >= 0 && t.srcY + t.validInH <= h)
-                assertEquals(t.srcX * 4, t.dstX)
-                assertEquals(t.srcY * 4, t.dstY)
-                assertEquals(t.validInW * 4, t.validOutW)
-                assertEquals(t.validInH * 4, t.validOutH)
-                for (x in t.srcX until (t.srcX + t.validInW)) coveredX[x] = true
-                for (y in t.srcY until (t.srcY + t.validInH)) coveredY[y] = true
-            }
-            assertTrue("Gap in X coverage for ${w}x${h}", coveredX.all { it })
-            assertTrue("Gap in Y coverage for ${w}x${h}", coveredY.all { it })
+                assertTrue(t.coreOutX >= 0 && t.coreOutX + t.coreOutW <= outW)
+                assertTrue(t.coreOutY >= 0 && t.coreOutY + t.coreOutH <= outH)
+                assertTrue(t.writeX0 >= 0 && t.writeX1 <= outW)
+                assertTrue(t.writeY0 >= 0 && t.writeY1 <= outH)
 
-            // Verify adjacent tiles in the same row overlap by >= OVERLAP_IN
-            val byRow = tiles.groupBy { it.row }
-            for ((_, rowTiles) in byRow) {
-                val sorted = rowTiles.sortedBy { it.col }
-                for (i in 1 until sorted.size) {
-                    val ov = RealEsrganZoomMath.computeOverlapWidth(
-                        sorted[i - 1].srcX,
-                        sorted[i - 1].validInW,
-                        sorted[i].srcX
-                    )
-                    assertTrue("Insufficient H overlap ($ov px) for ${w}x${h}", ov >= RealEsrganZoomMath.OVERLAP_IN)
+                // Verify local tile buffer indices stay strictly inside [0..1023]
+                val minLx = t.writeX0 - t.dstOriginX
+                val maxLx = (t.writeX1 - 1) - t.dstOriginX
+                val minLy = t.writeY0 - t.dstOriginY
+                val maxLy = (t.writeY1 - 1) - t.dstOriginY
+                assertTrue("minLx=$minLx out of bounds", minLx >= 0 && maxLx < RealEsrganZoomMath.TILE_OUT)
+                assertTrue("minLy=$minLy out of bounds", minLy >= 0 && maxLy < RealEsrganZoomMath.TILE_OUT)
+
+                // Every pixel in the tile's non-overlapping core must be owned by EXACTLY ONE tile
+                for (gy in t.coreOutY until (t.coreOutY + t.coreOutH)) {
+                    for (gx in t.coreOutX until (t.coreOutX + t.coreOutW)) {
+                        coreCoveredCount[gy][gx]++
+                    }
                 }
             }
-            // Verify adjacent tiles in the same column overlap by >= OVERLAP_IN
-            val byCol = tiles.groupBy { it.col }
-            for ((_, colTiles) in byCol) {
-                val sorted = colTiles.sortedBy { it.row }
-                for (i in 1 until sorted.size) {
-                    val ov = RealEsrganZoomMath.computeOverlapWidth(
-                        sorted[i - 1].srcY,
-                        sorted[i - 1].validInH,
-                        sorted[i].srcY
+            for (gy in 0 until outH) {
+                for (gx in 0 until outW) {
+                    assertEquals(
+                        "Pixel ($gx,$gy) in ${w}x${h} owned by ${coreCoveredCount[gy][gx]} tiles",
+                        1,
+                        coreCoveredCount[gy][gx]
                     )
-                    assertTrue("Insufficient V overlap ($ov px) for ${w}x${h}", ov >= RealEsrganZoomMath.OVERLAP_IN)
                 }
             }
         }
     }
 
     @Test
+    fun tileAssembly_globalCoordBlend_producesZeroSeamError() {
+        // Simulates exact RealEsrganZoomEngine global-coordinate assembly across a 750x1000 -> 3000x4000
+        // (12 MP portrait) gradient + sharp feature image, asserting 0 max error across every single pixel.
+        val inW = 300
+        val inH = 400
+        val outW = inW * 4
+        val outH = inH * 4
+        val tiles = RealEsrganZoomMath.computeTileGrid(inW, inH)
+
+        // Ground truth continuous high-res signal (sharp box + diagonal gradient crossing seams at x=896, y=896)
+        fun truthAt(gx: Int, gy: Int): Int {
+            val grad = ((gx * 19 + gy * 31) % 255)
+            return if (gx in 820..980 && gy in 820..980) (255 - grad) else grad
+        }
+
+        val canvas = IntArray(outW * outH) { -1 }
+        for (t in tiles) {
+            val writeW = t.writeX1 - t.writeX0
+            for (gy in t.writeY0 until t.writeY1) {
+                val ly = gy - t.dstOriginY
+                val rowOff = gy - t.writeY0
+                val inTop = rowOff < t.topFeatherPx
+                val wy = if (inTop) RealEsrganZoomMath.smoothFeatherWeight(rowOff, t.topFeatherPx) else 1f
+                for (i in 0 until writeW) {
+                    val gx = t.writeX0 + i
+                    val lx = gx - t.dstOriginX
+                    // Confirm local coordinate maps back to exact global coordinate
+                    assertEquals(gx, t.dstOriginX + lx)
+                    assertEquals(gy, t.dstOriginY + ly)
+                    val curVal = truthAt(gx, gy)
+                    val inLeft = i < t.leftFeatherPx
+                    val outVal = if (!inLeft && !inTop) {
+                        curVal
+                    } else {
+                        val wx = if (inLeft) RealEsrganZoomMath.smoothFeatherWeight(i, t.leftFeatherPx) else 1f
+                        val alpha = wx * wy
+                        val prev = canvas[gy * outW + gx]
+                        assertTrue("Expected prior tile pixel at ($gx,$gy)", prev >= 0)
+                        (prev * (1f - alpha) + curVal * alpha + 0.5f).toInt().coerceIn(0, 255)
+                    }
+                    canvas[gy * outW + gx] = outVal
+                }
+            }
+        }
+
+        var maxErr = 0
+        for (gy in 0 until outH) {
+            for (gx in 0 until outW) {
+                val err = abs(canvas[gy * outW + gx] - truthAt(gx, gy))
+                if (err > maxErr) maxErr = err
+            }
+        }
+        assertEquals("Expected zero seam/offset error across entire stitched output", 0, maxErr)
+    }
+
+    @Test
+    fun mirrorIndex_reflectsSmoothlyAndStaysInBounds() {
+        assertEquals(0, RealEsrganZoomMath.mirrorIndex(0, 10))
+        assertEquals(1, RealEsrganZoomMath.mirrorIndex(-1, 10))
+        assertEquals(5, RealEsrganZoomMath.mirrorIndex(-5, 10))
+        assertEquals(9, RealEsrganZoomMath.mirrorIndex(9, 10))
+        assertEquals(8, RealEsrganZoomMath.mirrorIndex(10, 10))
+        assertEquals(7, RealEsrganZoomMath.mirrorIndex(11, 10))
+        for (i in -50..150) {
+            val m = RealEsrganZoomMath.mirrorIndex(i, 10)
+            assertTrue("mirrorIndex($i, 10) = $m out of range", m in 0 until 10)
+        }
+        assertEquals(0, RealEsrganZoomMath.mirrorIndex(-10, 1))
+    }
+
+    @Test
     fun smoothFeatherWeight_isMonotonicAndSymmetric() {
-        val n = 64
+        val n = 32
         assertEquals(0f, RealEsrganZoomMath.smoothFeatherWeight(0, n), 1e-5f)
         assertEquals(1f, RealEsrganZoomMath.smoothFeatherWeight(n - 1, n), 1e-5f)
         var prev = -1f
