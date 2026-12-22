@@ -904,7 +904,22 @@ class CameraEngine(private val context: Context) {
             boundLensKey = "rear_${target.identityKey}"
             boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
             activePhysicalIdVerified = target.physicalId
-            if (!state.isVideoActive) skipNextPhotoNativeLiveControls = true
+            if (state.isVideoActive) {
+                val targetConfig = resolveVerifiedVideoConfig(target, state.videoResolution)
+                val targetInputWidth = targetConfig?.width ?: latestYuvPreviewConfig?.width ?: 0
+                if (targetInputWidth > 0) {
+                    yuvVideoPipeline.updateEisLensMetadata(
+                        focalLengthPx = targetInputWidth *
+                            (target.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
+                        sensorOrientationDegrees = target.sensorOrientation,
+                        isFrontCamera = false,
+                        isTimestampSourceRealtime = target.isTimestampSourceRealtime
+                    )
+                    yuvVideoPipeline.updateEisZoomRatio(zoom)
+                }
+            } else {
+                skipNextPhotoNativeLiveControls = true
+            }
             lastLensSwitchError = null
             lastAppliedZoomRatio = zoom
         }
@@ -959,7 +974,8 @@ class CameraEngine(private val context: Context) {
         if (!specialCapture.applyNativeControls(
                 evIndex = evIndex,
                 torchOn = torchOn,
-                zoomRatio = zoom
+                zoomRatio = zoom,
+                forceOisOffForEisPlusOverride = state.settings.videoStabilization && !state.isFrontCamera
             )
         ) {
             // Do not show a destination TextureView if its active Camera2 request was rejected.
@@ -1057,6 +1073,7 @@ class CameraEngine(private val context: Context) {
                     useRecordTemplate = true,
                     videoStabilizationEnabled = state.settings.videoStabilization &&
                         !gyroTracker.isActive && lens.supportsVideoStabilization,
+                    forceOisOffForEisPlus = state.settings.videoStabilization && !state.isFrontCamera,
                     initialZoomRatio = zoomRatio,
                     onActivePhysicalId = { physicalId ->
                         if (recordingLensSwitchGeneration == generation) {
@@ -1112,7 +1129,14 @@ class CameraEngine(private val context: Context) {
                     .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
                 val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                     (state.isVideoActive && state.flashMode == FlashMode.ON)
-                if (!specialCapture.applyNativeControls(evIndex, torchOn, zoom)) {
+                if (!specialCapture.applyNativeControls(
+                        evIndex,
+                        torchOn,
+                        zoom,
+                        forceOisOffForEisPlusOverride =
+                            state.settings.videoStabilization && !state.isFrontCamera
+                    )
+                ) {
                     Log.w(lensTag, "Live EV/torch/zoom controls were not accepted after lens handoff")
                 }
                 Log.i(
@@ -1494,6 +1518,8 @@ class CameraEngine(private val context: Context) {
                         videoStabilizationEnabled = isVideo &&
                             state.settings.videoStabilization &&
                             activeRearLens.supportsVideoStabilization,
+                        forceOisOffForEisPlus = isVideo &&
+                            state.settings.videoStabilization && !state.isFrontCamera,
                         initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
@@ -2195,6 +2221,7 @@ class CameraEngine(private val context: Context) {
                             // could not be registered; never stack both crops on the same frame.
                             videoStabilizationEnabled = state.settings.videoStabilization &&
                                 !gyroTracker.isActive && lens.supportsVideoStabilization,
+                            forceOisOffForEisPlus = state.settings.videoStabilization && !state.isFrontCamera,
                             includeYuvOutput = true,
                             includeJpegOutput = false,
                             includeYuvInRepeatingRequest = true,
@@ -3064,7 +3091,14 @@ class CameraEngine(private val context: Context) {
             lastAppliedEvIdx = evIdx
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
-            if (specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)) {
+            if (specialCapture.applyNativeControls(
+                    evIdx,
+                    torchOn,
+                    state.zoomRatio,
+                    forceOisOffForEisPlusOverride =
+                        state.isVideoActive && state.settings.videoStabilization && !state.isFrontCamera
+                )
+            ) {
                 lastAppliedZoomRatio = state.zoomRatio
             } else {
                 lastAppliedZoomRatio = null
@@ -3127,23 +3161,21 @@ class CameraEngine(private val context: Context) {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             )
-            if (caps.supportsOis) {
-                builder.setCaptureRequestOption(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                )
-            }
         } else if (state.isVideoActive) {
             builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             )
-            if (caps.supportsOis) {
-                builder.setCaptureRequestOption(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+        }
+        if (state.isVideoActive && caps.supportsOis) {
+            builder.setCaptureRequestOption(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (state.settings.videoStabilization && !state.isFrontCamera) {
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                } else {
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                )
-            }
+                }
+            )
         }
 
         when {
@@ -4832,8 +4864,25 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        val instantPreviewLens = activeNativeRearLens ?: latestYuvPreviewLens
+        val useInstantEisPreviewHandoff =
+            state.isVideoActive &&
+                !state.isFrontCamera &&
+                state.settings.videoStabilization &&
+                state.settings.instantLensSwitchEnabled &&
+                usingNativeCam2Session &&
+                specialCapture.isInstantYuvInputReady() &&
+                instantPreviewLens?.let {
+                    latestInstantLensPreviewView?.isFrameReady(it.lensType == LensType.ULTRA_WIDE) == true
+                } == true
+
         if (yuvVideoPipeline.isPreviewing) {
             if (isSwitchingYuvPreviewToRecord) return
+            if (useInstantEisPreviewHandoff) {
+                // The dual native sensor TextureViews continue streaming while the preview-only
+                // EGL renderer is replaced by the recording encoder renderer.
+                latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+            }
             isSwitchingYuvPreviewToRecord = true
             yuvVideoPipeline.stopPreview {
                 scope.launch {
@@ -4975,6 +5024,16 @@ class CameraEngine(private val context: Context) {
             }
         }
 
+        val notifyRecordingStarted: () -> Unit = {
+            // Keep the native texture visible until the recording EGL renderer has actually
+            // presented its first processed, gyro-stabilized YUV frame.
+            onStarted()
+        }
+
+        if (useInstantEisPreviewHandoff) {
+            latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+        }
+
         val gyroActiveForRecording = if (state.settings.videoStabilization) {
             val ok = gyroTracker.start()
             Log.i(
@@ -5029,6 +5088,14 @@ class CameraEngine(private val context: Context) {
             bokehStyle = state.activePortraitBokehStyle,
             onStageChanged = { stage, _ ->
                 lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
+                if (useInstantEisPreviewHandoff && stage == YuvPipelineStage.FIRST_YUV_PROCESSED_GPU) {
+                    val instantView = latestInstantLensPreviewView
+                    instantView?.post {
+                        if (latestInstantLensPreviewView === instantView) {
+                            instantView.setDisplayLayerEnabled(false)
+                        }
+                    }
+                }
                 dispatchCapsUpdate()
             },
             onReady = {
@@ -5042,7 +5109,7 @@ class CameraEngine(private val context: Context) {
                         )
                         usingNativeCam2Session = true
                         activeNativeRearLens = targetLens
-                        onStarted()
+                        notifyRecordingStarted()
                     } else if (needNativePhysicalSession && targetLens != null) {
                         specialCapture.stopNativeYuvVideoSession()
                         releaseTempNativeSurface()
@@ -5069,6 +5136,7 @@ class CameraEngine(private val context: Context) {
                                 // recording stream; never enable HAL and GPU EIS simultaneously.
                                 videoStabilizationEnabled = state.settings.videoStabilization &&
                                     !gyroTracker.isActive && targetLens.supportsVideoStabilization,
+                                forceOisOffForEisPlus = state.settings.videoStabilization && !state.isFrontCamera,
                                 initialZoomRatio = state.zoomRatio,
                                 includeYuvOutput = true,
                                 includeJpegOutput = false,
@@ -5081,7 +5149,7 @@ class CameraEngine(private val context: Context) {
                                 onStarted = {
                                     usingNativeCam2Session = true
                                     activeNativeRearLens = targetLens
-                                    onStarted()
+                                    notifyRecordingStarted()
                                 },
                                 onError = { err ->
                                     Log.e(yuvTag, "Native physical YUV session failed: $err")
@@ -5112,7 +5180,7 @@ class CameraEngine(private val context: Context) {
                             // Guarantees imageProxy.close() inside finally
                             yuvVideoPipeline.submitYuvFrame(imageProxy)
                         }
-                        onStarted()
+                        notifyRecordingStarted()
                     }
                 }
             },
@@ -5140,6 +5208,9 @@ class CameraEngine(private val context: Context) {
             },
             onError = { err ->
                 usingYuvVideoRecording = false
+                if (useInstantEisPreviewHandoff) {
+                    latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
+                }
                 lastVideoPipelineStatus = "ERROR: $err"
                 Log.e(yuvTag, "YUV video recording failed: $err")
                 dispatchCapsUpdate()
