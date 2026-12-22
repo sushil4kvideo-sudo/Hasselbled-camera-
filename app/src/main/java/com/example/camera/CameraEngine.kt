@@ -1283,6 +1283,8 @@ class CameraEngine(private val context: Context) {
                         videoStabilizationEnabled = isVideo &&
                             state.settings.videoStabilization &&
                             activeRearLens.supportsVideoStabilization,
+                        forceOisOffForEisPlus = isVideo &&
+                            state.settings.videoStabilization && !state.isFrontCamera,
                         initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
                         includeYuvOutput = !isVideo,
                         includeJpegOutput = false,
