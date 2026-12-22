@@ -9,6 +9,26 @@ import kotlin.math.abs
 class EisStabilizerEngineTest {
 
     @Test
+    fun defaultCropIsFixedAt1_25ForFrontAndRearLensOrientations() {
+        val orientations = intArrayOf(0, 90, 180, 270)
+        for (isFront in listOf(false, true)) {
+            for (orientation in orientations) {
+                val config = EisConfig(
+                    width = 1920,
+                    height = 1080,
+                    sensorOrientationDegrees = orientation,
+                    isFrontCamera = isFront,
+                    focalLengthPx = 1280f
+                )
+                assertEquals("Base crop must be 1.25x for front=$isFront orientation=$orientation",
+                    1.25f, config.baseCropZoom, 1e-4f)
+                assertEquals("Maximum crop must be 1.25x for front=$isFront orientation=$orientation",
+                    1.25f, config.maxCropZoom, 1e-4f)
+            }
+        }
+    }
+
+    @Test
     fun rearCamera_90deg_pitchUpMovesSampleTowardPositiveU() {
         // Rear camera mounted at 90 deg (typical Android portrait rear sensor):
         // Tilting phone top toward face (+rx) aims rear camera UP -> world scene shifts DOWN
