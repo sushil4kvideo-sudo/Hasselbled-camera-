@@ -231,18 +231,28 @@ fun CameraScreen(
         cameraEngine.updateLatestCameraUiState(state)
     }
 
+    LaunchedEffect(state.isVideoActive, state.settings.videoStabilization) {
+        // Keep both native sensor TextureViews attached and streaming for Instant Switch,
+        // but show only the gyro-processed YUV viewfinder when video EIS+ is enabled.
+        instantLensPreviewView.setDisplayLayerEnabled(
+            enabled = !state.isVideoActive || !state.settings.videoStabilization
+        )
+    }
+
     LaunchedEffect(learnedAiProfiles) {
         cameraEngine.aiAeController.loadProfiles(learnedAiProfiles)
     }
 
     LaunchedEffect(
         previewView, glLutPreviewView, yuvPreviewView, instantLensPreviewView,
-        state.useGlLutPreview, state.isVideoActive, instantPhotoPreviewActive,
-        instantNativePreviewVisible, instantNativePreviewIsUltraWide
+        state.useGlLutPreview, state.isVideoActive, state.settings.videoStabilization,
+        instantPhotoPreviewActive, instantNativePreviewVisible, instantNativePreviewIsUltraWide
     ) {
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
-            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+            (state.isVideoActive || instantPhotoPreviewActive) &&
+                instantNativePreviewVisible &&
+                !(state.isVideoActive && state.settings.videoStabilization) ->
                 instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
@@ -833,7 +843,9 @@ private fun CameraMainViewport(
 
     fun retainCurrentPreviewFrame() {
         val textureView: TextureView? = when {
-            (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
+            (state.isVideoActive || instantPhotoPreviewActive) &&
+                instantNativePreviewVisible &&
+                !(state.isVideoActive && state.settings.videoStabilization) ->
                 instantLensPreviewView.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
