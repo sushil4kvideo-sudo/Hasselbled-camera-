@@ -92,6 +92,16 @@ class VideoEditPipelineTest {
         )
         assertTrue("Expected positive unsharp delta on bright edge", edgeDelta > 0.08f)
 
+        val softenDelta = VideoEditParams.computeSharpnessDelta(
+            centerLuma = 0.60f,
+            northLuma = 0.50f,
+            southLuma = 0.50f,
+            eastLuma = 0.50f,
+            westLuma = 0.50f,
+            sharpness = -1.0f
+        )
+        assertTrue("Negative Camera Pro sharpness must soften bright detail", softenDelta < 0f)
+
         val flatDelta = VideoEditParams.computeSharpnessDelta(
             centerLuma = 0.50f,
             northLuma = 0.50f,
@@ -147,7 +157,7 @@ class VideoEditPipelineTest {
         assertEquals(3, updated.adjustedCount)
         assertEquals("+25", updated.formatValue(VideoEditParam.CONTRAST))
         assertEquals("-18", updated.formatValue(VideoEditParam.SHADOWS))
-        assertEquals("35", updated.formatValue(VideoEditParam.SHARPNESS))
+        assertEquals("+35", updated.formatValue(VideoEditParam.SHARPNESS))
         assertEquals("0", updated.formatValue(VideoEditParam.WARMTH))
 
         val reset = updated.resetParam(VideoEditParam.CONTRAST)
@@ -168,7 +178,7 @@ class VideoEditPipelineTest {
         // Both fused single-pass and blit two-pass paths must invoke applyVideoEdit behind uEditEnabled gate
         val applyCalls = Regex("workRgb = applyVideoEdit\\(workRgb\\)").findAll(pipelineSrc).count()
         assertEquals("Expected applyVideoEdit in both fused and blit shaders", 2, applyCalls)
-        val sharpCalls = Regex("uEditSharpness > 0\\.005").findAll(pipelineSrc).count()
+        val sharpCalls = Regex("abs\\(uEditSharpness\\) > 0\\.005").findAll(pipelineSrc).count()
         assertEquals("Expected software sharpness in both fused and blit shaders", 2, sharpCalls)
         val uploadCalls = Regex("uploadVideoEditUniforms\\(").findAll(pipelineSrc).count()
         assertTrue("Expected uploadVideoEditUniforms called in both draw passes", uploadCalls >= 3)
