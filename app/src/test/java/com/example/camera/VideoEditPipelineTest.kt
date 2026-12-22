@@ -44,7 +44,7 @@ class VideoEditPipelineTest {
         val shadowLift = VideoEditParams(shadows = 0.7f)
         val darkLiftDelta = VideoEditParams.applyToRgb(0.15f, 0.15f, 0.15f, shadowLift)[0] - 0.15f
         val brightLiftDelta = VideoEditParams.applyToRgb(0.90f, 0.90f, 0.90f, shadowLift)[0] - 0.90f
-        assertTrue("Expected shadow lift to raise darks", darkLiftDelta > 0.08f)
+        assertTrue("Expected shadow lift to raise darks without a harsh wash", darkLiftDelta > 0.03f)
         assertTrue("Expected shadow lift to barely touch highlights", brightLiftDelta < 0.01f)
 
         // Shadow contrast increases separation inside shadow region
@@ -57,7 +57,7 @@ class VideoEditPipelineTest {
         // Tonality lifts midtones smoothly
         val tonality = VideoEditParams(tonality = 0.75f)
         val midUp = VideoEditParams.applyToRgb(0.50f, 0.50f, 0.50f, tonality)[0]
-        assertTrue("Expected positive tonality to lift midtones", midUp > 0.60f)
+        assertTrue("Expected Camera Pro BasicTone to lift midtones gently", midUp > 0.53f && midUp < 0.57f)
 
         // Highlights recovery pulls bright areas down more than shadows
         val hiRec = VideoEditParams(highlights = -0.8f)
@@ -110,7 +110,29 @@ class VideoEditPipelineTest {
             westLuma = 0.0f,
             sharpness = 1.0f
         )
-        assertEquals(0.22f * 1.8f, clampedMax, 1e-5f)
+        assertEquals((0.22f - 0.005f) * 2f, clampedMax, 1e-5f)
+    }
+
+    @Test
+    fun cameraProContrastAndTonality_preserveNeutralPointsAndChroma() {
+        val contrast = VideoEditParams(contrast = 1f)
+        assertEquals(0f, VideoEditParams.applyToRgb(0f, 0f, 0f, contrast)[0], 1e-6f)
+        assertEquals(0.5f, VideoEditParams.applyToRgb(0.5f, 0.5f, 0.5f, contrast)[0], 1e-6f)
+        assertEquals(1f, VideoEditParams.applyToRgb(1f, 1f, 1f, contrast)[0], 1e-6f)
+
+        val brightTone = VideoEditParams(tonality = 0.75f)
+        val input = VideoEditParams.applyToRgb(0.80f, 0.30f, 0.20f, brightTone)
+        assertEquals(4f, input[0] / input[1], 0.01f)
+        assertEquals(4f, input[1] / input[2], 0.01f)
+
+        val darkTone = VideoEditParams(tonality = -0.75f)
+        val outputLuma = VideoEditParams.applyToRgb(0.80f, 0.30f, 0.20f, brightTone)
+            .let { 0.2126f * it[0] + 0.7152f * it[1] + 0.0722f * it[2] }
+        val inputLuma = 0.2126f * 0.80f + 0.7152f * 0.30f + 0.0722f * 0.20f
+        val darkOutput = VideoEditParams.applyToRgb(0.80f, 0.30f, 0.20f, darkTone)
+            .let { 0.2126f * it[0] + 0.7152f * it[1] + 0.0722f * it[2] }
+        assertTrue("Positive tonality should lift", outputLuma > inputLuma)
+        assertTrue("Negative tonality should lower", darkOutput < inputLuma)
     }
 
     @Test
@@ -137,6 +159,10 @@ class VideoEditPipelineTest {
     fun sharedGpuPipeline_andFloatingUi_areWiredWithoutSeparatePipeline() {
         val pipelineSrc = readProjectFile("app/src/main/java/com/example/camera/CustomVideoPipeline.kt")
         assertTrue(pipelineSrc.contains("private const val GLSL_VIDEO_EDIT_FUNCTIONS"))
+        assertTrue(pipelineSrc.contains("applyVideoContrastSCurve"))
+        assertTrue(pipelineSrc.contains("applyVideoBasicTone"))
+        assertTrue(pipelineSrc.contains("uEditContrast * 0.5"))
+        assertFalse("Reversed-edge smoothstep is undefined in GLSL", pipelineSrc.contains("smoothstep(0.60, 0.05"))
         assertTrue(pipelineSrc.contains("fun updateVideoEdit(params: VideoEditParams)"))
         assertTrue(pipelineSrc.contains("GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS"))
         // Both fused single-pass and blit two-pass paths must invoke applyVideoEdit behind uEditEnabled gate
