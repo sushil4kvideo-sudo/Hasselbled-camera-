@@ -481,6 +481,25 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         synchronized(lock) {
             head = 0
             count = 0
+            sensorEventsReceived = 0L
+            sensorEventsNonFinite = 0L
+            sensorEventsOutOfOrder = 0L
+            maxObservedSampleGapNs = 0L
+            lastAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+            integrationRequests = 0L
+            integrationSuccesses = 0L
+            integrationFailures = 0L
+            integrationNoSamples = 0L
+            integrationMissingLeadingSample = 0L
+            integrationMissingTrailingSample = 0L
+            integrationGapFailures = 0L
+            integrationInvalidIntervals = 0L
+            lastIntegrationResult = "WAITING_FOR_FIRST_FRAME_PAIR"
+            lastIntegrationFromNs = 0L
+            lastIntegrationToNs = 0L
+            lastIntegratedDeltaX = 0.0
+            lastIntegratedDeltaY = 0.0
+            lastIntegratedDeltaZ = 0.0
         }
         val thread = sensorThread?.takeIf { it.isAlive } ?: HandlerThread("ProCamGyroscope").also {
             it.start()
@@ -506,9 +525,11 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         }
         active = registered
         Log.i(
-            "[EIS+]",
-            "Gyroscope registration=${if (registered) "success" else "failed"} " +
-                "sensor=${sensor.stringType} mode=$registeredDelayLabel"
+            "[EIS_DIAG]",
+            "SENSOR_REGISTER result=${if (registered) "SUCCESS" else "FAILED"} " +
+                "sensor=${sensor.stringType} name=${sensor.name} vendor=${sensor.vendor} " +
+                "type=${sensor.type} minDelayUs=${sensor.minDelay} maxRange=${sensor.maximumRange} " +
+                "requested=FASTEST fallbackUs=5000 mode=$registeredDelayLabel active=$active"
         )
         registered
     }
