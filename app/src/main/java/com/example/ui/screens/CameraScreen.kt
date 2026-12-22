@@ -231,7 +231,7 @@ fun CameraScreen(
         cameraEngine.updateLatestCameraUiState(state)
     }
 
-    LaunchedEffect(state.isVideoActive, state.settings.videoStabilization) {
+    LaunchedEffect(instantLensPreviewView, state.isVideoActive, state.settings.videoStabilization) {
         // Keep both native sensor TextureViews attached and streaming for Instant Switch,
         // but show only the gyro-processed YUV viewfinder when video EIS+ is enabled.
         instantLensPreviewView.setDisplayLayerEnabled(
