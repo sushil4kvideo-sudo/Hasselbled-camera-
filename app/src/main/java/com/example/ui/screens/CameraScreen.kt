@@ -994,10 +994,6 @@ private fun CameraMainViewport(
         if (latestState.settings.instantLensSwitchEnabled &&
             cameraEngine.isInstantLensSessionReady()
         ) return
-        // Never mutate the selected sensor if the camera HAL did not provide a ready standby
-        // stream during recording. The recorder must keep its current valid input.
-        if (latestState.isRecording) return
-
         val sourceMaxZoom = if (currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
             latestState.hardwareCaps.maxZoom
         } else {
@@ -1010,7 +1006,7 @@ private fun CameraMainViewport(
                 sourceTargetLocal > currentLocalZoom + 0.002f &&
                 sourceTargetLocal <= sourceMaxZoom
 
-        if (canPreZoomOnSource) {
+        if (canPreZoomOnSource && !latestState.isRecording) {
             // Tighten the field of view on the current sensor first, then switch at the
             // same framing. This is especially important for 0.6x -> 1x.
             zoomStopJob = lensTransitionScope.launch {
@@ -1053,6 +1049,62 @@ private fun CameraMainViewport(
                 maxLocalZoom = maxLocalZoom
             )
         }
+
+        // Without a pre-warmed standby stream, do a controlled Camera2 sensor reopen while
+        // keeping the current YUV encoder/muxer alive. Logical zoom options stay on the same
+        // sensor and only animate the zoom ratio.
+        if (latestState.isRecording && latestState.isVideoActive) {
+            if (isLogicalTarget) {
+                viewModel.selectRearLens(
+                    index,
+                    targetLocalFinal,
+                    initialZoomRatio = currentLocalZoom,
+                    allowWhileRecording = true
+                )
+                runZoomStopAnimation(currentLocalZoom, targetLocalFinal, animationMin, animationMax)
+                return
+            }
+
+            retainCurrentPreviewFrame()
+            val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
+                index = index,
+                initialZoomRatio = targetLocalStart
+            ) { switched ->
+                lensHandoffSnapshotVisible = false
+                lensHandoffSnapshot = null
+                lensHandoffSnapshotRequestedEpoch = null
+                if (switched) {
+                    viewModel.selectRearLens(
+                        index,
+                        targetLocalFinal,
+                        initialZoomRatio = targetLocalStart,
+                        allowWhileRecording = true
+                    )
+                    pendingLensZoomTransition = null
+                    runZoomStopAnimation(
+                        targetLocalStart,
+                        targetLocalFinal,
+                        animationMin,
+                        animationMax
+                    )
+                    startPreviewHandoffPulse()
+                } else {
+                    viewModel.showToast(
+                        "Lens switch failed — recording continued on the previous camera"
+                    )
+                }
+            }
+            if (handoffAccepted) return
+
+            lensHandoffSnapshotVisible = false
+            lensHandoffSnapshot = null
+            lensHandoffSnapshotRequestedEpoch = null
+            viewModel.showToast(
+                "This lens cannot match the current video resolution and frame rate"
+            )
+            return
+        }
+
         retainCurrentPreviewFrame()
         viewModel.selectRearLens(index, targetLocalFinal, initialZoomRatio = targetLocalStart)
         pendingLensZoomTransition = PendingLensZoomTransition(
