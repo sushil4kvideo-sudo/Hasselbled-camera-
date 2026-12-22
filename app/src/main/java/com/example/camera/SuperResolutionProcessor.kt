@@ -758,18 +758,32 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         val type = event.sensor.type
         if (type != Sensor.TYPE_GYROSCOPE && type != Sensor.TYPE_GYROSCOPE_UNCALIBRATED) return
         val values = event.values
-        if (values.size < 3) return
+        if (values.size < 3) {
+            synchronized(lock) { sensorEventsNonFinite++ }
+            return
+        }
         val biasX = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[3] else 0f
         val biasY = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[4] else 0f
         val biasZ = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && values.size >= 6) values[5] else 0f
         val wx = values[0] - biasX
         val wy = values[1] - biasY
         val wz = values[2] - biasZ
-        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) return
+        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) {
+            synchronized(lock) { sensorEventsNonFinite++ }
+            return
+        }
 
         synchronized(lock) {
+            sensorEventsReceived++
             val timestamp = event.timestamp
-            if (count > 0 && timestamp <= timestamps[indexAt(count - 1)]) return
+            if (count > 0 && timestamp <= timestamps[indexAt(count - 1)]) {
+                sensorEventsOutOfOrder++
+                return
+            }
+            if (count > 0) {
+                val gapNs = timestamp - timestamps[indexAt(count - 1)]
+                if (gapNs > maxObservedSampleGapNs) maxObservedSampleGapNs = gapNs
+            }
 
             if (count == capacity) {
                 head = (head + 1) % capacity
@@ -790,7 +804,10 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        synchronized(lock) { lastAccuracy = accuracy }
+        Log.i("[EIS_DIAG]", "SENSOR_ACCURACY sensor=${sensor?.stringType ?: "unknown"} accuracy=$accuracy")
+    }
 }
 /**
  * Pure, unit-testable, LUT-accelerated mathematical core for subpixel alignment,
