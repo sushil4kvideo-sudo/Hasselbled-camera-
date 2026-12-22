@@ -125,7 +125,7 @@ data class VideoEditParams(
             val highlights = params.highlights.coerceIn(-1f, 1f)
             if (abs(highlights) > EPSILON) {
                 val highlightMask = smoothstep(0.5f, 1f, lum)
-                val factor = 1f + highlights * if (highlights > 0f) 0.7f else 0.3f
+                val factor = 1f + highlights * (if (highlights > 0f) 0.7f else 0.3f)
                 cr = mix(cr, cr * factor, highlightMask)
                 cg = mix(cg, cg * factor, highlightMask)
                 cb = mix(cb, cb * factor, highlightMask)
@@ -225,7 +225,7 @@ data class VideoEditParams(
             westLuma: Float,
             sharpness: Float
         ): Float {
-            if (sharpness <= EPSILON) return 0f
+            if (abs(sharpness) <= EPSILON) return 0f
             val avg = (northLuma + southLuma + eastLuma + westLuma) * 0.25f
             val detail = (centerLuma - avg).coerceIn(-0.22f, 0.22f)
             val thresholded = kotlin.math.sign(detail) * max(abs(detail) - SHARPNESS_THRESHOLD, 0f)
