@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -452,7 +453,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     // 2. Real LiteRT GPU/CPU inference (selfie_segmenter.tflite)
                     val rawOutput = session.run(inputTensorBuf)
 
-                    // 3. Zero-GC alpha shaping + Guided Filter (tighter edge eps) + hair/edge matte refinement
+                    // 3. Zero-GC alpha shaping + Guided Filter (tighter edge eps & wider O(W*H) window) + hair/ear/shoulder matte
                     PortraitMaskMath.refineSelfieAlpha(rawOutput, rawAlphaBuf, pixelCount)
                     PortraitMaskMath.guidedFilterRefine(
                         guideLuma = guideLumaBuf,
@@ -460,8 +461,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         outAlpha = refinedAlphaBuf,
                         width = side,
                         height = side,
-                        radius = 2,
-                        eps = 0.0038f,
+                        radius = 3,
+                        eps = 0.0028f,
                         hairWeight = null,
                         workspace = guidedWorkspace
                     )
@@ -474,7 +475,7 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         hairWeight = null
                     )
 
-                    // 4. Global-motion-aware temporal stabilization (steady in low light, zero ghosting during motion)
+                    // 4. Global-motion-aware temporal stabilization (steady static shoulders, fast motion snap)
                     val globalMotion = PortraitMaskMath.stabilizeTemporallyAdaptive(
                         previous = prevStabilizedBuf,
                         current = hairRefinedBuf,
@@ -504,19 +505,11 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                     System.arraycopy(stabilizedDepthBuf, 0, prevDepthBuf, 0, pixelCount)
                     hasPreviousDepth = true
 
-                    // 6. Un-letterbox back to upright displayed image space (triple-buffered, zero allocation)
+                    // 6. Un-letterbox once into LA buffer and extract alpha bytes directly (saves 65K bilinear taps/frame!)
                     val poolSlot = outputPoolIdx
                     outputPoolIdx = (outputPoolIdx + 1) % outputMaskPool.size
                     val targetAlphaBytes = outputMaskPool[poolSlot]
                     val targetLaBytes = outputLaPool[poolSlot]
-                    PortraitMaskMath.packMaskToUprightBytes(
-                        mask = stabilizedBuf,
-                        spec = spec,
-                        outBytes = targetAlphaBytes,
-                        outW = side,
-                        outH = side,
-                        mirrorHorizontal = false
-                    )
                     PortraitMaskMath.packMaskAndDepthToUprightLaBytes(
                         alphaMask = stabilizedBuf,
                         depthMask = stabilizedDepthBuf,
@@ -526,14 +519,27 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         outH = side,
                         mirrorHorizontal = false
                     )
+                    PortraitMaskMath.extractAlphaFromLaBytes(
+                        laBytes = targetLaBytes,
+                        outAlphaBytes = targetAlphaBytes,
+                        pixelCount = pixelCount
+                    )
 
                     val dtMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
                     lastInferenceMs = dtMs
+                    val seq = maskSequence.incrementAndGet()
+                    if (seq == 1L || seq % 60L == 0L) {
+                        Log.i(
+                            tag,
+                            "seq=$seq accel=${session.label} frameMs=${"%.1f".format(Locale.US, dtMs)} " +
+                                "target33ms=${dtMs <= 33.3f} lens=$lensKey rot=${slot.rot}"
+                        )
+                    }
                     val frame = PortraitMaskFrame(
                         width = side,
                         height = side,
                         alphaBytes = targetAlphaBytes,
-                        sequence = maskSequence.incrementAndGet(),
+                        sequence = seq,
                         inferenceMs = dtMs,
                         acceleratorLabel = session.label,
                         frameTimestampNs = slot.timestampNs,

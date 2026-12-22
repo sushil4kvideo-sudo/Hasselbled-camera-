@@ -2559,15 +2559,24 @@ private fun CameraMainViewport(
         shadowElevation = 18.dp,
         modifier = Modifier.fillMaxSize(),
         collapsedContent = {
-            val pillLabel = if (isProVideo) {
-                val fmt = when (state.activeLogProfile) {
-                    LogProfile.OFF -> stringResource(R.string.format_sdr)
-                    LogProfile.O_LOG_SW -> "O-LOG"
-                    LogProfile.PRO_LOG -> "LOG"
+            val pillLabel = when {
+                isProVideo -> {
+                    val fmt = when (state.activeLogProfile) {
+                        LogProfile.OFF -> stringResource(R.string.format_sdr)
+                        LogProfile.O_LOG_SW -> "O-LOG"
+                        LogProfile.PRO_LOG -> "LOG"
+                    }
+                    "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·$fmt"
                 }
-                "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·$fmt"
-            } else {
-                "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}"
+                state.isSlowMoActive -> {
+                    val factor = (state.videoFrameRate.value / 30).coerceAtLeast(1)
+                    "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·${factor}×"
+                }
+                state.isTimeLapseActive -> {
+                    val interval = com.example.camera.TimeLapseScheduleMath.formatIntervalShort(state.timeLapseIntervalSec)
+                    "${state.videoResolution.shortLabel}·$interval"
+                }
+                else -> "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}"
             }
             Text(
                 text = pillLabel,
@@ -2586,6 +2595,11 @@ private fun CameraMainViewport(
                 onSelectResolution = viewModel::setVideoResolution,
                 onSelectFrameRate = viewModel::setVideoFrameRate,
                 isProVideo = isProVideo,
+                isPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO,
+                isSlowMo = state.isSlowMoActive,
+                isTimeLapse = state.isTimeLapseActive,
+                timeLapseIntervalSec = state.timeLapseIntervalSec,
+                onSelectTimeLapseInterval = viewModel::setTimeLapseInterval,
                 logProfile = state.activeLogProfile,
                 onSelectLogProfile = viewModel::setLogProfile,
                 onSwipeUpDismiss = viewModel::closePanel

@@ -1299,6 +1299,31 @@ class CustomVideoPipeline(private val context: Context) {
     private fun currentLensKey(): String =
         "video_${activeCameraId}_${activePhysicalId ?: ""}_$activeIsFrontCamera"
 
+    /**
+     * Synchronizes active lens identity after an instant Camera2 rear-lens handoff so
+     * Portrait Video mask freshness validation never rejects masks due to a stale lensKey.
+     */
+    fun updateActiveLens(cameraId: String, physicalId: String?, isFrontCamera: Boolean) {
+        val prevKey = currentLensKey()
+        activeCameraId = cameraId
+        activePhysicalId = physicalId
+        activeIsFrontCamera = isFrontCamera
+        val nextKey = currentLensKey()
+        if (nextKey != prevKey && activeBokehLevel > 0.05f) {
+            pendingMaskRef.set(null)
+            uploadedMaskSeq = -1L
+            uploadedMaskLensKey = ""
+            uploadedMaskTimestampNs = 0L
+            hasUploadedMask = false
+            currentMaskConfidence = 0f
+            bokehPyramidReady = false
+            loggedFirstPortraitMask = false
+            depthAnythingV2Engine?.takeIf { !it.isUnavailable }?.resetTemporalState(nextKey)
+            portraitAiEngine?.resetTemporalState(nextKey)
+            Log.i("[PORTRAIT_VIDEO]", "Switched active lens key $prevKey -> $nextKey; reset portrait temporal mask")
+        }
+    }
+
     /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
     fun updateEisEnabled(enabled: Boolean, tracker: GyroMotionTracker?) {
         gyroTrackerForEis = tracker
@@ -4298,14 +4323,16 @@ class CustomVideoPipeline(private val context: Context) {
                 return clamp(u, vec2(0.001), vec2(0.999));
             }
 
-            // Full-resolution 5-tap joint-bilateral mask snap onto true hair, ear, finger,
-            // and clothing color boundaries in uTex. Completely eliminates coarse 256x256 edge halos.
+            // Full-resolution 9-tap (center + 4 cardinal + 4 diagonal) joint-bilateral mask snap
+            // onto true hair, ear, neck, and shoulder boundaries in uTex using fast exp2().
+            // Eliminates coarse 256x256 edge halos & cutout contours in strict GLSL ES 1.00.
             float refineMaskJointBilateral(vec2 fboUv, vec3 centerRgb, float centerAlpha) {
-                // Skip expensive refinement deep inside solid foreground or clean far background.
-                if (centerAlpha > 0.94 || centerAlpha < 0.06) {
+                // Skip refinement deep inside solid foreground or clean far background.
+                if (centerAlpha > 0.95 || centerAlpha < 0.05) {
                     return centerAlpha;
                 }
-                vec2 stepUv = uTexelSize * 2.2;
+                vec2 stepUv = uTexelSize * 2.0;
+                vec2 diagUv = stepUv * 0.85;
                 float wSum = 1.0;
                 float aSum = centerAlpha;
 
@@ -4315,34 +4342,68 @@ class CustomVideoPipeline(private val context: Context) {
                 float w;
                 float nAlpha;
 
-                nUv = clamp(fboUv + vec2(stepUv.x, stepUv.y), vec2(0.001), vec2(0.999));
+                // Cardinal taps (tighter color sensitivity for sharp hair/ear/shoulder contours)
+                nUv = clamp(fboUv + vec2(stepUv.x, 0.0), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp(-dot(diff, diff) * 36.0);
+                w = exp2(-dot(diff, diff) * 68.0);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
 
-                nUv = clamp(fboUv + vec2(-stepUv.x, stepUv.y), vec2(0.001), vec2(0.999));
+                nUv = clamp(fboUv + vec2(-stepUv.x, 0.0), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp(-dot(diff, diff) * 36.0);
+                w = exp2(-dot(diff, diff) * 68.0);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
 
-                nUv = clamp(fboUv + vec2(stepUv.x, -stepUv.y), vec2(0.001), vec2(0.999));
+                nUv = clamp(fboUv + vec2(0.0, stepUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp(-dot(diff, diff) * 36.0);
+                w = exp2(-dot(diff, diff) * 68.0);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
 
-                nUv = clamp(fboUv + vec2(-stepUv.x, -stepUv.y), vec2(0.001), vec2(0.999));
+                nUv = clamp(fboUv + vec2(0.0, -stepUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp(-dot(diff, diff) * 36.0);
+                w = exp2(-dot(diff, diff) * 68.0);
+                nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
+                aSum += nAlpha * w;
+                wSum += w;
+
+                // Diagonal taps (smooth anti-aliased edge continuity along angled shoulders/hairline)
+                nUv = clamp(fboUv + vec2(diagUv.x, diagUv.y), vec2(0.001), vec2(0.999));
+                nRgb = texture2D(uTex, nUv).rgb;
+                diff = nRgb - centerRgb;
+                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
+                aSum += nAlpha * w;
+                wSum += w;
+
+                nUv = clamp(fboUv + vec2(-diagUv.x, diagUv.y), vec2(0.001), vec2(0.999));
+                nRgb = texture2D(uTex, nUv).rgb;
+                diff = nRgb - centerRgb;
+                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
+                aSum += nAlpha * w;
+                wSum += w;
+
+                nUv = clamp(fboUv + vec2(diagUv.x, -diagUv.y), vec2(0.001), vec2(0.999));
+                nRgb = texture2D(uTex, nUv).rgb;
+                diff = nRgb - centerRgb;
+                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
+                aSum += nAlpha * w;
+                wSum += w;
+
+                nUv = clamp(fboUv + vec2(-diagUv.x, -diagUv.y), vec2(0.001), vec2(0.999));
+                nRgb = texture2D(uTex, nUv).rgb;
+                diff = nRgb - centerRgb;
+                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;

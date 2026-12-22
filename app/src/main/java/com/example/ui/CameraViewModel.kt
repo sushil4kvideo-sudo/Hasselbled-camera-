@@ -57,6 +57,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     @Volatile private var latestAiFeatures: SceneLightingFeatures? = null
     @Volatile private var teachingFeaturesSnapshot: SceneLightingFeatures? = null
+    private var savedNormalVideoResolution: VideoResolution? = null
 
     private var timerJob: Job? = null
     private var recordingTickerJob: Job? = null
@@ -95,27 +96,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectPrimaryMode(mode: PrimaryMode) {
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val leavingPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+            val restoredRes = if (leavingPortraitVideo) {
+                (savedNormalVideoResolution?.also { savedNormalVideoResolution = null }) ?: state.videoResolution
+            } else state.videoResolution
+            state.copy(
                 primaryMode = mode,
                 activeMoreSubMode = null,
                 activePanel = ActivePanel.NONE,
                 panoCapturedCount = 0,
                 proVideoToolsVisible = false,
-                zoomRatio = if (mode == PrimaryMode.VIDEO) 1.0f else it.zoomRatio
+                videoResolution = restoredRes,
+                zoomRatio = if (mode == PrimaryMode.VIDEO) 1.0f else state.zoomRatio
             )
         }
     }
 
     fun exitMoreSubMode() {
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val leavingPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
+            val restoredRes = if (leavingPortraitVideo) {
+                (savedNormalVideoResolution?.also { savedNormalVideoResolution = null }) ?: state.videoResolution
+            } else state.videoResolution
+            state.copy(
                 primaryMode = PrimaryMode.PHOTO,
                 activeMoreSubMode = null,
                 activePanel = ActivePanel.NONE,
                 panoCapturedCount = 0,
-                proVideoToolsVisible = false
+                proVideoToolsVisible = false,
+                videoResolution = restoredRes
             )
         }
     }
@@ -134,13 +145,32 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectMoreSubMode(subMode: MoreSubMode) {
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val enteringPortraitVideo = subMode == MoreSubMode.PORTRAIT_VIDEO &&
+                state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO
+            val leavingPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO &&
+                subMode != MoreSubMode.PORTRAIT_VIDEO
+            val nextRes = when {
+                enteringPortraitVideo -> {
+                    savedNormalVideoResolution = state.videoResolution
+                    VideoResolution.RES_1080P
+                }
+                subMode == MoreSubMode.PORTRAIT_VIDEO -> VideoResolution.RES_1080P
+                leavingPortraitVideo -> (savedNormalVideoResolution?.also { savedNormalVideoResolution = null }) ?: state.videoResolution
+                else -> state.videoResolution
+            }
+            val fpsAllowed = state.hardwareCaps.supportedFpsByRes[nextRes].orEmpty()
+            val nextFps = if (fpsAllowed.isNotEmpty() && !fpsAllowed.contains(state.videoFrameRate)) {
+                if (fpsAllowed.contains(VideoFrameRate.FPS_30)) VideoFrameRate.FPS_30 else fpsAllowed.first()
+            } else state.videoFrameRate
+            state.copy(
                 primaryMode = PrimaryMode.MORE,
                 activeMoreSubMode = subMode,
                 activePanel = ActivePanel.NONE,
                 panoCapturedCount = 0,
-                proVideoToolsVisible = false
+                proVideoToolsVisible = false,
+                videoResolution = nextRes,
+                videoFrameRate = nextFps
             )
         }
         val notice = when (subMode) {
@@ -157,7 +187,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             MoreSubMode.TEXT -> "Document clarity enhancement active"
             MoreSubMode.TILT_SHIFT -> "Drag band to focus — blur applied on capture"
             MoreSubMode.PRO_VIDEO -> null
-            MoreSubMode.PORTRAIT_VIDEO -> "Portrait Video — live bokeh & Face Beauty ready"
+            MoreSubMode.PORTRAIT_VIDEO -> "Portrait Video — 1080p live bokeh & Face Beauty ready"
         }
         if (notice != null) showToast(notice)
     }
@@ -360,12 +390,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setVideoResolution(res: VideoResolution) {
-        val supported = _uiState.value.hardwareCaps.supportedVideoResolutions
+        val state = _uiState.value
+        if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO && res != VideoResolution.RES_1080P) {
+            showToast("Portrait Video supports 1080p only")
+            return
+        }
+        val supported = state.hardwareCaps.supportedVideoResolutions
         if (!supported.contains(res)) {
             showToast("${res.label} is not supported on this lens")
             return
         }
-        val fpsAllowed = _uiState.value.hardwareCaps.supportedFpsByRes[res].orEmpty().ifEmpty {
+        val fpsAllowed = state.hardwareCaps.supportedFpsByRes[res].orEmpty().ifEmpty {
             listOf(VideoFrameRate.FPS_30)
         }
         _uiState.update {
@@ -382,6 +417,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         _uiState.update { it.copy(videoFrameRate = fps) }
+    }
+
+    fun setTimeLapseInterval(intervalSec: Double) {
+        val state = _uiState.value
+        val allowed = state.hardwareCaps.supportedTimeLapseIntervals
+            .ifEmpty { com.example.camera.HighSpeedMatrixMath.DEFAULT_TIME_LAPSE_INTERVALS }
+        val chosen = allowed.minByOrNull { kotlin.math.abs(it.intervalSeconds - intervalSec) } ?: return
+        val speed = com.example.camera.TimeLapseScheduleMath.computeSpeedupFactor(
+            chosen.intervalSeconds,
+            state.videoFrameRate.value.coerceIn(24, 60)
+        )
+        _uiState.update { it.copy(timeLapseIntervalSec = chosen.intervalSeconds) }
+        showToast("Time-Lapse: ${chosen.label} interval (${speed.toInt()}×)")
     }
 
     fun toggleLowLightVideoBoost() {
@@ -753,14 +801,23 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun switchPortraitToVideo() {
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                savedNormalVideoResolution = state.videoResolution
+            }
+            val fpsAllowed = state.hardwareCaps.supportedFpsByRes[VideoResolution.RES_1080P].orEmpty()
+            val nextFps = if (fpsAllowed.isNotEmpty() && !fpsAllowed.contains(state.videoFrameRate)) {
+                if (fpsAllowed.contains(VideoFrameRate.FPS_30)) VideoFrameRate.FPS_30 else fpsAllowed.first()
+            } else state.videoFrameRate
+            state.copy(
                 primaryMode = PrimaryMode.MORE,
                 activeMoreSubMode = MoreSubMode.PORTRAIT_VIDEO,
-                activePanel = ActivePanel.NONE
+                activePanel = ActivePanel.NONE,
+                videoResolution = VideoResolution.RES_1080P,
+                videoFrameRate = nextFps
             )
         }
-        showToast("Portrait Video — live bokeh & Face Beauty")
+        showToast("Portrait Video — 1080p live bokeh & Face Beauty")
     }
 
     fun resetAllProParams() {
@@ -944,10 +1001,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateHardwareCaps(caps: CameraHardwareCaps) {
         _uiState.update { state ->
-            val validRes = if (caps.supportedVideoResolutions.contains(state.videoResolution)) {
-                state.videoResolution
-            } else {
-                caps.supportedVideoResolutions.lastOrNull() ?: VideoResolution.RES_1080P
+            val validRes = when {
+                state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO -> {
+                    if (caps.supportedVideoResolutions.contains(VideoResolution.RES_1080P)) {
+                        VideoResolution.RES_1080P
+                    } else {
+                        caps.supportedVideoResolutions.firstOrNull { it != VideoResolution.RES_4K }
+                            ?: VideoResolution.RES_1080P
+                    }
+                }
+                caps.supportedVideoResolutions.contains(state.videoResolution) -> state.videoResolution
+                else -> caps.supportedVideoResolutions.lastOrNull() ?: VideoResolution.RES_1080P
             }
             val validFpsList = caps.supportedFpsByRes[validRes].orEmpty().ifEmpty { listOf(VideoFrameRate.FPS_30) }
             val validFps = if (validFpsList.contains(state.videoFrameRate)) state.videoFrameRate else validFpsList.first()

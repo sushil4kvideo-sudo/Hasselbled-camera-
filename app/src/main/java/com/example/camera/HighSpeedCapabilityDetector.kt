@@ -1,5 +1,6 @@
 package com.example.camera
 
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.CamcorderProfile
@@ -9,6 +10,7 @@ import android.media.MediaRecorder
 import android.util.Log
 import android.util.Range
 import android.util.Size
+import android.view.Surface
 import com.example.data.SlowMoCapabilityInfo
 import com.example.data.TimeLapseIntervalOption
 import com.example.data.VideoFrameRate
@@ -17,7 +19,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Full Camera2 + MediaCodec verified slow-motion recording option.
+ * Full Camera2 + MediaCodec verified constrained high-speed slow-motion recording option.
  */
 data class SlowMoOption(
     val width: Int,
@@ -45,7 +47,7 @@ data class SlowMoOption(
 }
 
 /**
- * Full Camera2 + MediaRecorder verified time-lapse recording target.
+ * Full Camera2 + MediaCodec verified time-lapse recording target.
  */
 data class TimeLapseResolutionOption(
     val width: Int,
@@ -58,9 +60,212 @@ data class TimeLapseResolutionOption(
 )
 
 /**
+ * Pure, JVM-testable presentation-timestamp math for Slow Motion encoding.
+ * Guarantees strictly monotonic slow-motion PTS regardless of OEM HAL quirks:
+ *  - 120 FPS capture -> 30 FPS playback = exact 4x slow motion
+ *  - 240 FPS capture -> 30 FPS playback = exact 8x slow motion
+ *  - 480 FPS capture -> 30 FPS playback = exact 16x slow motion
+ */
+object SlowMoTimestampMath {
+
+    /**
+     * Computes exact presentation timestamp in microseconds for the N-th encoded frame
+     * (0-based) so the finalized MP4 plays back permanently at [playbackFps].
+     */
+    fun computePlaybackPtsUs(frameIndex: Long, playbackFps: Int): Long {
+        val safeFps = playbackFps.coerceAtLeast(1).toLong()
+        val safeIdx = frameIndex.coerceAtLeast(0L)
+        return (safeIdx * 1_000_000L) / safeFps
+    }
+
+    /**
+     * Computes expected real-time capture duration (ms) from sensor timestamps and
+     * measured effective sensor FPS.
+     */
+    fun computeMeasuredCaptureFps(
+        frameCount: Long,
+        firstTimestampNs: Long,
+        lastTimestampNs: Long
+    ): Double {
+        if (frameCount < 2L || lastTimestampNs <= firstTimestampNs) return 0.0
+        val elapsedSec = (lastTimestampNs - firstTimestampNs).toDouble() / 1_000_000_000.0
+        if (elapsedSec <= 0.0) return 0.0
+        return (frameCount - 1L).toDouble() / elapsedSec
+    }
+
+    /**
+     * Computes expected output MP4 playback duration (ms) for a given encoded frame count.
+     */
+    fun computeExpectedOutputDurationMs(encodedFrames: Long, playbackFps: Int): Long {
+        if (encodedFrames <= 0L) return 0L
+        return (encodedFrames * 1000L) / playbackFps.coerceAtLeast(1).toLong()
+    }
+
+    /**
+     * Computes effective slow-motion ratio from measured capture FPS (or target if unavailable).
+     */
+    fun computeEffectiveSlowFactor(measuredCaptureFps: Double, targetCaptureFps: Int, playbackFps: Int): Double {
+        val effective = if (measuredCaptureFps > 1.0) measuredCaptureFps else targetCaptureFps.toDouble()
+        return effective / playbackFps.coerceAtLeast(1).toDouble()
+    }
+
+    /**
+     * Estimates dropped frame count when comparing camera frames received against target rate.
+     */
+    fun estimateDroppedFrames(
+        capturedFrames: Long,
+        firstTimestampNs: Long,
+        lastTimestampNs: Long,
+        targetCaptureFps: Int
+    ): Long {
+        if (capturedFrames < 2L || lastTimestampNs <= firstTimestampNs || targetCaptureFps <= 0) return 0L
+        val elapsedSec = (lastTimestampNs - firstTimestampNs).toDouble() / 1_000_000_000.0
+        val expected = (elapsedSec * targetCaptureFps.toDouble()).roundToInt().toLong() + 1L
+        return (expected - capturedFrames).coerceAtLeast(0L)
+    }
+}
+
+/**
+ * Pure, JVM-testable interval scheduling and timestamp math for Time-Lapse encoding.
+ */
+object TimeLapseScheduleMath {
+
+    fun intervalSecondsToMs(intervalSeconds: Double): Long =
+        (intervalSeconds.coerceAtLeast(0.1) * 1000.0).roundToInt().toLong().coerceAtLeast(100L)
+
+    fun computePlaybackPtsUs(frameIndex: Long, outputFps: Int): Long {
+        val safeFps = outputFps.coerceAtLeast(1).toLong()
+        val safeIdx = frameIndex.coerceAtLeast(0L)
+        return (safeIdx * 1_000_000L) / safeFps
+    }
+
+    fun computeSpeedupFactor(intervalSeconds: Double, outputFps: Int): Double =
+        intervalSeconds.coerceAtLeast(0.05) * outputFps.coerceAtLeast(1).toDouble()
+
+    fun computeExpectedOutputDurationMs(capturedFrames: Long, outputFps: Int): Long {
+        if (capturedFrames <= 0L) return 0L
+        return (capturedFrames * 1000L) / outputFps.coerceAtLeast(1).toLong()
+    }
+
+    /**
+     * Formats an interval cleanly for pills and status summaries (e.g., 0.5s, 1s, 30s).
+     */
+    fun formatIntervalShort(intervalSeconds: Double): String =
+        if (intervalSeconds < 1.0) String.format(java.util.Locale.US, "%.1fs", intervalSeconds)
+        else if (abs(intervalSeconds - intervalSeconds.roundToInt()) < 0.01) "${intervalSeconds.roundToInt()}s"
+        else String.format(java.util.Locale.US, "%.1fs", intervalSeconds)
+}
+
+/**
+ * Pure, JVM-testable center-crop & rotation transform math for raw Camera2 `TextureView` preview.
+ * Prevents horizontal/vertical stretching across ALL aspect ratios (16:9, 19.5:9, 20:9, 4:3)
+ * and ALL display rotations (0, 90, 180, 270) for both portrait- and landscape-mounted sensors.
+ */
+data class PreviewTransformParams(
+    val preScaleX: Float,
+    val preScaleY: Float,
+    val postScale: Float,
+    val rotateDegrees: Float,
+    val pivotX: Float,
+    val pivotY: Float
+) {
+    /**
+     * Total rendered width of the uncropped camera frame in view pixels (after rotation).
+     */
+    fun renderedContentWidth(viewWidth: Float, viewHeight: Float): Float {
+        val rot = ((rotateDegrees % 360f) + 360f) % 360f
+        val swapped = abs(rot - 90f) < 1f || abs(rot - 270f) < 1f
+        val w = viewWidth * preScaleX * postScale
+        val h = viewHeight * preScaleY * postScale
+        return if (swapped) h else w
+    }
+
+    /**
+     * Total rendered height of the uncropped camera frame in view pixels (after rotation).
+     */
+    fun renderedContentHeight(viewWidth: Float, viewHeight: Float): Float {
+        val rot = ((rotateDegrees % 360f) + 360f) % 360f
+        val swapped = abs(rot - 90f) < 1f || abs(rot - 270f) < 1f
+        val w = viewWidth * preScaleX * postScale
+        val h = viewHeight * preScaleY * postScale
+        return if (swapped) w else h
+    }
+}
+
+object NativePreviewTransformMath {
+
+    fun computeTransform(
+        viewWidth: Float,
+        viewHeight: Float,
+        streamWidth: Int,
+        streamHeight: Int,
+        sensorOrientation: Int,
+        displayRotationEnum: Int
+    ): PreviewTransformParams? {
+        if (viewWidth <= 1f || viewHeight <= 1f || streamWidth <= 0 || streamHeight <= 0) return null
+
+        val normSensor = ((sensorOrientation % 360) + 360) % 360
+        val sensorPortraitMounted = (normSensor == 90 || normSensor == 270)
+        // Upright content dimensions at display ROTATION_0 (TextureView auto-orients BufferQueue for ROTATION_0)
+        val rot0W = (if (sensorPortraitMounted) streamHeight else streamWidth).toFloat()
+        val rot0H = (if (sensorPortraitMounted) streamWidth else streamHeight).toFloat()
+        val cx = viewWidth * 0.5f
+        val cy = viewHeight * 0.5f
+
+        return when (displayRotationEnum) {
+            Surface.ROTATION_90, Surface.ROTATION_270 -> {
+                // Canonical Android Camera2 TextureView landscape correction:
+                // 1. Undo TextureView's implicit stretch by mapping view -> rot0 buffer dims.
+                // 2. Uniformly scale so rotated buffer covers the landscape view (center-crop).
+                // 3. Rotate +/-90° upright for ROTATION_90 (270° / -90°) or ROTATION_270 (+90°).
+                val preSx = rot0W / viewWidth
+                val preSy = rot0H / viewHeight
+                val coverScale = maxOf(viewWidth / rot0H, viewHeight / rot0W)
+                val rotDeg = if (displayRotationEnum == Surface.ROTATION_90) 270f else 90f
+                PreviewTransformParams(
+                    preScaleX = preSx,
+                    preScaleY = preSy,
+                    postScale = coverScale,
+                    rotateDegrees = rotDeg,
+                    pivotX = cx,
+                    pivotY = cy
+                )
+            }
+            Surface.ROTATION_180 -> {
+                val coverScale = maxOf(viewWidth / rot0W, viewHeight / rot0H)
+                PreviewTransformParams(
+                    preScaleX = rot0W / viewWidth,
+                    preScaleY = rot0H / viewHeight,
+                    postScale = coverScale,
+                    rotateDegrees = 180f,
+                    pivotX = cx,
+                    pivotY = cy
+                )
+            }
+            else -> {
+                // ROTATION_0: BufferQueue already rotated camera stream upright to (rot0W x rot0H).
+                // Apply uniform center-crop so view receives exact sensor aspect with zero stretch.
+                val coverScale = maxOf(viewWidth / rot0W, viewHeight / rot0H)
+                PreviewTransformParams(
+                    preScaleX = rot0W / viewWidth,
+                    preScaleY = rot0H / viewHeight,
+                    postScale = coverScale,
+                    rotateDegrees = 0f,
+                    pivotX = cx,
+                    pivotY = cy
+                )
+            }
+        }
+    }
+}
+
+/**
  * Pure, JVM-testable capability math for high-speed Slow Motion and Time-Lapse matrices.
  */
 object HighSpeedMatrixMath {
+
+    /** Minimum FPS required to qualify as genuine high-speed slow motion (120 FPS = 4x at 30 FPS). */
+    const val MIN_SLOW_MO_CAPTURE_FPS: Int = 120
 
     val DEFAULT_TIME_LAPSE_INTERVALS: List<TimeLapseIntervalOption> = listOf(
         TimeLapseIntervalOption("tl_0_5s", "0.5s", 0.5, 30),
@@ -96,6 +301,16 @@ object HighSpeedMatrixMath {
             .filter { it.second == targetFps && it.first >= 30 }
             .maxByOrNull { it.first }
     }
+
+    /**
+     * Filters raw Camera2 high-speed FPS ranges to genuine slow-motion targets (>= 120 FPS).
+     * Never mixes normal video 30/60 FPS ranges into high-speed slow-motion capabilities.
+     */
+    fun filterGenuineSlowMoFpsTargets(ranges: List<Pair<Int, Int>>): List<Int> =
+        ranges.map { it.second }
+            .filter { it >= MIN_SLOW_MO_CAPTURE_FPS && isHighSpeedFpsSupportedByEnum(it) }
+            .distinct()
+            .sorted()
 
     /**
      * Computes a healthy hardware-encoder bitrate proportional to pixel rate and capture FPS.
@@ -141,7 +356,10 @@ object HighSpeedMatrixMath {
 
 /**
  * Queries REAL Camera2 high-speed & MediaRecorder capabilities cross-checked against
- * MediaCodec hardware AVC/HEVC encoder capabilities. Zero hardcoded FPS assumptions!
+ * MediaCodec hardware AVC encoder capabilities.
+ *
+ * Strictly separates genuine `CONSTRAINED_HIGH_SPEED_VIDEO` Slow Motion (>= 120 FPS)
+ * from normal video `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` — zero fake/mixed modes!
  */
 class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
 
@@ -149,6 +367,11 @@ class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
 
     private val slowMoCache = mutableMapOf<String, List<SlowMoOption>>()
     private val timeLapseCache = mutableMapOf<String, List<TimeLapseResolutionOption>>()
+
+    fun clearCache() {
+        slowMoCache.clear()
+        timeLapseCache.clear()
+    }
 
     fun probeSlowMoOptions(lens: DetectedLensInfo?): List<SlowMoOption> {
         if (lens == null) return emptyList()
@@ -165,82 +388,46 @@ class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
         val hasConstrainedHighSpeed =
             caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO)
 
-        val avcEncoders = findHardwareAvcEncoders()
-        val discovered = linkedMapOf<Pair<VideoResolution, Int>, SlowMoOption>()
-
-        // 1. Primary path: genuine CameraConstrainedHighSpeedCaptureSession sizes & FPS ranges
-        if (hasConstrainedHighSpeed) {
-            val hsSizes = runCatching { map.highSpeedVideoSizes }.getOrNull().orEmpty()
-            for (size in hsSizes) {
-                val res = HighSpeedMatrixMath.mapSizeToVideoResolution(size.width, size.height) ?: continue
-                val ranges = runCatching { map.getHighSpeedVideoFpsRangesFor(size) }.getOrNull().orEmpty()
-                if (ranges.isEmpty()) continue
-
-                // Prefer exact high-speed FPS ranges [fps, fps] (required for steady slow-motion cadence)
-                val distinctUpperFps = ranges.map { it.upper }.filter { it >= 60 }.distinct().sorted()
-                for (fps in distinctUpperFps) {
-                    val enumFps = VideoFrameRate.fromValue(fps) ?: continue
-                    val chosen = HighSpeedMatrixMath.choosePreferredRange(
-                        ranges.map { it.lower to it.upper },
-                        fps
-                    ) ?: continue
-                    val rangeObj = Range(chosen.first, chosen.second)
-                    val matchedCodec = findSupportingEncoder(avcEncoders, size.width, size.height, fps.toDouble())
-                    if (matchedCodec == null) {
-                        Log.d(tag, "cam=$metaId constrained ${size.width}x${size.height}@${fps} rejected by MediaCodec")
-                        continue
-                    }
-                    val vCaps = matchedCodec.getCapabilitiesForType("video/avc")?.videoCapabilities
-                    val bitrateRange = vCaps?.bitrateRange
-                    val bitrate = HighSpeedMatrixMath.computeHighSpeedBitrateBps(
-                        width = size.width,
-                        height = size.height,
-                        captureFps = fps,
-                        encoderMinBps = bitrateRange?.lower ?: 4_000_000,
-                        encoderMaxBps = bitrateRange?.upper ?: 100_000_000
-                    )
-                    val option = SlowMoOption(
-                        width = size.width,
-                        height = size.height,
-                        resolution = res,
-                        captureFps = fps,
-                        fpsRange = rangeObj,
-                        playbackFps = 30,
-                        isConstrainedHighSpeed = true,
-                        bitrateBps = bitrate,
-                        codecName = matchedCodec.name
-                    )
-                    val existing = discovered[res to enumFps.value]
-                    if (existing == null ||
-                        (!existing.isConstrainedHighSpeed) ||
-                        (size.width.toLong() * size.height.toLong() > existing.width.toLong() * existing.height.toLong())
-                    ) {
-                        discovered[res to enumFps.value] = option
-                    }
-                }
-            }
+        if (!hasConstrainedHighSpeed) {
+            Log.i(tag, "cam=$metaId lacks REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO — 0 Slow-Mo modes")
+            slowMoCache[key] = emptyList()
+            return emptyList()
         }
 
-        // 2. Secondary path: regular Camera2 MediaRecorder high-FPS modes (e.g., 60fps / 90fps / 120fps)
-        val recorderSizes = runCatching { map.getOutputSizes(MediaRecorder::class.java) }.getOrNull().orEmpty()
-        val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-        val candidateFps = aeRanges.map { it.upper }.filter { it >= 60 }.distinct().sorted()
-        for (size in recorderSizes) {
+        val avcEncoders = findHardwareAvcEncoders()
+        val discovered = linkedMapOf<Pair<VideoResolution, Int>, SlowMoOption>()
+        val hsSizes = runCatching { map.highSpeedVideoSizes }.getOrNull().orEmpty()
+
+        for (size in hsSizes) {
             val res = HighSpeedMatrixMath.mapSizeToVideoResolution(size.width, size.height) ?: continue
-            val minDurNs = runCatching {
-                map.getOutputMinFrameDuration(MediaRecorder::class.java, size)
-            }.getOrDefault(0L)
-            for (fps in candidateFps) {
+            val ranges = runCatching { map.getHighSpeedVideoFpsRangesFor(size) }.getOrNull().orEmpty()
+            if (ranges.isEmpty()) continue
+
+            // Strictly genuine high-speed slow-motion targets (>= 120 FPS). Never mix 30/60 FPS!
+            val targetFpsList = HighSpeedMatrixMath.filterGenuineSlowMoFpsTargets(
+                ranges.map { it.lower to it.upper }
+            )
+            for (fps in targetFpsList) {
                 val enumFps = VideoFrameRate.fromValue(fps) ?: continue
-                if (discovered.containsKey(res to enumFps.value)) continue
-                val expectedMaxDurNs = (1_000_000_000.0 / fps * 1.06).toLong()
-                if (minDurNs > 0L && minDurNs > expectedMaxDurNs) continue
                 val chosen = HighSpeedMatrixMath.choosePreferredRange(
-                    aeRanges.map { it.lower to it.upper },
+                    ranges.map { it.lower to it.upper },
                     fps
                 ) ?: continue
+                val rangeObj = Range(chosen.first, chosen.second)
+                // Cross-verify Camera2 accepts this exact (size, fpsRange) pairing
+                val supportedSizesForRange = runCatching { map.getHighSpeedVideoSizesFor(rangeObj) }.getOrNull().orEmpty()
+                if (supportedSizesForRange.isNotEmpty() && supportedSizesForRange.none {
+                        it.width == size.width && it.height == size.height
+                    }
+                ) {
+                    Log.d(tag, "cam=$metaId ${size.width}x${size.height} missing from getHighSpeedVideoSizesFor($rangeObj)")
+                    continue
+                }
                 val matchedCodec = findSupportingEncoder(avcEncoders, size.width, size.height, fps.toDouble())
-                    ?: continue
+                if (matchedCodec == null) {
+                    Log.d(tag, "cam=$metaId CHS ${size.width}x${size.height}@${fps} rejected by MediaCodec")
+                    continue
+                }
                 val vCaps = matchedCodec.getCapabilitiesForType("video/avc")?.videoCapabilities
                 val bitrateRange = vCaps?.bitrateRange
                 val bitrate = HighSpeedMatrixMath.computeHighSpeedBitrateBps(
@@ -250,17 +437,23 @@ class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
                     encoderMinBps = bitrateRange?.lower ?: 4_000_000,
                     encoderMaxBps = bitrateRange?.upper ?: 100_000_000
                 )
-                discovered[res to enumFps.value] = SlowMoOption(
+                val option = SlowMoOption(
                     width = size.width,
                     height = size.height,
                     resolution = res,
                     captureFps = fps,
-                    fpsRange = Range(chosen.first, chosen.second),
+                    fpsRange = rangeObj,
                     playbackFps = 30,
-                    isConstrainedHighSpeed = false,
+                    isConstrainedHighSpeed = true,
                     bitrateBps = bitrate,
                     codecName = matchedCodec.name
                 )
+                val existing = discovered[res to enumFps.value]
+                if (existing == null ||
+                    size.width.toLong() * size.height.toLong() > existing.width.toLong() * existing.height.toLong()
+                ) {
+                    discovered[res to enumFps.value] = option
+                }
             }
         }
 
@@ -269,8 +462,8 @@ class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
         )
         Log.i(
             tag,
-            "cam=$metaId slowMo options (${sorted.size}): " +
-                sorted.joinToString { "${it.resolution.label}@${it.captureFps}fps(${if (it.isConstrainedHighSpeed) "CHS" else "REG"})" }
+            "cam=$metaId genuine CHS slowMo options (${sorted.size}): " +
+                sorted.joinToString { "${it.resolution.label}(${it.width}x${it.height})@${it.captureFps}fps[${it.fpsRange.lower}-${it.fpsRange.upper}]" }
         )
         slowMoCache[key] = sorted
         return sorted
@@ -282,12 +475,13 @@ class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
         timeLapseCache[key]?.let { return it }
 
         val metaId = lens.physicalId ?: lens.cameraId
-        val camIdInt = (lens.cameraId.toIntOrNull())
+        val camIdInt = lens.cameraId.toIntOrNull()
         val chars = runCatching { cameraManager.getCameraCharacteristics(metaId) }.getOrNull()
             ?: runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
             ?: return emptyList()
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
         val recorderSizes = runCatching { map.getOutputSizes(MediaRecorder::class.java) }.getOrNull().orEmpty()
+        val previewSizes = runCatching { map.getOutputSizes(SurfaceTexture::class.java) }.getOrNull().orEmpty()
         val avcEncoders = findHardwareAvcEncoders()
 
         val targets = listOf(
@@ -300,6 +494,14 @@ class HighSpeedCapabilityDetector(private val cameraManager: CameraManager) {
         for ((res, ideal, profileQuality) in targets) {
             val match = recorderSizes.firstOrNull { it.width == ideal.width && it.height == ideal.height }
                 ?: continue
+            // Confirm SurfaceTexture preview also supports this exact 16:9 size (prevents HAL crop mismatch)
+            val hasMatchingPreview = previewSizes.isEmpty() || previewSizes.any {
+                it.width == match.width && it.height == match.height
+            }
+            if (!hasMatchingPreview) {
+                Log.d(tag, "cam=$metaId timeLapse ${match.width}x${match.height} missing matching SurfaceTexture size")
+                continue
+            }
             val supportedPlayback = mutableListOf<VideoFrameRate>()
             var chosenCodec: MediaCodecInfo? = null
             for (pb in listOf(VideoFrameRate.FPS_24, VideoFrameRate.FPS_30)) {

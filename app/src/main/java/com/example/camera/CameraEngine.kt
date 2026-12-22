@@ -229,7 +229,11 @@ class CameraEngine(private val context: Context) {
         view.onSurfaceSizeChanged = { width, height ->
             latestYuvPreviewWidth = width
             latestYuvPreviewHeight = height
-            yuvVideoPipeline.updatePreviewSize(width, height)
+            if (nativeVideoRecorder.isActive) {
+                nativeVideoRecorder.reapplyPreviewTransform(view)
+            } else {
+                yuvVideoPipeline.updatePreviewSize(width, height)
+            }
         }
     }
 
@@ -1267,7 +1271,6 @@ class CameraEngine(private val context: Context) {
             boundLensKey == targetLensKey &&
             boundIsVideo == isVideo &&
             boundNativeSurfaceMode == nativeSurfaceMode &&
-            boundTimeLapseIntervalSec == (if (nativeSurfaceMode == MoreSubMode.TIME_LAPSE) state.timeLapseIntervalSec else null) &&
             boundAspectRatio == ratio &&
             boundVideoRes == videoRes &&
             boundVideoFps == videoFps &&
@@ -1279,6 +1282,21 @@ class CameraEngine(private val context: Context) {
             boundMirrorSelfie == state.settings.mirrorSelfie &&
             boundInstantVideoSwitchEnabled == state.settings.instantLensSwitchEnabled
         if (alreadyBound) {
+            if (nativeSurfaceMode == MoreSubMode.TIME_LAPSE &&
+                boundTimeLapseIntervalSec != state.timeLapseIntervalSec
+            ) {
+                nativeVideoRecorder.updateTimeLapseInterval(state.timeLapseIntervalSec)
+                boundTimeLapseIntervalSec = state.timeLapseIntervalSec
+                val tlFps = state.videoFrameRate.value.coerceIn(24, 60)
+                val speed = TimeLapseScheduleMath.computeSpeedupFactor(state.timeLapseIntervalSec, tlFps)
+                val intervalStr = TimeLapseScheduleMath.formatIntervalShort(state.timeLapseIntervalSec)
+                activeLensRouteLabel = "Camera2-Surface-TimeLapse ($intervalStr->${tlFps}fps)"
+                lastVideoPipelineStatus = "Time-Lapse ${state.videoResolution.label} · $intervalStr interval (${speed.toInt()}×)"
+                requestedVsActualVideoSummary = lastVideoPipelineStatus
+            }
+            if (nativeVideoRecorder.isActive && yuvPreviewView != null) {
+                nativeVideoRecorder.reapplyPreviewTransform(yuvPreviewView)
+            }
             applyLiveControls(state)
             updateGlLutPreview(glLutPreviewView, state)
             onCameraReady?.invoke()
@@ -1306,6 +1324,11 @@ class CameraEngine(private val context: Context) {
             val switchedCfg = resolveVerifiedVideoConfig(activeRearLens, liveState.videoResolution)
             val switchedFocalPx = (switchedCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
                 (activeRearLens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+            yuvVideoPipeline.updateActiveLens(
+                cameraId = activeRearLens.cameraId,
+                physicalId = activeRearLens.physicalId,
+                isFrontCamera = false
+            )
             yuvVideoPipeline.updateEisLensMetadata(
                 focalLengthPx = switchedFocalPx,
                 sensorOrientationDegrees = activeRearLens.sensorOrientation,
@@ -1323,7 +1346,11 @@ class CameraEngine(private val context: Context) {
         // Leave previous native Surface Slow-Mo / Time-Lapse session cleanly before switching modes.
         if (nativeVideoRecorder.isActive && nativeSurfaceMode == null) {
             nativeVideoRecorder.release()
-            yuvPreviewView?.let { NativeCamera2VideoRecorder.applyPreviewTransform(it, null, 0, Surface.ROTATION_0, false) }
+            yuvPreviewView?.let {
+                it.clearNativeBufferSize()
+                NativeCamera2VideoRecorder.applyPreviewTransform(it, null, 0, Surface.ROTATION_0, false)
+                it.scaleX = 1f
+            }
             boundNativeSurfaceMode = null
             boundTimeLapseIntervalSec = null
         }
@@ -2100,7 +2127,14 @@ class CameraEngine(private val context: Context) {
             return
         }
 
-        val config = resolveVerifiedVideoConfig(lens, state.videoResolution)
+        val effectiveVideoRes = if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO &&
+            lens.supportedVideoConfigs.any { it.resolution == VideoResolution.RES_1080P && it.verifiedYuvStream }
+        ) {
+            VideoResolution.RES_1080P
+        } else {
+            state.videoResolution
+        }
+        val config = resolveVerifiedVideoConfig(lens, effectiveVideoRes)
         if (config == null || !config.verifiedYuvStream) {
             val available = lens.supportedVideoConfigs
                 .filter { it.verifiedYuvStream }
@@ -2373,8 +2407,8 @@ class CameraEngine(private val context: Context) {
         val displayRotDeg = rotationEnumToDegrees(displayRotEnum)
         val myGen = ++lensSwitchGen
 
-        previewView.provideOutputSurface { surface, _, _ ->
-            if (myGen != lensSwitchGen) return@provideOutputSurface
+        previewView.provideNativeOutputSurface(streamSize.width, streamSize.height) { surface ->
+            if (myGen != lensSwitchGen) return@provideNativeOutputSurface
             latestYuvPreviewSurface = surface
             nativeVideoRecorder.startPreview(
                 lens = lens,
@@ -2387,14 +2421,16 @@ class CameraEngine(private val context: Context) {
                 timeLapseOutputFps = tlPlaybackFps,
                 displayRotationDeg = displayRotDeg,
                 initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
+                displayRotationEnum = displayRotEnum,
                 onPreviewConfigured = { sensorOrient, configuredSize ->
                     scope.launch {
                         if (myGen != lensSwitchGen) return@launch
+                        val liveRotEnum = previewView.display?.rotation ?: displayRotEnum
                         NativeCamera2VideoRecorder.applyPreviewTransform(
                             textureView = previewView,
                             streamSize = configuredSize,
                             sensorOrientation = sensorOrient,
-                            displayRotationEnum = displayRotEnum,
+                            displayRotationEnum = liveRotEnum,
                             isFront = state.isFrontCamera
                         )
                         // This direct Surface path bypasses the YUV/GL preview shader.
@@ -2402,10 +2438,9 @@ class CameraEngine(private val context: Context) {
                         previewView.scaleX = if (state.isFrontCamera && state.settings.mirrorSelfie) -1f else 1f
                         activeNativeRearLens = lens
                         activeLensRouteLabel = if (isSlowMo) {
-                            val hsTag = if (selectedSlowMo?.isConstrainedHighSpeed == true) "ConstrainedHS" else "HighFPS"
-                            "Camera2-Surface-$hsTag (${selectedSlowMo?.captureFps}fps)"
+                            "Camera2-Surface-ConstrainedHS (${selectedSlowMo?.captureFps}fps)"
                         } else {
-                            "Camera2-Surface-TimeLapse (${state.timeLapseIntervalSec}s->${tlPlaybackFps}fps)"
+                            "Camera2-Surface-TimeLapse (${TimeLapseScheduleMath.formatIntervalShort(state.timeLapseIntervalSec)}->${tlPlaybackFps}fps)"
                         }
                         lastLensSwitchError = null
                         boundLensKey = targetLensKey
@@ -2425,12 +2460,13 @@ class CameraEngine(private val context: Context) {
                         boundPortraitActive = false
                         boundYuvPreviewProcessingKey = ""
                         boundMirrorSelfie = state.settings.mirrorSelfie
-                                boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+                        boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
                         lastYuvStageLabel = if (isSlowMo) "Native Surface Slow-Mo (zero YUV/GL)" else "Native Surface Time-Lapse (zero YUV/GL)"
                         lastVideoPipelineStatus = if (isSlowMo && selectedSlowMo != null) {
-                            "Slow-Mo ${selectedSlowMo.width}x${selectedSlowMo.height} @ ${selectedSlowMo.captureFps}fps -> ${selectedSlowMo.playbackFps}fps (${String.format(Locale.US, "%.0fx", selectedSlowMo.slowFactor)})"
+                            "Slow-Mo ${selectedSlowMo.width}x${selectedSlowMo.height} @ ${selectedSlowMo.captureFps}fps -> ${selectedSlowMo.playbackFps}fps (${String.format(Locale.US, "%.0f×", selectedSlowMo.slowFactor)})"
                         } else {
-                            "Time-Lapse ${streamSize.width}x${streamSize.height} · ${state.timeLapseIntervalSec}s interval -> ${tlPlaybackFps}fps"
+                            val speed = TimeLapseScheduleMath.computeSpeedupFactor(state.timeLapseIntervalSec, tlPlaybackFps)
+                            "Time-Lapse ${streamSize.width}x${streamSize.height} · ${TimeLapseScheduleMath.formatIntervalShort(state.timeLapseIntervalSec)} (${speed.toInt()}×) -> ${tlPlaybackFps}fps"
                         }
                         requestedVsActualVideoSummary = lastVideoPipelineStatus
                         val liveState = latestCameraUiState ?: state
@@ -2526,6 +2562,21 @@ class CameraEngine(private val context: Context) {
                     supportedFpsByRes = fpsMap.ifEmpty { updated.supportedFpsByRes },
                     supports4kVideo = tlResList.contains(VideoResolution.RES_4K),
                     supports60fps = false
+                )
+            }
+            state?.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO -> {
+                val has1080 = updated.supportedVideoResolutions.contains(VideoResolution.RES_1080P)
+                val portraitRes = if (has1080) {
+                    listOf(VideoResolution.RES_1080P)
+                } else {
+                    updated.supportedVideoResolutions.filter { it == VideoResolution.RES_1080P }
+                        .ifEmpty { listOfNotNull(updated.supportedVideoResolutions.firstOrNull { it != VideoResolution.RES_4K }) }
+                }
+                val portraitFps = updated.supportedFpsByRes.filterKeys { it in portraitRes }
+                updated.copy(
+                    supportedVideoResolutions = portraitRes,
+                    supportedFpsByRes = portraitFps.ifEmpty { updated.supportedFpsByRes },
+                    supports4kVideo = false
                 )
             }
             else -> updated
@@ -4892,10 +4943,17 @@ class CameraEngine(private val context: Context) {
 
         val activeRear = resolveActiveRearLens(state.selectedRearLensIndex)
         val targetLens = if (state.isFrontCamera) discoveryReport.frontLens else activeRear
-        val matchedConfig = resolveVerifiedVideoConfig(targetLens, state.videoResolution)
+        val effectiveVideoRes = if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO &&
+            targetLens?.supportedVideoConfigs?.any { it.resolution == VideoResolution.RES_1080P && it.verifiedYuvStream } == true
+        ) {
+            VideoResolution.RES_1080P
+        } else {
+            state.videoResolution
+        }
+        val matchedConfig = resolveVerifiedVideoConfig(targetLens, effectiveVideoRes)
 
         if (matchedConfig == null || !matchedConfig.verifiedYuvStream) {
-            val msg = "No verified YUV_420_888 stream available for ${state.videoResolution.label} on this lens"
+            val msg = "No verified YUV_420_888 stream available for ${effectiveVideoRes.label} on this lens"
             Log.e(yuvTag, msg)
             onError(msg)
             return
@@ -5202,7 +5260,10 @@ class CameraEngine(private val context: Context) {
                 val res = nativeVideoRecorder.stopRecording()
                 res.onSuccess { video ->
                     lastVideoPipelineStatus = video.toastMessage
-                    requestedVsActualVideoSummary = "${video.modeLabel} ${video.width}x${video.height} (${video.captureFps} -> ${video.playbackFps}fps)"
+                    requestedVsActualVideoSummary =
+                        "${video.modeLabel} ${video.width}x${video.height} " +
+                            "(${String.format(Locale.US, "%.1f", video.captureFps)} -> ${video.playbackFps}fps, " +
+                            "frames=${video.encodedFrames}, drop=${video.droppedFrames}, dur=${video.durationMs}ms)"
                     savedCb?.invoke(video.uri, video.toastMessage)
                 }.onFailure { err ->
                     lastVideoPipelineStatus = "ERROR: ${err.message}"

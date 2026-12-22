@@ -16,7 +16,9 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -998,6 +1000,11 @@ fun VideoQualityPanelContent(
     onSelectFrameRate: (VideoFrameRate) -> Unit,
     modifier: Modifier = Modifier,
     isProVideo: Boolean = false,
+    isPortraitVideo: Boolean = false,
+    isSlowMo: Boolean = false,
+    isTimeLapse: Boolean = false,
+    timeLapseIntervalSec: Double = 1.0,
+    onSelectTimeLapseInterval: ((Double) -> Unit)? = null,
     logProfile: LogProfile = LogProfile.OFF,
     onSelectLogProfile: ((LogProfile) -> Unit)? = null,
     onSwipeUpDismiss: () -> Unit = {}
@@ -1022,10 +1029,28 @@ fun VideoQualityPanelContent(
             .testTag("video_quality_panel_content"),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Row 1: Device-verified Resolution list only (never show unsupported 4K)
-        val availableRes = caps.supportedVideoResolutions.ifEmpty {
-            listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
+        // Row 1: Device-verified Resolution list only (Portrait Video strictly locked to 1080p)
+        val slowMoUnsupported = isSlowMo && caps.slowMoCapabilities.isEmpty()
+        val availableRes = when {
+            isPortraitVideo -> listOf(VideoResolution.RES_1080P)
+            slowMoUnsupported -> emptyList()
+            else -> caps.supportedVideoResolutions.ifEmpty {
+                listOf(VideoResolution.RES_720P, VideoResolution.RES_1080P)
+            }
         }
+        if (slowMoUnsupported) {
+            Text(
+                text = "High-speed slow motion is not supported on this lens",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
+                color = SubtleWhite,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp)
+                    .testTag("slow_mo_unsupported_notice")
+            )
+        } else {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1095,12 +1120,20 @@ fun VideoQualityPanelContent(
                 overflow = TextOverflow.Ellipsis
             )
             Row(
-                modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 availableFps.forEach { fps ->
                     val selected = fps == frameRate
+                    val fpsLabel = if (isSlowMo) {
+                        val factor = (fps.value / 30).coerceAtLeast(1)
+                        "${fps.value} · ${factor}×"
+                    } else {
+                        fps.label
+                    }
                     Box(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
@@ -1111,7 +1144,7 @@ fun VideoQualityPanelContent(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = fps.label,
+                            text = fpsLabel,
                             fontFamily = InterFontFamily,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             fontSize = 15.sp,
@@ -1119,6 +1152,62 @@ fun VideoQualityPanelContent(
                             maxLines = 1,
                             softWrap = false
                         )
+                    }
+                }
+            }
+        }
+        }
+
+        // Row 3 (Time-Lapse): Interval picker matching the exact Resolution/FPS row styling
+        if (isTimeLapse && onSelectTimeLapseInterval != null) {
+            val intervals = caps.supportedTimeLapseIntervals.ifEmpty {
+                com.example.camera.HighSpeedMatrixMath.DEFAULT_TIME_LAPSE_INTERVALS
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Interval",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 14.sp,
+                    color = SubtleWhite,
+                    modifier = Modifier.width(96.dp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    intervals.forEach { opt ->
+                        val selected = kotlin.math.abs(opt.intervalSeconds - timeLapseIntervalSec) < 0.05
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(CircleShape)
+                                .clickable { onSelectTimeLapseInterval(opt.intervalSeconds) }
+                                .padding(horizontal = 10.dp)
+                                .testTag("timelapse_interval_${opt.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = opt.label,
+                                fontFamily = InterFontFamily,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontSize = 15.sp,
+                                color = if (selected) AccentOrange else PrimaryWhite,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }

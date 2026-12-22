@@ -369,8 +369,8 @@ object PortraitMaskMath {
         output: FloatArray,
         count: Int,
         hasPrevious: Boolean,
-        minWeight: Float = 0.22f,
-        maxWeight: Float = 0.94f
+        minWeight: Float = 0.18f,
+        maxWeight: Float = 0.95f
     ): Float {
         val n = min(count, min(current.size, output.size))
         if (!hasPrevious || previous.size < n || n <= 0) {
@@ -840,6 +840,21 @@ object PortraitMaskMath {
     }
 
     /**
+     * Copies the subject alpha channel (L byte) directly out of a packed `GL_LUMINANCE_ALPHA`
+     * buffer, eliminating a redundant full bilinear resample pass per real-time video frame.
+     */
+    fun extractAlphaFromLaBytes(
+        laBytes: ByteArray,
+        outAlphaBytes: ByteArray,
+        pixelCount: Int
+    ) {
+        val n = min(pixelCount, min(outAlphaBytes.size, laBytes.size / 2))
+        for (i in 0 until n) {
+            outAlphaBytes[i] = laBytes[i * 2]
+        }
+    }
+
+    /**
      * Zero-Bitmap upright sampler directly from tightly packed YUV_420_888 planes into a square
      * `[256x256x3]` float tensor in `[0, 1]` (or `[-1, 1]`) and luminance guide.
      * Rotates by `rotationDegrees` so the AI network always receives upright human subjects!
@@ -1144,15 +1159,15 @@ object PortraitMaskMath {
                 val gy = abs(guideLuma[yp + x] - guideLuma[ym + x])
                 val edgeEnergy = (gx + gy).coerceIn(0f, 1f)
 
-                // In wispy transition regions (hair/ears/shoulders), keep soft alpha proportional
+                // In wispy transition regions (hair/ears/neck/shoulders), keep soft alpha proportional
                 // to true luminance edge detail so strands stay crisp without harsh binary cutouts.
-                val isTransition = a in 0.06f..0.94f
-                if (isTransition && (hw > 0.12f || edgeEnergy > 0.08f)) {
-                    val gentleContrast = softConfidenceCurve(a, lo = 0.06f, hi = 0.92f)
-                    val strandPreserve = (0.45f * a + 0.55f * gentleContrast).coerceIn(0f, 1f)
+                val isTransition = a in 0.05f..0.95f
+                if (isTransition && (hw > 0.10f || edgeEnergy > 0.055f)) {
+                    val gentleContrast = softConfidenceCurve(a, lo = 0.05f, hi = 0.93f)
+                    val strandPreserve = (0.48f * a + 0.52f * gentleContrast).coerceIn(0f, 1f)
                     outAlpha[idx] = strandPreserve
                 } else {
-                    outAlpha[idx] = softConfidenceCurve(a, lo = 0.09f, hi = 0.89f)
+                    outAlpha[idx] = softConfidenceCurve(a, lo = 0.08f, hi = 0.90f)
                 }
             }
         }

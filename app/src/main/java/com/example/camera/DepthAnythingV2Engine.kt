@@ -121,6 +121,28 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
     var latestDepthFrame: PortraitMaskFrame? = null
         private set
 
+    init {
+        // Fast synchronous asset presence check (~0.05 ms) so missing optional weights
+        // never stall Portrait Video startup across GPU/CPU delegate retries.
+        val assetExists = hasBundledModelAsset()
+        if (!assetExists) {
+            initFailed = true
+            isUnavailable = true
+            lastAcceleratorLabel = "AssetMissing"
+            Log.w(
+                tag,
+                "Optional model asset '${DepthAnythingV2Math.ASSET_PATH}' is not bundled in assets/; " +
+                    "marking Depth Anything V2 unavailable for immediate PortraitAiEngine fallback."
+            )
+        }
+    }
+
+    private fun hasBundledModelAsset(): Boolean = try {
+        context.assets.open(DepthAnythingV2Math.ASSET_PATH).use { true }
+    } catch (_: Throwable) {
+        false
+    }
+
     private class DepthSession(
         val model: CompiledModel,
         val inputs: List<TensorBuffer>,
@@ -151,7 +173,7 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
 
     /** Lazily loads and warms up Depth Anything V2 off the UI/camera threads. */
     fun warmUpAsync() {
-        if (isClosed.get()) return
+        if (isClosed.get() || isUnavailable) return
         executor.execute {
             runCatching { ensureSession() }
                 .onFailure { Log.e(tag, "Depth Anything V2 warm-up failed", it) }

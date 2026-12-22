@@ -429,15 +429,24 @@ fun TopControlBar(
                                     .testTag("video_quality_pill"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                val videoPillText = if (isProVideo) {
-                                    val fmt = when (state.activeLogProfile) {
-                                        LogProfile.OFF -> stringResource(R.string.format_sdr)
-                                        LogProfile.O_LOG_SW -> "O-LOG"
-                                        LogProfile.PRO_LOG -> "LOG"
+                                val videoPillText = when {
+                                    isProVideo -> {
+                                        val fmt = when (state.activeLogProfile) {
+                                            LogProfile.OFF -> stringResource(R.string.format_sdr)
+                                            LogProfile.O_LOG_SW -> "O-LOG"
+                                            LogProfile.PRO_LOG -> "LOG"
+                                        }
+                                        "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·$fmt"
                                     }
-                                    "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·$fmt"
-                                } else {
-                                    "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}"
+                                    state.isSlowMoActive -> {
+                                        val factor = (state.videoFrameRate.value / 30).coerceAtLeast(1)
+                                        "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}·${factor}×"
+                                    }
+                                    state.isTimeLapseActive -> {
+                                        val interval = com.example.camera.TimeLapseScheduleMath.formatIntervalShort(state.timeLapseIntervalSec)
+                                        "${state.videoResolution.shortLabel}·$interval"
+                                    }
+                                    else -> "${state.videoResolution.shortLabel}·${state.videoFrameRate.value}"
                                 }
                                 Text(
                                     text = videoPillText,

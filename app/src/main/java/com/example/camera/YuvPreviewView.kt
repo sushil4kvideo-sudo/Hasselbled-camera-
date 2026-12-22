@@ -7,11 +7,8 @@ import android.view.Surface
 import android.view.TextureView
 
 /**
- * TextureView that displays frames rendered by CustomVideoPipeline's YUV/GPU path.
- *
- * Unlike PreviewView, this view is an EGL output target: the camera never sends a
- * separate PRIVATE preview stream to it. The exact YUV frames used by recording
- * are processed by the same shader and rendered into this Surface.
+ * TextureView that displays frames rendered by CustomVideoPipeline's YUV/GPU path
+ * OR directly from native Camera2 Surface modes (Slow Motion / Time-Lapse).
  */
 class YuvPreviewView @JvmOverloads constructor(
     context: Context,
@@ -20,6 +17,8 @@ class YuvPreviewView @JvmOverloads constructor(
 
     private var outputSurface: Surface? = null
     private var pendingCallback: ((Surface, Int, Int) -> Unit)? = null
+    private var fixedNativeBufferWidth: Int? = null
+    private var fixedNativeBufferHeight: Int? = null
     var onSurfaceSizeChanged: ((Int, Int) -> Unit)? = null
 
     init {
@@ -28,15 +27,49 @@ class YuvPreviewView @JvmOverloads constructor(
     }
 
     /**
-     * Returns the current EGL window target and its pixel size. The callback is
-     * deferred until TextureView has a valid SurfaceTexture.
+     * Returns the current EGL window target and its pixel size (for processed YUV video).
+     * Clears any fixed native Camera2 stream buffer override.
      */
     fun provideOutputSurface(onReady: (Surface, Int, Int) -> Unit) {
+        fixedNativeBufferWidth = null
+        fixedNativeBufferHeight = null
         val st = surfaceTexture
         if (isAvailable && st != null && width > 0 && height > 0) {
             deliverSurface(st, width, height, onReady)
         } else {
             pendingCallback = onReady
+        }
+    }
+
+    /**
+     * Returns a direct Camera2 Surface sized to the EXACT camera stream dimensions
+     * (e.g. 1280x720 for 720p 240 FPS Slow-Mo), preventing HAL aspect-ratio mismatches
+     * and buffer distortion.
+     */
+    fun provideNativeOutputSurface(
+        streamWidth: Int,
+        streamHeight: Int,
+        onReady: (Surface) -> Unit
+    ) {
+        fixedNativeBufferWidth = streamWidth.coerceAtLeast(16)
+        fixedNativeBufferHeight = streamHeight.coerceAtLeast(16)
+        val wrapper: (Surface, Int, Int) -> Unit = { surface, _, _ ->
+            onReady(surface)
+        }
+        val st = surfaceTexture
+        if (isAvailable && st != null && width > 0 && height > 0) {
+            deliverSurface(st, width, height, wrapper)
+        } else {
+            pendingCallback = wrapper
+        }
+    }
+
+    fun clearNativeBufferSize() {
+        fixedNativeBufferWidth = null
+        fixedNativeBufferHeight = null
+        val st = surfaceTexture
+        if (isAvailable && st != null && width > 0 && height > 0) {
+            st.setDefaultBufferSize(width.coerceAtLeast(16), height.coerceAtLeast(16))
         }
     }
 
@@ -46,13 +79,13 @@ class YuvPreviewView @JvmOverloads constructor(
         heightPx: Int,
         callback: (Surface, Int, Int) -> Unit
     ) {
-        val w = widthPx.coerceAtLeast(16)
-        val h = heightPx.coerceAtLeast(16)
-        st.setDefaultBufferSize(w, h)
+        val bufW = (fixedNativeBufferWidth ?: widthPx).coerceAtLeast(16)
+        val bufH = (fixedNativeBufferHeight ?: heightPx).coerceAtLeast(16)
+        st.setDefaultBufferSize(bufW, bufH)
         val surface = outputSurface?.takeIf { it.isValid } ?: Surface(st).also {
             outputSurface = it
         }
-        callback(surface, w, h)
+        callback(surface, widthPx.coerceAtLeast(16), heightPx.coerceAtLeast(16))
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -65,7 +98,9 @@ class YuvPreviewView @JvmOverloads constructor(
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
         val w = width.coerceAtLeast(16)
         val h = height.coerceAtLeast(16)
-        surface.setDefaultBufferSize(w, h)
+        val bufW = fixedNativeBufferWidth ?: w
+        val bufH = fixedNativeBufferHeight ?: h
+        surface.setDefaultBufferSize(bufW, bufH)
         onSurfaceSizeChanged?.invoke(w, h)
     }
 
