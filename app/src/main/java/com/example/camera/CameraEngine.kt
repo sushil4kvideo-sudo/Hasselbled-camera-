@@ -2655,6 +2655,8 @@ class CameraEngine(private val context: Context) {
         val width = latestYuvPreviewWidth
         val height = latestYuvPreviewHeight
         val fps = latestYuvPreviewFps
+        yuvPreviewEisStableFrameReady = false
+        latestInstantLensPreviewView?.setDisplayLayerEnabled(true)
         if (state.settings.videoStabilization) {
             gyroTracker.start()
         } else {
@@ -2669,10 +2671,15 @@ class CameraEngine(private val context: Context) {
             surface = surface,
             outWidth = width,
             outHeight = height,
+            onFirstStabilizedFrame = {
+                yuvPreviewEisStableFrameReady = true
+                maybeHideInstantPreviewAfterStableEisFrame()
+            },
             onReady = {
                 specialCapture.attachYuvPipelineToActiveSession(yuvVideoPipeline, latestYuvPreviewOrientationHint)
                 usingNativeCam2Session = true
                 activeNativeRearLens = lens
+                maybeHideInstantPreviewAfterStableEisFrame()
                 lastYuvStageLabel = "YUV GPU viewfinder active"
             },
             onError = { err ->
