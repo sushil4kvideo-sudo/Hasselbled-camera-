@@ -123,6 +123,23 @@ class MasterRawCapture(private val context: Context) {
             val chars = cameraManager.getCameraCharacteristics(
                 if (usePhysicalRouting) lens.physicalId!! else openCameraId
             )
+            val availableAfModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                ?.toSet()
+                .orEmpty()
+            val autofocusMode = when {
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in availableAfModes ->
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                CaptureRequest.CONTROL_AF_MODE_AUTO in availableAfModes ->
+                    CaptureRequest.CONTROL_AF_MODE_AUTO
+                CaptureRequest.CONTROL_AF_MODE_MACRO in availableAfModes ->
+                    CaptureRequest.CONTROL_AF_MODE_MACRO
+                else -> CaptureRequest.CONTROL_AF_MODE_OFF
+            }
+            val isManualFocusSelected = params.controlMode == MasterControlMode.MANUAL &&
+                !params.focusAuto && lens.supportsManualFocus
+            val runAutofocusBeforeStill = !isManualFocusSelected &&
+                autofocusMode != CaptureRequest.CONTROL_AF_MODE_OFF
+
             val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?: return Result.failure(IllegalStateException("No stream configuration map for camera $openCameraId"))
 
@@ -159,6 +176,7 @@ class MasterRawCapture(private val context: Context) {
                 var pendingMeta: TotalCaptureResult? = null
                 val resumed = AtomicBoolean(false)
                 val lock = Any()
+                var finalCaptureTimestampNs = Long.MIN_VALUE
 
                 fun tryFinish() {
                     val img: Image?
@@ -176,6 +194,11 @@ class MasterRawCapture(private val context: Context) {
 
                 imageReader.setOnImageAvailableListener({ rdr ->
                     val img = runCatching { rdr.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                    val finalTimestamp = synchronized(lock) { finalCaptureTimestampNs }
+                    if (finalTimestamp == Long.MIN_VALUE || img.timestamp < finalTimestamp) {
+                        img.close()
+                        return@setOnImageAvailableListener
+                    }
                     synchronized(lock) {
                         if (pendingImage == null) {
                             pendingImage = img
@@ -195,25 +218,128 @@ class MasterRawCapture(private val context: Context) {
                     override fun onConfigured(cfgSession: CameraCaptureSession) {
                         session = cfgSession
                         try {
-                            val req = buildMasterCaptureRequest(
-                                device = device!!,
-                                targetSurface = imageReader.surface,
-                                lens = lens,
-                                params = params,
-                                usePhysicalRouting = usePhysicalRouting,
-                                jpegOrientation = orientationDeg,
-                                isRaw = wantRaw
-                            )
-                            cfgSession.capture(
-                                req,
-                                object : CameraCaptureSession.CaptureCallback() {
+                            val finalCaptureSubmitted = AtomicBoolean(false)
+
+                            fun submitFinalCapture() {
+                                if (!finalCaptureSubmitted.compareAndSet(false, true)) return
+                                try {
+                                    val finalRequest = buildMasterCaptureRequest(
+                                        device = device!!,
+                                        targetSurface = imageReader.surface,
+                                        lens = lens,
+                                        params = params,
+                                        usePhysicalRouting = usePhysicalRouting,
+                                        jpegOrientation = orientationDeg,
+                                        isRaw = wantRaw,
+                                        autofocusMode = autofocusMode,
+                                        afTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+                                    )
+                                    cfgSession.capture(
+                                        finalRequest,
+                                        object : CameraCaptureSession.CaptureCallback() {
+                                            override fun onCaptureStarted(
+                                                s: CameraCaptureSession,
+                                                request: CaptureRequest,
+                                                timestamp: Long,
+                                                frameNumber: Long
+                                            ) {
+                                                synchronized(lock) {
+                                                    finalCaptureTimestampNs = timestamp
+                                                }
+                                            }
+
+                                            override fun onCaptureCompleted(
+                                                s: CameraCaptureSession,
+                                                request: CaptureRequest,
+                                                result: TotalCaptureResult
+                                            ) {
+                                                synchronized(lock) { pendingMeta = result }
+                                                tryFinish()
+                                            }
+
+                                            override fun onCaptureFailed(
+                                                s: CameraCaptureSession,
+                                                request: CaptureRequest,
+                                                failure: CaptureFailure
+                                            ) {
+                                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                                    cont.resume(
+                                                        Triple(
+                                                            null,
+                                                            null,
+                                                            "MASTER capture failed (reason=${failure.reason})"
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        handler
+                                    )
+                                } catch (t: Throwable) {
+                                    Log.e(tag, "Failed submitting final MASTER still capture", t)
+                                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                        cont.resume(
+                                            Triple(null, null, t.localizedMessage ?: "MASTER final capture failed")
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (runAutofocusBeforeStill) {
+                                val focusRequest = buildMasterCaptureRequest(
+                                    device = device!!,
+                                    targetSurface = imageReader.surface,
+                                    lens = lens,
+                                    params = params,
+                                    usePhysicalRouting = usePhysicalRouting,
+                                    jpegOrientation = orientationDeg,
+                                    isRaw = wantRaw,
+                                    autofocusMode = autofocusMode,
+                                    afTrigger = CaptureRequest.CONTROL_AF_TRIGGER_START,
+                                    forFocusProbe = true
+                                )
+                                val focusPollRequest = buildMasterCaptureRequest(
+                                    device = device!!,
+                                    targetSurface = imageReader.surface,
+                                    lens = lens,
+                                    params = params,
+                                    usePhysicalRouting = usePhysicalRouting,
+                                    jpegOrientation = orientationDeg,
+                                    isRaw = wantRaw,
+                                    autofocusMode = autofocusMode,
+                                    afTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE,
+                                    forFocusProbe = true
+                                )
+                                var afPollCount = 0
+                                val afCallback = object : CameraCaptureSession.CaptureCallback() {
                                     override fun onCaptureCompleted(
                                         s: CameraCaptureSession,
                                         request: CaptureRequest,
                                         result: TotalCaptureResult
                                     ) {
-                                        synchronized(lock) { pendingMeta = result }
-                                        tryFinish()
+                                        afPollCount++
+                                        val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                                        val focusSettled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                                            afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
+                                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                                        if (focusSettled || afPollCount >= 14) {
+                                            Log.i(
+                                                tag,
+                                                "MASTER autofocus settled state=$afState polls=$afPollCount"
+                                            )
+                                            submitFinalCapture()
+                                        } else {
+                                            handler.postDelayed({
+                                                if (!finalCaptureSubmitted.get()) {
+                                                    runCatching {
+                                                        cfgSession.capture(focusPollRequest, this, handler)
+                                                    }.onFailure {
+                                                        Log.w(tag, "MASTER AF polling failed; taking still anyway", it)
+                                                        submitFinalCapture()
+                                                    }
+                                                }
+                                            }, 90L)
+                                        }
                                     }
 
                                     override fun onCaptureFailed(
@@ -221,13 +347,17 @@ class MasterRawCapture(private val context: Context) {
                                         request: CaptureRequest,
                                         failure: CaptureFailure
                                     ) {
-                                        if (resumed.compareAndSet(false, true) && cont.isActive) {
-                                            cont.resume(Triple(null, null, "MASTER capture failed (reason=${failure.reason})"))
-                                        }
+                                        Log.w(
+                                            tag,
+                                            "MASTER AF probe failed (reason=${failure.reason}); taking still anyway"
+                                        )
+                                        submitFinalCapture()
                                     }
-                                },
-                                handler
-                            )
+                                }
+                                cfgSession.capture(focusRequest, afCallback, handler)
+                            } else {
+                                submitFinalCapture()
+                            }
                         } catch (t: Throwable) {
                             Log.e(tag, "Failed building MASTER capture request", t)
                             if (resumed.compareAndSet(false, true) && cont.isActive) {
@@ -368,7 +498,10 @@ class MasterRawCapture(private val context: Context) {
         params: MasterCaptureParams,
         usePhysicalRouting: Boolean,
         jpegOrientation: Int,
-        isRaw: Boolean
+        isRaw: Boolean,
+        autofocusMode: Int,
+        afTrigger: Int = CaptureRequest.CONTROL_AF_TRIGGER_IDLE,
+        forFocusProbe: Boolean = false
     ): CaptureRequest {
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         builder.addTarget(targetSurface)
@@ -406,10 +539,14 @@ class MasterRawCapture(private val context: Context) {
         } else {
             builder.set(
                 CaptureRequest.CONTROL_AE_MODE,
-                when (params.flashMode) {
-                    FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-                    FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-                    else -> CaptureRequest.CONTROL_AE_MODE_ON
+                if (forFocusProbe) {
+                    CaptureRequest.CONTROL_AE_MODE_ON
+                } else {
+                    when (params.flashMode) {
+                        FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                        FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                        else -> CaptureRequest.CONTROL_AE_MODE_ON
+                    }
                 }
             )
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, params.evIndex)
@@ -422,7 +559,8 @@ class MasterRawCapture(private val context: Context) {
                 (params.focusValue * lens.minFocusDistance).coerceIn(0f, lens.minFocusDistance)
             )
         } else {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, autofocusMode)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, afTrigger)
         }
 
         if (isManual && !params.wbAuto && params.manualWbGains != null) {
