@@ -59,6 +59,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile private var latestAiFeatures: SceneLightingFeatures? = null
     @Volatile private var teachingFeaturesSnapshot: SceneLightingFeatures? = null
     private var savedNormalVideoResolution: VideoResolution? = null
+    private var userSelectedVideoResolution: Boolean = false
+    private var userSelectedVideoFrameRate: Boolean = false
 
     private var timerJob: Job? = null
     private var recordingTickerJob: Job? = null
@@ -99,16 +101,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
         _uiState.update { state ->
             val leavingPortraitVideo = state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
-            val restoredRes = if (leavingPortraitVideo) {
-                (savedNormalVideoResolution?.also { savedNormalVideoResolution = null }) ?: state.videoResolution
-            } else state.videoResolution
+            val (nextRes, nextFps) = when {
+                mode == PrimaryMode.VIDEO && !userSelectedVideoResolution -> {
+                    if (leavingPortraitVideo) savedNormalVideoResolution = null
+                    val (defaultRes, defaultFps) = selectDefaultNormalVideoConfig(state.hardwareCaps)
+                    val fpsAllowed = state.hardwareCaps.supportedFpsByRes[defaultRes].orEmpty()
+                    val resolvedFps = if (userSelectedVideoFrameRate && fpsAllowed.contains(state.videoFrameRate)) {
+                        state.videoFrameRate
+                    } else defaultFps
+                    defaultRes to resolvedFps
+                }
+                leavingPortraitVideo -> {
+                    val restored = (savedNormalVideoResolution?.also { savedNormalVideoResolution = null }) ?: state.videoResolution
+                    val fpsAllowed = state.hardwareCaps.supportedFpsByRes[restored].orEmpty()
+                    val resolvedFps = if (fpsAllowed.isNotEmpty() && !fpsAllowed.contains(state.videoFrameRate)) {
+                        if (fpsAllowed.contains(VideoFrameRate.FPS_30)) VideoFrameRate.FPS_30 else fpsAllowed.first()
+                    } else state.videoFrameRate
+                    restored to resolvedFps
+                }
+                else -> state.videoResolution to state.videoFrameRate
+            }
             state.copy(
                 primaryMode = mode,
                 activeMoreSubMode = null,
                 activePanel = ActivePanel.NONE,
                 panoCapturedCount = 0,
                 proVideoToolsVisible = false,
-                videoResolution = restoredRes,
+                videoResolution = nextRes,
+                videoFrameRate = nextFps,
                 zoomRatio = if (mode == PrimaryMode.VIDEO) 1.0f else state.zoomRatio
             )
         }
@@ -404,6 +424,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val fpsAllowed = state.hardwareCaps.supportedFpsByRes[res].orEmpty().ifEmpty {
             listOf(VideoFrameRate.FPS_30)
         }
+        userSelectedVideoResolution = true
         _uiState.update {
             val validFps = if (fpsAllowed.contains(it.videoFrameRate)) it.videoFrameRate else fpsAllowed.first()
             it.copy(videoResolution = res, videoFrameRate = validFps)
@@ -417,6 +438,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showToast("${fps.label} not supported at ${curRes.label} on this device")
             return
         }
+        userSelectedVideoFrameRate = true
         _uiState.update { it.copy(videoFrameRate = fps) }
     }
 
@@ -1000,6 +1022,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateHardwareCaps(caps: CameraHardwareCaps) {
         _uiState.update { state ->
+            val isNormalVideo = state.primaryMode == PrimaryMode.VIDEO && state.activeMoreSubMode == null
+            val defaultNormalConfig = if (isNormalVideo && !userSelectedVideoResolution) {
+                selectDefaultNormalVideoConfig(caps)
+            } else null
             val validRes = when {
                 state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO -> {
                     if (caps.supportedVideoResolutions.contains(VideoResolution.RES_1080P)) {
@@ -1009,11 +1035,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             ?: VideoResolution.RES_1080P
                     }
                 }
+                defaultNormalConfig != null -> defaultNormalConfig.first
                 caps.supportedVideoResolutions.contains(state.videoResolution) -> state.videoResolution
                 else -> caps.supportedVideoResolutions.lastOrNull() ?: VideoResolution.RES_1080P
             }
             val validFpsList = caps.supportedFpsByRes[validRes].orEmpty().ifEmpty { listOf(VideoFrameRate.FPS_30) }
-            val validFps = if (validFpsList.contains(state.videoFrameRate)) state.videoFrameRate else validFpsList.first()
+            val validFps = when {
+                defaultNormalConfig != null && !userSelectedVideoFrameRate -> defaultNormalConfig.second
+                validFpsList.contains(state.videoFrameRate) -> state.videoFrameRate
+                validFpsList.contains(VideoFrameRate.FPS_30) -> VideoFrameRate.FPS_30
+                else -> validFpsList.first()
+            }
 
             // Lens options are sorted by optical focal length (ultra-wide first). On first
             // discovery, default to the real 1x main sensor instead of accidentally launching
@@ -1148,4 +1180,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(videoEdit = com.example.camera.VideoEditParams.NEUTRAL)
         }
     }
+}
+
+/**
+ * Selects the default normal Video configuration: maximum supported resolution
+ * up to 4K, preferring 30 FPS when available.
+ */
+internal fun selectDefaultNormalVideoConfig(
+    caps: CameraHardwareCaps
+): Pair<VideoResolution, VideoFrameRate> {
+    val supported = caps.supportedVideoResolutions
+    val bestRes = when {
+        supported.contains(VideoResolution.RES_4K) -> VideoResolution.RES_4K
+        supported.contains(VideoResolution.RES_1080P) -> VideoResolution.RES_1080P
+        supported.contains(VideoResolution.RES_720P) -> VideoResolution.RES_720P
+        else -> supported.lastOrNull() ?: VideoResolution.RES_1080P
+    }
+    val fpsList = caps.supportedFpsByRes[bestRes].orEmpty().ifEmpty { listOf(VideoFrameRate.FPS_30) }
+    val bestFps = when {
+        fpsList.contains(VideoFrameRate.FPS_30) -> VideoFrameRate.FPS_30
+        fpsList.contains(VideoFrameRate.FPS_24) -> VideoFrameRate.FPS_24
+        else -> fpsList.first()
+    }
+    return bestRes to bestFps
 }
