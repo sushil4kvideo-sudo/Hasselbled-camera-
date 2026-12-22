@@ -48,6 +48,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
     @Volatile
     private var activeUltraWide = false
 
+    // Keep both camera TextureViews and their SurfaceTextures alive for Instant Switch,
+    // while optionally hiding their raw, un-stabilized pixels beneath the processed YUV view.
+    @Volatile
+    private var displayLayerEnabled = true
+
     private var lensTransitionRunning = false
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
@@ -113,6 +118,20 @@ class InstantLensPreviewView @JvmOverloads constructor(
     }
 
     /**
+     * Controls presentation without detaching either TextureView or releasing its SurfaceTexture.
+     * The native Camera2 sessions keep both sensors warm while the processed YUV layer is visible.
+     */
+    fun setDisplayLayerEnabled(enabled: Boolean) {
+        if (displayLayerEnabled == enabled) return
+        displayLayerEnabled = enabled
+        lensTransitionGeneration++
+        lensTransitionAnimator?.cancel()
+        lensTransitionAnimator = null
+        lensTransitionRunning = false
+        applyFinalLensLayer(activeUltraWide)
+    }
+
+    /**
      * Crossfades the two continuously streaming sensors instead of swapping their visibility
      * in one frame. The same 300 ms curve is used in both directions (0.5x <-> 1x).
      *
@@ -141,7 +160,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         lensTransitionRunning = false
         activeUltraWide = enabled
 
-        if (!animate || width <= 0 || height <= 0 ||
+        if (!displayLayerEnabled || !animate || width <= 0 || height <= 0 ||
             !source.isAvailable || !target.isAvailable || !isFrameReady(enabled)
         ) {
             // Only the destination must have delivered a real frame. Requiring the
@@ -204,7 +223,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val inactive = if (enabled) mainTextureView else ultraWideTextureView
         active.animate().cancel()
         inactive.animate().cancel()
-        active.alpha = if (isFrameReady(enabled)) 1f else 0f
+        active.alpha = if (displayLayerEnabled && isFrameReady(enabled)) 1f else 0f
         inactive.alpha = 0f
         active.scaleX = 1f
         active.scaleY = 1f
