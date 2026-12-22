@@ -2568,9 +2568,11 @@ class CameraEngine(private val context: Context) {
             if (latestInstantLensPreviewView === view &&
                 yuvPreviewEisStableFrameReady &&
                 liveState?.isVideoActive == true && !liveState.isFrontCamera &&
-                liveState.settings.videoStabilization && liveState.settings.instantLensSwitchEnabled &&
-                usingNativeCam2Session && specialCapture.isInstantYuvInputReady() &&
-                liveLens != null && view.isFrameReady(liveLens.lensType == LensType.ULTRA_WIDE)
+                liveState.settings.videoStabilization &&
+                usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive() &&
+                liveLens != null &&
+                view.isFrameReady(liveLens.lensType == LensType.ULTRA_WIDE) &&
+                !view.isLensTransitionRunning
             ) {
                 view.setDisplayLayerEnabled(false)
             }
