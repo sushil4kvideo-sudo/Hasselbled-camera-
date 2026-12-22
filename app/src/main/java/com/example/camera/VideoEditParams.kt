@@ -21,7 +21,7 @@ enum class VideoEditParam(
     SHADOW_CONTRAST("shadow_contrast", -1f, 1f, isBipolar = true),
     TONALITY("tonality", -1f, 1f, isBipolar = true),
     SHADOWS("shadows", -1f, 1f, isBipolar = true),
-    SHARPNESS("sharpness", 0f, 1f, isBipolar = false),
+    SHARPNESS("sharpness", -1f, 1f, isBipolar = true),
     HIGHLIGHTS("highlights", -1f, 1f, isBipolar = true),
     SATURATION("saturation", -1f, 1f, isBipolar = true),
     WARMTH("warmth", -1f, 1f, isBipolar = true)
@@ -46,7 +46,7 @@ data class VideoEditParams(
             abs(shadowContrast) > EPSILON ||
             abs(tonality) > EPSILON ||
             abs(shadows) > EPSILON ||
-            sharpness > EPSILON ||
+            abs(sharpness) > EPSILON ||
             abs(highlights) > EPSILON ||
             abs(saturation) > EPSILON ||
             abs(warmth) > EPSILON
@@ -229,7 +229,8 @@ data class VideoEditParams(
             val avg = (northLuma + southLuma + eastLuma + westLuma) * 0.25f
             val detail = (centerLuma - avg).coerceIn(-0.22f, 0.22f)
             val thresholded = kotlin.math.sign(detail) * max(abs(detail) - SHARPNESS_THRESHOLD, 0f)
-            return thresholded * sharpness.coerceIn(0f, 1f) * 2f
+            val strength = if (sharpness > 0f) sharpness.coerceIn(0f, 1f) * 2f else sharpness.coerceIn(-1f, 0f)
+            return thresholded * strength
         }
 
         private fun applyContrastComponent(value: Float, slope: Float): Float {
