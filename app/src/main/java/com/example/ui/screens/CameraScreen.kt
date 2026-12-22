@@ -939,7 +939,7 @@ private fun CameraMainViewport(
         previewHandoffJob?.cancel()
         pendingLensZoomTransition = null
 
-        // Same sensor: change only its local digital zoom. Do not rebind the camera.
+        // Same sensor: animate the live zoom request without rebinding Camera2.
         if (index == currentIndex) {
             runZoomStopAnimation(
                 currentLocalZoom,
@@ -950,50 +950,6 @@ private fun CameraMainViewport(
             return
         }
 
-        // Photo applies the destination Camera2 request on a worker thread, then updates
-        // the selected-lens state only after the request is accepted. This avoids blocking the
-        // UI during a still-preview handoff. Video retains its existing synchronous fast path.
-        if (!latestState.isVideoActive) {
-            if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal) { switched ->
-                    pendingLensZoomTransition = null
-                    if (switched) {
-                        viewModel.selectRearLens(
-                            index,
-                            targetLocalFinal,
-                            initialZoomRatio = targetLocalFinal,
-                            allowWhileRecording = true
-                        )
-                    } else {
-                        // Rare HAL request rejection: fall back to the normal safe lens bind.
-                        retainCurrentPreviewFrame()
-                        viewModel.selectRearLens(
-                            index,
-                            targetLocalFinal,
-                            initialZoomRatio = targetLocalFinal
-                        )
-                        startPreviewHandoffPulse()
-                    }
-                }
-            ) {
-                return
-            }
-        } else if (cameraEngine.switchRearLensInstantly(index, targetLocalFinal)) {
-            viewModel.selectRearLens(
-                index,
-                targetLocalFinal,
-                initialZoomRatio = targetLocalFinal,
-                allowWhileRecording = true
-            )
-            pendingLensZoomTransition = null
-            return
-        }
-        // If Camera2 has both sessions running but the destination TextureView is waiting
-        // for its first SurfaceTexture update, do not fall through to a close/reopen lens bind.
-        // The same tap becomes a true instantaneous handoff as soon as that already-running
-        // preview surface delivers its first frame.
-        if (latestState.settings.instantLensSwitchEnabled &&
-            cameraEngine.isInstantLensSessionReady()
-        ) return
         val sourceMaxZoom = if (currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
             latestState.hardwareCaps.maxZoom
         } else {
@@ -1006,39 +962,8 @@ private fun CameraMainViewport(
                 sourceTargetLocal > currentLocalZoom + 0.002f &&
                 sourceTargetLocal <= sourceMaxZoom
 
-        if (canPreZoomOnSource && !latestState.isRecording) {
-            // Tighten the field of view on the current sensor first, then switch at the
-            // same framing. This is especially important for 0.6x -> 1x.
-            zoomStopJob = lensTransitionScope.launch {
-                zoomStopProgress.snapTo(0f)
-                zoomStopProgress.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(
-                        durationMillis = ZoomStopAnimationDurationMillis,
-                        easing = ZoomStopAnimationEasing
-                    )
-                ) {
-                    applyZoomFrame(
-                        interpolateZoomRatio(currentLocalZoom, sourceTargetLocal, value)
-                    )
-                }
-                applyZoomFrame(sourceTargetLocal)
-
-                val afterZoomState = viewModel.uiState.value
-                if (afterZoomState.selectedRearLensIndex != currentIndex ||
-                    afterZoomState.isRecording || afterZoomState.isProcessingCapture
-                ) return@launch
-
-                retainCurrentPreviewFrame()
-                viewModel.selectRearLens(index, targetLocalFinal, initialZoomRatio = targetLocalFinal)
-                pendingLensZoomTransition = null
-                startPreviewHandoffPulse()
-            }
-            return
-        }
-
-        // For a move to a wider lens, start the destination at the matched field of view,
-        // then smoothly settle to its native framing after the preview is ready.
+        // For a move to a wider sensor, begin at the matched field of view and
+        // animate to that sensor's native 1x after the handoff.
         val targetLocalStart = if (isLogicalTarget) {
             currentEquivalentZoom.coerceIn(animationMin, animationMax)
         } else {
@@ -1050,74 +975,149 @@ private fun CameraMainViewport(
             )
         }
 
-        // Without a pre-warmed standby stream, do a controlled Camera2 sensor reopen while
-        // keeping the current YUV encoder/muxer alive. Logical zoom options stay on the same
-        // sensor and only animate the zoom ratio.
-        if (latestState.isRecording && latestState.isVideoActive) {
-            if (isLogicalTarget) {
+        fun bindLensWithHandoff(startZoom: Float, animateAfterReady: Boolean) {
+            retainCurrentPreviewFrame()
+            viewModel.selectRearLens(index, targetLocalFinal, initialZoomRatio = startZoom)
+            pendingLensZoomTransition = if (animateAfterReady &&
+                kotlin.math.abs(kotlin.math.ln(targetLocalFinal / startZoom)) > 0.0008f
+            ) {
+                PendingLensZoomTransition(
+                    targetLensIndex = index,
+                    requestedAtReadyEpoch = cameraReadyEpoch,
+                    startZoom = startZoom,
+                    targetZoom = targetLocalFinal,
+                    minZoom = animationMin,
+                    maxZoom = animationMax
+                )
+            } else null
+            startPreviewHandoffPulse()
+        }
+
+        fun completeInstantSwitch(
+            switched: Boolean,
+            targetStartZoom: Float,
+            animateTargetAfterSwitch: Boolean,
+            fallbackStartZoom: Float,
+            animateFallbackAfterReady: Boolean
+        ) {
+            if (switched) {
+                pendingLensZoomTransition = null
+                // Keep the instant native session. Start the target sensor at the
+                // matched zoom, then run the same 300 ms log-space settle used by
+                // the non-instant path.
                 viewModel.selectRearLens(
                     index,
                     targetLocalFinal,
-                    initialZoomRatio = currentLocalZoom,
+                    initialZoomRatio = targetStartZoom,
                     allowWhileRecording = true
                 )
-                runZoomStopAnimation(currentLocalZoom, targetLocalFinal, animationMin, animationMax)
-                return
-            }
-
-            retainCurrentPreviewFrame()
-            val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
-                index = index,
-                initialZoomRatio = targetLocalStart
-            ) { switched ->
-                lensHandoffSnapshotVisible = false
-                lensHandoffSnapshot = null
-                lensHandoffSnapshotRequestedEpoch = null
-                if (switched) {
-                    viewModel.selectRearLens(
-                        index,
-                        targetLocalFinal,
-                        initialZoomRatio = targetLocalStart,
-                        allowWhileRecording = true
-                    )
-                    pendingLensZoomTransition = null
+                if (animateTargetAfterSwitch &&
+                    kotlin.math.abs(kotlin.math.ln(targetLocalFinal / targetStartZoom)) > 0.0008f
+                ) {
                     runZoomStopAnimation(
-                        targetLocalStart,
+                        targetStartZoom,
                         targetLocalFinal,
                         animationMin,
                         animationMax
                     )
-                    startPreviewHandoffPulse()
-                } else {
-                    viewModel.showToast(
-                        "Lens switch failed — recording continued on the previous camera"
+                }
+            } else if (!viewModel.uiState.value.isRecording) {
+                bindLensWithHandoff(fallbackStartZoom, animateFallbackAfterReady)
+            }
+        }
+
+        fun attemptInstantSwitch(
+            switchZoom: Float,
+            targetStartZoom: Float,
+            animateTargetAfterSwitch: Boolean,
+            fallbackStartZoom: Float,
+            animateFallbackAfterReady: Boolean
+        ): Boolean {
+            if (!latestState.isVideoActive) {
+                // Photo applies controls asynchronously so the UI thread is never
+                // blocked. The completion callback performs the same zoom handoff.
+                return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->
+                    completeInstantSwitch(
+                        switched, targetStartZoom, animateTargetAfterSwitch,
+                        fallbackStartZoom, animateFallbackAfterReady
                     )
                 }
             }
-            if (handoffAccepted) return
+            val switched = cameraEngine.switchRearLensInstantly(index, switchZoom)
+            if (switched) {
+                completeInstantSwitch(
+                    true, targetStartZoom, animateTargetAfterSwitch,
+                    fallbackStartZoom, animateFallbackAfterReady
+                )
+            }
+            return switched
+        }
 
-            lensHandoffSnapshotVisible = false
-            lensHandoffSnapshot = null
-            lensHandoffSnapshotRequestedEpoch = null
-            viewModel.showToast(
-                "This lens cannot match the current video resolution and frame rate"
-            )
+        val instantSessionReady = latestState.settings.instantLensSwitchEnabled &&
+            cameraEngine.isInstantLensSessionReady()
+
+        if (canPreZoomOnSource) {
+            // 0.7x -> 1x: first animate the currently active ultra-wide sensor to
+            // the 1x-equivalent field of view. Only then switch to the main sensor.
+            // This step used to be skipped because Instant Switch returned before
+            // canPreZoomOnSource was evaluated.
+            zoomStopJob = lensTransitionScope.launch {
+                zoomStopProgress.snapTo(0f)
+                zoomStopProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = ZoomStopAnimationDurationMillis,
+                        easing = ZoomStopAnimationEasing
+                    )
+                ) {
+                    applyZoomFrame(interpolateZoomRatio(currentLocalZoom, sourceTargetLocal, value))
+                }
+                applyZoomFrame(sourceTargetLocal)
+
+                val afterZoomState = viewModel.uiState.value
+                if (afterZoomState.selectedRearLensIndex != currentIndex ||
+                    afterZoomState.isProcessingCapture
+                ) return@launch
+
+                if (instantSessionReady) {
+                    val started = attemptInstantSwitch(
+                        switchZoom = targetLocalFinal,
+                        targetStartZoom = targetLocalFinal,
+                        animateTargetAfterSwitch = false,
+                        fallbackStartZoom = targetLocalFinal,
+                        animateFallbackAfterReady = false
+                    )
+                    if (started || cameraEngine.isInstantLensSessionReady()) return@launch
+                }
+
+                // A recording must never be torn down just because its standby stream
+                // could not be selected. Keep the current sensor/session intact.
+                if (afterZoomState.isRecording) return@launch
+                bindLensWithHandoff(targetLocalFinal, animateAfterReady = false)
+            }
             return
         }
 
-        retainCurrentPreviewFrame()
-        viewModel.selectRearLens(index, targetLocalFinal, initialZoomRatio = targetLocalStart)
-        pendingLensZoomTransition = PendingLensZoomTransition(
-            targetLensIndex = index,
-            requestedAtReadyEpoch = cameraReadyEpoch,
-            startZoom = targetLocalStart,
-            targetZoom = targetLocalFinal,
-            minZoom = animationMin,
-            maxZoom = animationMax
-        )
-        startPreviewHandoffPulse()
-    }
+        if (instantSessionReady) {
+            // 1x -> 0.7x: switch immediately to the warm ultra-wide stream at the
+            // equivalent 1x framing (about 1.43x local zoom on a 0.7x sensor), then
+            // animate that local zoom down to native 1x over exactly 300 ms.
+            val started = attemptInstantSwitch(
+                switchZoom = targetLocalStart,
+                targetStartZoom = targetLocalStart,
+                animateTargetAfterSwitch = true,
+                fallbackStartZoom = targetLocalStart,
+                animateFallbackAfterReady = true
+            )
+            if (started || cameraEngine.isInstantLensSessionReady()) return
+        }
 
+        if (latestState.isRecording) return
+
+        // Safe Camera2 rebind fallback when an always-warm instant stream is unavailable.
+        // It preserves the same matched-framing start and 300 ms settle animation.
+        bindLensWithHandoff(targetLocalStart, animateAfterReady = true)
+    }
     fun applyZoomFromUser(globalZoom: Float) {
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
