@@ -64,6 +64,44 @@ class VideoImageQualityAndAiAeTest {
     }
 
     @Test
+    fun resolveForFrame_scales4kAnd8MpAppropriately_andPreserves1080pAndOff() {
+        val base1080 = VideoImageQualityCurves.resolve(noiseReductionLevel = 2, sharpnessLevel = 2)
+        val p1080 = VideoImageQualityCurves.resolveForFrame(2, 2, 1920, 1080)
+        assertEquals("1080p must match baseline exactly", base1080, p1080)
+
+        val p720 = VideoImageQualityCurves.resolveForFrame(2, 2, 1280, 720)
+        assertEquals("720p must stay at baseline", base1080, p720)
+
+        val p8mp = VideoImageQualityCurves.resolveForFrame(2, 2, 3264, 2448)
+        val p4k = VideoImageQualityCurves.resolveForFrame(2, 2, 3840, 2160)
+
+        assertTrue("8MP luma radius must exceed 1080p", p8mp.lumaRadiusPx > p1080.lumaRadiusPx)
+        assertTrue("4K luma radius must exceed 8MP", p4k.lumaRadiusPx > p8mp.lumaRadiusPx)
+        assertTrue("4K luma sigma must exceed 1080p", p4k.lumaRangeSigma > p1080.lumaRangeSigma)
+        assertTrue("4K chroma sigma must exceed 1080p", p4k.chromaRangeSigma > p1080.chromaRangeSigma)
+        assertTrue("4K sharpen coring must rise to suppress residual grain", p4k.sharpenCoring > p1080.sharpenCoring)
+        assertTrue("4K luma strength stays bounded", p4k.lumaDenoiseStrength in p1080.lumaDenoiseStrength..1.0f)
+        assertTrue("4K chroma strength stays bounded", p4k.chromaDenoiseStrength in p1080.chromaDenoiseStrength..1.0f)
+
+        // Level 0 remains strictly disabled even at 4K.
+        val off4k = VideoImageQualityCurves.resolveForFrame(0, 0, 3840, 2160)
+        assertEquals(0f, off4k.lumaDenoiseStrength, 1e-5f)
+        assertEquals(0f, off4k.chromaDenoiseStrength, 1e-5f)
+        assertEquals(0f, off4k.sharpenAmount, 1e-5f)
+
+        // Overshoot bound stays respected at 4K max sharpness.
+        val maxSharp4k = VideoImageQualityCurves.resolveForFrame(2, 4, 3840, 2160)
+        val sharpened = VideoImageQualityCurves.applyHaloClampedSharpen(
+            centerLuma = 0.60f,
+            blurLuma = 0.40f,
+            localMin = 0.35f,
+            localMax = 0.62f,
+            params = maxSharp4k
+        )
+        assertTrue(sharpened <= (0.62f + maxSharp4k.sharpenClamp * 0.45f).coerceAtMost(1f) + 1e-5f)
+    }
+
+    @Test
     fun sceneFeatureExtractor_identifiesBrightDarkBacklitAndBalancedFrames() {
         val w = 64
         val h = 48

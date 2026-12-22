@@ -911,6 +911,44 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var activeBokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL
     @Volatile private var activeImageQualityParams: VideoImageQualityParams =
         VideoImageQualityCurves.resolve(noiseReductionLevel = 2, sharpnessLevel = 1)
+    private var cachedIqWidth: Int = -1
+    private var cachedIqHeight: Int = -1
+    private var cachedIqNrLevel: Int = -1
+    private var cachedIqSharpLevel: Int = -1
+    private var cachedIqParams: VideoImageQualityParams = activeImageQualityParams
+
+    private fun resolveScaledImageQuality(frameWidth: Int, frameHeight: Int): VideoImageQualityParams {
+        val base = activeImageQualityParams
+        if (cachedIqWidth == frameWidth &&
+            cachedIqHeight == frameHeight &&
+            cachedIqNrLevel == base.noiseReductionLevel &&
+            cachedIqSharpLevel == base.sharpnessLevel
+        ) {
+            return cachedIqParams
+        }
+        val scaled = VideoImageQualityCurves.resolveForFrame(
+            noiseReductionLevel = base.noiseReductionLevel,
+            sharpnessLevel = base.sharpnessLevel,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight
+        )
+        cachedIqWidth = frameWidth
+        cachedIqHeight = frameHeight
+        cachedIqNrLevel = base.noiseReductionLevel
+        cachedIqSharpLevel = base.sharpnessLevel
+        cachedIqParams = scaled
+        Log.i(
+            "[VIDEO_IQ]",
+            "scaledForFrame ${frameWidth}x${frameHeight} NR=${scaled.noiseReductionLevel}" +
+                "(luma=${String.format(Locale.US, "%.2f", scaled.lumaDenoiseStrength)}," +
+                "sigma=${String.format(Locale.US, "%.3f", scaled.lumaRangeSigma)}," +
+                "r=${String.format(Locale.US, "%.2f", scaled.lumaRadiusPx)}px," +
+                "chroma=${String.format(Locale.US, "%.2f", scaled.chromaDenoiseStrength)}) " +
+                "SHARP=${scaled.sharpnessLevel}(amt=${String.format(Locale.US, "%.2f", scaled.sharpenAmount)}," +
+                "coring=${String.format(Locale.US, "%.3f", scaled.sharpenCoring)})"
+        )
+        return scaled
+    }
     @Volatile var aiSceneSamplingEnabled: Boolean = false
     @Volatile var onSceneFeaturesSampled: ((SceneLightingFeatures) -> Unit)? = null
     @Volatile private var lastSceneSampleMs: Long = 0L
@@ -2039,7 +2077,7 @@ class CustomVideoPipeline(private val context: Context) {
 
         GLES20.glUniform2f(fTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
         GLES20.glUniform1f(fLowLightUniform, lowLightBoostStrength)
-        val iqF = activeImageQualityParams
+        val iqF = resolveScaledImageQuality(frame.width, frame.height)
         GLES20.glUniform1f(fAdvancedDenoiseUniform, iqF.lumaDenoiseStrength)
         if (fLumaSigmaUniform >= 0) GLES20.glUniform1f(fLumaSigmaUniform, iqF.lumaRangeSigma)
         if (fLumaRadiusUniform >= 0) GLES20.glUniform1f(fLumaRadiusUniform, iqF.lumaRadiusPx)
@@ -2340,12 +2378,12 @@ class CustomVideoPipeline(private val context: Context) {
                 )
             }
 
-            // Select the same GPU pass structure for preview and recording. In particular,
-            // low-light preview must not bypass the multi-pass spatial processing used by
-            // the corresponding recorded frames.
+            // Keep non-beauty, non-bokeh frames on the fused 1-pass shader even when low-light
+            // boost is enabled: YUV_FUSED_FRAGMENT_SHADER already performs the identical 9-tap
+            // luma/chroma bilateral denoise, halo-clamped sharpening, shadow lift, highlight knee,
+            // log curve, and 3D LUT without allocating/copying a 33 MB 4K RGBA FBO per frame.
             val useFusedSinglePass = activeBeautyLevel <= 0.01f &&
-                activeBokehLevel <= 0.05f &&
-                lowLightBoostStrength < 0.8f
+                activeBokehLevel <= 0.05f
 
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
@@ -2402,7 +2440,7 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glUniform1i(pUvPackedModeUniform, frame.uvLayout.shaderMode)
                 GLES20.glUniform2f(pTexelSizeUniform, 1f / frame.width.toFloat(), 1f / frame.height.toFloat())
                 GLES20.glUniform1f(pLowLightUniform, lowLightBoostStrength)
-                val iqP = activeImageQualityParams
+                val iqP = resolveScaledImageQuality(frame.width, frame.height)
                 if (pAdvancedDenoiseUniform >= 0) {
                     GLES20.glUniform1f(pAdvancedDenoiseUniform, iqP.lumaDenoiseStrength)
                 }
@@ -2701,8 +2739,14 @@ class CustomVideoPipeline(private val context: Context) {
                 val encCount = encodedVideoFrames.get()
                 val procCount = processedFrames.get()
                 val baseStats = lastStats
+                val verifiedOutputFps = if (mp4Meta != null && mp4Meta.durationMs > 0L && encCount > 0L) {
+                    (encCount * 1000f) / mp4Meta.durationMs.toFloat()
+                } else {
+                    baseStats?.actualFps ?: 0f
+                }
                 val finalStats = baseStats?.copy(
                     encodedFrameCount = encCount,
+                    actualFps = verifiedOutputFps,
                     droppedFrames = droppedFrames.get(),
                     gpuErrorCount = gpuErrorCount.get(),
                     lastGpuError = lastGpuError,
@@ -2719,6 +2763,7 @@ class CustomVideoPipeline(private val context: Context) {
                     reportStage(
                         YuvPipelineStage.FINALIZED,
                         "gpu=$procCount enc=$encCount drop=${droppedFrames.get()} " +
+                            "targetFps=$targetFps actualFps=${String.format(Locale.US, "%.2f", verifiedOutputFps)} " +
                             "input=${finalStats?.actualInputWidth ?: 0}x${finalStats?.actualInputHeight ?: 0} " +
                             "enc=${encoderWidth}x${encoderHeight} " +
                             "mp4=${mp4Meta?.width ?: 0}x${mp4Meta?.height ?: 0} durMs=${mp4Meta?.durationMs ?: 0L} " +
@@ -2940,8 +2985,15 @@ class CustomVideoPipeline(private val context: Context) {
                         val mx = muxer ?: return
                         if (!muxerStarted) {
                             if (isVideo && videoTrackIndex < 0) {
-                                videoTrackIndex = mx.addTrack(codec.outputFormat)
-                                Log.i(tag, "Video track added: ${codec.outputFormat}")
+                                val outFmt = codec.outputFormat
+                                val negotiatedFps = if (outFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                                    runCatching { outFmt.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
+                                } else null
+                                videoTrackIndex = mx.addTrack(outFmt)
+                                Log.i(
+                                    tag,
+                                    "Video track added: targetFps=$targetFps negotiatedFps=${negotiatedFps ?: "unset"} fmt=$outFmt"
+                                )
                             } else if (!isVideo && enableAudio && audioTrackIndex < 0) {
                                 audioTrackIndex = mx.addTrack(codec.outputFormat)
                                 Log.i(tag, "Audio track added: ${codec.outputFormat}")
@@ -3259,10 +3311,12 @@ class CustomVideoPipeline(private val context: Context) {
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         }
 
-        // Primary FBO sized to the camera input buffer (lazily resized if frame dims differ from encoder).
+        // Primary FBO handles are created here; texture storage (~33 MB at 4K) is allocated
+        // lazily by ensureFboSize() only when the 2-pass beauty/bokeh path actually executes.
         GLES20.glGenFramebuffers(1, fboIds, 0)
         GLES20.glGenTextures(1, fboTexIds, 0)
-        ensureFboSize(width, height)
+        fboWidth = 0
+        fboHeight = 0
     }
 
     private fun ensureFboSize(w: Int, h: Int) {
@@ -3655,16 +3709,16 @@ class CustomVideoPipeline(private val context: Context) {
                     yBlur = (y1 + y2 + y3 + y4) * 0.15 + (y5 + y6 + y7 + y8) * 0.10;
 
                     if (uAdvancedDenoise > 0.001) {
-                        float sigmaY = max(uLumaRangeSigma, 0.015) * mix(1.28, 0.72, smoothstep(0.06, 0.45, cY));
-                        float inv2SigY = -0.5 / (sigmaY * sigmaY);
-                        float d1 = y1 - cY; float w1 = exp(d1 * d1 * inv2SigY);
-                        float d2 = y2 - cY; float w2 = exp(d2 * d2 * inv2SigY);
-                        float d3 = y3 - cY; float w3 = exp(d3 * d3 * inv2SigY);
-                        float d4 = y4 - cY; float w4 = exp(d4 * d4 * inv2SigY);
-                        float d5 = y5 - cY; float w5 = 0.75 * exp(d5 * d5 * inv2SigY);
-                        float d6 = y6 - cY; float w6 = 0.75 * exp(d6 * d6 * inv2SigY);
-                        float d7 = y7 - cY; float w7 = 0.75 * exp(d7 * d7 * inv2SigY);
-                        float d8 = y8 - cY; float w8 = 0.75 * exp(d8 * d8 * inv2SigY);
+                        float sigmaY = max(uLumaRangeSigma, 0.015) * mix(1.38, 0.72, smoothstep(0.06, 0.45, cY));
+                        float inv2SigY = (-0.5 * 1.44269504) / (sigmaY * sigmaY);
+                        float d1 = y1 - cY; float w1 = exp2(d1 * d1 * inv2SigY);
+                        float d2 = y2 - cY; float w2 = exp2(d2 * d2 * inv2SigY);
+                        float d3 = y3 - cY; float w3 = exp2(d3 * d3 * inv2SigY);
+                        float d4 = y4 - cY; float w4 = exp2(d4 * d4 * inv2SigY);
+                        float d5 = y5 - cY; float w5 = 0.75 * exp2(d5 * d5 * inv2SigY);
+                        float d6 = y6 - cY; float w6 = 0.75 * exp2(d6 * d6 * inv2SigY);
+                        float d7 = y7 - cY; float w7 = 0.75 * exp2(d7 * d7 * inv2SigY);
+                        float d8 = y8 - cY; float w8 = 0.75 * exp2(d8 * d8 * inv2SigY);
                         float wSum = 1.0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
                         float yBilat = (cY + y1*w1 + y2*w2 + y3*w3 + y4*w4 + y5*w5 + y6*w6 + y7*w7 + y8*w8) / wSum;
                         denoisedY = mix(cY, yBilat, clamp(uAdvancedDenoise, 0.0, 1.0));
@@ -3676,8 +3730,8 @@ class CustomVideoPipeline(private val context: Context) {
                 if (uChromaDenoise > 0.001) {
                     vec2 cStep = uTexelSize * (1.8 + uLumaRadiusPx * 1.15);
                     float sigmaC = max(uChromaRangeSigma, 0.015);
-                    float inv2SigC = -0.5 / (sigmaC * sigmaC);
-                    float inv2SigL = -0.5 / (0.14 * 0.14);
+                    float inv2SigC = (-0.5 * 1.44269504) / (sigmaC * sigmaC);
+                    float inv2SigL = (-0.5 * 1.44269504) / (0.14 * 0.14);
 
                     vec3 cs1 = sampleYuvRaw(clamp(sampleCoord + vec2(cStep.x, 0.0), 0.001, 0.999));
                     vec3 cs2 = sampleYuvRaw(clamp(sampleCoord - vec2(cStep.x, 0.0), 0.001, 0.999));
@@ -3689,14 +3743,14 @@ class CustomVideoPipeline(private val context: Context) {
                     vec3 cs8 = sampleYuvRaw(clamp(sampleCoord + vec2(-cStep.x, -cStep.y) * 0.72, 0.001, 0.999));
 
                     vec2 cUv = centerYuv.yz;
-                    vec2 dc1 = cs1.yz - cUv; float dl1 = cs1.x - cY; float cw1 = exp(dot(dc1, dc1)*inv2SigC + dl1*dl1*inv2SigL);
-                    vec2 dc2 = cs2.yz - cUv; float dl2 = cs2.x - cY; float cw2 = exp(dot(dc2, dc2)*inv2SigC + dl2*dl2*inv2SigL);
-                    vec2 dc3 = cs3.yz - cUv; float dl3 = cs3.x - cY; float cw3 = exp(dot(dc3, dc3)*inv2SigC + dl3*dl3*inv2SigL);
-                    vec2 dc4 = cs4.yz - cUv; float dl4 = cs4.x - cY; float cw4 = exp(dot(dc4, dc4)*inv2SigC + dl4*dl4*inv2SigL);
-                    vec2 dc5 = cs5.yz - cUv; float dl5 = cs5.x - cY; float cw5 = 0.75 * exp(dot(dc5, dc5)*inv2SigC + dl5*dl5*inv2SigL);
-                    vec2 dc6 = cs6.yz - cUv; float dl6 = cs6.x - cY; float cw6 = 0.75 * exp(dot(dc6, dc6)*inv2SigC + dl6*dl6*inv2SigL);
-                    vec2 dc7 = cs7.yz - cUv; float dl7 = cs7.x - cY; float cw7 = 0.75 * exp(dot(dc7, dc7)*inv2SigC + dl7*dl7*inv2SigL);
-                    vec2 dc8 = cs8.yz - cUv; float dl8 = cs8.x - cY; float cw8 = 0.75 * exp(dot(dc8, dc8)*inv2SigC + dl8*dl8*inv2SigL);
+                    vec2 dc1 = cs1.yz - cUv; float dl1 = cs1.x - cY; float cw1 = exp2(dot(dc1, dc1)*inv2SigC + dl1*dl1*inv2SigL);
+                    vec2 dc2 = cs2.yz - cUv; float dl2 = cs2.x - cY; float cw2 = exp2(dot(dc2, dc2)*inv2SigC + dl2*dl2*inv2SigL);
+                    vec2 dc3 = cs3.yz - cUv; float dl3 = cs3.x - cY; float cw3 = exp2(dot(dc3, dc3)*inv2SigC + dl3*dl3*inv2SigL);
+                    vec2 dc4 = cs4.yz - cUv; float dl4 = cs4.x - cY; float cw4 = exp2(dot(dc4, dc4)*inv2SigC + dl4*dl4*inv2SigL);
+                    vec2 dc5 = cs5.yz - cUv; float dl5 = cs5.x - cY; float cw5 = 0.75 * exp2(dot(dc5, dc5)*inv2SigC + dl5*dl5*inv2SigL);
+                    vec2 dc6 = cs6.yz - cUv; float dl6 = cs6.x - cY; float cw6 = 0.75 * exp2(dot(dc6, dc6)*inv2SigC + dl6*dl6*inv2SigL);
+                    vec2 dc7 = cs7.yz - cUv; float dl7 = cs7.x - cY; float cw7 = 0.75 * exp2(dot(dc7, dc7)*inv2SigC + dl7*dl7*inv2SigL);
+                    vec2 dc8 = cs8.yz - cUv; float dl8 = cs8.x - cY; float cw8 = 0.75 * exp2(dot(dc8, dc8)*inv2SigC + dl8*dl8*inv2SigL);
 
                     float cwSum = 1.0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7 + cw8;
                     vec2 uvBilat = (cUv + cs1.yz*cw1 + cs2.yz*cw2 + cs3.yz*cw3 + cs4.yz*cw4 +
@@ -3874,16 +3928,16 @@ class CustomVideoPipeline(private val context: Context) {
                     yBlur = (y1 + y2 + y3 + y4) * 0.15 + (y5 + y6 + y7 + y8) * 0.10;
 
                     if (uAdvancedDenoise > 0.001) {
-                        float sigmaY = max(uLumaRangeSigma, 0.015) * mix(1.28, 0.72, smoothstep(0.06, 0.45, cY));
-                        float inv2SigY = -0.5 / (sigmaY * sigmaY);
-                        float d1 = y1 - cY; float w1 = exp(d1 * d1 * inv2SigY);
-                        float d2 = y2 - cY; float w2 = exp(d2 * d2 * inv2SigY);
-                        float d3 = y3 - cY; float w3 = exp(d3 * d3 * inv2SigY);
-                        float d4 = y4 - cY; float w4 = exp(d4 * d4 * inv2SigY);
-                        float d5 = y5 - cY; float w5 = 0.75 * exp(d5 * d5 * inv2SigY);
-                        float d6 = y6 - cY; float w6 = 0.75 * exp(d6 * d6 * inv2SigY);
-                        float d7 = y7 - cY; float w7 = 0.75 * exp(d7 * d7 * inv2SigY);
-                        float d8 = y8 - cY; float w8 = 0.75 * exp(d8 * d8 * inv2SigY);
+                        float sigmaY = max(uLumaRangeSigma, 0.015) * mix(1.38, 0.72, smoothstep(0.06, 0.45, cY));
+                        float inv2SigY = (-0.5 * 1.44269504) / (sigmaY * sigmaY);
+                        float d1 = y1 - cY; float w1 = exp2(d1 * d1 * inv2SigY);
+                        float d2 = y2 - cY; float w2 = exp2(d2 * d2 * inv2SigY);
+                        float d3 = y3 - cY; float w3 = exp2(d3 * d3 * inv2SigY);
+                        float d4 = y4 - cY; float w4 = exp2(d4 * d4 * inv2SigY);
+                        float d5 = y5 - cY; float w5 = 0.75 * exp2(d5 * d5 * inv2SigY);
+                        float d6 = y6 - cY; float w6 = 0.75 * exp2(d6 * d6 * inv2SigY);
+                        float d7 = y7 - cY; float w7 = 0.75 * exp2(d7 * d7 * inv2SigY);
+                        float d8 = y8 - cY; float w8 = 0.75 * exp2(d8 * d8 * inv2SigY);
                         float wSum = 1.0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
                         float yBilat = (cY + y1*w1 + y2*w2 + y3*w3 + y4*w4 + y5*w5 + y6*w6 + y7*w7 + y8*w8) / wSum;
                         denoisedY = mix(cY, yBilat, clamp(uAdvancedDenoise, 0.0, 1.0));
@@ -3893,8 +3947,8 @@ class CustomVideoPipeline(private val context: Context) {
                 if (uChromaDenoise > 0.001) {
                     vec2 cStep = uTexelSize * (1.8 + uLumaRadiusPx * 1.15);
                     float sigmaC = max(uChromaRangeSigma, 0.015);
-                    float inv2SigC = -0.5 / (sigmaC * sigmaC);
-                    float inv2SigL = -0.5 / (0.14 * 0.14);
+                    float inv2SigC = (-0.5 * 1.44269504) / (sigmaC * sigmaC);
+                    float inv2SigL = (-0.5 * 1.44269504) / (0.14 * 0.14);
 
                     vec3 cs1 = sampleYuvRawF(clamp(sampleCoord + vec2(cStep.x, 0.0), 0.001, 0.999));
                     vec3 cs2 = sampleYuvRawF(clamp(sampleCoord - vec2(cStep.x, 0.0), 0.001, 0.999));
@@ -3906,14 +3960,14 @@ class CustomVideoPipeline(private val context: Context) {
                     vec3 cs8 = sampleYuvRawF(clamp(sampleCoord + vec2(-cStep.x, -cStep.y) * 0.72, 0.001, 0.999));
 
                     vec2 cUv = centerYuv.yz;
-                    vec2 dc1 = cs1.yz - cUv; float dl1 = cs1.x - cY; float cw1 = exp(dot(dc1, dc1)*inv2SigC + dl1*dl1*inv2SigL);
-                    vec2 dc2 = cs2.yz - cUv; float dl2 = cs2.x - cY; float cw2 = exp(dot(dc2, dc2)*inv2SigC + dl2*dl2*inv2SigL);
-                    vec2 dc3 = cs3.yz - cUv; float dl3 = cs3.x - cY; float cw3 = exp(dot(dc3, dc3)*inv2SigC + dl3*dl3*inv2SigL);
-                    vec2 dc4 = cs4.yz - cUv; float dl4 = cs4.x - cY; float cw4 = exp(dot(dc4, dc4)*inv2SigC + dl4*dl4*inv2SigL);
-                    vec2 dc5 = cs5.yz - cUv; float dl5 = cs5.x - cY; float cw5 = 0.75 * exp(dot(dc5, dc5)*inv2SigC + dl5*dl5*inv2SigL);
-                    vec2 dc6 = cs6.yz - cUv; float dl6 = cs6.x - cY; float cw6 = 0.75 * exp(dot(dc6, dc6)*inv2SigC + dl6*dl6*inv2SigL);
-                    vec2 dc7 = cs7.yz - cUv; float dl7 = cs7.x - cY; float cw7 = 0.75 * exp(dot(dc7, dc7)*inv2SigC + dl7*dl7*inv2SigL);
-                    vec2 dc8 = cs8.yz - cUv; float dl8 = cs8.x - cY; float cw8 = 0.75 * exp(dot(dc8, dc8)*inv2SigC + dl8*dl8*inv2SigL);
+                    vec2 dc1 = cs1.yz - cUv; float dl1 = cs1.x - cY; float cw1 = exp2(dot(dc1, dc1)*inv2SigC + dl1*dl1*inv2SigL);
+                    vec2 dc2 = cs2.yz - cUv; float dl2 = cs2.x - cY; float cw2 = exp2(dot(dc2, dc2)*inv2SigC + dl2*dl2*inv2SigL);
+                    vec2 dc3 = cs3.yz - cUv; float dl3 = cs3.x - cY; float cw3 = exp2(dot(dc3, dc3)*inv2SigC + dl3*dl3*inv2SigL);
+                    vec2 dc4 = cs4.yz - cUv; float dl4 = cs4.x - cY; float cw4 = exp2(dot(dc4, dc4)*inv2SigC + dl4*dl4*inv2SigL);
+                    vec2 dc5 = cs5.yz - cUv; float dl5 = cs5.x - cY; float cw5 = 0.75 * exp2(dot(dc5, dc5)*inv2SigC + dl5*dl5*inv2SigL);
+                    vec2 dc6 = cs6.yz - cUv; float dl6 = cs6.x - cY; float cw6 = 0.75 * exp2(dot(dc6, dc6)*inv2SigC + dl6*dl6*inv2SigL);
+                    vec2 dc7 = cs7.yz - cUv; float dl7 = cs7.x - cY; float cw7 = 0.75 * exp2(dot(dc7, dc7)*inv2SigC + dl7*dl7*inv2SigL);
+                    vec2 dc8 = cs8.yz - cUv; float dl8 = cs8.x - cY; float cw8 = 0.75 * exp2(dot(dc8, dc8)*inv2SigC + dl8*dl8*inv2SigL);
 
                     float cwSum = 1.0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7 + cw8;
                     vec2 uvBilat = (cUv + cs1.yz*cw1 + cs2.yz*cw2 + cs3.yz*cw3 + cs4.yz*cw4 +
@@ -4435,13 +4489,49 @@ class CustomVideoPipeline(private val context: Context) {
         }
         val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoderCodecName = runCatching { vCodec.name }.getOrDefault("video/avc")
-        vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val avcCaps = runCatching {
+            vCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+        }.getOrNull()
+        val avcRateSupported = avcCaps?.areSizeAndRateSupported(
+            encoderWidth,
+            encoderHeight,
+            targetFps.toDouble()
+        )
+        if (avcRateSupported == false) {
+            Log.w(
+                tag,
+                "[YUV_FPS] AVC encoder $encoderCodecName reports size+rate unsupported for " +
+                    "${encoderWidth}x${encoderHeight}@${targetFps}fps"
+            )
+        }
+        var appliedOperatingRate = targetFps
+        try {
+            vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (t: Throwable) {
+            // Some OEM codecs reject explicit KEY_OPERATING_RATE while still supporting KEY_FRAME_RATE.
+            Log.w(
+                tag,
+                "AVC encoder $encoderCodecName rejected KEY_OPERATING_RATE=$targetFps; retrying without it",
+                t
+            )
+            avcFormat.removeKey(MediaFormat.KEY_OPERATING_RATE)
+            appliedOperatingRate = -1
+            vCodec.reset()
+            vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         val encSurface = vCodec.createInputSurface()
         vCodec.start()
         activeBitDepth = 8
         activeUseBt2020 = false
         activeColorSpaceLabel = "Rec.709"
         activeColorMatrixMode = 0
+        Log.i(
+            tag,
+            "Configured 8-bit AVC Rec.709 encoder: $encoderCodecName " +
+                "size=${encoderWidth}x${encoderHeight} fps=$targetFps " +
+                "opRate=${if (appliedOperatingRate > 0) appliedOperatingRate else "omitted"} " +
+                "capsSupported=${avcRateSupported ?: "unknown"} bitrate=$bitrateBps"
+        )
         return vCodec to encSurface
     }
 }

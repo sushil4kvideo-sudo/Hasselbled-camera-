@@ -58,12 +58,141 @@ data class HiResCaptureResult(
  * 2. Physical sub-camera YUV_420_888 streaming via OutputConfiguration.setPhysicalCameraId()
  *    for hidden ultra-wide / telephoto lenses inside logical multi-cameras.
  */
+/**
+ * Pure Kotlin selector for Camera2 video AE target FPS ranges and consistent HAL NR/edge modes.
+ * Kept pure so JVM unit tests can verify exact selection and honest hardware fallback behavior.
+ */
+object AeFpsRangeSelector {
+    /**
+     * Picks the best supported AE target FPS range for video recording at [targetFps].
+     * Priority:
+     * 1. Exact fixed range `[targetFps, targetFps]` (prevents AE dropping 30 -> 24 in low light).
+     * 2. Highest `lower` among ranges with `upper == targetFps`.
+     * 3. Smallest `upper >= targetFps` (tie-break highest `lower`).
+     * 4. Highest available `upper` (tie-break highest `lower`) as honest hardware fallback.
+     */
+    fun chooseBestVideoFpsRange(
+        availableRanges: List<Pair<Int, Int>>,
+        targetFps: Int
+    ): Pair<Int, Int>? {
+        if (availableRanges.isEmpty() || targetFps <= 0) return null
+        val valid = availableRanges.filter { (lo, hi) -> lo > 0 && hi >= lo }
+        if (valid.isEmpty()) return null
+
+        valid.firstOrNull { (lo, hi) -> lo == targetFps && hi == targetFps }?.let { return it }
+
+        valid.filter { (_, hi) -> hi == targetFps }
+            .maxWithOrNull(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
+            ?.let { return it }
+
+        valid.filter { (_, hi) -> hi > targetFps }
+            .minWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenByDescending { it.first })
+            ?.let { return it }
+
+        return valid.maxWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenBy { it.first })
+    }
+
+    fun selectAndroidRange(availableRanges: Array<Range<Int>>?, targetFps: Int): Range<Int>? {
+        if (availableRanges.isNullOrEmpty()) return null
+        val best = chooseBestVideoFpsRange(availableRanges.map { it.lower to it.upper }, targetFps)
+            ?: return null
+        return Range(best.first, best.second)
+    }
+
+    /**
+     * Keeps HAL noise reduction minimal during video recording so the GPU resolution-scaled
+     * denoiser acts as the single clean NR stage (matching CameraX 1080p behavior on 4K Camera2).
+     */
+    fun chooseBestVideoNoiseReductionMode(availableModes: IntArray?): Int? {
+        if (availableModes == null || availableModes.isEmpty()) return null
+        return when {
+            CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableModes ->
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+            CaptureRequest.NOISE_REDUCTION_MODE_FAST in availableModes ->
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            CaptureRequest.NOISE_REDUCTION_MODE_OFF in availableModes ->
+                CaptureRequest.NOISE_REDUCTION_MODE_OFF
+            else -> availableModes.first()
+        }
+    }
+
+    /** Disables HAL edge over-sharpening during video recording to match CameraX 1080p behavior. */
+    fun chooseBestVideoEdgeMode(availableModes: IntArray?): Int? {
+        if (availableModes == null || availableModes.isEmpty()) return null
+        return when {
+            CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
+            CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
+            else -> availableModes.first()
+        }
+    }
+}
+
 class Camera2SpecialCapture(private val context: Context) {
 
     private val hiResTag = "[HI_RES]"
     private val lensTag = "[LENS]"
     private val yuvTag = "[YUV_PIPELINE]"
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+
+    private fun getCharacteristicsForLens(lens: DetectedLensInfo): CameraCharacteristics? {
+        val primaryId = lens.physicalId ?: lens.cameraId
+        return runCatching { cameraManager.getCameraCharacteristics(primaryId) }.getOrNull()
+            ?: if (lens.physicalId != null) {
+                runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
+            } else null
+    }
+
+    /**
+     * Applies consistent video recording AE target FPS range, capture intent, antibanding,
+     * and minimal HAL NR/edge modes so 4K native Camera2 matches 1080p CameraX behavior without
+     * silently dropping 30 FPS to 24 FPS or double-processing noise reduction.
+     */
+    private fun applyVideoRecordRequestOptions(
+        builder: CaptureRequest.Builder,
+        lens: DetectedLensInfo,
+        targetFps: Int,
+        logMismatch: Boolean
+    ) {
+        val chars = getCharacteristicsForLens(lens)
+        val aeRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val chosenRange = AeFpsRangeSelector.selectAndroidRange(aeRanges, targetFps)
+            ?: Range(targetFps, targetFps)
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
+        builder.set(
+            CaptureRequest.CONTROL_CAPTURE_INTENT,
+            CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+        )
+        builder.set(
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+        )
+        val nrMode = AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
+            chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        )
+        nrMode?.let { builder.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+        val edgeMode = AeFpsRangeSelector.chooseBestVideoEdgeMode(
+            chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        )
+        edgeMode?.let { builder.set(CaptureRequest.EDGE_MODE, it) }
+
+        if (logMismatch) {
+            val isExactFixed = chosenRange.lower == targetFps && chosenRange.upper == targetFps
+            val supportedText = aeRanges?.joinToString(",") { "[${it.lower},${it.upper}]" } ?: "none"
+            if (!isExactFixed) {
+                Log.w(
+                    yuvTag,
+                    "[YUV_FPS] lens=${lens.identityKey} exact [$targetFps,$targetFps] unsupported; " +
+                        "selected=$chosenRange supported=$supportedText nrMode=$nrMode edgeMode=$edgeMode"
+                )
+            } else {
+                Log.i(
+                    yuvTag,
+                    "[YUV_FPS] lens=${lens.identityKey} locked AE range=$chosenRange " +
+                        "nrMode=$nrMode edgeMode=$edgeMode"
+                )
+            }
+        }
+    }
 
     // Active native Camera2 physical session (shared by preview + YUV video + still JPEG)
     private val sessionLock = Any()
@@ -279,15 +408,14 @@ class Camera2SpecialCapture(private val context: Context) {
         val effectiveStandby = requestedStandby
 
         val reader = if (includeYuvOutput) {
-            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, 4)
+            val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 6 else 5
+            ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, maxImages)
         } else null
         val standbyReader = if (includeYuvOutput && includeStandbyYuvOutput && effectiveStandby != null) {
-            ImageReader.newInstance(
-                requireNotNull(standbyYuvWidth),
-                requireNotNull(standbyYuvHeight),
-                ImageFormat.YUV_420_888,
-                4
-            )
+            val sw = requireNotNull(standbyYuvWidth)
+            val sh = requireNotNull(standbyYuvHeight)
+            val standbyMaxImages = if (sw >= 3200 || sh >= 1800) 6 else 5
+            ImageReader.newInstance(sw, sh, ImageFormat.YUV_420_888, standbyMaxImages)
         } else null
         val jpegReader = if (includeJpegOutput) {
             val jSize = lens.maxJpegSize ?: Size(yuvWidth, yuvHeight)
@@ -803,7 +931,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, lastNativeEvIndex)
                 if (useRecordTemplate) {
-                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
+                    applyVideoRecordRequestOptions(this, lens, fps, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(
@@ -899,7 +1027,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
                 aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 if (useRecordTemplate) {
-                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.coerceAtMost(30), fps))
+                    applyVideoRecordRequestOptions(this, lens, fps, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 val applyHalEis = videoStabilizationEnabled && lens.supportsVideoStabilization
@@ -1050,12 +1178,13 @@ class Camera2SpecialCapture(private val context: Context) {
                                         return
                                     }
                                     try {
-                                        val standbyFpsRange = runCatching {
+                                        val standbyChars = runCatching {
                                             cameraManager.getCameraCharacteristics(openId)
-                                                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                                                ?.filter { targetFps in it }
-                                                ?.minByOrNull { it.upper - it.lower }
                                         }.getOrNull()
+                                        val standbyFpsRange = AeFpsRangeSelector.selectAndroidRange(
+                                            standbyChars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES),
+                                            targetFps
+                                        )
                                         val request = device.createCaptureRequest(
                                             if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD
                                             else CameraDevice.TEMPLATE_PREVIEW
@@ -1074,6 +1203,16 @@ class Camera2SpecialCapture(private val context: Context) {
                                             if (useRecordTemplate) {
                                                 set(CaptureRequest.CONTROL_CAPTURE_INTENT,
                                                     CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
+                                                set(
+                                                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                                                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                                                )
+                                                AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(
+                                                    standbyChars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                                                )?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+                                                AeFpsRangeSelector.chooseBestVideoEdgeMode(
+                                                    standbyChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+                                                )?.let { set(CaptureRequest.EDGE_MODE, it) }
                                             }
                                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
@@ -1246,7 +1385,7 @@ class Camera2SpecialCapture(private val context: Context) {
                     )
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     if (useRecordTemplate) {
-                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps))
+                        applyVideoRecordRequestOptions(this, lens, targetFps, logMismatch = true)
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                     // Apply hardware EIS to the actual native recording request; the CameraX
@@ -1275,6 +1414,11 @@ class Camera2SpecialCapture(private val context: Context) {
                 session.setRepeatingRequest(
                     req.build(),
                     object : CameraCaptureSession.CaptureCallback() {
+                        private var sensorFrames = 0L
+                        private var windowStartNs = 0L
+                        private var windowFrames = 0L
+                        private var loggedAeMismatch = false
+
                         override fun onCaptureCompleted(
                             s: CameraCaptureSession,
                             request: CaptureRequest,
@@ -1282,6 +1426,38 @@ class Camera2SpecialCapture(private val context: Context) {
                         ) {
                             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
                                 if (expNs > 0L) lastCapturedExposureTimeNs = expNs
+                            }
+                            if (useRecordTemplate) {
+                                val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                                sensorFrames++
+                                if (windowStartNs == 0L && ts > 0L) {
+                                    windowStartNs = ts
+                                    windowFrames = 0L
+                                } else if (ts > windowStartNs) {
+                                    windowFrames++
+                                }
+                                val actualRange = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
+                                if (!loggedAeMismatch && actualRange != null && actualRange.upper < targetFps) {
+                                    loggedAeMismatch = true
+                                    Log.w(
+                                        yuvTag,
+                                        "[YUV_FPS] Hardware AE range $actualRange is below requested targetFps=$targetFps on lens=${lens.identityKey}"
+                                    )
+                                }
+                                if (sensorFrames == 1L || sensorFrames % 90L == 0L) {
+                                    val spanSec = (ts - windowStartNs) / 1_000_000_000.0
+                                    val sensorFps = if (spanSec > 0.1 && windowFrames > 0L) windowFrames / spanSec else 0.0
+                                    val frameDurMs = (result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L) / 1_000_000.0
+                                    Log.i(
+                                        yuvTag,
+                                        "[YUV_FPS] lens=${lens.identityKey} target=${targetFps}fps " +
+                                            "actualSensor=${String.format(Locale.US, "%.2f", sensorFps)}fps " +
+                                            "aeRange=$actualRange frameDur=${String.format(Locale.US, "%.1f", frameDurMs)}ms " +
+                                            "nr=${result.get(CaptureResult.NOISE_REDUCTION_MODE)} edge=${result.get(CaptureResult.EDGE_MODE)}"
+                                    )
+                                    windowStartNs = ts
+                                    windowFrames = 0L
+                                }
                             }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)

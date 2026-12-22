@@ -1783,8 +1783,28 @@ class CameraEngine(private val context: Context) {
 
         Camera2Interop.Extender(analysisBuilder).apply {
             val fps = videoFps.value
-            val minFps = if (state.lowLightVideoBoost) fps.coerceAtMost(24) else fps.coerceAtMost(30)
-            setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(minFps, fps))
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val aeRanges = targetLens?.let { l ->
+                val lookupId = l.physicalId ?: l.cameraId
+                runCatching {
+                    cm.getCameraCharacteristics(lookupId)
+                        .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                }.getOrNull() ?: runCatching {
+                    cm.getCameraCharacteristics(l.cameraId)
+                        .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                }.getOrNull()
+            }
+            val selectedRange = AeFpsRangeSelector.selectAndroidRange(aeRanges, fps)
+                ?: Range(fps, fps)
+            Log.i(
+                "[YUV_FPS]",
+                "CameraX bind lens=${targetLens?.identityKey ?: "default"} target=${fps}fps selectedAeRange=$selectedRange"
+            )
+            setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectedRange)
+            setCaptureRequestOption(
+                CaptureRequest.CONTROL_CAPTURE_INTENT,
+                CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+            )
             setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
@@ -3276,8 +3296,29 @@ class CameraEngine(private val context: Context) {
 
         if (state.isVideoActive) {
             val fps = state.videoFrameRate.value
-            val minFps = if (state.lowLightVideoBoost) fps.coerceAtMost(24) else fps.coerceAtMost(30)
-            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(minFps, fps))
+            val activeLens = if (state.isFrontCamera) {
+                discoveryReport.frontLens
+            } else {
+                resolveActiveRearLens(state.selectedRearLensIndex)
+            }
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val aeRanges = activeLens?.let { l ->
+                val lookupId = l.physicalId ?: l.cameraId
+                runCatching {
+                    cm.getCameraCharacteristics(lookupId)
+                        .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                }.getOrNull() ?: runCatching {
+                    cm.getCameraCharacteristics(l.cameraId)
+                        .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                }.getOrNull()
+            }
+            val selectedRange = AeFpsRangeSelector.selectAndroidRange(aeRanges, fps)
+                ?: Range(fps, fps)
+            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectedRange)
+            builder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_CAPTURE_INTENT,
+                CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+            )
             builder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO

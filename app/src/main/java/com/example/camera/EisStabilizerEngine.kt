@@ -25,16 +25,16 @@ internal data class EisConfig(
     val isFrontCamera: Boolean,
     val focalLengthPx: Float,
     val zoomRatio: Float = 1.0f,
-    val baseCropZoom: Float = 1.08f,
-    val maxCropZoom: Float = 1.12f,
+    val baseCropZoom: Float = 1.10f,
+    val maxCropZoom: Float = 1.15f,
     val enableRollCompensation: Boolean = true,
-    val maxRollRadians: Float = Math.toRadians(2.6).toFloat(),
+    val maxRollRadians: Float = Math.toRadians(3.8).toFloat(),
     /** Pan-follow time constant in seconds (frame-rate independent). */
-    val panFollowTauSec: Float = 0.42f,
+    val panFollowTauSec: Float = 0.62f,
     /** Faster follow time constant during strong intentional pans so framing never hits the rail. */
-    val fastPanTauSec: Float = 0.14f,
+    val fastPanTauSec: Float = 0.18f,
     /** Gyro angular speed (rad/s) below which residual noise is damped toward zero drift. */
-    val deadzoneRadPerSec: Float = 0.012f,
+    val deadzoneRadPerSec: Float = 0.008f,
     /** Maximum gap between consecutive frames before decaying smoothly instead of integrating. */
     val maxFrameDeltaNs: Long = 180_000_000L
 )
@@ -322,9 +322,9 @@ internal class EisStabilizerEngine {
 
         // Compute angular deviation between current pose and smoothed pose to adapt pan speed.
         val errAngle = quaternionAngleBetween(sqw, sqx, sqy, sqz, qw, qx, qy, qz)
-        // Small tremor (< ~1.5 deg) stays heavily locked; larger intentional pan (> ~4 deg)
+        // Small tremor/walking bob (< ~2.1 deg) stays firmly locked; larger intentional pan (> ~7.5 deg)
         // smoothly accelerates follow speed so the stabilizer never rams into the crop border.
-        val panT = ((errAngle - 0.025) / 0.085).coerceIn(0.0, 1.0)
+        val panT = ((errAngle - 0.036) / 0.095).coerceIn(0.0, 1.0)
         val tau = config.panFollowTauSec + (config.fastPanTauSec - config.panFollowTauSec) * panT
         val alpha = (1.0 - kotlin.math.exp(-dtSec / tau.coerceAtLeast(0.02))).coerceIn(0.0, 1.0)
 

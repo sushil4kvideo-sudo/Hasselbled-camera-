@@ -103,6 +103,53 @@ object VideoImageQualityCurves {
     }
 
     /**
+     * Scales spatial denoising and sharpening parameters relative to a 1080p (1920 px long-edge)
+     * baseline so 4K UHD (3840x2160) and 8 MP 4:3 (3264x2448) frames receive comparable perceptual
+     * noise reduction and detail preservation without turning flat grain into waxy smoothing.
+     *
+     * At <= 1920 px long edge this returns the exact output of [resolve].
+     */
+    fun resolveForFrame(
+        noiseReductionLevel: Int,
+        sharpnessLevel: Int,
+        frameWidth: Int,
+        frameHeight: Int
+    ): VideoImageQualityParams {
+        val base = resolve(noiseReductionLevel, sharpnessLevel)
+        val longEdge = maxOf(frameWidth, frameHeight).coerceAtLeast(1)
+        val resScale = (longEdge / 1920f).coerceIn(1.0f, 2.0f)
+        if (resScale <= 1.001f) return base
+
+        val k = resScale - 1.0f // 0.0 at 1080p, 0.70 at 3264x2448, 1.0 at 4K (3840x2160)
+        val nrEnabled = base.noiseReductionLevel > 0
+        val shEnabled = base.sharpnessLevel > 0
+
+        return base.copy(
+            lumaDenoiseStrength = if (nrEnabled) {
+                (base.lumaDenoiseStrength * (1f + k * 0.12f)).coerceAtMost(1.0f)
+            } else 0f,
+            lumaRangeSigma = if (nrEnabled) {
+                base.lumaRangeSigma * (1f + k * 0.18f)
+            } else base.lumaRangeSigma,
+            lumaRadiusPx = if (nrEnabled) {
+                base.lumaRadiusPx * (1f + k * 0.85f)
+            } else base.lumaRadiusPx,
+            chromaDenoiseStrength = if (nrEnabled) {
+                (base.chromaDenoiseStrength * (1f + k * 0.10f)).coerceAtMost(1.0f)
+            } else 0f,
+            chromaRangeSigma = if (nrEnabled) {
+                base.chromaRangeSigma * (1f + k * 0.22f)
+            } else base.chromaRangeSigma,
+            sharpenAmount = if (shEnabled) {
+                base.sharpenAmount * (1f + k * 0.08f)
+            } else 0f,
+            sharpenCoring = if (shEnabled) {
+                base.sharpenCoring * (1f + k * 0.25f)
+            } else base.sharpenCoring
+        )
+    }
+
+    /**
      * Pure CPU reference evaluation of halo-clamped unsharp masking on a single luma sample.
      * Matches the GLSL shader math so unit tests can verify overshoot bounds and monotonicity.
      */

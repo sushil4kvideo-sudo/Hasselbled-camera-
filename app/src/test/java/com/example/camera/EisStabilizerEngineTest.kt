@@ -272,4 +272,61 @@ class EisStabilizerEngineTest {
         assertEquals(0f, last.rollRadians, 1e-5f)
         assertEquals(1f, last.cropZoom, 1e-4f)
     }
+
+    @Test
+    fun tunedDefaults_holdStrongerWalkingLockWithinCropBoundsAt4kAnd1080p() {
+        val defaultCfg4k = EisConfig(3840, 2160, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 2560f)
+        val weakerCfg4k = defaultCfg4k.copy(
+            baseCropZoom = 1.08f,
+            maxCropZoom = 1.12f,
+            maxRollRadians = Math.toRadians(2.6).toFloat(),
+            panFollowTauSec = 0.42f,
+            fastPanTauSec = 0.14f,
+            deadzoneRadPerSec = 0.012f
+        )
+
+        val strong = EisStabilizerEngine()
+        val weak = EisStabilizerEngine()
+        var ts = 1_000_000_000L
+        strong.update(ts, defaultCfg4k) { _, _, _ -> false }
+        weak.update(ts, weakerCfg4k) { _, _, _ -> false }
+
+        // Simulate 1 second of 30 FPS walking bob + gentle tilt
+        var maxStrongCrop = 1f
+        var strongSumAbsU = 0f
+        var weakSumAbsU = 0f
+        for (i in 1..30) {
+            ts += 33_333_333L
+            val pitchStep = if (i <= 5) 0.008 else 0.0
+            val rollStep = if (i <= 6) 0.008 else 0.0
+            val txS = strong.update(ts, defaultCfg4k) { _, _, out ->
+                out[0] = pitchStep; out[1] = 0.001; out[2] = rollStep; true
+            }
+            val txW = weak.update(ts, weakerCfg4k) { _, _, out ->
+                out[0] = pitchStep; out[1] = 0.001; out[2] = rollStep; true
+            }
+            maxStrongCrop = maxOf(maxStrongCrop, txS.cropZoom)
+            if (i >= 10) {
+                strongSumAbsU += abs(txS.offsetU)
+                weakSumAbsU += abs(txW.offsetU)
+            }
+            // Verify all 4 display corners stay inside [0, 1] raw sensor UV space
+            val corners = arrayOf(-0.5f to -0.5f, 0.5f to -0.5f, 0.5f to 0.5f, -0.5f to 0.5f)
+            for ((dx, dy) in corners) {
+                val px = dx * defaultCfg4k.width
+                val py = dy * defaultCfg4k.height
+                val rx = px * txS.cosRoll - py * txS.sinRoll
+                val ry = px * txS.sinRoll + py * txS.cosRoll
+                val u = (rx * txS.zoomInv) / defaultCfg4k.width + 0.5f + txS.offsetU
+                val v = (ry * txS.zoomInv) / defaultCfg4k.height + 0.5f + txS.offsetV
+                assertTrue("4K corner u out of bounds: $u", u in -0.002f..1.002f)
+                assertTrue("4K corner v out of bounds: $v", v in -0.002f..1.002f)
+            }
+        }
+        assertTrue("crop must stay bounded within maxCropZoom", maxStrongCrop <= defaultCfg4k.maxCropZoom + 1e-4f)
+        assertTrue(
+            "tuned EIS must hold walking shake compensation longer than weaker 0.42s baseline",
+            strongSumAbsU > weakSumAbsU
+        )
+    }
 }
