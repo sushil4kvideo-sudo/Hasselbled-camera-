@@ -1272,9 +1272,10 @@ class CustomVideoPipeline(private val context: Context) {
         val enabledChanged = gyroEisEnabled != enabled
         gyroTrackerForEis = tracker
         gyroEisEnabled = enabled
-        if (enabledChanged || trackerChanged) {
-            if (enabled) firstStabilizedFrameNotified.set(false)
-            resetEisState()
+        // GL owns EisStabilizerEngine state; only re-arm the handoff flag here.
+        // The render thread naturally ramps/holds its transform as EIS is toggled.
+        if (enabled && (enabledChanged || trackerChanged)) {
+            firstStabilizedFrameNotified.set(false)
         }
     }
 
