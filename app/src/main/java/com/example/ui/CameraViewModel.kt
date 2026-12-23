@@ -59,6 +59,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile private var latestAiFeatures: SceneLightingFeatures? = null
     @Volatile private var teachingFeaturesSnapshot: SceneLightingFeatures? = null
     private var savedNormalVideoResolution: VideoResolution? = null
+    private var videoEditUserModifiedSinceLaunch: Boolean = false
     private var userSelectedVideoResolution: Boolean = false
     private var userSelectedVideoFrameRate: Boolean = false
 
@@ -70,6 +71,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { saved ->
                 _uiState.update { it.copy(settings = saved) }
+            }
+        }
+        viewModelScope.launch {
+            settingsRepo.videoEditFlow.collect { saved ->
+                if (!videoEditUserModifiedSinceLaunch) {
+                    _uiState.update { it.copy(videoEdit = saved) }
+                }
             }
         }
         viewModelScope.launch {
@@ -1164,20 +1172,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setVideoEditParam(param: com.example.camera.VideoEditParam, value: Float) {
-        _uiState.update { state ->
-            state.copy(videoEdit = state.videoEdit.withParam(param, value))
+        videoEditUserModifiedSinceLaunch = true
+        val updated = _uiState.value.videoEdit.withParam(param, value)
+        _uiState.update { it.copy(videoEdit = updated) }
+        viewModelScope.launch {
+            settingsRepo.saveVideoEditParams(updated)
         }
     }
 
     fun resetVideoEditParam(param: com.example.camera.VideoEditParam) {
-        _uiState.update { state ->
-            state.copy(videoEdit = state.videoEdit.resetParam(param))
+        videoEditUserModifiedSinceLaunch = true
+        val updated = _uiState.value.videoEdit.resetParam(param)
+        _uiState.update { it.copy(videoEdit = updated) }
+        viewModelScope.launch {
+            settingsRepo.saveVideoEditParams(updated)
         }
     }
 
     fun resetAllVideoEdit() {
-        _uiState.update { state ->
-            state.copy(videoEdit = com.example.camera.VideoEditParams.NEUTRAL)
+        videoEditUserModifiedSinceLaunch = true
+        val defaults = com.example.camera.VideoEditParams.DEFAULT
+        _uiState.update { it.copy(videoEdit = defaults) }
+        viewModelScope.launch {
+            settingsRepo.saveVideoEditParams(defaults)
         }
     }
 }
