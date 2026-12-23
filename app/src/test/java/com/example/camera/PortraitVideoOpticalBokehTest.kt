@@ -303,4 +303,47 @@ class PortraitVideoOpticalBokehTest {
         // Semi-planar fast path must stay enabled regardless of bokeh state
         assertFalse(src.contains("val useSemiPlanar = activeBokehLevel <= 0.05f"))
     }
+
+    @Test
+    fun bokehStrengthTierAndCap_scaleDownWorkloadAtLowerStrength() {
+        assertEquals(PortraitMaskMath.BokehStrengthTier.LOW, PortraitMaskMath.computeBokehStrengthTier(0.15f))
+        assertEquals(PortraitMaskMath.BokehStrengthTier.LOW, PortraitMaskMath.computeBokehStrengthTier(0.34f))
+        assertEquals(PortraitMaskMath.BokehStrengthTier.MEDIUM, PortraitMaskMath.computeBokehStrengthTier(0.50f))
+        assertEquals(PortraitMaskMath.BokehStrengthTier.MEDIUM, PortraitMaskMath.computeBokehStrengthTier(0.72f))
+        assertEquals(PortraitMaskMath.BokehStrengthTier.HIGH, PortraitMaskMath.computeBokehStrengthTier(0.90f))
+
+        // At full perf cap (640), lower blur strengths strictly reduce bokeh FBO resolution
+        val lowCap = PortraitMaskMath.computeStrengthAwareBokehMaxSide(0.20f, 640)
+        val medCap = PortraitMaskMath.computeStrengthAwareBokehMaxSide(0.55f, 640)
+        val highCap = PortraitMaskMath.computeStrengthAwareBokehMaxSide(0.95f, 640)
+        assertTrue("Expected lowCap <= 448, got $lowCap", lowCap <= 448)
+        assertTrue("Expected medCap <= 544, got $medCap", medCap <= 544)
+        assertTrue("Expected highCap <= 640, got $highCap", highCap <= 640)
+        assertTrue("Expected lowCap < medCap < highCap ($lowCap, $medCap, $highCap)", lowCap < medCap && medCap < highCap)
+
+        // Thermal/FPS perf cap must always be respected even at high slider strength
+        val throttledHigh = PortraitMaskMath.computeStrengthAwareBokehMaxSide(0.95f, 400)
+        assertEquals(400, throttledHigh)
+    }
+
+    @Test
+    fun customVideoPipelineShaders_useAliasFreeSeparablePreBlurAndAdaptiveFeathering() {
+        val candidates = listOf(
+            File("app/src/main/java/com/example/camera/CustomVideoPipeline.kt"),
+            File("src/main/java/com/example/camera/CustomVideoPipeline.kt")
+        )
+        val file = candidates.firstOrNull { it.exists() }
+        assertTrue("CustomVideoPipeline.kt must exist for shader contract check", file != null)
+        val src = file!!.readText()
+
+        assertTrue(src.contains("BOKEH_SEP_BLUR_FRAGMENT_SHADER"))
+        assertTrue(src.contains("uFarBokehTex"))
+        assertTrue(src.contains("uSrcTexelSize"))
+        assertTrue(src.contains("uPrepStrength"))
+        assertTrue(src.contains("computeStrengthAwareBokehMaxSide"))
+        assertTrue(src.contains("edgeLo = mix(0.16, 0.10, uBokehLevel)"))
+        assertTrue(src.contains("edgeHi = mix(0.84, 0.89, uBokehLevel)"))
+        assertTrue(src.contains("smoothstep(0.0001, 0.004, accumA)"))
+        assertFalse(src.contains("DepthAnythingV2"))
+    }
 }

@@ -742,16 +742,25 @@ class CustomVideoPipeline(private val context: Context) {
     private var fboWidth = 0
     private var fboHeight = 0
 
-    // Adaptive aspect-preserving bokeh pyramid FBOs (allocated lazily only when Portrait Bokeh is enabled)
-    private val bokehFboIds = IntArray(2)
-    private val bokehTexIds = IntArray(2)
+    // Adaptive aspect-preserving bokeh FBOs (allocated lazily only when Portrait Bokeh is enabled):
+    // - bokehFboIds[0]: prep output / smooth near-field premultiplied linear background
+    // - bokehFboIds[1]: final resolved sRGB bokeh + coverage
+    // - bokehFboIds[2]: horizontal separable pre-blur scratch
+    // - bokehHalfFboIds[0..1]: half-res creamy far-field cascade (active only on MEDIUM/HIGH strength)
+    private val bokehFboIds = IntArray(3)
+    private val bokehTexIds = IntArray(3)
+    private val bokehHalfFboIds = IntArray(2)
+    private val bokehHalfTexIds = IntArray(2)
     private var bokehTexWidth = 0
     private var bokehTexHeight = 0
+    private var bokehHalfWidth = 0
+    private var bokehHalfHeight = 0
     private var bokehPyramidReady = false
     private var adaptiveBokehMaxSide = PortraitMaskMath.BOKEH_SIDE_HIGH
 
     private var processProgram = 0
     private var bokehBlurHProgram = 0
+    private var bokehSepProgram = 0
     private var bokehBlurVProgram = 0
     private var blitProgram = 0
     private var fusedProgram = 0
@@ -783,20 +792,29 @@ class CustomVideoPipeline(private val context: Context) {
     private var bhMaskRotUniform = -1
     private var bhMaskMirrorUniform = -1
     private var bhBokehStyleUniform = -1
+    private var bhPrepStrengthUniform = -1
+    private var bhSrcTexelSizeUniform = -1
     private var bhEisOffsetUniform = -1
     private var bhEisZoomInvUniform = -1
     private var bhEisRotUniform = -1
     private var bhFrameSizeUniform = -1
 
+    private var bsPosLoc = -1
+    private var bsTexLoc = -1
+    private var bsTexUniform = -1
+    private var bsStepUniform = -1
+
     private var bvPosLoc = -1
     private var bvTexLoc = -1
     private var bvSceneTexUniform = -1
+    private var bvFarTexUniform = -1
     private var bvMaskTexUniform = -1
     private var bvTexelSizeUniform = -1
     private var bvMaskRotUniform = -1
     private var bvMaskMirrorUniform = -1
     private var bvBokehLevelUniform = -1
     private var bvBokehStyleUniform = -1
+    private var bvUseFarFieldUniform = -1
     private var bvEisOffsetUniform = -1
     private var bvEisZoomInvUniform = -1
     private var bvEisRotUniform = -1
@@ -1101,6 +1119,8 @@ class CustomVideoPipeline(private val context: Context) {
         fboHeight = 0
         bokehTexWidth = 0
         bokehTexHeight = 0
+        bokehHalfWidth = 0
+        bokehHalfHeight = 0
         ptsTracker.reset()
         metricsTracker.reset()
         processedFrames.set(0L)
@@ -1435,6 +1455,8 @@ class CustomVideoPipeline(private val context: Context) {
         fboHeight = 0
         bokehTexWidth = 0
         bokehTexHeight = 0
+        bokehHalfWidth = 0
+        bokehHalfHeight = 0
         ptsTracker.reset()
         metricsTracker.reset()
         videoDrainPending.set(false)
@@ -1908,15 +1930,26 @@ class CustomVideoPipeline(private val context: Context) {
             bokehPyramidReady = false
             return
         }
-        ensureBokehPyramid(fboWidth, fboHeight)
+        val level = activeBokehLevel.coerceIn(0f, 1f)
+        val tier = PortraitMaskMath.computeBokehStrengthTier(level)
+        val useFarField = tier != PortraitMaskMath.BokehStrengthTier.LOW
+        val effectiveMaxSide = PortraitMaskMath.computeStrengthAwareBokehMaxSide(
+            bokehLevel = level,
+            perfCapMaxSide = adaptiveBokehMaxSide
+        )
+        ensureBokehPyramid(fboWidth, fboHeight, effectiveMaxSide)
         val bw = bokehTexWidth
         val bh = bokehTexHeight
-        if (bw <= 0 || bh <= 0 || bokehFboIds[0] == 0 || bokehFboIds[1] == 0) {
+        val hw = bokehHalfWidth
+        val hh = bokehHalfHeight
+        if (bw <= 0 || bh <= 0 || bokehFboIds[0] == 0 || bokehFboIds[1] == 0 || bokehFboIds[2] == 0) {
             bokehPyramidReady = false
             return
         }
+        val canRunFar = useFarField && hw > 0 && hh > 0 &&
+            bokehHalfFboIds[0] != 0 && bokehHalfFboIds[1] != 0
 
-        // Pass 1.5a: Linear-light, foreground-excluded premultiplied background prep
+        // Pass 1.5a: 4-tap anti-aliased linear-light foreground-excluded background prep.
         // fboTexIds[0] + maskTexId (alpha, depth) -> bokehFboIds[0] (premultiplied linRGB, normWeight)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehFboIds[0])
         GLES20.glViewport(0, 0, bw, bh)
@@ -1934,14 +1967,60 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(bhMaskRotUniform, uploadedMaskRotDeg)
         GLES20.glUniform1f(bhMaskMirrorUniform, if (uploadedMaskMirrorX) 1f else 0f)
         GLES20.glUniform1f(bhBokehStyleUniform, activeBokehStyle.shaderFactor)
+        if (bhPrepStrengthUniform >= 0) GLES20.glUniform1f(bhPrepStrengthUniform, level)
+        if (bhSrcTexelSizeUniform >= 0) {
+            GLES20.glUniform2f(bhSrcTexelSizeUniform, 0.5f / bw.toFloat(), 0.5f / bh.toFloat())
+        }
         GLES20.glUniform2f(bhEisOffsetUniform, eis.offsetU, eis.offsetV)
         GLES20.glUniform1f(bhEisZoomInvUniform, eis.zoomInv)
         if (bhEisRotUniform >= 0) GLES20.glUniform2f(bhEisRotUniform, eis.cosRoll, eis.sinRoll)
         if (bhFrameSizeUniform >= 0) GLES20.glUniform2f(bhFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-        // Pass 1.5b: 16-tap Circular Golden-Angle (Vogel) Optical Disc Gather with variable CoC
-        // bokehTexIds[0] + maskTexId (alpha, depth) -> bokehFboIds[1] (sRGB bokeh, valid coverage)
+        // Pass 1.5b: Alias-free separable bilinear Gaussian pre-blur (near-field).
+        // Step is capped <= 1.50 px so hardware bilinear taps overlap completely with zero stipple/ghosting.
+        val nearSepScale = (0.65f + level * 0.85f).coerceIn(0.65f, 1.50f)
+        GLES20.glUseProgram(bokehSepProgram)
+        GLES20.glEnableVertexAttribArray(bsPosLoc)
+        GLES20.glVertexAttribPointer(bsPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        GLES20.glEnableVertexAttribArray(bsTexLoc)
+        GLES20.glVertexAttribPointer(bsTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+        GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.SCENE_COLOR))
+        GLES20.glUniform1i(bsTexUniform, VideoTextureUnits.SCENE_COLOR)
+
+        // H: bokehTexIds[0] -> bokehFboIds[2]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehFboIds[2])
+        GLES20.glViewport(0, 0, bw, bh)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehTexIds[0])
+        GLES20.glUniform2f(bsStepUniform, nearSepScale / bw.toFloat(), 0f)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        // V: bokehTexIds[2] -> bokehFboIds[0]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehFboIds[0])
+        GLES20.glViewport(0, 0, bw, bh)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehTexIds[2])
+        GLES20.glUniform2f(bsStepUniform, 0f, nearSepScale / bh.toFloat())
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        // Pass 1.5c (MEDIUM & HIGH strength only): half-res far-field cascade for creamy DSLR blur
+        // at 1/4 the fill cost with zero undersampling or double-image ghosts.
+        if (canRunFar) {
+            val farSepScale = (0.85f + level * 0.65f).coerceIn(0.85f, 1.50f)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehHalfFboIds[0])
+            GLES20.glViewport(0, 0, hw, hh)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehTexIds[0])
+            GLES20.glUniform2f(bsStepUniform, farSepScale / hw.toFloat(), 0f)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehHalfFboIds[1])
+            GLES20.glViewport(0, 0, hw, hh)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehHalfTexIds[0])
+            GLES20.glUniform2f(bsStepUniform, 0f, farSepScale / hh.toFloat())
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+
+        // Pass 1.5d: Nyquist-matched circular optical bokeh resolve blending pre-filtered near & far fields.
+        // Because the inputs are already smoothly pre-blurred, the compact Vogel disc yields zero dots or ghosts.
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehFboIds[1])
         GLES20.glViewport(0, 0, bw, bh)
         GLES20.glUseProgram(bokehBlurVProgram)
@@ -1952,14 +2031,18 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.SCENE_COLOR))
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehTexIds[0])
         GLES20.glUniform1i(bvSceneTexUniform, VideoTextureUnits.SCENE_COLOR)
+        GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.BOKEH_BLUR))
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (canRunFar) bokehHalfTexIds[1] else bokehTexIds[0])
+        if (bvFarTexUniform >= 0) GLES20.glUniform1i(bvFarTexUniform, VideoTextureUnits.BOKEH_BLUR)
         GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
         GLES20.glUniform1i(bvMaskTexUniform, VideoTextureUnits.PORTRAIT_MASK)
         GLES20.glUniform2f(bvTexelSizeUniform, 1f / bw.toFloat(), 1f / bh.toFloat())
         GLES20.glUniform1i(bvMaskRotUniform, uploadedMaskRotDeg)
         GLES20.glUniform1f(bvMaskMirrorUniform, if (uploadedMaskMirrorX) 1f else 0f)
-        GLES20.glUniform1f(bvBokehLevelUniform, activeBokehLevel)
+        GLES20.glUniform1f(bvBokehLevelUniform, level)
         GLES20.glUniform1f(bvBokehStyleUniform, activeBokehStyle.shaderFactor)
+        if (bvUseFarFieldUniform >= 0) GLES20.glUniform1f(bvUseFarFieldUniform, if (canRunFar) 1f else 0f)
         GLES20.glUniform2f(bvEisOffsetUniform, eis.offsetU, eis.offsetV)
         GLES20.glUniform1f(bvEisZoomInvUniform, eis.zoomInv)
         if (bvEisRotUniform >= 0) GLES20.glUniform2f(bvEisRotUniform, eis.cosRoll, eis.sinRoll)
@@ -3145,21 +3228,31 @@ class CustomVideoPipeline(private val context: Context) {
         bhMaskRotUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uMaskRotationDeg")
         bhMaskMirrorUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uMaskMirrorX")
         bhBokehStyleUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uBokehStyle")
+        bhPrepStrengthUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uPrepStrength")
+        bhSrcTexelSizeUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uSrcTexelSize")
         bhEisOffsetUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisOffset")
         bhEisZoomInvUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisZoomInv")
         bhEisRotUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisRot")
         bhFrameSizeUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uFrameSize")
 
+        bokehSepProgram = buildProgram(BOKEH_PYRAMID_VERTEX_SHADER, BOKEH_SEP_BLUR_FRAGMENT_SHADER)
+        bsPosLoc = GLES20.glGetAttribLocation(bokehSepProgram, "aPosition")
+        bsTexLoc = GLES20.glGetAttribLocation(bokehSepProgram, "aTexCoord")
+        bsTexUniform = GLES20.glGetUniformLocation(bokehSepProgram, "uTex")
+        bsStepUniform = GLES20.glGetUniformLocation(bokehSepProgram, "uBlurStep")
+
         bokehBlurVProgram = buildProgram(BOKEH_PYRAMID_VERTEX_SHADER, BOKEH_DISC_FRAGMENT_SHADER)
         bvPosLoc = GLES20.glGetAttribLocation(bokehBlurVProgram, "aPosition")
         bvTexLoc = GLES20.glGetAttribLocation(bokehBlurVProgram, "aTexCoord")
         bvSceneTexUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uSceneTex")
+        bvFarTexUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uFarBokehTex")
         bvMaskTexUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uMaskTex")
         bvTexelSizeUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uTexelSize")
         bvMaskRotUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uMaskRotationDeg")
         bvMaskMirrorUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uMaskMirrorX")
         bvBokehLevelUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uBokehLevel")
         bvBokehStyleUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uBokehStyle")
+        bvUseFarFieldUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uUseFarField")
         bvEisOffsetUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisOffset")
         bvEisZoomInvUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisZoomInv")
         bvEisRotUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisRot")
@@ -3341,16 +3434,22 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
     }
 
-    private fun ensureBokehPyramid(srcW: Int, srcH: Int) {
-        val (targetW, targetH) = PortraitMaskMath.computeBokehBufferSize(srcW, srcH, adaptiveBokehMaxSide)
+    private fun ensureBokehPyramid(srcW: Int, srcH: Int, maxLongSide: Int = adaptiveBokehMaxSide) {
+        val (targetW, targetH) = PortraitMaskMath.computeBokehBufferSize(srcW, srcH, maxLongSide)
+        val halfW = ((targetW / 2) and -2).coerceAtLeast(32)
+        val halfH = ((targetH / 2) and -2).coerceAtLeast(32)
         if (bokehTexWidth == targetW && bokehTexHeight == targetH &&
-            bokehFboIds[0] != 0 && bokehFboIds[1] != 0
+            bokehHalfWidth == halfW && bokehHalfHeight == halfH &&
+            bokehFboIds[0] != 0 && bokehFboIds[1] != 0 && bokehFboIds[2] != 0 &&
+            bokehHalfFboIds[0] != 0 && bokehHalfFboIds[1] != 0
         ) return
 
-        if (bokehFboIds[0] == 0) GLES20.glGenFramebuffers(2, bokehFboIds, 0)
-        if (bokehTexIds[0] == 0) GLES20.glGenTextures(2, bokehTexIds, 0)
+        if (bokehFboIds[0] == 0) GLES20.glGenFramebuffers(3, bokehFboIds, 0)
+        if (bokehTexIds[0] == 0) GLES20.glGenTextures(3, bokehTexIds, 0)
+        if (bokehHalfFboIds[0] == 0) GLES20.glGenFramebuffers(2, bokehHalfFboIds, 0)
+        if (bokehHalfTexIds[0] == 0) GLES20.glGenTextures(2, bokehHalfTexIds, 0)
 
-        for (i in 0..1) {
+        for (i in 0..2) {
             GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.BOKEH_BLUR))
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehTexIds[i])
             GLES20.glTexImage2D(
@@ -3369,9 +3468,30 @@ class CustomVideoPipeline(private val context: Context) {
             val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
             check(status == GLES20.GL_FRAMEBUFFER_COMPLETE) { "Bokeh pyramid FBO[$i] incomplete: $status" }
         }
+        for (i in 0..1) {
+            GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.BOKEH_BLUR))
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bokehHalfTexIds[i])
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, halfW, halfH, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+            )
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bokehHalfFboIds[i])
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, bokehHalfTexIds[i], 0
+            )
+            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+            check(status == GLES20.GL_FRAMEBUFFER_COMPLETE) { "Bokeh half FBO[$i] incomplete: $status" }
+        }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         bokehTexWidth = targetW
         bokehTexHeight = targetH
+        bokehHalfWidth = halfW
+        bokehHalfHeight = halfH
     }
 
     private fun ensureYuvTextures(w: Int, h: Int, useSemiPlanar: Boolean) {
@@ -3481,15 +3601,27 @@ class CustomVideoPipeline(private val context: Context) {
             runCatching {
                 GLES20.glDeleteTextures(3, yuvTexIds, 0)
                 GLES20.glDeleteTextures(1, fboTexIds, 0)
-                if (bokehTexIds[0] != 0 || bokehTexIds[1] != 0) {
-                    GLES20.glDeleteTextures(2, bokehTexIds, 0)
+                if (bokehTexIds[0] != 0 || bokehTexIds[1] != 0 || bokehTexIds[2] != 0) {
+                    GLES20.glDeleteTextures(3, bokehTexIds, 0)
                     bokehTexIds[0] = 0
                     bokehTexIds[1] = 0
+                    bokehTexIds[2] = 0
                 }
-                if (bokehFboIds[0] != 0 || bokehFboIds[1] != 0) {
-                    GLES20.glDeleteFramebuffers(2, bokehFboIds, 0)
+                if (bokehHalfTexIds[0] != 0 || bokehHalfTexIds[1] != 0) {
+                    GLES20.glDeleteTextures(2, bokehHalfTexIds, 0)
+                    bokehHalfTexIds[0] = 0
+                    bokehHalfTexIds[1] = 0
+                }
+                if (bokehFboIds[0] != 0 || bokehFboIds[1] != 0 || bokehFboIds[2] != 0) {
+                    GLES20.glDeleteFramebuffers(3, bokehFboIds, 0)
                     bokehFboIds[0] = 0
                     bokehFboIds[1] = 0
+                    bokehFboIds[2] = 0
+                }
+                if (bokehHalfFboIds[0] != 0 || bokehHalfFboIds[1] != 0) {
+                    GLES20.glDeleteFramebuffers(2, bokehHalfFboIds, 0)
+                    bokehHalfFboIds[0] = 0
+                    bokehHalfFboIds[1] = 0
                 }
                 if (lutTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
                 if (maskTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexId), 0)
@@ -3501,6 +3633,8 @@ class CustomVideoPipeline(private val context: Context) {
                 fboHeight = 0
                 bokehTexWidth = 0
                 bokehTexHeight = 0
+                bokehHalfWidth = 0
+                bokehHalfHeight = 0
                 bokehPyramidReady = false
                 hasUploadedMask = false
                 currentMaskConfidence = 0f
@@ -3516,11 +3650,13 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glDeleteFramebuffers(1, fboIds, 0)
                 if (processProgram != 0) GLES20.glDeleteProgram(processProgram)
                 if (bokehBlurHProgram != 0) GLES20.glDeleteProgram(bokehBlurHProgram)
+                if (bokehSepProgram != 0) GLES20.glDeleteProgram(bokehSepProgram)
                 if (bokehBlurVProgram != 0) GLES20.glDeleteProgram(bokehBlurVProgram)
                 if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
                 if (fusedProgram != 0) GLES20.glDeleteProgram(fusedProgram)
                 processProgram = 0
                 bokehBlurHProgram = 0
+                bokehSepProgram = 0
                 bokehBlurVProgram = 0
                 blitProgram = 0
                 fusedProgram = 0
@@ -3961,10 +4097,10 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
-        // Pass 1.5a: Linear-light premultiplied background preparation.
-        // Converts sRGB -> linear radiance, strictly excludes foreground pixels via smoothstep^2,
-        // applies bounded specular highlight boost (for luminous circular bokeh orbs), and stores
-        // normalized premultiplied vec4(linRgb * wNorm, wNorm) in [0..1] to avoid 8-bit clipping.
+        // Pass 1.5a: 4-tap anti-aliased linear-light premultiplied background preparation.
+        // Box-averages the full-res source before any blur runs to eliminate aliasing stripes,
+        // strictly excludes foreground pixels (tighter at lower strength for ultra-clean edges),
+        // and preserves dark indoor shadow precision in 8-bit RGBA8.
         private const val BOKEH_PREP_FRAGMENT_SHADER = """
             precision highp float;
             uniform sampler2D uSceneTex;
@@ -3972,6 +4108,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform int uMaskRotationDeg;
             uniform float uMaskMirrorX;
             uniform float uBokehStyle;
+            uniform float uPrepStrength;
+            uniform vec2 uSrcTexelSize;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
             uniform vec2 uEisRot;
@@ -4006,38 +4144,69 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 maskUv = fboUvToMaskUv(vTexCoord, uMaskRotationDeg, uMaskMirrorX);
                 float fg = texture2D(uMaskTex, maskUv).r;
                 float bg = clamp(1.0 - fg, 0.0, 1.0);
-                // Strictly zero out foreground subject radiance so bright skin/shirts NEVER halo outward!
-                float bgExcl = smoothstep(0.08, 0.52, bg);
+                // Strictly exclude foreground radiance; slightly tighter margin at low strength keeps hair/ears spotless.
+                float exclLo = mix(0.14, 0.08, uPrepStrength);
+                float exclHi = mix(0.46, 0.56, uPrepStrength);
+                float bgExcl = smoothstep(exclLo, exclHi, bg);
                 float bgWeight = bgExcl * bgExcl;
                 if (bgWeight <= 0.0005) {
                     gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
                     return;
                 }
-                vec3 srgb = clamp(texture2D(uSceneTex, vTexCoord).rgb, 0.0, 1.0);
-                // Linear-light integration keeps specular highlights vibrant instead of milky fog.
-                vec3 lin = srgb * srgb;
+                // 4-tap anti-aliased downsample removes high-frequency aliasing BEFORE separable & disc blur.
+                vec2 d = uSrcTexelSize * 0.5;
+                vec3 s0 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2(-d.x, -d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
+                vec3 s1 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2( d.x, -d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
+                vec3 s2 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2(-d.x,  d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
+                vec3 s3 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2( d.x,  d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
+                // Average in linear light for energy-preserving highlights and smooth dark tones.
+                vec3 lin = (s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3) * 0.25;
                 float lum = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-                float specGain = mix(0.45, 1.15, uBokehStyle);
-                float specT = smoothstep(mix(0.46, 0.30, uBokehStyle), 0.96, lum);
+                float specGain = mix(0.22, 0.62, uBokehStyle);
+                float specT = smoothstep(mix(0.48, 0.34, uBokehStyle), 0.96, lum);
                 float specBoost = 1.0 + specT * specGain;
-                // Keep dark indoor backgrounds well above 8-bit quantization floor while preventing highlight clipping.
+                // Gentle divisor preserves shadow precision in 8-bit RGBA8 (no wall/floor banding).
                 float wNorm = (bgWeight * specBoost) / (1.0 + specGain);
                 gl_FragColor = vec4(lin * wNorm, wNorm);
             }
         """
 
-        // Pass 1.5b: True 16-tap Circular Golden-Angle (Vogel) Optical Disc Bokeh Gather.
-        // Scales disc radius physically by scene depth (CoC) & uBokehLevel instead of crossfading fog.
-        // Divides strictly by accumulated premultiplied coverage alpha -> zero foreground bleed/halos!
+        // Pass 1.5b/c: Continuous 9-tap-effective separable premultiplied Gaussian blur
+        // using 5 hardware bilinear taps. With uBlurStep <= 1.50 px, every sample overlaps
+        // continuously — mathematically eliminating stipple dots, double images, and ghost edges!
+        private const val BOKEH_SEP_BLUR_FRAGMENT_SHADER = """
+            precision highp float;
+            uniform sampler2D uTex;
+            uniform vec2 uBlurStep;
+            varying vec2 vTexCoord;
+
+            void main() {
+                vec4 sum = texture2D(uTex, vTexCoord) * 0.227027;
+                vec2 o1 = uBlurStep * 1.384615;
+                vec2 o2 = uBlurStep * 3.230769;
+                sum += texture2D(uTex, clamp(vTexCoord + o1, vec2(0.001), vec2(0.999))) * 0.316216;
+                sum += texture2D(uTex, clamp(vTexCoord - o1, vec2(0.001), vec2(0.999))) * 0.316216;
+                sum += texture2D(uTex, clamp(vTexCoord + o2, vec2(0.001), vec2(0.999))) * 0.070270;
+                sum += texture2D(uTex, clamp(vTexCoord - o2, vec2(0.001), vec2(0.999))) * 0.070270;
+                gl_FragColor = sum;
+            }
+        """
+
+        // Pass 1.5d: Nyquist-matched circular optical bokeh resolve.
+        // Blends pre-filtered near-field (uSceneTex) & creamy half-res far-field (uFarBokehTex)
+        // by smooth scene depth, then applies a compact oversampled Vogel disc for DSLR orbs
+        // with ZERO stipple dots, ZERO ghost outlines, and ZERO geometric warping.
         private const val BOKEH_DISC_FRAGMENT_SHADER = """
             precision highp float;
             uniform sampler2D uSceneTex;
+            uniform sampler2D uFarBokehTex;
             uniform sampler2D uMaskTex;
             uniform vec2 uTexelSize;
             uniform int uMaskRotationDeg;
             uniform float uMaskMirrorX;
             uniform float uBokehLevel;
             uniform float uBokehStyle;
+            uniform float uUseFarField;
             uniform vec2 uEisOffset;
             uniform float uEisZoomInv;
             uniform vec2 uEisRot;
@@ -4068,6 +4237,16 @@ class CustomVideoPipeline(private val context: Context) {
                 return clamp(u, vec2(0.001), vec2(0.999));
             }
 
+            vec4 samplePremulBokeh(vec2 uv, float farMix) {
+                vec2 cUv = clamp(uv, vec2(0.001), vec2(0.999));
+                vec4 nearS = texture2D(uSceneTex, cUv);
+                if (uUseFarField < 0.5 || farMix <= 0.01) {
+                    return nearS;
+                }
+                vec4 farS = texture2D(uFarBokehTex, cUv);
+                return mix(nearS, farS, farMix);
+            }
+
             void main() {
                 vec2 maskUv = fboUvToMaskUv(vTexCoord, uMaskRotationDeg, uMaskMirrorX);
                 vec4 mCenter = texture2D(uMaskTex, maskUv);
@@ -4078,69 +4257,67 @@ class CustomVideoPipeline(private val context: Context) {
                 }
                 float cDepth = mCenter.a;
 
-                // Continuous optical Circle of Confusion (CoC) driven by relative background depth.
-                float depthCoc = mix(0.28, 1.0, smoothstep(0.12, 0.82, cDepth));
-                float styleScale = mix(0.88, 1.28, uBokehStyle);
-                float maxRadiusPx = (4.5 + uBokehLevel * 18.5) * styleScale;
-                float radiusPx = max(1.0, maxRadiusPx * depthCoc);
-                // Square texel units preserve true circular bokeh discs on both 16:9 and 4:3 frames!
+                // Continuous, gentle depth progression (no abrupt radius cliff near objects!).
+                float depthCoc = smoothstep(0.06, 0.90, cDepth);
+                float farMix = uUseFarField * smoothstep(0.10, 0.85, depthCoc) * smoothstep(0.30, 0.82, uBokehLevel);
+                float styleScale = mix(0.85, 1.15, uBokehStyle);
+                // Strictly oversampled radius relative to the pre-blurred input -> zero discrete ghost taps!
+                float maxRadiusPx = (0.8 + uBokehLevel * 6.8) * styleScale;
+                float radiusPx = maxRadiusPx * mix(0.35, 1.0, depthCoc);
                 vec2 rUv = uTexelSize * radiusPx;
 
-                vec4 centerSample = texture2D(uSceneTex, vTexCoord);
-                vec3 accumRgb = centerSample.rgb * 1.05;
-                float accumA = centerSample.a * 1.05;
+                vec4 centerSample = samplePremulBokeh(vTexCoord, farMix);
+                vec3 accumRgb = centerSample.rgb * 1.15;
+                float accumA = centerSample.a * 1.15;
 
-                // 16-tap Vogel Golden-Angle disc (unrolled for 100% strict GLSL ES 1.00 compatibility).
-                // Inner rim subtly boosted on CREAMY style for authentic aperture-blade bokeh orbs.
-                float rimBias = mix(-0.12, 0.22, uBokehStyle);
+                // Compact 16-tap Vogel disc layered strictly over the pre-filtered field for creamy circular bokeh.
+                float rimBias = mix(-0.10, 0.14, uBokehStyle);
                 vec4 s;
                 float dw;
 
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.1768,  0.0000) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.031, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.2259,  0.2070) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.094, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.0346, -0.3937) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.156, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.2981,  0.3596) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.219, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.1768,  0.0000) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.031, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.2259,  0.2070) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.094, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.0346, -0.3937) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.156, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.2981,  0.3596) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.219, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
 
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.5227, -0.0819) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.281, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.4293, -0.3970) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.344, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.0742,  0.6331) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.406, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.4712, -0.4922) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.469, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.5227, -0.0819) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.281, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.4293, -0.3970) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.344, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.0742,  0.6331) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.406, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.4712, -0.4922) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.469, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
 
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.7224,  0.0875) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.531, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.5435,  0.5469) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.594, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.0752, -0.8087) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.656, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.5060,  0.6844) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.719, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.7224,  0.0875) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.531, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.5435,  0.5469) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.594, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.0752, -0.8087) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.656, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.5060,  0.6844) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.719, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
 
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.8404, -0.2738) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.781, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2( 0.7429, -0.5567) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.844, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.2699,  0.9163) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.906, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
-                s = texture2D(uSceneTex, clamp(vTexCoord + vec2(-0.3712, -0.9039) * rUv, vec2(0.001), vec2(0.999)));
-                dw = clamp(1.0 + rimBias * 0.969, 0.65, 1.35); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.8404, -0.2738) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.781, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2( 0.7429, -0.5567) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.844, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.2699,  0.9163) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.906, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
+                s = samplePremulBokeh(vTexCoord + vec2(-0.3712, -0.9039) * rUv, farMix);
+                dw = clamp(1.0 + rimBias * 0.969, 0.72, 1.22); accumRgb += s.rgb * dw; accumA += s.a * dw;
 
-                // Divide out normalized premultiplied weight (invScale cancels algebraically -> pure linear HDR bokeh!)
-                float validCov = smoothstep(0.0005, 0.025, accumA);
+                // Tight valid-coverage ramp prevents sharp unblurred background pixels from leaking back as double outlines.
+                float validCov = smoothstep(0.0001, 0.004, accumA);
                 if (accumA > 0.0001) {
                     vec3 linOut = clamp(accumRgb / accumA, 0.0, 1.0);
-                    // Linear -> sRGB (gamma 2.0 inverse matches srgb*srgb in prep pass, zero pow(0) NaN risk)
                     vec3 srgbOut = sqrt(linOut);
                     gl_FragColor = vec4(srgbOut, validCov);
                 } else {
-                    // Pure foreground interior: zero coverage so composite never bleeds onto subject.
                     gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
                 }
             }
@@ -4234,11 +4411,14 @@ class CustomVideoPipeline(private val context: Context) {
                 float w;
                 float nAlpha;
 
-                // Cardinal taps (tighter color sensitivity for sharp hair/ear/shoulder contours)
+                float cGain = mix(88.0, 70.0, uBokehLevel);
+                float dGain = mix(76.0, 62.0, uBokehLevel);
+
+                // Cardinal taps (adaptive color sensitivity: tighter at low strength for sharper hair/ear/shoulder contours)
                 nUv = clamp(fboUv + vec2(stepUv.x, 0.0), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 68.0);
+                w = exp2(-dot(diff, diff) * cGain);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4246,7 +4426,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(-stepUv.x, 0.0), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 68.0);
+                w = exp2(-dot(diff, diff) * cGain);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4254,7 +4434,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(0.0, stepUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 68.0);
+                w = exp2(-dot(diff, diff) * cGain);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4262,7 +4442,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(0.0, -stepUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 68.0);
+                w = exp2(-dot(diff, diff) * cGain);
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4271,7 +4451,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(diagUv.x, diagUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                w = exp2(-dot(diff, diff) * dGain) * 0.75;
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4279,7 +4459,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(-diagUv.x, diagUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                w = exp2(-dot(diff, diff) * dGain) * 0.75;
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4287,7 +4467,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(diagUv.x, -diagUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                w = exp2(-dot(diff, diff) * dGain) * 0.75;
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4295,7 +4475,7 @@ class CustomVideoPipeline(private val context: Context) {
                 nUv = clamp(fboUv + vec2(-diagUv.x, -diagUv.y), vec2(0.001), vec2(0.999));
                 nRgb = texture2D(uTex, nUv).rgb;
                 diff = nRgb - centerRgb;
-                w = exp2(-dot(diff, diff) * 60.0) * 0.75;
+                w = exp2(-dot(diff, diff) * dGain) * 0.75;
                 nAlpha = texture2D(uMaskTex, rawFboUvToMaskUv(nUv, uMaskRotationDeg, uMaskMirrorX)).r;
                 aSum += nAlpha * w;
                 wSum += w;
@@ -4344,16 +4524,18 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 // TRUE ZERO-FOG Optical Portrait Video Bokeh Composite:
-                // - uBokehLevel controls physical disc Circle-of-Confusion radius (in Pass 1.5b),
-                //   NOT a foggy translucent sharp+blur cross-fade!
+                // - uBokehLevel controls physical disc Circle-of-Confusion radius, pre-blur
+                //   cascade depth, and edge feathering — NOT a foggy translucent cross-fade!
                 // - Subject core stays 100.0% razor-sharp original texture.
-                // - Background renders 100.0% optically defocused linear-light circular bokeh.
+                // - Background renders smooth, continuous, alias-free optical bokeh.
                 if (hasBokehActive) {
                     float refinedFg = refineMaskJointBilateral(vTexCoord, cleanRgb, rawFgAlpha);
-                    float bgMask = 1.0 - smoothstep(0.10, 0.88, refinedFg);
+                    float edgeLo = mix(0.16, 0.10, uBokehLevel);
+                    float edgeHi = mix(0.84, 0.89, uBokehLevel);
+                    float bgMask = 1.0 - smoothstep(edgeLo, edgeHi, refinedFg);
                     if (bgMask > 0.005) {
                         vec4 bokehSample = texture2D(uBokehTex, vTexCoord);
-                        float onset = smoothstep(0.05, 0.16, uBokehLevel);
+                        float onset = smoothstep(0.05, 0.22, uBokehLevel);
                         float finalBgBlend = clamp(bgMask * bokehSample.a * onset * uMaskConfidence, 0.0, 1.0);
                         workRgb = mix(workRgb, bokehSample.rgb, finalBgBlend);
                     }

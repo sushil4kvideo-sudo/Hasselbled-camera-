@@ -129,6 +129,42 @@ object PortraitMaskMath {
     const val BOKEH_SIDE_MEDIUM = 512
     const val BOKEH_SIDE_LOW = 384
 
+    enum class BokehStrengthTier(val label: String) {
+        LOW("LOW"),
+        MEDIUM("MEDIUM"),
+        HIGH("HIGH")
+    }
+
+    /**
+     * Classifies normalized bokeh strength [0..1] into quality/performance tiers without ever
+     * reducing AI segmentation resolution or subject-edge accuracy.
+     */
+    fun computeBokehStrengthTier(bokehLevel: Float): BokehStrengthTier {
+        val lvl = bokehLevel.coerceIn(0f, 1f)
+        return when {
+            lvl <= 0.34f -> BokehStrengthTier.LOW
+            lvl <= 0.72f -> BokehStrengthTier.MEDIUM
+            else -> BokehStrengthTier.HIGH
+        }
+    }
+
+    /**
+     * Combines the user's blur strength with the rolling frame-time cap so lower blur strength
+     * actively runs fewer background blur pixels (lower latency, higher FPS) while full-res
+     * subject segmentation and edge compositing remain at maximum quality.
+     */
+    fun computeStrengthAwareBokehMaxSide(
+        bokehLevel: Float,
+        perfCapMaxSide: Int
+    ): Int {
+        val safeCap = perfCapMaxSide.coerceIn(BOKEH_SIDE_LOW, BOKEH_SIDE_HIGH)
+        return when (computeBokehStrengthTier(bokehLevel)) {
+            BokehStrengthTier.LOW -> min(safeCap, 448)
+            BokehStrengthTier.MEDIUM -> min(safeCap, 544)
+            BokehStrengthTier.HIGH -> safeCap
+        }
+    }
+
     // Semantic channel indices for MediaPipe selfie_multiclass_256x256.tflite
     const val CLASS_BACKGROUND = 0
     const val CLASS_HAIR = 1
@@ -450,7 +486,7 @@ object PortraitMaskMath {
         count: Int,
         hasPrevious: Boolean,
         minWeight: Float = 0.18f,
-        maxWeight: Float = 0.95f
+        maxWeight: Float = 0.97f
     ): Float {
         val n = min(count, min(current.size, output.size))
         if (!hasPrevious || previous.size < n || n <= 0) {
@@ -479,7 +515,7 @@ object PortraitMaskMath {
         val movedRatio = if (probeCount > 0) movedCount.toFloat() / probeCount.toFloat() else 0f
         // Boost responsiveness cleanly during whole-frame pans or when a subject enters/leaves.
         val globalBoost = if (movedRatio >= 0.35f) {
-            ((globalMotion - 0.045f) / 0.10f).coerceIn(0f, 1f) * 0.45f
+            ((globalMotion - 0.040f) / 0.095f).coerceIn(0f, 1f) * 0.50f
         } else {
             0f
         }
@@ -489,8 +525,9 @@ object PortraitMaskMath {
             val prev = previous[i]
             val curr = current[i]
             val diff = abs(curr - prev)
-            // Tight hysteresis: steady low-light jitter stays locked; real movement snaps cleanly.
-            val motionT = ((diff - 0.045f) / 0.145f).coerceIn(0f, 1f)
+            // Tight hysteresis: steady low-light jitter stays locked; moving edges snap decisively
+            // so old-frame masks never trail or ghost behind moving subjects.
+            val motionT = ((diff - 0.040f) / 0.120f).coerceIn(0f, 1f)
             val smoothMotion = motionT * motionT * (3f - 2f * motionT)
             val weight = (minWeight + smoothMotion * range + globalBoost).coerceIn(minWeight, maxWeight)
             output[i] = (prev + (curr - prev) * weight).coerceIn(0f, 1f)
