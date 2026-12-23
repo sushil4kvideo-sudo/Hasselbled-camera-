@@ -633,7 +633,9 @@ fun CameraScreen(
                     learnedAiExposureCount = state.aiAeLearnedCount,
                     onClearLearnedAiExposures = viewModel::clearLearnedAiExposures,
                     aiZoomDiagnostics = aiZoomDiagnostics,
-                    onWarmUpAiZoom = cameraEngine::warmUpAiZoomEnhance
+                    onWarmUpAiZoom = cameraEngine::warmUpAiZoomEnhance,
+                    videoEdit = state.videoEdit,
+                    onVideoEditParamChange = viewModel::setVideoEditParam
                 )
             } else {
                 CameraMainViewport(

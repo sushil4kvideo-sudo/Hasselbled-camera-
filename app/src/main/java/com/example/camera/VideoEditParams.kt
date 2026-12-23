@@ -20,6 +20,7 @@ enum class VideoEditParam(
     TONALITY("tonality", -1f, 1f, isBipolar = true),
     SHADOWS("shadows", -1f, 1f, isBipolar = true),
     SHARPNESS("sharpness", 0f, 1f, isBipolar = false),
+    NOISE_REDUCTION("noise_reduction", 0f, 1f, isBipolar = false),
     HIGHLIGHTS("highlights", -1f, 1f, isBipolar = true),
     SATURATION("saturation", -1f, 1f, isBipolar = true),
     WARMTH("warmth", -1f, 1f, isBipolar = true)
@@ -35,6 +36,7 @@ data class VideoEditParams(
     val tonality: Float = 0f,
     val shadows: Float = 0f,
     val sharpness: Float = 0f,
+    val noiseReduction: Float = 0f,
     val highlights: Float = 0f,
     val saturation: Float = 0f,
     val warmth: Float = 0f
@@ -45,6 +47,7 @@ data class VideoEditParams(
             abs(tonality) > EPSILON ||
             abs(shadows) > EPSILON ||
             sharpness > EPSILON ||
+            noiseReduction > EPSILON ||
             abs(highlights) > EPSILON ||
             abs(saturation) > EPSILON ||
             abs(warmth) > EPSILON
@@ -61,6 +64,7 @@ data class VideoEditParams(
         VideoEditParam.TONALITY -> tonality
         VideoEditParam.SHADOWS -> shadows
         VideoEditParam.SHARPNESS -> sharpness
+        VideoEditParam.NOISE_REDUCTION -> noiseReduction
         VideoEditParam.HIGHLIGHTS -> highlights
         VideoEditParam.SATURATION -> saturation
         VideoEditParam.WARMTH -> warmth
@@ -76,6 +80,7 @@ data class VideoEditParams(
             VideoEditParam.TONALITY -> copy(tonality = clamped)
             VideoEditParam.SHADOWS -> copy(shadows = clamped)
             VideoEditParam.SHARPNESS -> copy(sharpness = clamped)
+            VideoEditParam.NOISE_REDUCTION -> copy(noiseReduction = clamped)
             VideoEditParam.HIGHLIGHTS -> copy(highlights = clamped)
             VideoEditParam.SATURATION -> copy(saturation = clamped)
             VideoEditParam.WARMTH -> copy(warmth = clamped)
@@ -115,6 +120,7 @@ data class VideoEditParams(
             tonality = 0f,
             shadows = 0f,
             sharpness = 0f,
+            noiseReduction = 0f,
             highlights = 0f,
             saturation = 0f,
             warmth = 0f
@@ -144,6 +150,114 @@ data class VideoEditParams(
                 (northLuma + southLuma + eastLuma + westLuma) * 0.25f
             val detail = (centerLuma - neighbourAverage).coerceIn(-0.22f, 0.22f)
             return detail * sharpness.coerceIn(0f, 1f) * 1.8f
+        }
+
+        /**
+         * Pure Kotlin reference mirroring the upgraded anti-halo, noise-gated adaptive
+         * unsharp mask executed in both GPU shaders of `CustomVideoPipeline.kt`.
+         *
+         * Properties:
+         * - Suppresses micro-jitter/sensor grain below a soft coring threshold.
+         * - Clamps sharpened luma to the local neighborhood `[minN - margin, maxN + margin]`
+         *   so strong edges stay crisp without white/black ringing halos.
+         * - Produces a clearly measurable progression from 0.0 -> 0.5 -> 1.0.
+         */
+        fun computeAntiHaloSharpenedLuma(
+            centerLuma: Float,
+            neighbors: FloatArray,
+            sharpness: Float,
+            noiseReduction: Float = 0f
+        ): Float {
+            val s = sharpness.coerceIn(0f, 1f)
+            if (s <= EPSILON || neighbors.isEmpty()) return centerLuma.coerceIn(0f, 1f)
+            var sum = 0f
+            var minN = centerLuma
+            var maxN = centerLuma
+            for (n in neighbors) {
+                sum += n
+                if (n < minN) minN = n
+                if (n > maxN) maxN = n
+            }
+            val avg = sum / neighbors.size.toFloat()
+            val rawDetail = centerLuma - avg
+            // Soft coring gate suppresses faint noise amplification in flat regions;
+            // eased down when upstream noise reduction has already cleaned the luma plane.
+            val coring = (0.008f * (1f - 0.55f * noiseReduction.coerceIn(0f, 1f)))
+            val absD = abs(rawDetail)
+            val gate = smoothstep(coring * 0.4f, coring * 2.2f, absD)
+            val gain = s * 3.0f
+            val sharpened = centerLuma + rawDetail * gate * gain
+            // Tight anti-halo overshoot/undershoot clamp relative to local neighborhood contrast.
+            val haloMargin = 0.035f + s * 0.065f
+            val lowBound = max(0f, minN - haloMargin)
+            val highBound = min(1f, maxN + haloMargin)
+            return sharpened.coerceIn(lowBound, highBound).coerceIn(0f, 1f)
+        }
+
+        /**
+         * Pure Kotlin reference mirroring the edge-preserving bilateral luminance filter
+         * executed in both GPU shaders of `CustomVideoPipeline.kt`.
+         */
+        fun computeBilateralDenoisedLuma(
+            centerLuma: Float,
+            neighbors: FloatArray,
+            noiseReduction: Float,
+            weights: FloatArray? = null
+        ): Float {
+            val nr = noiseReduction.coerceIn(0f, 1f)
+            if (nr <= EPSILON || neighbors.isEmpty()) return centerLuma.coerceIn(0f, 1f)
+            val sigma = 0.022f + nr * 0.135f
+            val negInvTwoSigma2 = -0.5f / (sigma * sigma)
+            val strength = (0.18f + nr * 0.82f).coerceIn(0f, 1f)
+            var sum = centerLuma
+            var wSum = 1f
+            for (i in neighbors.indices) {
+                val n = neighbors[i]
+                val spatialW = weights?.getOrNull(i) ?: 1f
+                val diff = n - centerLuma
+                val rangeW = kotlin.math.exp(diff * diff * negInvTwoSigma2)
+                val w = spatialW * rangeW
+                sum += n * w
+                wSum += w
+            }
+            val filtered = sum / wSum
+            return mix(centerLuma, filtered, strength).coerceIn(0f, 1f)
+        }
+
+        /**
+         * Pure Kotlin reference mirroring the joint-bilateral chroma denoising filter:
+         * weights each neighbor UV by BOTH its luminance similarity and chroma similarity
+         * so color speckle vanishes without bleeding across edges.
+         */
+        fun computeJointBilateralChroma(
+            centerLuma: Float,
+            centerU: Float,
+            centerV: Float,
+            neighborLuma: FloatArray,
+            neighborU: FloatArray,
+            neighborV: FloatArray,
+            noiseReduction: Float
+        ): Pair<Float, Float> {
+            val nr = noiseReduction.coerceIn(0f, 1f)
+            if (nr <= EPSILON || neighborLuma.isEmpty()) return centerU to centerV
+            val sigmaL = 0.028f + nr * 0.11f
+            val sigmaC = 0.032f + nr * 0.14f
+            val negInv2L = -0.5f / (sigmaL * sigmaL)
+            val negInv2C = -0.5f / (sigmaC * sigmaC)
+            val strength = (0.28f + nr * 0.72f).coerceIn(0f, 1f)
+            var sumU = centerU
+            var sumV = centerV
+            var wSum = 1f
+            for (i in neighborLuma.indices) {
+                val dL = neighborLuma[i] - centerLuma
+                val dU = neighborU[i] - centerU
+                val dV = neighborV[i] - centerV
+                val w = kotlin.math.exp(dL * dL * negInv2L + (dU * dU + dV * dV) * negInv2C)
+                sumU += neighborU[i] * w
+                sumV += neighborV[i] * w
+                wSum += w
+            }
+            return mix(centerU, sumU / wSum, strength) to mix(centerV, sumV / wSum, strength)
         }
 
         fun applyToRgb(

@@ -335,6 +335,7 @@ private fun videoEditParamLabel(param: VideoEditParam): String = when (param) {
     VideoEditParam.TONALITY -> stringResource(R.string.video_edit_param_tonality)
     VideoEditParam.SHADOWS -> stringResource(R.string.video_edit_param_shadows)
     VideoEditParam.SHARPNESS -> stringResource(R.string.video_edit_param_sharpness)
+    VideoEditParam.NOISE_REDUCTION -> stringResource(R.string.video_edit_param_noise_reduction)
     VideoEditParam.HIGHLIGHTS -> stringResource(R.string.video_edit_param_highlights)
     VideoEditParam.SATURATION -> stringResource(R.string.video_edit_param_saturation)
     VideoEditParam.WARMTH -> stringResource(R.string.video_edit_param_warmth)

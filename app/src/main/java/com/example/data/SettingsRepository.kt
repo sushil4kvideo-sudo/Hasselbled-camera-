@@ -69,6 +69,7 @@ class SettingsRepository(private val context: Context) {
         val VIDEO_EDIT_TONALITY = floatPreferencesKey("video_edit_tonality")
         val VIDEO_EDIT_SHADOWS = floatPreferencesKey("video_edit_shadows")
         val VIDEO_EDIT_SHARPNESS = floatPreferencesKey("video_edit_sharpness")
+        val VIDEO_EDIT_NOISE_REDUCTION = floatPreferencesKey("video_edit_noise_reduction")
         val VIDEO_EDIT_HIGHLIGHTS = floatPreferencesKey("video_edit_highlights")
         val VIDEO_EDIT_SATURATION = floatPreferencesKey("video_edit_saturation")
         val VIDEO_EDIT_WARMTH = floatPreferencesKey("video_edit_warmth")
@@ -148,6 +149,7 @@ class SettingsRepository(private val context: Context) {
                 tonality = (prefs[Keys.VIDEO_EDIT_TONALITY] ?: defaults.tonality).coerceIn(-1f, 1f),
                 shadows = (prefs[Keys.VIDEO_EDIT_SHADOWS] ?: defaults.shadows).coerceIn(-1f, 1f),
                 sharpness = (prefs[Keys.VIDEO_EDIT_SHARPNESS] ?: defaults.sharpness).coerceIn(0f, 1f),
+                noiseReduction = (prefs[Keys.VIDEO_EDIT_NOISE_REDUCTION] ?: defaults.noiseReduction).coerceIn(0f, 1f),
                 highlights = (prefs[Keys.VIDEO_EDIT_HIGHLIGHTS] ?: defaults.highlights).coerceIn(-1f, 1f),
                 saturation = (prefs[Keys.VIDEO_EDIT_SATURATION] ?: defaults.saturation).coerceIn(-1f, 1f),
                 warmth = (prefs[Keys.VIDEO_EDIT_WARMTH] ?: defaults.warmth).coerceIn(-1f, 1f)
@@ -161,6 +163,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.VIDEO_EDIT_TONALITY] = params.tonality.coerceIn(-1f, 1f)
             prefs[Keys.VIDEO_EDIT_SHADOWS] = params.shadows.coerceIn(-1f, 1f)
             prefs[Keys.VIDEO_EDIT_SHARPNESS] = params.sharpness.coerceIn(0f, 1f)
+            prefs[Keys.VIDEO_EDIT_NOISE_REDUCTION] = params.noiseReduction.coerceIn(0f, 1f)
             prefs[Keys.VIDEO_EDIT_HIGHLIGHTS] = params.highlights.coerceIn(-1f, 1f)
             prefs[Keys.VIDEO_EDIT_SATURATION] = params.saturation.coerceIn(-1f, 1f)
             prefs[Keys.VIDEO_EDIT_WARMTH] = params.warmth.coerceIn(-1f, 1f)

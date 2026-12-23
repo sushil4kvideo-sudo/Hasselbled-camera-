@@ -857,6 +857,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bEditShadowsUniform = -1
     private var bEditHighlightsUniform = -1
     private var bEditSharpnessUniform = -1
+    private var bEditNoiseReductionUniform = -1
     private var bEditSaturationUniform = -1
     private var bEditWarmthUniform = -1
 
@@ -894,6 +895,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fEditShadowsUniform = -1
     private var fEditHighlightsUniform = -1
     private var fEditSharpnessUniform = -1
+    private var fEditNoiseReductionUniform = -1
     private var fEditSaturationUniform = -1
     private var fEditWarmthUniform = -1
 
@@ -928,6 +930,7 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var activeBokehLevel: Float = 0.0f
     @Volatile private var activeBokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL
     @Volatile private var activeVideoEdit: VideoEditParams = VideoEditParams.NEUTRAL
+    @Volatile private var lastLoggedEditKey: String = ""
     @Volatile var aiSceneSamplingEnabled: Boolean = false
     @Volatile var onSceneFeaturesSampled: ((SceneLightingFeatures) -> Unit)? = null
     @Volatile private var lastSceneSampleMs: Long = 0L
@@ -1209,6 +1212,16 @@ class CustomVideoPipeline(private val context: Context) {
      */
     fun updateVideoEdit(params: VideoEditParams) {
         activeVideoEdit = params
+        val key = "${(params.sharpness * 100f).toInt()}_${(params.noiseReduction * 100f).toInt()}_${params.isActive}"
+        if (key != lastLoggedEditKey) {
+            lastLoggedEditKey = key
+            Log.i(
+                "[VIDEO_EDIT]",
+                "Live GPU update: enabled=${params.isActive} " +
+                    "sharpness=${(params.sharpness * 100f).toInt()} " +
+                    "noiseReduction=${(params.noiseReduction * 100f).toInt()}"
+            )
+        }
     }
 
     /**
@@ -2124,6 +2137,7 @@ class CustomVideoPipeline(private val context: Context) {
             shadowsLoc = bEditShadowsUniform,
             highlightsLoc = bEditHighlightsUniform,
             sharpnessLoc = bEditSharpnessUniform,
+            noiseReductionLoc = bEditNoiseReductionUniform,
             saturationLoc = bEditSaturationUniform,
             warmthLoc = bEditWarmthUniform
         )
@@ -2186,6 +2200,7 @@ class CustomVideoPipeline(private val context: Context) {
             shadowsLoc = fEditShadowsUniform,
             highlightsLoc = fEditHighlightsUniform,
             sharpnessLoc = fEditSharpnessUniform,
+            noiseReductionLoc = fEditNoiseReductionUniform,
             saturationLoc = fEditSaturationUniform,
             warmthLoc = fEditWarmthUniform
         )
@@ -2202,19 +2217,26 @@ class CustomVideoPipeline(private val context: Context) {
         shadowsLoc: Int,
         highlightsLoc: Int,
         sharpnessLoc: Int,
+        noiseReductionLoc: Int,
         saturationLoc: Int,
         warmthLoc: Int
     ) {
         val edit = activeVideoEdit
         val enabled = edit.isActive
         if (enabledLoc >= 0) GLES20.glUniform1f(enabledLoc, if (enabled) 1f else 0f)
-        if (!enabled) return
+        if (!enabled) {
+            // Explicitly clear detail/denoise uniforms so no driver caches stale values.
+            if (sharpnessLoc >= 0) GLES20.glUniform1f(sharpnessLoc, 0f)
+            if (noiseReductionLoc >= 0) GLES20.glUniform1f(noiseReductionLoc, 0f)
+            return
+        }
         if (contrastLoc >= 0) GLES20.glUniform1f(contrastLoc, edit.contrast)
         if (shadowContrastLoc >= 0) GLES20.glUniform1f(shadowContrastLoc, edit.shadowContrast)
         if (tonalityLoc >= 0) GLES20.glUniform1f(tonalityLoc, edit.tonality)
         if (shadowsLoc >= 0) GLES20.glUniform1f(shadowsLoc, edit.shadows)
         if (highlightsLoc >= 0) GLES20.glUniform1f(highlightsLoc, edit.highlights)
-        if (sharpnessLoc >= 0) GLES20.glUniform1f(sharpnessLoc, edit.sharpness)
+        if (sharpnessLoc >= 0) GLES20.glUniform1f(sharpnessLoc, edit.sharpness.coerceIn(0f, 1f))
+        if (noiseReductionLoc >= 0) GLES20.glUniform1f(noiseReductionLoc, edit.noiseReduction.coerceIn(0f, 1f))
         if (saturationLoc >= 0) GLES20.glUniform1f(saturationLoc, edit.saturation)
         if (warmthLoc >= 0) GLES20.glUniform1f(warmthLoc, edit.warmth)
     }
@@ -3297,6 +3319,7 @@ class CustomVideoPipeline(private val context: Context) {
         bEditShadowsUniform = GLES20.glGetUniformLocation(blitProgram, "uEditShadows")
         bEditHighlightsUniform = GLES20.glGetUniformLocation(blitProgram, "uEditHighlights")
         bEditSharpnessUniform = GLES20.glGetUniformLocation(blitProgram, "uEditSharpness")
+        bEditNoiseReductionUniform = GLES20.glGetUniformLocation(blitProgram, "uEditNoiseReduction")
         bEditSaturationUniform = GLES20.glGetUniformLocation(blitProgram, "uEditSaturation")
         bEditWarmthUniform = GLES20.glGetUniformLocation(blitProgram, "uEditWarmth")
 
@@ -3334,6 +3357,7 @@ class CustomVideoPipeline(private val context: Context) {
         fEditShadowsUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditShadows")
         fEditHighlightsUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditHighlights")
         fEditSharpnessUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditSharpness")
+        fEditNoiseReductionUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditNoiseReduction")
         fEditSaturationUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditSaturation")
         fEditWarmthUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditWarmth")
 
@@ -3845,11 +3869,33 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uEditShadows;
             uniform float uEditHighlights;
             uniform float uEditSharpness;
+            uniform float uEditNoiseReduction;
             uniform float uEditSaturation;
             uniform float uEditWarmth;
 
             float videoEditLuma(vec3 color) {
                 return dot(color, vec3(0.2126, 0.7152, 0.0722));
+            }
+
+            // Anti-halo, noise-gated luma unsharp resolve shared by both GPU video shaders.
+            float resolveAntiHaloSharpen(
+                float centerLuma,
+                float avgLuma,
+                float minLuma,
+                float maxLuma,
+                float sharpness,
+                float noiseReduction,
+                float rangeScale
+            ) {
+                float s = clamp(sharpness, 0.0, 1.0);
+                float rawDetail = centerLuma - avgLuma;
+                float coring = 0.008 * rangeScale * (1.0 - 0.55 * clamp(noiseReduction, 0.0, 1.0));
+                float gate = smoothstep(coring * 0.4, coring * 2.2, abs(rawDetail));
+                float sharpened = centerLuma + rawDetail * gate * (s * 3.0);
+                float haloMargin = (0.035 + s * 0.065) * rangeScale;
+                float lowBound = max(0.0, minLuma - haloMargin);
+                float highBound = min(1.0, maxLuma + haloMargin);
+                return clamp(clamp(sharpened, lowBound, highBound), 0.0, 1.0);
             }
 
             // Exact luminance-preserving chroma scaling used by Camera Pro's
@@ -4030,15 +4076,109 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 sampleCoord = clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
 
                 vec3 rawYuv = sampleYuvRawF(sampleCoord);
-                if (uEditEnabled > 0.5 && uEditSharpness > 0.005) {
+                if (uEditEnabled > 0.5) {
                     vec2 yTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
-                    float yN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, yTexel.y), vec2(0.001), vec2(0.999))).r;
-                    float yS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, yTexel.y), vec2(0.001), vec2(0.999))).r;
-                    float yE = texture2D(uYTex, clamp(sampleCoord + vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
-                    float yW = texture2D(uYTex, clamp(sampleCoord - vec2(yTexel.x, 0.0), vec2(0.001), vec2(0.999))).r;
-                    float yAvg = (yN + yS + yE + yW) * 0.25;
-                    float yDetail = clamp(rawYuv.x - yAvg, -0.22, 0.22);
-                    rawYuv.x = clamp(rawYuv.x + yDetail * uEditSharpness * 1.8, 0.0, 1.0);
+                    vec2 uvMin = vec2(0.001);
+                    vec2 uvMax = vec2(0.999);
+                    float rangeScale = (uColorRangeLimited == 1) ? (219.0 / 255.0) : 1.0;
+
+                    // Stage 1: Edge-preserving joint-bilateral Noise Reduction (luma + chroma)
+                    // Runs before sharpening so detail boost enhances clean signal, not grain.
+                    if (uEditNoiseReduction > 0.005) {
+                        float nr = clamp(uEditNoiseReduction, 0.0, 1.0);
+                        vec2 nrStep = yTexel * (1.0 + nr * 1.25);
+                        vec2 nrDiag = nrStep * 0.92;
+                        float sigL = (0.022 + nr * 0.135) * rangeScale;
+                        float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
+                        float nrStrength = clamp(0.18 + nr * 0.82, 0.0, 1.0);
+
+                        float cY = rawYuv.x;
+                        vec2 nUv0 = clamp(sampleCoord + vec2(nrStep.x, 0.0), uvMin, uvMax);
+                        vec2 nUv1 = clamp(sampleCoord - vec2(nrStep.x, 0.0), uvMin, uvMax);
+                        vec2 nUv2 = clamp(sampleCoord + vec2(0.0, nrStep.y), uvMin, uvMax);
+                        vec2 nUv3 = clamp(sampleCoord - vec2(0.0, nrStep.y), uvMin, uvMax);
+                        vec2 nUv4 = clamp(sampleCoord + vec2(nrDiag.x, nrDiag.y), uvMin, uvMax);
+                        vec2 nUv5 = clamp(sampleCoord + vec2(-nrDiag.x, nrDiag.y), uvMin, uvMax);
+                        vec2 nUv6 = clamp(sampleCoord + vec2(nrDiag.x, -nrDiag.y), uvMin, uvMax);
+                        vec2 nUv7 = clamp(sampleCoord + vec2(-nrDiag.x, -nrDiag.y), uvMin, uvMax);
+
+                        float y0 = texture2D(uYTex, nUv0).r;
+                        float y1 = texture2D(uYTex, nUv1).r;
+                        float y2 = texture2D(uYTex, nUv2).r;
+                        float y3 = texture2D(uYTex, nUv3).r;
+                        float y4 = texture2D(uYTex, nUv4).r;
+                        float y5 = texture2D(uYTex, nUv5).r;
+                        float y6 = texture2D(uYTex, nUv6).r;
+                        float y7 = texture2D(uYTex, nUv7).r;
+
+                        float d0 = y0 - cY; float w0 = exp(d0 * d0 * negInv2L);
+                        float d1 = y1 - cY; float w1 = exp(d1 * d1 * negInv2L);
+                        float d2 = y2 - cY; float w2 = exp(d2 * d2 * negInv2L);
+                        float d3 = y3 - cY; float w3 = exp(d3 * d3 * negInv2L);
+                        float d4 = y4 - cY; float w4 = 0.72 * exp(d4 * d4 * negInv2L);
+                        float d5 = y5 - cY; float w5 = 0.72 * exp(d5 * d5 * negInv2L);
+                        float d6 = y6 - cY; float w6 = 0.72 * exp(d6 * d6 * negInv2L);
+                        float d7 = y7 - cY; float w7 = 0.72 * exp(d7 * d7 * negInv2L);
+
+                        float ySum = cY + y0 * w0 + y1 * w1 + y2 * w2 + y3 * w3 + y4 * w4 + y5 * w5 + y6 * w6 + y7 * w7;
+                        float wSum = 1.0 + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
+                        rawYuv.x = mix(cY, ySum / wSum, nrStrength);
+
+                        // Joint-bilateral chroma denoising across a wider radius removes
+                        // red/green/purple blotches without bleeding color across edges.
+                        vec2 cUv = rawYuv.yz;
+                        vec2 chStep = yTexel * (2.2 + nr * 2.8);
+                        vec2 chDiag = chStep * 0.85;
+                        float sigCL = (0.028 + nr * 0.11) * rangeScale;
+                        float sigCC = (0.032 + nr * 0.14) * rangeScale;
+                        float negInv2CL = -0.5 / max(sigCL * sigCL, 0.00001);
+                        float negInv2CC = -0.5 / max(sigCC * sigCC, 0.00001);
+                        float chStrength = clamp(0.28 + nr * 0.72, 0.0, 1.0);
+
+                        vec3 s0 = sampleYuvRawF(clamp(sampleCoord + vec2(chStep.x, 0.0), uvMin, uvMax));
+                        vec3 s1 = sampleYuvRawF(clamp(sampleCoord - vec2(chStep.x, 0.0), uvMin, uvMax));
+                        vec3 s2 = sampleYuvRawF(clamp(sampleCoord + vec2(0.0, chStep.y), uvMin, uvMax));
+                        vec3 s3 = sampleYuvRawF(clamp(sampleCoord - vec2(0.0, chStep.y), uvMin, uvMax));
+                        vec3 s4 = sampleYuvRawF(clamp(sampleCoord + vec2(chDiag.x, chDiag.y), uvMin, uvMax));
+                        vec3 s5 = sampleYuvRawF(clamp(sampleCoord + vec2(-chDiag.x, chDiag.y), uvMin, uvMax));
+                        vec3 s6 = sampleYuvRawF(clamp(sampleCoord + vec2(chDiag.x, -chDiag.y), uvMin, uvMax));
+                        vec3 s7 = sampleYuvRawF(clamp(sampleCoord + vec2(-chDiag.x, -chDiag.y), uvMin, uvMax));
+
+                        float dl0 = s0.x - cY; vec2 dc0 = s0.yz - cUv; float cw0 = exp(dl0 * dl0 * negInv2CL + dot(dc0, dc0) * negInv2CC);
+                        float dl1 = s1.x - cY; vec2 dc1 = s1.yz - cUv; float cw1 = exp(dl1 * dl1 * negInv2CL + dot(dc1, dc1) * negInv2CC);
+                        float dl2 = s2.x - cY; vec2 dc2 = s2.yz - cUv; float cw2 = exp(dl2 * dl2 * negInv2CL + dot(dc2, dc2) * negInv2CC);
+                        float dl3 = s3.x - cY; vec2 dc3 = s3.yz - cUv; float cw3 = exp(dl3 * dl3 * negInv2CL + dot(dc3, dc3) * negInv2CC);
+                        float dl4 = s4.x - cY; vec2 dc4 = s4.yz - cUv; float cw4 = 0.72 * exp(dl4 * dl4 * negInv2CL + dot(dc4, dc4) * negInv2CC);
+                        float dl5 = s5.x - cY; vec2 dc5 = s5.yz - cUv; float cw5 = 0.72 * exp(dl5 * dl5 * negInv2CL + dot(dc5, dc5) * negInv2CC);
+                        float dl6 = s6.x - cY; vec2 dc6 = s6.yz - cUv; float cw6 = 0.72 * exp(dl6 * dl6 * negInv2CL + dot(dc6, dc6) * negInv2CC);
+                        float dl7 = s7.x - cY; vec2 dc7 = s7.yz - cUv; float cw7 = 0.72 * exp(dl7 * dl7 * negInv2CL + dot(dc7, dc7) * negInv2CC);
+
+                        vec2 uvSum = cUv + s0.yz * cw0 + s1.yz * cw1 + s2.yz * cw2 + s3.yz * cw3 +
+                            s4.yz * cw4 + s5.yz * cw5 + s6.yz * cw6 + s7.yz * cw7;
+                        float cwSum = 1.0 + cw0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7;
+                        rawYuv.yz = mix(cUv, uvSum / cwSum, chStrength);
+                    }
+
+                    // Stage 2: Dual-radius anti-halo adaptive Sharpness (luma only)
+                    if (uEditSharpness > 0.005) {
+                        vec2 shCard = yTexel * 1.25;
+                        vec2 shDiag = yTexel * 1.65;
+                        float yN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, shCard.y), uvMin, uvMax)).r;
+                        float yS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, shCard.y), uvMin, uvMax)).r;
+                        float yE = texture2D(uYTex, clamp(sampleCoord + vec2(shCard.x, 0.0), uvMin, uvMax)).r;
+                        float yW = texture2D(uYTex, clamp(sampleCoord - vec2(shCard.x, 0.0), uvMin, uvMax)).r;
+                        float yNE = texture2D(uYTex, clamp(sampleCoord + vec2(shDiag.x, shDiag.y), uvMin, uvMax)).r;
+                        float yNW = texture2D(uYTex, clamp(sampleCoord + vec2(-shDiag.x, shDiag.y), uvMin, uvMax)).r;
+                        float ySE = texture2D(uYTex, clamp(sampleCoord + vec2(shDiag.x, -shDiag.y), uvMin, uvMax)).r;
+                        float ySW = texture2D(uYTex, clamp(sampleCoord + vec2(-shDiag.x, -shDiag.y), uvMin, uvMax)).r;
+                        float yAvg = ((yN + yS + yE + yW) * 1.35 + (yNE + yNW + ySE + ySW) * 0.65) * 0.125;
+                        float yMin = min(rawYuv.x, min(min(min(yN, yS), min(yE, yW)), min(min(yNE, yNW), min(ySE, ySW))));
+                        float yMax = max(rawYuv.x, max(max(max(yN, yS), max(yE, yW)), max(max(yNE, yNW), max(ySE, ySW))));
+                        rawYuv.x = resolveAntiHaloSharpen(
+                            rawYuv.x, yAvg, yMin, yMax,
+                            uEditSharpness, uEditNoiseReduction, rangeScale
+                        );
+                    }
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
                 if (uEditEnabled > 0.5) {
@@ -4542,15 +4682,89 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 if (uEditEnabled > 0.5) {
+                    vec2 uvMinB = vec2(0.001);
+                    vec2 uvMaxB = vec2(0.999);
+                    vec3 lumaWB = vec3(0.2126, 0.7152, 0.0722);
+
+                    // Stage 1: Edge-preserving joint-bilateral Noise Reduction (luma + chroma)
+                    if (uEditNoiseReduction > 0.005) {
+                        float nr = clamp(uEditNoiseReduction, 0.0, 1.0);
+                        vec2 nrStep = uTexelSize * (1.0 + nr * 1.25);
+                        vec2 nrDiag = nrStep * 0.92;
+                        float sigL = 0.022 + nr * 0.135;
+                        float sigC = 0.032 + nr * 0.14;
+                        float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
+                        float negInv2C = -0.5 / max(sigC * sigC, 0.00001);
+                        float lumaStrength = clamp(0.18 + nr * 0.82, 0.0, 1.0);
+                        float chromaStrength = clamp(0.28 + nr * 0.72, 0.0, 1.0);
+
+                        float cL = dot(workRgb, lumaWB);
+                        vec3 cCh = workRgb - vec3(cL);
+
+                        vec3 c0 = texture2D(uTex, clamp(vTexCoord + vec2(nrStep.x, 0.0), uvMinB, uvMaxB)).rgb;
+                        vec3 c1 = texture2D(uTex, clamp(vTexCoord - vec2(nrStep.x, 0.0), uvMinB, uvMaxB)).rgb;
+                        vec3 c2 = texture2D(uTex, clamp(vTexCoord + vec2(0.0, nrStep.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c3 = texture2D(uTex, clamp(vTexCoord - vec2(0.0, nrStep.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c4 = texture2D(uTex, clamp(vTexCoord + vec2(nrDiag.x, nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c5 = texture2D(uTex, clamp(vTexCoord + vec2(-nrDiag.x, nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c6 = texture2D(uTex, clamp(vTexCoord + vec2(nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c7 = texture2D(uTex, clamp(vTexCoord + vec2(-nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
+
+                        float l0 = dot(c0, lumaWB); float dl0 = l0 - cL; float lw0 = exp(dl0 * dl0 * negInv2L);
+                        float l1 = dot(c1, lumaWB); float dl1 = l1 - cL; float lw1 = exp(dl1 * dl1 * negInv2L);
+                        float l2 = dot(c2, lumaWB); float dl2 = l2 - cL; float lw2 = exp(dl2 * dl2 * negInv2L);
+                        float l3 = dot(c3, lumaWB); float dl3 = l3 - cL; float lw3 = exp(dl3 * dl3 * negInv2L);
+                        float l4 = dot(c4, lumaWB); float dl4 = l4 - cL; float lw4 = 0.72 * exp(dl4 * dl4 * negInv2L);
+                        float l5 = dot(c5, lumaWB); float dl5 = l5 - cL; float lw5 = 0.72 * exp(dl5 * dl5 * negInv2L);
+                        float l6 = dot(c6, lumaWB); float dl6 = l6 - cL; float lw6 = 0.72 * exp(dl6 * dl6 * negInv2L);
+                        float l7 = dot(c7, lumaWB); float dl7 = l7 - cL; float lw7 = 0.72 * exp(dl7 * dl7 * negInv2L);
+
+                        float denL = mix(
+                            cL,
+                            (cL + l0 * lw0 + l1 * lw1 + l2 * lw2 + l3 * lw3 + l4 * lw4 + l5 * lw5 + l6 * lw6 + l7 * lw7) /
+                                (1.0 + lw0 + lw1 + lw2 + lw3 + lw4 + lw5 + lw6 + lw7),
+                            lumaStrength
+                        );
+
+                        vec3 dch0 = (c0 - vec3(l0)) - cCh; float cw0 = lw0 * exp(dot(dch0, dch0) * negInv2C);
+                        vec3 dch1 = (c1 - vec3(l1)) - cCh; float cw1 = lw1 * exp(dot(dch1, dch1) * negInv2C);
+                        vec3 dch2 = (c2 - vec3(l2)) - cCh; float cw2 = lw2 * exp(dot(dch2, dch2) * negInv2C);
+                        vec3 dch3 = (c3 - vec3(l3)) - cCh; float cw3 = lw3 * exp(dot(dch3, dch3) * negInv2C);
+                        vec3 dch4 = (c4 - vec3(l4)) - cCh; float cw4 = lw4 * exp(dot(dch4, dch4) * negInv2C);
+                        vec3 dch5 = (c5 - vec3(l5)) - cCh; float cw5 = lw5 * exp(dot(dch5, dch5) * negInv2C);
+                        vec3 dch6 = (c6 - vec3(l6)) - cCh; float cw6 = lw6 * exp(dot(dch6, dch6) * negInv2C);
+                        vec3 dch7 = (c7 - vec3(l7)) - cCh; float cw7 = lw7 * exp(dot(dch7, dch7) * negInv2C);
+
+                        vec3 chAvg = (cCh + (c0 - vec3(l0)) * cw0 + (c1 - vec3(l1)) * cw1 +
+                            (c2 - vec3(l2)) * cw2 + (c3 - vec3(l3)) * cw3 +
+                            (c4 - vec3(l4)) * cw4 + (c5 - vec3(l5)) * cw5 +
+                            (c6 - vec3(l6)) * cw6 + (c7 - vec3(l7)) * cw7) /
+                            (1.0 + cw0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7);
+                        vec3 denCh = mix(cCh, chAvg, chromaStrength);
+                        workRgb = clamp(vec3(denL) + denCh, 0.0, 1.0);
+                    }
+
+                    // Stage 2: Dual-radius anti-halo adaptive Sharpness (luma only)
                     if (uEditSharpness > 0.005) {
-                        vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
-                        float cL = dot(workRgb, lumaW);
-                        float nL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, uTexelSize.y), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float sL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, uTexelSize.y), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float eL = dot(texture2D(uTex, clamp(vTexCoord + vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float wL = dot(texture2D(uTex, clamp(vTexCoord - vec2(uTexelSize.x, 0.0), vec2(0.001), vec2(0.999))).rgb, lumaW);
-                        float detail = clamp(cL - (nL + sL + eL + wL) * 0.25, -0.22, 0.22);
-                        workRgb = clamp(workRgb + vec3(detail * uEditSharpness * 1.8), 0.0, 1.0);
+                        vec2 shCard = uTexelSize * 1.25;
+                        vec2 shDiag = uTexelSize * 1.65;
+                        float cL = dot(workRgb, lumaWB);
+                        float nL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float sL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float eL = dot(texture2D(uTex, clamp(vTexCoord + vec2(shCard.x, 0.0), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float wL = dot(texture2D(uTex, clamp(vTexCoord - vec2(shCard.x, 0.0), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float neL = dot(texture2D(uTex, clamp(vTexCoord + vec2(shDiag.x, shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float nwL = dot(texture2D(uTex, clamp(vTexCoord + vec2(-shDiag.x, shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float seL = dot(texture2D(uTex, clamp(vTexCoord + vec2(shDiag.x, -shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float swL = dot(texture2D(uTex, clamp(vTexCoord + vec2(-shDiag.x, -shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float avgL = ((nL + sL + eL + wL) * 1.35 + (neL + nwL + seL + swL) * 0.65) * 0.125;
+                        float minL = min(cL, min(min(min(nL, sL), min(eL, wL)), min(min(neL, nwL), min(seL, swL))));
+                        float maxL = max(cL, max(max(max(nL, sL), max(eL, wL)), max(max(neL, nwL), max(seL, swL))));
+                        float sharpL = resolveAntiHaloSharpen(
+                            cL, avgL, minL, maxL,
+                            uEditSharpness, uEditNoiseReduction, 1.0
+                        );
+                        workRgb = clamp(workRgb + vec3(sharpL - cL), 0.0, 1.0);
                     }
                     workRgb = applyVideoEdit(workRgb);
                 }

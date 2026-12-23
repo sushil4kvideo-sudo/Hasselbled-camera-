@@ -169,8 +169,13 @@
     <string name="video_edit_param_tonality">Tonality</string>
     <string name="video_edit_param_shadows">Shadow</string>
     <string name="video_edit_param_sharpness">Sharpness</string>
+    <string name="video_edit_param_noise_reduction">Noise Reduction</string>
     <string name="video_edit_param_highlights">Highlights</string>
     <string name="video_edit_param_saturation">Saturation</string>
     <string name="video_edit_param_warmth">Warmth</string>
+    <string name="settings_video_sharpness">Video sharpness</string>
+    <string name="settings_video_sharpness_desc">Enhance edge detail in live preview and recorded video without halos.</string>
+    <string name="settings_video_noise_reduction">Video noise reduction</string>
+    <string name="settings_video_noise_reduction_desc">Reduce luminance and chroma noise while preserving fine textures and edges.</string>
 </resources>
 

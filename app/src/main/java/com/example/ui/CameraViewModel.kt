@@ -895,6 +895,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resetSettingsDefaults() {
+        videoEditUserModifiedSinceLaunch = false
         viewModelScope.launch {
             settingsRepo.resetDefaults()
             showToast("Settings restored to defaults")

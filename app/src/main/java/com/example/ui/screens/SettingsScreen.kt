@@ -40,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,6 +66,8 @@ import androidx.compose.ui.window.Dialog
 import com.example.R
 import com.example.camera.AiZoomDiagnostics
 import com.example.camera.AiZoomModelStatus
+import com.example.camera.VideoEditParam
+import com.example.camera.VideoEditParams
 import com.example.data.CameraSettings
 import com.example.data.CompositionGrid
 import com.example.data.PhotoFormat
@@ -116,6 +119,8 @@ fun SettingsScreen(
     onClearLearnedAiExposures: () -> Unit = {},
     aiZoomDiagnostics: AiZoomDiagnostics = AiZoomDiagnostics(),
     onWarmUpAiZoom: () -> Unit = {},
+    videoEdit: VideoEditParams = VideoEditParams.NEUTRAL,
+    onVideoEditParamChange: (VideoEditParam, Float) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -350,6 +355,32 @@ fun SettingsScreen(
                                 onUpdateSettings { it.copy(instantLensSwitchEnabled = v) }
                             },
                             testTag = "setting_instant_lens_switch"
+                        )
+                        SettingsDivider()
+                        SettingsVideoLevelRow(
+                            title = stringResource(R.string.settings_video_sharpness),
+                            subtitle = stringResource(R.string.settings_video_sharpness_desc),
+                            value = videoEdit.sharpness,
+                            onValueChange = { value ->
+                                onVideoEditParamChange(VideoEditParam.SHARPNESS, value)
+                            },
+                            rowTestTag = "setting_video_sharpness",
+                            sliderTestTag = "setting_video_sharpness_slider",
+                            valueTestTag = "setting_video_sharpness_value",
+                            resetTestTag = "setting_video_sharpness_reset"
+                        )
+                        SettingsDivider()
+                        SettingsVideoLevelRow(
+                            title = stringResource(R.string.settings_video_noise_reduction),
+                            subtitle = stringResource(R.string.settings_video_noise_reduction_desc),
+                            value = videoEdit.noiseReduction,
+                            onValueChange = { value ->
+                                onVideoEditParamChange(VideoEditParam.NOISE_REDUCTION, value)
+                            },
+                            rowTestTag = "setting_video_noise_reduction",
+                            sliderTestTag = "setting_video_noise_reduction_slider",
+                            valueTestTag = "setting_video_noise_reduction_value",
+                            resetTestTag = "setting_video_noise_reduction_reset"
                         )
                     }
                 }
@@ -882,6 +913,110 @@ private fun SettingsUiSizeRow(
                 }
             )
             Text("150%", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+        }
+    }
+}
+
+@Composable
+private fun SettingsVideoLevelRow(
+    title: String,
+    subtitle: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    rowTestTag: String,
+    sliderTestTag: String,
+    valueTestTag: String,
+    resetTestTag: String
+) {
+    val clamped = value.coerceIn(0f, 1f)
+    val displayLevel = (clamped * 100f).roundToInt().coerceIn(0, 100)
+    val isActive = displayLevel > 0
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+            .testTag(rowTestTag)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = title,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 16.sp,
+                    color = PrimaryWhite
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.sp,
+                    color = MutedGrey
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isActive) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .background(Color(0xFF242428))
+                            .clickable { onValueChange(0f) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag(resetTestTag),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Reset",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            color = MutedGrey
+                        )
+                    }
+                }
+                Text(
+                    text = "$displayLevel",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    color = if (isActive) AccentOrange else PrimaryWhite,
+                    modifier = Modifier.testTag(valueTestTag)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Slider(
+            value = clamped,
+            onValueChange = { next -> onValueChange(next.coerceIn(0f, 1f)) },
+            valueRange = 0f..1f,
+            colors = SliderDefaults.colors(
+                thumbColor = PrimaryWhite,
+                activeTrackColor = AccentOrange,
+                inactiveTrackColor = ToggleOffTrack
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(sliderTestTag)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("0", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+            Text("50", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+            Text("100", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
         }
     }
 }
