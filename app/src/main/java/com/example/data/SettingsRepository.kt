@@ -14,6 +14,7 @@ import com.example.camera.LutRepository
 import com.example.camera.MasterControlMode
 import com.example.camera.MasterFormat
 import com.example.camera.MasterStyleRegistry
+import com.example.camera.VideoEditParams
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -63,6 +64,14 @@ class SettingsRepository(private val context: Context) {
         val AI_AUTO_EXPOSURE_ENABLED = booleanPreferencesKey("ai_auto_exposure_enabled")
         val AI_ZOOM_ENHANCE_ENABLED = booleanPreferencesKey("ai_zoom_enhance_enabled")
         val AI_EXPOSURE_PROFILES_V1 = stringPreferencesKey("ai_exposure_profiles_v1")
+        val VIDEO_EDIT_CONTRAST = floatPreferencesKey("video_edit_contrast")
+        val VIDEO_EDIT_SHADOW_CONTRAST = floatPreferencesKey("video_edit_shadow_contrast")
+        val VIDEO_EDIT_TONALITY = floatPreferencesKey("video_edit_tonality")
+        val VIDEO_EDIT_SHADOWS = floatPreferencesKey("video_edit_shadows")
+        val VIDEO_EDIT_SHARPNESS = floatPreferencesKey("video_edit_sharpness")
+        val VIDEO_EDIT_HIGHLIGHTS = floatPreferencesKey("video_edit_highlights")
+        val VIDEO_EDIT_SATURATION = floatPreferencesKey("video_edit_saturation")
+        val VIDEO_EDIT_WARMTH = floatPreferencesKey("video_edit_warmth")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data
@@ -124,6 +133,38 @@ class SettingsRepository(private val context: Context) {
             aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false,
             aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false
         )
+    }
+
+    /**
+     * Video Edit adjustments are persisted independently from the screen lifecycle.
+     * Missing keys use the screenshot-matched default preset on existing installs.
+     */
+    val videoEditFlow: Flow<VideoEditParams> = context.cameraSettingsDataStore.data
+        .map { prefs ->
+            val defaults = VideoEditParams.DEFAULT
+            VideoEditParams(
+                contrast = (prefs[Keys.VIDEO_EDIT_CONTRAST] ?: defaults.contrast).coerceIn(-1f, 1f),
+                shadowContrast = (prefs[Keys.VIDEO_EDIT_SHADOW_CONTRAST] ?: defaults.shadowContrast).coerceIn(-1f, 1f),
+                tonality = (prefs[Keys.VIDEO_EDIT_TONALITY] ?: defaults.tonality).coerceIn(-1f, 1f),
+                shadows = (prefs[Keys.VIDEO_EDIT_SHADOWS] ?: defaults.shadows).coerceIn(-1f, 1f),
+                sharpness = (prefs[Keys.VIDEO_EDIT_SHARPNESS] ?: defaults.sharpness).coerceIn(0f, 1f),
+                highlights = (prefs[Keys.VIDEO_EDIT_HIGHLIGHTS] ?: defaults.highlights).coerceIn(-1f, 1f),
+                saturation = (prefs[Keys.VIDEO_EDIT_SATURATION] ?: defaults.saturation).coerceIn(-1f, 1f),
+                warmth = (prefs[Keys.VIDEO_EDIT_WARMTH] ?: defaults.warmth).coerceIn(-1f, 1f)
+            )
+        }
+
+    suspend fun saveVideoEditParams(params: VideoEditParams) {
+        context.cameraSettingsDataStore.edit { prefs ->
+            prefs[Keys.VIDEO_EDIT_CONTRAST] = params.contrast.coerceIn(-1f, 1f)
+            prefs[Keys.VIDEO_EDIT_SHADOW_CONTRAST] = params.shadowContrast.coerceIn(-1f, 1f)
+            prefs[Keys.VIDEO_EDIT_TONALITY] = params.tonality.coerceIn(-1f, 1f)
+            prefs[Keys.VIDEO_EDIT_SHADOWS] = params.shadows.coerceIn(-1f, 1f)
+            prefs[Keys.VIDEO_EDIT_SHARPNESS] = params.sharpness.coerceIn(0f, 1f)
+            prefs[Keys.VIDEO_EDIT_HIGHLIGHTS] = params.highlights.coerceIn(-1f, 1f)
+            prefs[Keys.VIDEO_EDIT_SATURATION] = params.saturation.coerceIn(-1f, 1f)
+            prefs[Keys.VIDEO_EDIT_WARMTH] = params.warmth.coerceIn(-1f, 1f)
+        }
     }
 
     val aiExposureProfilesFlow: Flow<String> = context.cameraSettingsDataStore.data
