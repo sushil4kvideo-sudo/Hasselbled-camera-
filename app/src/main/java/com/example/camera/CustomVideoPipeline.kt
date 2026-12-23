@@ -1614,7 +1614,12 @@ class CustomVideoPipeline(private val context: Context) {
      * Submits a real native Camera2 YUV_420_888 [Image] from [android.media.ImageReader].
      * ALWAYS closes [image] in a `finally` block so ImageReader buffers never stall or leak.
      */
-    fun submitYuvImage(image: Image, rotationDegrees: Int, exposureTimeNs: Long = 0L) {
+    fun submitYuvImage(
+        image: Image,
+        rotationDegrees: Int,
+        exposureTimeNs: Long = 0L,
+        rollingShutterSkewNs: Long = 0L
+    ) {
         try {
             if (!isRecording.get() || isStopping.get() || !glReady.get()) return
             if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
@@ -1684,6 +1689,7 @@ class CustomVideoPipeline(private val context: Context) {
                 rotationDegrees = rotationDegrees,
                 realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos(),
                 exposureTimeNs = exposureTimeNs,
+                rollingShutterSkewNs = rollingShutterSkewNs,
                 colorMatrixMode = frameColorMatrixMode,
                 colorRangeLimited = frameColorRangeLimited
             )
@@ -1705,6 +1711,7 @@ class CustomVideoPipeline(private val context: Context) {
         rotationDegrees: Int,
         realtimeAtIngestNs: Long,
         exposureTimeNs: Long = 0L,
+        rollingShutterSkewNs: Long = 0L,
         colorMatrixMode: Int = 0,
         colorRangeLimited: Int = 0
     ) {
@@ -1712,7 +1719,8 @@ class CustomVideoPipeline(private val context: Context) {
         val mappedMotionTimestampNs = eisClockSync.mapToMotionTimestampNs(
             imageTimestampNs = timestampNs,
             realtimeAtIngestNs = realtimeAtIngestNs,
-            exposureTimeNs = exposureTimeNs
+            exposureTimeNs = exposureTimeNs,
+            rollingShutterSkewNs = rollingShutterSkewNs
         )
         val uvW = cropW / 2
         val uvH = cropH / 2

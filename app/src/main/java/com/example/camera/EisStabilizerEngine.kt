@@ -86,6 +86,7 @@ internal class EisClockSynchronizer(
     private val lock = Any()
     private var unknownEpochOffsetNs: Long? = null
     private var minLatencyAnchorNs: Long = Long.MAX_VALUE
+    private var lastRawImageTimestampNs: Long = 0L
     private var framesSinceReset: Int = 0
 
     val isRealtimeSource: Boolean get() = timestampSourceRealtime
@@ -96,6 +97,7 @@ internal class EisClockSynchronizer(
                 timestampSourceRealtime = isRealtime
                 unknownEpochOffsetNs = null
                 minLatencyAnchorNs = Long.MAX_VALUE
+                lastRawImageTimestampNs = 0L
                 framesSinceReset = 0
             }
         }
@@ -105,31 +107,49 @@ internal class EisClockSynchronizer(
         synchronized(lock) {
             unknownEpochOffsetNs = null
             minLatencyAnchorNs = Long.MAX_VALUE
+            lastRawImageTimestampNs = 0L
             framesSinceReset = 0
         }
     }
 
     /**
-     * Maps raw camera image timestamp to `elapsedRealtimeNanos()` centered on exposure midpoint.
+     * Maps raw camera image timestamp to `elapsedRealtimeNanos()` centered on exposure midpoint
+     * (and center-row readout midpoint when real Camera2 `SENSOR_ROLLING_SHUTTER_SKEW` is reported).
      *
-     * @return pair `(mappedTimestampNs, rebased)` — callers only need the `Long` overload in hot paths.
+     * Never fabricates readout timing: when [rollingShutterSkewNs] is 0 or unavailable, zero
+     * rolling-shutter shift is applied.
      */
     fun mapToMotionTimestampNs(
         imageTimestampNs: Long,
         realtimeAtIngestNs: Long,
-        exposureTimeNs: Long = 0L
+        exposureTimeNs: Long = 0L,
+        rollingShutterSkewNs: Long = 0L
     ): Long {
         if (imageTimestampNs <= 0L) return realtimeAtIngestNs
         val exposureHalfNs = if (exposureTimeNs in 1L..50_000_000L) exposureTimeNs / 2L else 0L
+        val rollingHalfNs = if (rollingShutterSkewNs in 1L..50_000_000L) rollingShutterSkewNs / 2L else 0L
+        val midpointShiftNs = exposureHalfNs + rollingHalfNs
         synchronized(lock) {
             if (timestampSourceRealtime) {
                 // Verify clock sanity: if a buggy HAL claims REALTIME but uses a totally unrelated
                 // epoch (>5s away from elapsedRealtimeNanos), fall back cleanly to bridged mode.
                 val diff = realtimeAtIngestNs - imageTimestampNs
                 if (diff in -500_000_000L..5_000_000_000L) {
-                    return imageTimestampNs + exposureHalfNs
+                    lastRawImageTimestampNs = max(lastRawImageTimestampNs, imageTimestampNs)
+                    return imageTimestampNs + midpointShiftNs
                 }
             }
+
+            // Ignore out-of-order / duplicate timestamps for latency-envelope estimation so a stale
+            // frame cannot corrupt the clock offset bridge.
+            val prevRaw = lastRawImageTimestampNs
+            val isStaleRaw = prevRaw > 0L && imageTimestampNs <= prevRaw &&
+                (prevRaw - imageTimestampNs) < 250_000_000L
+            if (isStaleRaw) {
+                val offset = unknownEpochOffsetNs ?: (realtimeAtIngestNs - imageTimestampNs)
+                return imageTimestampNs + offset + midpointShiftNs
+            }
+            lastRawImageTimestampNs = imageTimestampNs
 
             val candidateOffset = realtimeAtIngestNs - imageTimestampNs
             val currentOffset = unknownEpochOffsetNs
@@ -157,7 +177,7 @@ internal class EisClockSynchronizer(
                 effective
             }
             unknownEpochOffsetNs = chosenOffset
-            return imageTimestampNs + chosenOffset + exposureHalfNs
+            return imageTimestampNs + chosenOffset + midpointShiftNs
         }
     }
 }
@@ -191,6 +211,10 @@ internal class EisStabilizerEngine {
     private var currentCropZoom = 1.0f
 
     private var lastTimestampNs = 0L
+    private var lastSeenTimestampNs = 0L
+    private var heldDurationSec = 0.0
+    private var stationaryDurationSec = 0.0
+    private var recoveryBlendRemainingSec = 0.0
     private var hasValidMotion = false
 
     // Scratch array for zero-alloc interval integration: [rx, ry, rz]
@@ -213,6 +237,10 @@ internal class EisStabilizerEngine {
         lastRollRad = 0f
         currentCropZoom = 1.0f
         lastTimestampNs = 0L
+        lastSeenTimestampNs = 0L
+        heldDurationSec = 0.0
+        stationaryDurationSec = 0.0
+        recoveryBlendRemainingSec = 0.0
         hasValidMotion = false
         integratedFrames = 0L
         heldFrames = 0L
@@ -238,6 +266,10 @@ internal class EisStabilizerEngine {
         currentCropZoom += (1.0f - currentCropZoom) * 0.35f
         hasValidMotion = false
         lastTimestampNs = 0L
+        lastSeenTimestampNs = 0L
+        heldDurationSec = 0.0
+        stationaryDurationSec = 0.0
+        recoveryBlendRemainingSec = 0.0
         qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
         sqw = 1.0; sqx = 0.0; sqy = 0.0; sqz = 0.0
 
@@ -270,51 +302,111 @@ internal class EisStabilizerEngine {
             .coerceAtLeast(1f)
 
         val prevNs = lastTimestampNs
-        if (prevNs <= 0L || motionTimestampNs <= prevNs) {
+        if (prevNs <= 0L) {
             lastTimestampNs = motionTimestampNs
+            lastSeenTimestampNs = motionTimestampNs
             // First frame: stay smoothly at current crop/offset without jumping.
-            return applyHeldTransform(w, h, config, rampTowardBaseCrop = false)
+            return applyHeldTransform(
+                w, h, config,
+                stepDtSec = 0.0,
+                rampTowardBaseCrop = false,
+                advanceHold = false
+            )
+        }
+        if (motionTimestampNs <= prevNs) {
+            // Non-monotonic or duplicate timestamp: never move lastTimestampNs backward
+            // (prevents double-integrating the same gyro interval on the next frame).
+            return applyHeldTransform(
+                w, h, config,
+                stepDtSec = 0.0,
+                rampTowardBaseCrop = hasValidMotion,
+                advanceHold = false
+            )
+        }
+
+        val prevSeenNs = lastSeenTimestampNs
+        val stepDtSec = if (prevSeenNs > 0L && motionTimestampNs > prevSeenNs) {
+            ((motionTimestampNs - prevSeenNs) / 1_000_000_000.0).coerceIn(0.001, 0.25)
+        } else {
+            0.0
+        }
+        if (motionTimestampNs > prevSeenNs) {
+            lastSeenTimestampNs = motionTimestampNs
         }
 
         val dtNs = motionTimestampNs - prevNs
         lastFrameGapMs = dtNs / 1_000_000f
         if (dtNs > config.maxFrameDeltaNs) {
-            // Long pause/stall: reset orientation accumulator gently, decay offset smoothly.
+            // Long pause/stall: reset orientation accumulator gently, decay offset smoothly,
+            // and arm a brief recovery blend so resuming motion never snaps.
             lastTimestampNs = motionTimestampNs
             qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
             sqw = 1.0; sqx = 0.0; sqy = 0.0; sqz = 0.0
-            return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
+            stationaryDurationSec = 0.0
+            if (hasValidMotion) {
+                recoveryBlendRemainingSec = RECOVERY_BLEND_DURATION_SEC
+            }
+            return applyHeldTransform(
+                w, h, config,
+                stepDtSec = stepDtSec,
+                rampTowardBaseCrop = hasValidMotion,
+                advanceHold = true,
+                forceDecay = true
+            )
         }
 
         deltaAngleScratch[0] = 0.0
         deltaAngleScratch[1] = 0.0
         deltaAngleScratch[2] = 0.0
         val ok = integrateFn(prevNs, motionTimestampNs, deltaAngleScratch)
-        lastTimestampNs = motionTimestampNs
 
         if (!ok) {
-            // Brief delayed gyro batch or dropped sensor sample: HOLD & gently decay
-            // instead of snapping offset to (0,0) and pumping zoom 1.08x <-> 1.00x!
-            return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
+            // Brief delayed gyro batch or dropped sensor sample: keep lastTimestampNs anchored
+            // at prevNs so delayed SensorHub samples integrate without losing motion, and hold
+            // steady before applying time-based synchronized decay.
+            return applyHeldTransform(
+                w, h, config,
+                stepDtSec = stepDtSec,
+                rampTowardBaseCrop = hasValidMotion,
+                advanceHold = true,
+                forceDecay = false
+            )
         }
 
+        lastTimestampNs = motionTimestampNs
         val dtSec = (dtNs / 1_000_000_000.0).coerceIn(0.001, 0.25)
         var rx = deltaAngleScratch[0]
         var ry = deltaAngleScratch[1]
         var rz = deltaAngleScratch[2]
         if (!rx.isFinite() || !ry.isFinite() || !rz.isFinite()) {
-            return applyHeldTransform(w, h, config, rampTowardBaseCrop = hasValidMotion)
+            return applyHeldTransform(
+                w, h, config,
+                stepDtSec = stepDtSec,
+                rampTowardBaseCrop = hasValidMotion,
+                advanceHold = true,
+                forceDecay = false
+            )
         }
 
+        heldDurationSec = 0.0
         val angMag = sqrt(rx * rx + ry * ry + rz * rz)
         val angSpeedRadPerSec = angMag / dtSec
 
-        // Suppress tiny sensor thermal bias when camera is stationary.
+        // Suppress tiny sensor thermal bias when camera is stationary using C1 quadratic taper.
         if (angSpeedRadPerSec < config.deadzoneRadPerSec) {
-            val scale = (angSpeedRadPerSec / config.deadzoneRadPerSec.coerceAtLeast(1e-4f)).coerceIn(0.0, 1.0)
+            val t = (angSpeedRadPerSec / config.deadzoneRadPerSec.coerceAtLeast(1e-4f)).coerceIn(0.0, 1.0)
+            val scale = t * t
             rx *= scale
             ry *= scale
             rz *= scale
+        }
+
+        // Track sustained stillness so pans settle crisply after stopping without rubber-band drift,
+        // while keeping full walking lock during active motion.
+        if (angSpeedRadPerSec < STATIONARY_SETTLE_SPEED_RAD_PER_SEC) {
+            stationaryDurationSec = (stationaryDurationSec + dtSec).coerceAtMost(10.0)
+        } else {
+            stationaryDurationSec = 0.0
         }
 
         // Integrate incremental rotation vector into current unit quaternion: q_curr = q_curr * exp(r)
@@ -323,9 +415,15 @@ internal class EisStabilizerEngine {
         // Compute angular deviation between current pose and smoothed pose to adapt pan speed.
         val errAngle = quaternionAngleBetween(sqw, sqx, sqy, sqz, qw, qx, qy, qz)
         // Small tremor/walking bob (< ~2.1 deg) stays firmly locked; larger intentional pan (> ~7.5 deg)
-        // smoothly accelerates follow speed so the stabilizer never rams into the crop border.
-        val panT = ((errAngle - 0.036) / 0.095).coerceIn(0.0, 1.0)
-        val tau = config.panFollowTauSec + (config.fastPanTauSec - config.panFollowTauSec) * panT
+        // smoothly accelerates follow speed using a C1 smoothstep curve so there is no kink or rail hit.
+        val panU = ((errAngle - 0.036) / 0.095).coerceIn(0.0, 1.0)
+        val panT = panU * panU * (3.0 - 2.0 * panU)
+        val baseTau = config.panFollowTauSec + (config.fastPanTauSec - config.panFollowTauSec) * panT
+        val settleU = ((stationaryDurationSec - STATIONARY_SETTLE_DELAY_SEC) / STATIONARY_SETTLE_RAMP_SEC)
+            .coerceIn(0.0, 1.0)
+        val settleT = settleU * settleU * (3.0 - 2.0 * settleU)
+        val settleTauTarget = min(baseTau, STATIONARY_SETTLE_TAU_SEC)
+        val tau = baseTau + (settleTauTarget - baseTau) * settleT
         val alpha = (1.0 - kotlin.math.exp(-dtSec / tau.coerceAtLeast(0.02))).coerceIn(0.0, 1.0)
 
         slerpSmoothTowardCurrent(alpha)
@@ -425,22 +523,64 @@ internal class EisStabilizerEngine {
         val safeMarginU = (0.5f - marginU - maxSpanU).coerceAtLeast(0f)
         val safeMarginV = (0.5f - marginV - maxSpanV).coerceAtLeast(0f)
 
-        val rawU = rawShiftPxX / wf
-        val rawV = rawShiftPxY / hf
-        val clampedU = softClamp(rawU, safeMarginU)
-        val clampedV = softClamp(rawV, safeMarginV)
+        // Isotropic radial pixel-space soft-clamp: preserves exact shake-cancellation angle
+        // on diagonal motion while keeping the entire frame strictly inside the safe box.
+        val safePxU = safeMarginU * wf
+        val safePxV = safeMarginV * hf
+        var clampedU: Float
+        var clampedV: Float
+        if (safePxU <= 1e-3f || safePxV <= 1e-3f) {
+            clampedU = 0f
+            clampedV = 0f
+        } else {
+            val rayLimitScale = max(abs(rawShiftPxX) / safePxU, abs(rawShiftPxY) / safePxV)
+            if (rayLimitScale <= 1e-5f) {
+                clampedU = 0f
+                clampedV = 0f
+            } else {
+                val gain = (tanh(rayLimitScale.toDouble()) / rayLimitScale.toDouble()).toFloat()
+                clampedU = (rawShiftPxX * gain) / wf
+                clampedV = (rawShiftPxY * gain) / hf
+            }
+        }
+
+        // Smoothly blend back from a decayed gap or long stall so valid gyro return never snaps.
+        var appliedRollRad = rawRollRad
+        if (recoveryBlendRemainingSec > 0.0) {
+            val blendAlpha = (1.0 - kotlin.math.exp(-dtSec / RECOVERY_BLEND_TAU_SEC)).toFloat()
+                .coerceIn(0f, 1f)
+            appliedRollRad = (lastRollRad + (rawRollRad - lastRollRad) * blendAlpha)
+                .coerceIn(-config.maxRollRadians, config.maxRollRadians)
+            val bAbsCos = abs(cos(appliedRollRad))
+            val bAbsSin = abs(sin(appliedRollRad))
+            val bMinZoomU = (bAbsCos + (hf / wf) * bAbsSin) / (1f - 2f * marginU).coerceAtLeast(0.5f)
+            val bMinZoomV = ((wf / hf) * bAbsSin + bAbsCos) / (1f - 2f * marginV).coerceAtLeast(0.5f)
+            val bMinSafeZoom = max(bMinZoomU, bMinZoomV)
+            if (currentCropZoom < bMinSafeZoom) {
+                currentCropZoom = bMinSafeZoom.coerceAtMost(config.maxCropZoom)
+            }
+            val bMaxSpanU = 0.5f * (bAbsCos + (hf / wf) * bAbsSin) / currentCropZoom.coerceAtLeast(1f)
+            val bMaxSpanV = 0.5f * ((wf / hf) * bAbsSin + bAbsCos) / currentCropZoom.coerceAtLeast(1f)
+            val bSafeMarginU = (0.5f - marginU - bMaxSpanU).coerceAtLeast(0f)
+            val bSafeMarginV = (0.5f - marginV - bMaxSpanV).coerceAtLeast(0f)
+            clampedU = (lastOffsetU + (clampedU - lastOffsetU) * blendAlpha)
+                .coerceIn(-bSafeMarginU, bSafeMarginU)
+            clampedV = (lastOffsetV + (clampedV - lastOffsetV) * blendAlpha)
+                .coerceIn(-bSafeMarginV, bSafeMarginV)
+            recoveryBlendRemainingSec = (recoveryBlendRemainingSec - dtSec).coerceAtLeast(0.0)
+        }
 
         lastOffsetU = clampedU
         lastOffsetV = clampedV
-        lastRollRad = rawRollRad
+        lastRollRad = appliedRollRad
 
         outputTransform.offsetU = clampedU
         outputTransform.offsetV = clampedV
-        outputTransform.cosRoll = cos(rawRollRad)
-        outputTransform.sinRoll = sin(rawRollRad)
+        outputTransform.cosRoll = cos(appliedRollRad)
+        outputTransform.sinRoll = sin(appliedRollRad)
         outputTransform.cropZoom = currentCropZoom
         outputTransform.zoomInv = 1f / currentCropZoom.coerceAtLeast(1f)
-        outputTransform.rollRadians = rawRollRad
+        outputTransform.rollRadians = appliedRollRad
         outputTransform.active = true
         outputTransform.holding = false
         outputTransform.rawCorrectionPxX = clampedU * wf
@@ -452,13 +592,30 @@ internal class EisStabilizerEngine {
         w: Int,
         h: Int,
         config: EisConfig,
-        rampTowardBaseCrop: Boolean
+        stepDtSec: Double,
+        rampTowardBaseCrop: Boolean,
+        advanceHold: Boolean = true,
+        forceDecay: Boolean = false
     ): EisFrameTransform {
         heldFrames++
-        // Decay offset/roll gently instead of hard-resetting to zero on a single missed gyro batch.
-        lastOffsetU *= 0.90f
-        lastOffsetV *= 0.90f
-        lastRollRad *= 0.90f
+        if (advanceHold && stepDtSec > 0.0) {
+            heldDurationSec = (heldDurationSec + stepDtSec).coerceAtMost(10.0)
+        }
+        // Hold steady across brief single-frame jitter; beyond SHORT_HOLD_SEC (or long stall),
+        // decay with a frame-rate-independent time constant AND pull the smoothed quaternion toward
+        // current so output and internal state never diverge on resume.
+        val shouldDecay = stepDtSec > 0.0 && (forceDecay || heldDurationSec > SHORT_HOLD_SEC)
+        if (shouldDecay) {
+            val decay = kotlin.math.exp(-stepDtSec / HOLD_DECAY_TAU_SEC)
+            val decayF = decay.toFloat()
+            lastOffsetU *= decayF
+            lastOffsetV *= decayF
+            lastRollRad *= decayF
+            if (hasValidMotion) {
+                slerpSmoothTowardCurrent(1.0 - decay)
+                recoveryBlendRemainingSec = RECOVERY_BLEND_DURATION_SEC
+            }
+        }
 
         val absCos = abs(cos(lastRollRad))
         val absSin = abs(sin(lastRollRad))
@@ -467,8 +624,11 @@ internal class EisStabilizerEngine {
         val marginU = 2f / wf
         val marginV = 2f / hf
         val targetCrop = if (rampTowardBaseCrop) config.baseCropZoom.coerceIn(1f, config.maxCropZoom) else 1f
-        val rate = if (targetCrop > currentCropZoom) 0.14f else 0.04f
-        currentCropZoom += (targetCrop - currentCropZoom) * rate
+        if (stepDtSec > 0.0) {
+            val cropTau = if (targetCrop > currentCropZoom) 0.09 else 0.55
+            val cropAlpha = (1.0 - kotlin.math.exp(-stepDtSec / cropTau)).toFloat().coerceIn(0f, 1f)
+            currentCropZoom += (targetCrop - currentCropZoom) * cropAlpha
+        }
 
         val maxSpanU = 0.5f * (absCos + (hf / wf) * absSin) / currentCropZoom.coerceAtLeast(1f)
         val maxSpanV = 0.5f * ((wf / hf) * absSin + absCos) / currentCropZoom.coerceAtLeast(1f)
@@ -567,6 +727,15 @@ internal class EisStabilizerEngine {
     }
 
     companion object {
+        private const val SHORT_HOLD_SEC = 0.05
+        private const val HOLD_DECAY_TAU_SEC = 0.35
+        private const val STATIONARY_SETTLE_SPEED_RAD_PER_SEC = 0.015
+        private const val STATIONARY_SETTLE_DELAY_SEC = 0.08
+        private const val STATIONARY_SETTLE_RAMP_SEC = 0.20
+        private const val STATIONARY_SETTLE_TAU_SEC = 0.26
+        private const val RECOVERY_BLEND_DURATION_SEC = 0.16
+        private const val RECOVERY_BLEND_TAU_SEC = 0.05
+
         /**
          * Pure helper verifying whether every corner of the stabilized quad remains strictly
          * inside `[0, 1]^2` for given transform parameters (used by diagnostics & unit tests).

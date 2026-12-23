@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 
 class EisStabilizerEngineTest {
 
@@ -348,5 +350,293 @@ class EisStabilizerEngineTest {
             "tuned EIS must hold walking shake compensation longer than weaker 0.42s baseline",
             strongSumAbsU > weakSumAbsU
         )
+    }
+
+    @Test
+    fun movementFollowedBySuddenStopSettlesCrisplyWithoutRubberBandDrift() {
+        val engine = EisStabilizerEngine()
+        val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
+        var t = 1_000_000_000L
+        engine.update(t, cfg) { _, _, _ -> false }
+
+        // Pan for 0.3s (9 frames at 30fps)
+        var peakU = 0f
+        repeat(9) {
+            t += 33_333_333L
+            val tx = engine.update(t, cfg) { _, _, out ->
+                out[0] = 0.012
+                out[1] = 0.0
+                out[2] = 0.0
+                true
+            }
+            peakU = maxOf(peakU, abs(tx.offsetU))
+        }
+        assertTrue("Expected noticeable pan offset before stop, got $peakU", peakU > 0.02f)
+
+        // Sudden stop: hold still for 1.0s (30 frames) and verify crisp, monotonic settle with zero overshoot.
+        var prevAbsU = peakU
+        var lastTx = engine.outputTransform
+        repeat(30) {
+            t += 33_333_333L
+            lastTx = engine.update(t, cfg) { _, _, _ -> true }
+            val currAbsU = abs(lastTx.offsetU)
+            assertTrue(
+                "Post-stop settle must not rebound/overshoot (prev=$prevAbsU curr=$currAbsU)",
+                currAbsU <= prevAbsU + 1e-5f
+            )
+            prevAbsU = currAbsU
+        }
+        // Under the old constant 0.62s tau, 1.0s still left ~20% residual drift;
+        // stationary settle brings it below 8% within 1.0s without losing walking lock.
+        assertTrue(
+            "Expected crisp post-stop settle (< 8% of peak after 1s), got ${abs(lastTx.offsetU)} vs peak=$peakU",
+            abs(lastTx.offsetU) < peakU * 0.08f
+        )
+        assertEquals("Fixed 1.25x crop must stay bounded", 1.25f, lastTx.cropZoom, 0.02f)
+    }
+
+    @Test
+    fun slowPanHoldsStrongerLockThanFastPanAndDiagonalShakePreservesAngle() {
+        val slowEngine = EisStabilizerEngine()
+        val fastEngine = EisStabilizerEngine()
+        val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
+
+        var t = 1_000_000_000L
+        slowEngine.update(t, cfg) { _, _, _ -> false }
+        fastEngine.update(t, cfg) { _, _, _ -> false }
+
+        // Compare tracking lag ratio (offset / rawAngle) after sustained slow vs fast pan
+        var slowTx = slowEngine.outputTransform
+        var fastTx = fastEngine.outputTransform
+        val slowStep = 0.002 // ~3.4 deg/s
+        val fastStep = 0.020 // ~34 deg/s
+        repeat(18) {
+            t += 33_333_333L
+            slowTx = slowEngine.update(t, cfg) { _, _, out -> out[0] = slowStep; true }
+            fastTx = fastEngine.update(t, cfg) { _, _, out -> out[0] = fastStep; true }
+        }
+        val slowRatio = abs(slowTx.offsetU) / slowStep.toFloat()
+        val fastRatio = abs(fastTx.offsetU) / fastStep.toFloat()
+        assertTrue(
+            "Fast intentional pan must follow faster (lower relative lag) than slow drift: slowRatio=$slowRatio fastRatio=$fastRatio",
+            fastRatio < slowRatio
+        )
+
+        // Verify isotropic diagonal soft-clamp preserves exact shake vector direction on 16:9
+        val diagEngine = EisStabilizerEngine()
+        diagEngine.update(1_000_000_000L, cfg) { _, _, _ -> false }
+        val diagTx = diagEngine.update(1_033_333_333L, cfg) { _, _, out ->
+            out[0] = 0.08
+            out[1] = -0.08
+            out[2] = 0.0
+            true
+        }
+        // Raw sensor 90deg: dx = -(-0.08*f) = +0.08*f, dy = -(-0.08*f) = +0.08*f -> exact 45 deg
+        val appliedAngle = atan2(diagTx.rawCorrectionPxY, diagTx.rawCorrectionPxX)
+        val expectedAngle = Math.PI / 4.0
+        assertEquals(
+            "Diagonal soft-clamp must preserve exact shake-cancellation angle (no vector bending)",
+            expectedAngle,
+            appliedAngle.toDouble(),
+            1e-3
+        )
+        assertTrue(
+            "Diagonal clamped corners must stay strictly inside texture bounds",
+            EisStabilizerEngine.maxCornerOutOfBounds(1920, 1080, diagTx) <= 0f
+        )
+    }
+
+    @Test
+    fun irregularGyroIntervalsStaySmoothWithoutJumps() {
+        val engine = EisStabilizerEngine()
+        val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
+        var t = 1_000_000_000L
+        engine.update(t, cfg) { _, _, _ -> false }
+
+        val intervalsMs = longArrayOf(16L, 48L, 12L, 33L, 64L, 20L, 41L, 17L, 33L, 50L)
+        val angVelRadPerSec = 0.15 // steady gentle tilt
+        var prevU = 0f
+        var initialized = false
+        for (dtMs in intervalsMs) {
+            t += dtMs * 1_000_000L
+            val dtSec = dtMs / 1000.0
+            val tx = engine.update(t, cfg) { _, _, out ->
+                out[0] = angVelRadPerSec * dtSec
+                true
+            }
+            if (initialized) {
+                val jump = abs(tx.offsetU - prevU)
+                assertTrue("Irregular interval dt=${dtMs}ms caused sudden jump=$jump", jump < 0.015f)
+            }
+            prevU = tx.offsetU
+            initialized = true
+            assertTrue(tx.offsetU.isFinite() && tx.offsetV.isFinite() && tx.rollRadians.isFinite())
+            assertTrue(EisStabilizerEngine.maxCornerOutOfBounds(1920, 1080, tx) <= 0f)
+        }
+    }
+
+    @Test
+    fun delayedGyroBatchPreservesIntervalAndLongGapDecaysSynchronouslyWithSmoothRecovery() {
+        val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
+
+        // Part 1: Single delayed gyro batch must keep lastTimestampNs anchored and integrate [prevNs, t2]
+        val delayedEngine = EisStabilizerEngine()
+        val t0 = 1_000_000_000L
+        val t1 = t0 + 33_333_333L
+        val t2 = t1 + 33_333_333L
+        val t3 = t2 + 33_333_333L
+        delayedEngine.update(t0, cfg) { _, _, _ -> false }
+        delayedEngine.update(t1, cfg) { _, _, out -> out[0] = 0.010; true }
+
+        val held = delayedEngine.update(t2, cfg) { _, _, _ -> false }
+        assertTrue(held.holding)
+        val heldU = held.offsetU
+        var observedFrom = 0L
+        var observedTo = 0L
+        val recovered = delayedEngine.update(t3, cfg) { fromNs, toNs, out ->
+            observedFrom = fromNs
+            observedTo = toNs
+            out[0] = 0.008 // full motion across [t1, t3]
+            true
+        }
+        assertEquals("Delayed batch must integrate from last successfully integrated frame t1", t1, observedFrom)
+        assertEquals(t3, observedTo)
+        assertFalse(recovered.holding)
+        assertTrue("Recovered offset must include delayed motion without drop (recovered=${recovered.offsetU} held=$heldU)", recovered.offsetU > heldU)
+
+        // Part 2: Longer missing gap (5 missed frames, 6th hits 200ms > 180ms maxFrameDeltaNs) decays smoothly
+        // with synchronized quaternions and recovers without snapping back violently to pre-gap offset.
+        val gapEngine = EisStabilizerEngine()
+        var t = 1_000_000_000L
+        gapEngine.update(t, cfg) { _, _, _ -> false }
+        var preGapU = 0f
+        repeat(8) {
+            t += 33_333_333L
+            preGapU = gapEngine.update(t, cfg) { _, _, out -> out[0] = 0.010; out[2] = 0.006; true }.offsetU
+        }
+        var decayedTx = gapEngine.outputTransform
+        repeat(5) {
+            t += 33_333_333L
+            decayedTx = gapEngine.update(t, cfg) { _, _, _ -> false }
+            assertTrue(decayedTx.holding)
+            assertTrue(decayedTx.cropZoom <= 1.25f + 1e-4f)
+        }
+        val decayedU = decayedTx.offsetU
+        assertTrue("Multi-frame gap should decay smoothly below preGapU ($decayedU vs $preGapU)", decayedU < preGapU)
+
+        // Frame after 200ms stall resets cleanly and decays smoothly without snapping back to preGapU.
+        t += 33_333_333L
+        val stallReset = gapEngine.update(t, cfg) { _, _, _ -> true }
+        val stallU = stallReset.offsetU
+        assertTrue(
+            "Stall transition must not snap back (decayed=$decayedU stall=$stallU preGap=$preGapU)",
+            abs(stallU - decayedU) < 0.008f
+        )
+        // First valid integrated frame after stall must stay smooth via recovery blend.
+        t += 33_333_333L
+        val resumed = gapEngine.update(t, cfg) { _, _, _ -> true }
+        assertTrue(
+            "Post-stall valid resume must stay strictly bounded and smooth (stall=$stallU resumed=${resumed.offsetU})",
+            abs(resumed.offsetU) <= abs(stallU) + 1e-4f
+        )
+        assertTrue(EisStabilizerEngine.maxCornerOutOfBounds(1920, 1080, resumed) <= 0f)
+    }
+
+    @Test
+    fun clockSynchronizer_appliesRealRollingShutterSkewMidpointAndRejectsStaleTimestamps() {
+        val syncRealtime = EisClockSynchronizer(timestampSourceRealtime = true)
+        val sensorTs = 50_000_000_000L
+        val ingestTs = 50_050_000_000L
+        val exposureNs = 10_000_000L
+        val skewNs = 20_000_000L
+
+        val withSkew = syncRealtime.mapToMotionTimestampNs(sensorTs, ingestTs, exposureNs, skewNs)
+        assertEquals(
+            "Expected exposure/2 + skew/2 midpoint shift (5ms + 10ms = 15ms)",
+            sensorTs + 15_000_000L,
+            withSkew
+        )
+        val withoutSkew = syncRealtime.mapToMotionTimestampNs(sensorTs, ingestTs, exposureNs, 0L)
+        assertEquals(
+            "Zero rollingShutterSkewNs must add zero readout shift",
+            sensorTs + 5_000_000L,
+            withoutSkew
+        )
+
+        // Engine must ignore backward/duplicate timestamps without moving lastTimestampNs backward.
+        val engine = EisStabilizerEngine()
+        val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
+        engine.update(1_000_000_000L, cfg) { _, _, _ -> false }
+        engine.update(1_050_000_000L, cfg) { _, _, out -> out[0] = 0.01; true }
+        val stale = engine.update(1_040_000_000L, cfg) { _, _, out -> out[0] = 0.5; true }
+        assertTrue("Backward timestamp must hold instead of integrating", stale.holding)
+
+        var nextFrom = 0L
+        engine.update(1_083_333_333L, cfg) { fromNs, _, out ->
+            nextFrom = fromNs
+            out[0] = 0.005
+            true
+        }
+        assertEquals(
+            "lastTimestampNs must not rewind on out-of-order frame",
+            1_050_000_000L,
+            nextFrom
+        )
+    }
+
+    @Test
+    fun frontAndRearOrientationsKeepRigidOrthonormalTransformAnd1_25xCrop() {
+        val orientations = intArrayOf(0, 90, 180, 270)
+        for (isFront in listOf(false, true)) {
+            for (orient in orientations) {
+                val engine = EisStabilizerEngine()
+                val cfg = EisConfig(1920, 1080, orient, isFront, focalLengthPx = 1280f)
+                var t = 1_000_000_000L
+                engine.update(t, cfg) { _, _, _ -> false }
+                repeat(20) { i ->
+                    t += 33_333_333L
+                    val s = if (i % 2 == 0) 1.0 else -1.0
+                    val tx = engine.update(t, cfg) { _, _, out ->
+                        out[0] = s * 0.015
+                        out[1] = -s * 0.012
+                        out[2] = s * 0.010
+                        true
+                    }
+                    val det = tx.cosRoll * tx.cosRoll + tx.sinRoll * tx.sinRoll
+                    assertEquals("Rotation must stay orthonormal (rigid)", 1f, det, 1e-5f)
+                    assertEquals("zoomInv must match 1/cropZoom", 1f / tx.cropZoom, tx.zoomInv, 1e-5f)
+                    assertTrue("Crop must never exceed 1.25x", tx.cropZoom <= 1.25f + 1e-4f)
+                    assertTrue("All corners must remain in-bounds", EisStabilizerEngine.maxCornerOutOfBounds(1920, 1080, tx) <= 0f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun longDurationThermalBiasDoesNotAccumulateDrift() {
+        val engine = EisStabilizerEngine()
+        val cfg = EisConfig(1920, 1080, sensorOrientationDegrees = 90, isFrontCamera = false, focalLengthPx = 1280f)
+        var t = 1_000_000_000L
+        engine.update(t, cfg) { _, _, _ -> false }
+
+        // 60 seconds at 30fps (1800 frames) of tiny thermal gyro bias below deadzone (0.004 rad/s < 0.008 rad/s)
+        var maxOffsetPx = 0f
+        var lastTx = engine.outputTransform
+        repeat(1800) {
+            t += 33_333_333L
+            lastTx = engine.update(t, cfg) { _, _, out ->
+                out[0] = 0.004 * 0.033333333
+                out[1] = -0.003 * 0.033333333
+                out[2] = 0.002 * 0.033333333
+                true
+            }
+            maxOffsetPx = maxOf(maxOffsetPx, hypot(lastTx.rawCorrectionPxX, lastTx.rawCorrectionPxY))
+        }
+        assertTrue(
+            "60s of sub-deadzone thermal bias must not accumulate drift (maxOffsetPx=$maxOffsetPx)",
+            maxOffsetPx < 1.5f
+        )
+        assertTrue("Final roll drift must stay negligible", abs(lastTx.rollRadians) < 0.002f)
+        assertEquals("Crop must settle at fixed 1.25x", 1.25f, lastTx.cropZoom, 1e-3f)
     }
 }

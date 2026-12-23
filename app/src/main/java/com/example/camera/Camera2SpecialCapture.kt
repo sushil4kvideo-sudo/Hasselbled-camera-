@@ -358,6 +358,62 @@ class Camera2SpecialCapture(private val context: Context) {
     private var lastNativeEvIndex: Int = 0
     private var lastNativeTorchOn: Boolean = false
     @Volatile private var lastCapturedExposureTimeNs: Long = 0L
+    @Volatile private var lastCapturedRollingShutterSkewNs: Long = 0L
+    // Zero-alloc ring buffer matching CaptureResult exposure/readout timing by SENSOR_TIMESTAMP.
+    private val timingRingSize = 16
+    private val timingRingLock = Any()
+    private val timingRingTs = LongArray(timingRingSize)
+    private val timingRingExpNs = LongArray(timingRingSize)
+    private val timingRingSkewNs = LongArray(timingRingSize)
+    private var timingRingWriteIdx = 0
+
+    private fun recordFrameTiming(sensorTs: Long, exposureNs: Long, skewNs: Long) {
+        synchronized(timingRingLock) {
+            val idx = timingRingWriteIdx
+            timingRingTs[idx] = sensorTs
+            timingRingExpNs[idx] = exposureNs
+            timingRingSkewNs[idx] = skewNs
+            timingRingWriteIdx = (idx + 1) % timingRingSize
+        }
+    }
+
+    private fun lookupExposureTimeNs(imageTimestampNs: Long): Long {
+        if (imageTimestampNs > 0L) {
+            synchronized(timingRingLock) {
+                for (i in 0 until timingRingSize) {
+                    if (timingRingTs[i] == imageTimestampNs && timingRingExpNs[i] > 0L) {
+                        return timingRingExpNs[i]
+                    }
+                }
+            }
+        }
+        return lastCapturedExposureTimeNs
+    }
+
+    private fun lookupRollingShutterSkewNs(imageTimestampNs: Long): Long {
+        if (imageTimestampNs > 0L) {
+            synchronized(timingRingLock) {
+                for (i in 0 until timingRingSize) {
+                    if (timingRingTs[i] == imageTimestampNs && timingRingSkewNs[i] > 0L) {
+                        return timingRingSkewNs[i]
+                    }
+                }
+            }
+        }
+        return lastCapturedRollingShutterSkewNs
+    }
+
+    private fun clearFrameTiming() {
+        lastCapturedExposureTimeNs = 0L
+        lastCapturedRollingShutterSkewNs = 0L
+        synchronized(timingRingLock) {
+            timingRingTs.fill(0L)
+            timingRingExpNs.fill(0L)
+            timingRingSkewNs.fill(0L)
+            timingRingWriteIdx = 0
+        }
+    }
+
     @Volatile var lastNativeSessionFailureDetails: String? = null
         private set
 
@@ -603,7 +659,13 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             val yuvConsumer = activeYuvFrameConsumer
             if (selected && pipe != null) {
-                pipe.submitYuvImage(img, rotHint, exposureTimeNs = lastCapturedExposureTimeNs)
+                val imgTs = img.timestamp
+                pipe.submitYuvImage(
+                    img,
+                    rotHint,
+                    exposureTimeNs = lookupExposureTimeNs(imgTs),
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs)
+                )
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
             } else {
@@ -626,7 +688,13 @@ class Camera2SpecialCapture(private val context: Context) {
             val selected = effectiveStandby?.let { activeYuvInputIdentity == it.identityKey } == true
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
-                pipe.submitYuvImage(img, standbyRotation, exposureTimeNs = lastCapturedExposureTimeNs)
+                val imgTs = img.timestamp
+                pipe.submitYuvImage(
+                    img,
+                    standbyRotation,
+                    exposureTimeNs = lookupExposureTimeNs(imgTs),
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs)
+                )
             } else {
                 img.close()
             }
@@ -1586,11 +1654,16 @@ class Camera2SpecialCapture(private val context: Context) {
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
-                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
-                                if (expNs > 0L) lastCapturedExposureTimeNs = expNs
+                            val resultTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                            val resultExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                            val resultSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+                            if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
+                            if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
+                            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L)) {
+                                recordFrameTiming(resultTs, resultExpNs, resultSkewNs)
                             }
                             if (useRecordTemplate) {
-                                val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                                val ts = resultTs
                                 sensorFrames++
                                 if (windowStartNs == 0L && ts > 0L) {
                                     windowStartNs = ts
@@ -1733,6 +1806,7 @@ class Camera2SpecialCapture(private val context: Context) {
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
         }
+        clearFrameTiming()
         sessions.forEach { session ->
             runCatching { session.stopRepeating() }
             runCatching { session.close() }
