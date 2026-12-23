@@ -147,4 +147,40 @@ class PortraitVideoRecoveryAndSyncTest {
                 engineSrc.contains("updatePortraitEffects(liveState)")
         )
     }
+
+    @Test
+    fun portraitVideo_holdsMatchingLensMaskAndRemovesHeavyDepthFromVideoPath() {
+        val aiSrc = readSource("src/main/java/com/example/camera/PortraitAiEngine.kt")
+        val pipelineSrc = readSource("src/main/java/com/example/camera/CustomVideoPipeline.kt")
+        val engineSrc = readSource("src/main/java/com/example/camera/CameraEngine.kt")
+
+        assertFalse(
+            "CustomVideoPipeline must have zero DepthAnythingV2 references",
+            pipelineSrc.contains("DepthAnythingV2") || pipelineSrc.contains("depthAnythingV2Engine")
+        )
+        assertTrue(
+            "Portrait Video must label and execute the exact shared PortraitAiEngine selfie_segmenter pipeline",
+            pipelineSrc.contains("PortraitAiShared(\${PortraitAiEngine.MODEL_REALTIME_ASSET})") &&
+                pipelineSrc.contains("aiEngine.submitPackedSemiPlanarYuvFrame(") &&
+                pipelineSrc.contains("aiEngine.submitPackedYuvFrame(")
+        )
+        assertTrue(
+            "Portrait Video must hold valid matching-lens masks at full confidence and reject mismatched/future/older masks",
+            pipelineSrc.contains("val lensMatches = latestMask.lensKey == lensKey") &&
+                pipelineSrc.contains("val futureTimestampJump = timestampDeltaNs < -80_000_000L") &&
+                pipelineSrc.contains("val olderThanUploaded =") &&
+                pipelineSrc.contains("currentMaskConfidence = 1.0f")
+        )
+        assertTrue(
+            "Portrait Video preview/recording restarts on the same lens must preserve warm mask history",
+            pipelineSrc.contains("it.resetTemporalStateIfLensChanged(previewLensKey)") &&
+                pipelineSrc.contains("it.resetTemporalStateIfLensChanged(recordLensKey)") &&
+                aiSrc.contains("fun resetTemporalStateIfLensChanged(")
+        )
+        assertTrue(
+            "CameraEngine tap-to-focus and bindCamera must exclude Portrait Video from DepthAnythingV2Engine",
+            engineSrc.contains("currentState.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO") &&
+                engineSrc.contains("if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO)")
+        )
+    }
 }

@@ -1268,11 +1268,12 @@ class CameraEngine(private val context: Context) {
                 targetLensKey
             }
             portraitAiEngine.resetTemporalState(temporalKey)
-            depthAnythingV2Engine.resetTemporalState(temporalKey)
+            if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                depthAnythingV2Engine.resetTemporalState(temporalKey)
+            }
         }
         if (isPortraitActive && state.portraitBlurLevel > 0.05f) {
             if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
-                depthAnythingV2Engine.warmUpAsync()
                 portraitAiEngine.warmUpAsync()
             } else if (state.isFrontCamera) {
                 portraitAiEngine.warmUpAsync()
@@ -2656,7 +2657,6 @@ class CameraEngine(private val context: Context) {
             isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
             initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
-            depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
             bokehStyle = state.activePortraitBokehStyle,
             videoEdit = if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL,
             onReady = onReady,
@@ -2822,8 +2822,7 @@ class CameraEngine(private val context: Context) {
                 beautyLevel = beauty,
                 bokehLevel = bokeh,
                 bokehStyle = style,
-                portraitEngine = portraitAiEngine,
-                depthEngine = depthAnythingV2Engine
+                portraitEngine = portraitAiEngine
             )
         }
         latestGlLutPreviewView?.let { glView ->
@@ -3441,7 +3440,11 @@ class CameraEngine(private val context: Context) {
 
     fun focusAt(previewView: PreviewView, x: Float, y: Float, activeView: android.view.View? = null) {
         val currentState = latestCameraUiState
-        if (currentState != null && currentState.isPortraitActive && !currentState.isFrontCamera) {
+        if (currentState != null &&
+            currentState.isPortraitActive &&
+            !currentState.isFrontCamera &&
+            currentState.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO
+        ) {
             val fw = activeView?.width?.takeIf { it > 0 } ?: previewView.width
             val fh = activeView?.height?.takeIf { it > 0 } ?: previewView.height
             if (fw > 0 && fh > 0) {
@@ -5428,7 +5431,6 @@ class CameraEngine(private val context: Context) {
             isTimestampSourceRealtime = targetLens?.isTimestampSourceRealtime == true,
             initialZoomRatio = state.zoomRatio,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
-            depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null,
             bokehStyle = state.activePortraitBokehStyle,
             videoEdit = if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL,
             onStageChanged = { stage, _ ->

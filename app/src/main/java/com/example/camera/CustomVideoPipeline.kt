@@ -894,7 +894,6 @@ class CustomVideoPipeline(private val context: Context) {
     private var maskByteBuffer: ByteBuffer? = null
     private val pendingMaskRef = java.util.concurrent.atomic.AtomicReference<PortraitMaskFrame?>(null)
     @Volatile private var portraitAiEngine: PortraitAiEngine? = null
-    @Volatile private var depthAnythingV2Engine: DepthAnythingV2Engine? = null
     private var activePortraitEngineLabel: String = "none"
     private var portraitDiagFrames = 0L
     private var loggedFirstPortraitMask = false
@@ -1017,7 +1016,6 @@ class CustomVideoPipeline(private val context: Context) {
         isTimestampSourceRealtime: Boolean = false,
         initialZoomRatio: Float = 1.0f,
         portraitEngine: PortraitAiEngine? = null,
-        depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
         bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
         videoEdit: VideoEditParams = VideoEditParams.NEUTRAL,
@@ -1045,11 +1043,9 @@ class CustomVideoPipeline(private val context: Context) {
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
-        depthAnythingV2Engine = depthEngine
         activePortraitEngineLabel = "none"
         portraitDiagFrames = 0L
         loggedFirstPortraitMask = false
-        pendingMaskRef.set(null)
         uploadedMaskSeq = -1L
         uploadedMaskLensKey = ""
         uploadedMaskTimestampNs = 0L
@@ -1059,14 +1055,14 @@ class CustomVideoPipeline(private val context: Context) {
         adaptiveBokehMaxSide = PortraitMaskMath.BOKEH_SIDE_HIGH
         activeCameraId = cameraId
         activePhysicalId = physicalId
+        val previewLensKey = currentLensKey()
+        val warmPreviewMask = if (activeBokehLevel > 0.05f) {
+            portraitEngine?.latestMaskFrame?.takeIf { it.lensKey == previewLensKey }
+        } else null
+        pendingMaskRef.set(warmPreviewMask)
         if (activeBokehLevel > 0.05f) {
-            val lk = currentLensKey()
-            depthEngine?.takeIf { !it.isUnavailable }?.let {
-                it.resetTemporalState(lk)
-                it.warmUpAsync()
-            }
             portraitEngine?.let {
-                it.resetTemporalState(lk)
+                it.resetTemporalStateIfLensChanged(previewLensKey)
                 it.warmUpAsync()
             }
         }
@@ -1203,8 +1199,7 @@ class CustomVideoPipeline(private val context: Context) {
         beautyLevel: Float,
         bokehLevel: Float,
         bokehStyle: PortraitBokehStyle,
-        portraitEngine: PortraitAiEngine? = portraitAiEngine,
-        depthEngine: DepthAnythingV2Engine? = depthAnythingV2Engine
+        portraitEngine: PortraitAiEngine? = portraitAiEngine
     ) {
         val prevBokeh = activeBokehLevel
         activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
@@ -1214,22 +1209,16 @@ class CustomVideoPipeline(private val context: Context) {
         if (portraitEngine != null) {
             portraitAiEngine = portraitEngine
         }
-        if (depthEngine != null) {
-            depthAnythingV2Engine = depthEngine
-        }
-        if (clampedBokeh > 0.05f && (portraitAiEngine != null || depthAnythingV2Engine != null)) {
+        if (clampedBokeh > 0.05f && portraitAiEngine != null) {
             if (prevBokeh <= 0.05f) {
-                pendingMaskRef.set(null)
+                val lk = currentLensKey()
+                val warmMask = portraitAiEngine?.latestMaskFrame?.takeIf { it.lensKey == lk }
+                pendingMaskRef.set(warmMask)
                 uploadedMaskSeq = -1L
                 hasUploadedMask = false
                 loggedFirstPortraitMask = false
-                val lk = currentLensKey()
-                depthAnythingV2Engine?.takeIf { !it.isUnavailable }?.let {
-                    it.resetTemporalState(lk)
-                    it.warmUpAsync()
-                }
                 portraitAiEngine?.let {
-                    it.resetTemporalState(lk)
+                    it.resetTemporalStateIfLensChanged(lk)
                     it.warmUpAsync()
                 }
             }
@@ -1263,7 +1252,6 @@ class CustomVideoPipeline(private val context: Context) {
             currentMaskConfidence = 0f
             bokehPyramidReady = false
             loggedFirstPortraitMask = false
-            depthAnythingV2Engine?.takeIf { !it.isUnavailable }?.resetTemporalState(nextKey)
             portraitAiEngine?.resetTemporalState(nextKey)
             Log.i("[PORTRAIT_VIDEO]", "Switched active lens key $prevKey -> $nextKey; reset portrait temporal mask")
         }
@@ -1353,7 +1341,6 @@ class CustomVideoPipeline(private val context: Context) {
         isTimestampSourceRealtime: Boolean = false,
         initialZoomRatio: Float = 1.0f,
         portraitEngine: PortraitAiEngine? = null,
-        depthEngine: DepthAnythingV2Engine? = null,
         mirrorPreview: Boolean = false,
         bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
         videoEdit: VideoEditParams = activeVideoEdit,
@@ -1388,11 +1375,9 @@ class CustomVideoPipeline(private val context: Context) {
         activeIsFrontCamera = isFrontCamera
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
-        depthAnythingV2Engine = depthEngine
         activePortraitEngineLabel = "none"
         portraitDiagFrames = 0L
         loggedFirstPortraitMask = false
-        pendingMaskRef.set(null)
         uploadedMaskSeq = -1L
         uploadedMaskLensKey = ""
         uploadedMaskTimestampNs = 0L
@@ -1402,14 +1387,14 @@ class CustomVideoPipeline(private val context: Context) {
         adaptiveBokehMaxSide = PortraitMaskMath.BOKEH_SIDE_HIGH
         activeCameraId = cameraId
         activePhysicalId = physicalId
+        val recordLensKey = currentLensKey()
+        val warmRecordMask = if (activeBokehLevel > 0.05f) {
+            portraitEngine?.latestMaskFrame?.takeIf { it.lensKey == recordLensKey }
+        } else null
+        pendingMaskRef.set(warmRecordMask)
         if (activeBokehLevel > 0.05f) {
-            val lk = currentLensKey()
-            depthEngine?.takeIf { !it.isUnavailable }?.let {
-                it.resetTemporalState(lk)
-                it.warmUpAsync()
-            }
             portraitEngine?.let {
-                it.resetTemporalState(lk)
+                it.resetTemporalStateIfLensChanged(recordLensKey)
                 it.warmUpAsync()
             }
         }
@@ -2241,173 +2226,143 @@ class CustomVideoPipeline(private val context: Context) {
             if (checkErr) checkGlError("yuv_upload")
             val uploadNs = System.nanoTime() - uploadStartNs
 
-            // Dispatch non-blocking real-time AI portrait depth/segmentation directly from packed YUV planes.
-            // Prefers Depth Anything V2 when available; seamlessly falls back to PortraitAiEngine if model missing/unavailable.
+            // Dispatch non-blocking real-time AI portrait segmentation directly from packed YUV planes
+            // using the exact same shared PortraitAiEngine (selfie_segmenter.tflite, 244 KB) that powers
+            // Front Portrait Photo — for both front and rear Portrait Video, with zero heavy depth model.
             // Mask+Depth (GL_LUMINANCE_ALPHA) stays strictly on VideoTextureUnits.PORTRAIT_MASK (GL_TEXTURE4).
-            val dEngine = depthAnythingV2Engine
             val aiEngine = portraitAiEngine
-            val useDepthV2 = dEngine != null && !dEngine.isUnavailable
-            val selectedLabel = when {
-                useDepthV2 -> "DepthAnythingV2"
-                aiEngine != null -> "PortraitAiFallback"
-                else -> "none"
+            val selectedLabel = if (aiEngine != null) {
+                "PortraitAiShared(${PortraitAiEngine.MODEL_REALTIME_ASSET})"
+            } else {
+                "none"
             }
             val lensKey = currentLensKey()
-            if (activeBokehLevel > 0.05f && (useDepthV2 || aiEngine != null)) {
+            if (activeBokehLevel > 0.05f && aiEngine != null) {
                 if (selectedLabel != activePortraitEngineLabel) {
                     activePortraitEngineLabel = selectedLabel
-                    pendingMaskRef.set(null)
-                    uploadedMaskSeq = -1L
-                    hasUploadedMask = false
-                    bokehPyramidReady = false
-                    currentMaskConfidence = 0f
                     loggedFirstPortraitMask = false
                     Log.i(
                         "[PORTRAIT_VIDEO]",
-                        "Selected engine=$selectedLabel front=$activeIsFrontCamera depthUnavailable=${dEngine?.isUnavailable} " +
+                        "Selected engine=$selectedLabel front=$activeIsFrontCamera " +
                             "lensKey=$lensKey bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} style=${activeBokehStyle.label}"
                     )
                 }
-                if (useDepthV2) {
-                    if (useSemiPlanar) {
-                        dEngine!!.submitPackedSemiPlanarYuvFrame(
-                            yBuf = frame.yBuf,
-                            uvBuf = frame.uvBuf,
-                            isNv21 = frame.uvLayout == YuvPlanePacker.SemiPlanarLayout.NV21,
-                            width = frame.width,
-                            height = frame.height,
-                            rotationDegrees = transforms.maskRotationDegrees,
-                            mirrorHorizontal = transforms.maskMirrorHorizontal,
-                            frameTimestampNs = frame.timestampNs,
-                            lensKey = lensKey,
-                            onDepthReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
-                        )
-                    } else {
-                        dEngine!!.submitPackedYuvFrame(
-                            yBuf = frame.yBuf,
-                            uBuf = frame.uBuf,
-                            vBuf = frame.vBuf,
-                            width = frame.width,
-                            height = frame.height,
-                            rotationDegrees = transforms.maskRotationDegrees,
-                            mirrorHorizontal = transforms.maskMirrorHorizontal,
-                            frameTimestampNs = frame.timestampNs,
-                            lensKey = lensKey,
-                            onDepthReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
-                        )
-                    }
-                } else if (aiEngine != null) {
-                    if (useSemiPlanar) {
-                        aiEngine.submitPackedSemiPlanarYuvFrame(
-                            yBuf = frame.yBuf,
-                            uvBuf = frame.uvBuf,
-                            isNv21 = frame.uvLayout == YuvPlanePacker.SemiPlanarLayout.NV21,
-                            width = frame.width,
-                            height = frame.height,
-                            rotationDegrees = transforms.maskRotationDegrees,
-                            mirrorHorizontal = transforms.maskMirrorHorizontal,
-                            frameTimestampNs = frame.timestampNs,
-                            lensKey = lensKey,
-                            onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
-                        )
-                    } else {
-                        aiEngine.submitPackedYuvFrame(
-                            yBuf = frame.yBuf,
-                            uBuf = frame.uBuf,
-                            vBuf = frame.vBuf,
-                            width = frame.width,
-                            height = frame.height,
-                            rotationDegrees = transforms.maskRotationDegrees,
-                            mirrorHorizontal = transforms.maskMirrorHorizontal,
-                            frameTimestampNs = frame.timestampNs,
-                            lensKey = lensKey,
-                            onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
-                        )
-                    }
+                if (useSemiPlanar) {
+                    aiEngine.submitPackedSemiPlanarYuvFrame(
+                        yBuf = frame.yBuf,
+                        uvBuf = frame.uvBuf,
+                        isNv21 = frame.uvLayout == YuvPlanePacker.SemiPlanarLayout.NV21,
+                        width = frame.width,
+                        height = frame.height,
+                        rotationDegrees = transforms.maskRotationDegrees,
+                        mirrorHorizontal = transforms.maskMirrorHorizontal,
+                        frameTimestampNs = frame.timestampNs,
+                        lensKey = lensKey,
+                        onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                    )
+                } else {
+                    aiEngine.submitPackedYuvFrame(
+                        yBuf = frame.yBuf,
+                        uBuf = frame.uBuf,
+                        vBuf = frame.vBuf,
+                        width = frame.width,
+                        height = frame.height,
+                        rotationDegrees = transforms.maskRotationDegrees,
+                        mirrorHorizontal = transforms.maskMirrorHorizontal,
+                        frameTimestampNs = frame.timestampNs,
+                        lensKey = lensKey,
+                        onMaskReady = { maskFrame -> pendingMaskRef.set(maskFrame) }
+                    )
                 }
                 val latestMask = pendingMaskRef.get()
                 if (latestMask != null && maskTexId != 0) {
+                    val lensMatches = latestMask.lensKey == lensKey
+                    val timestampDeltaNs = if (latestMask.frameTimestampNs > 0L && frame.timestampNs > 0L) {
+                        frame.timestampNs - latestMask.frameTimestampNs
+                    } else 0L
+                    val futureTimestampJump = timestampDeltaNs < -80_000_000L
+                    val olderThanUploaded = latestMask.lensKey == uploadedMaskLensKey &&
+                        latestMask.frameTimestampNs > 0L &&
+                        uploadedMaskTimestampNs > 0L &&
+                        latestMask.frameTimestampNs < uploadedMaskTimestampNs
                     val (softAgeNs, hardAgeNs) = PortraitMaskMath.computeAdaptiveMaskAgeBoundsNs(latestMask.inferenceMs)
-                    val conf = PortraitMaskMath.maskFreshnessConfidence(
-                        maskTimestampNs = latestMask.frameTimestampNs,
-                        frameTimestampNs = frame.timestampNs,
-                        maskLensKey = latestMask.lensKey,
-                        expectedLensKey = lensKey,
-                        softAgeNs = softAgeNs,
-                        hardAgeNs = hardAgeNs
-                    )
-                    currentMaskConfidence = conf
-                    if (conf <= 0.001f) {
+                    if (!lensMatches || futureTimestampJump) {
                         hasUploadedMask = false
                         bokehPyramidReady = false
+                        currentMaskConfidence = 0f
                         if (portraitDiagFrames == 0L || portraitDiagFrames % 60L == 0L) {
-                            val ageMs = if (latestMask.frameTimestampNs > 0L && frame.timestampNs > 0L) {
-                                (frame.timestampNs - latestMask.frameTimestampNs) / 1_000_000f
-                            } else -1f
+                            val ageMs = timestampDeltaNs / 1_000_000f
                             Log.w(
                                 "[PORTRAIT_VIDEO]",
                                 "Mask rejected by freshness/lens check: ageMs=${"%.1f".format(Locale.US, ageMs)} " +
-                                    "hardMs=${hardAgeNs / 1_000_000L} inferMs=${"%.1f".format(Locale.US, latestMask.inferenceMs)} " +
+                                    "softMs=${softAgeNs / 1_000_000L} hardMs=${hardAgeNs / 1_000_000L} " +
+                                    "inferMs=${"%.1f".format(Locale.US, latestMask.inferenceMs)} " +
                                     "maskLens=${latestMask.lensKey} expectedLens=$lensKey"
                             )
                         }
-                    } else if (latestMask.sequence != uploadedMaskSeq) {
-                        val pixelN = latestMask.width * latestMask.height
-                        val expectedLaBytes = pixelN * 2
-                        val buf = maskByteBuffer?.takeIf { it.capacity() >= expectedLaBytes }
-                            ?: ByteBuffer.allocateDirect(expectedLaBytes).also { maskByteBuffer = it }
-                        buf.clear()
-                        val laSrc = latestMask.maskDepthLaBytes
-                        if (laSrc != null && laSrc.size >= expectedLaBytes) {
-                            buf.put(laSrc, 0, expectedLaBytes)
-                        } else {
-                            // Legacy single-channel fallback: alpha in L, inverse alpha in A
-                            val alphaSrc = latestMask.alphaBytes
-                            for (i in 0 until pixelN) {
-                                val aByte = alphaSrc[i]
-                                buf.put(aByte)
-                                buf.put((255 - (aByte.toInt() and 0xFF)).toByte())
+                    } else if (!olderThanUploaded) {
+                        // Mirror Front Portrait Photo (GlLutPreviewView): keep the valid matching-lens
+                        // mask continuously active at full confidence instead of fading or blanking out
+                        // to sharp during brief inference gaps.
+                        currentMaskConfidence = 1.0f
+                        if (latestMask.sequence != uploadedMaskSeq) {
+                            val pixelN = latestMask.width * latestMask.height
+                            val expectedLaBytes = pixelN * 2
+                            val buf = maskByteBuffer?.takeIf { it.capacity() >= expectedLaBytes }
+                                ?: ByteBuffer.allocateDirect(expectedLaBytes).also { maskByteBuffer = it }
+                            buf.clear()
+                            val laSrc = latestMask.maskDepthLaBytes
+                            if (laSrc != null && laSrc.size >= expectedLaBytes) {
+                                buf.put(laSrc, 0, expectedLaBytes)
+                            } else {
+                                // Legacy single-channel fallback: alpha in L, inverse alpha in A
+                                val alphaSrc = latestMask.alphaBytes
+                                for (i in 0 until pixelN) {
+                                    val aByte = alphaSrc[i]
+                                    buf.put(aByte)
+                                    buf.put((255 - (aByte.toInt() and 0xFF)).toByte())
+                                }
                             }
+                            buf.position(0)
+                            GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+                            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                            if (uploadedMaskTexW != latestMask.width || uploadedMaskTexH != latestMask.height) {
+                                GLES20.glTexImage2D(
+                                    GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA,
+                                    latestMask.width, latestMask.height, 0,
+                                    GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
+                                )
+                                uploadedMaskTexW = latestMask.width
+                                uploadedMaskTexH = latestMask.height
+                            } else {
+                                GLES20.glTexSubImage2D(
+                                    GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                                    latestMask.width, latestMask.height,
+                                    GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
+                                )
+                            }
+                            uploadedMaskSeq = latestMask.sequence
+                            uploadedMaskRotDeg = latestMask.rotationDegrees
+                            uploadedMaskMirrorX = latestMask.mirrorHorizontal
+                            uploadedMaskLensKey = latestMask.lensKey
+                            uploadedMaskTimestampNs = latestMask.frameTimestampNs
+                            hasUploadedMask = true
+                            if (!loggedFirstPortraitMask) {
+                                loggedFirstPortraitMask = true
+                                Log.i(
+                                    "[PORTRAIT_VIDEO]",
+                                    "First mask uploaded engine=$selectedLabel front=$activeIsFrontCamera " +
+                                        "accel=${latestMask.acceleratorLabel} size=${latestMask.width}x${latestMask.height} " +
+                                        "rot=${latestMask.rotationDegrees} mirror=${latestMask.mirrorHorizontal} " +
+                                        "infer=${"%.1f".format(Locale.US, latestMask.inferenceMs)}ms"
+                                )
+                            }
+                        } else if (!hasUploadedMask && latestMask.lensKey == uploadedMaskLensKey) {
+                            // Recover cleanly if a transient freshness dip cleared hasUploadedMask while
+                            // the matching texture is already resident on the GPU.
+                            hasUploadedMask = true
                         }
-                        buf.position(0)
-                        GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.PORTRAIT_MASK))
-                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
-                        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-                        if (uploadedMaskTexW != latestMask.width || uploadedMaskTexH != latestMask.height) {
-                            GLES20.glTexImage2D(
-                                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA,
-                                latestMask.width, latestMask.height, 0,
-                                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
-                            )
-                            uploadedMaskTexW = latestMask.width
-                            uploadedMaskTexH = latestMask.height
-                        } else {
-                            GLES20.glTexSubImage2D(
-                                GLES20.GL_TEXTURE_2D, 0, 0, 0,
-                                latestMask.width, latestMask.height,
-                                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, buf
-                            )
-                        }
-                        uploadedMaskSeq = latestMask.sequence
-                        uploadedMaskRotDeg = latestMask.rotationDegrees
-                        uploadedMaskMirrorX = latestMask.mirrorHorizontal
-                        uploadedMaskLensKey = latestMask.lensKey
-                        uploadedMaskTimestampNs = latestMask.frameTimestampNs
-                        hasUploadedMask = true
-                        if (!loggedFirstPortraitMask) {
-                            loggedFirstPortraitMask = true
-                            Log.i(
-                                "[PORTRAIT_VIDEO]",
-                                "First mask uploaded engine=$selectedLabel accel=${latestMask.acceleratorLabel} " +
-                                    "size=${latestMask.width}x${latestMask.height} rot=${latestMask.rotationDegrees} " +
-                                    "mirror=${latestMask.mirrorHorizontal} infer=${"%.1f".format(Locale.US, latestMask.inferenceMs)}ms " +
-                                    "conf=${"%.2f".format(Locale.US, conf)}"
-                            )
-                        }
-                    } else if (!hasUploadedMask && latestMask.lensKey == uploadedMaskLensKey) {
-                        // Recover cleanly if a transient freshness dip cleared hasUploadedMask while
-                        // the matching texture is already resident on the GPU.
-                        hasUploadedMask = true
                     }
                 }
                 portraitDiagFrames++
@@ -2419,10 +2374,12 @@ class CustomVideoPipeline(private val context: Context) {
                     } ?: -1f
                     Log.i(
                         "[PORTRAIT_VIDEO]",
-                        "frame=$portraitDiagFrames engine=$selectedLabel recording=${videoEncoder != null} " +
-                            "bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} hasMask=$hasUploadedMask " +
-                            "pyramid=$bokehPyramidReady conf=${"%.2f".format(Locale.US, currentMaskConfidence)} " +
-                            "maskSeq=$uploadedMaskSeq ageMs=${"%.1f".format(Locale.US, ageMs)}"
+                        "frame=$portraitDiagFrames engine=$selectedLabel front=$activeIsFrontCamera " +
+                            "recording=${videoEncoder != null} bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} " +
+                            "hasMask=$hasUploadedMask pyramid=$bokehPyramidReady " +
+                            "conf=${"%.2f".format(Locale.US, currentMaskConfidence)} " +
+                            "maskSeq=$uploadedMaskSeq ageMs=${"%.1f".format(Locale.US, ageMs)} " +
+                            "inferMs=${"%.1f".format(Locale.US, latestMask?.inferenceMs ?: -1f)}"
                     )
                 }
             } else if (activeBokehLevel <= 0.05f) {
@@ -2433,7 +2390,7 @@ class CustomVideoPipeline(private val context: Context) {
                 portraitDiagFrames++
                 Log.w(
                     "[PORTRAIT_VIDEO]",
-                    "bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} requested but no portrait/depth engine attached!"
+                    "bokeh=${"%.2f".format(Locale.US, activeBokehLevel)} requested but no portrait engine attached!"
                 )
             }
 

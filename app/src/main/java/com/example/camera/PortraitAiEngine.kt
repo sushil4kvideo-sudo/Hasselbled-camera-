@@ -209,6 +209,21 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     }
 
     /**
+     * Resets temporal stabilization history only when the camera/lens identity actually changes.
+     * Preserves the warm mask across preview-to-recording and recording-to-preview handoffs on
+     * the same lens so Portrait Video blur never flickers or blanks out on shutter press.
+     */
+    fun resetTemporalStateIfLensChanged(lensKey: String) {
+        executor.execute {
+            if (lensKey.isNotEmpty() && lensKey == lastCameraLensKey) return@execute
+            hasPreviousFrame = false
+            hasPreviousDepth = false
+            lastCameraLensKey = lensKey
+            latestMaskFrame = null
+        }
+    }
+
+    /**
      * Releases the heavy multi-class capture session after idle periods while keeping the tiny
      * 249 KB real-time session hot for fast portrait switching.
      */

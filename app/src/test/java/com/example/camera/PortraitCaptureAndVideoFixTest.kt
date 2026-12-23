@@ -36,27 +36,33 @@ class PortraitCaptureAndVideoFixTest {
     }
 
     @Test
-    fun portraitVideo_wiresDepthAnythingV2WithPortraitAiFallback() {
+    fun portraitVideo_usesSharedPortraitAiEngineWithoutDepthAnythingV2() {
         val engine = readCameraSource("CameraEngine.kt")
         val pipeline = readCameraSource("CustomVideoPipeline.kt")
-        val depth = readCameraSource("DepthAnythingV2Engine.kt")
+        val ai = readCameraSource("PortraitAiEngine.kt")
 
-        assertTrue(
-            "CameraEngine must pass depthAnythingV2Engine into Portrait Video preview, live updates, and recording",
-            engine.split("depthEngine = if (isPortraitVideo) depthAnythingV2Engine else null").size - 1 >= 2 &&
-                engine.contains("depthEngine = depthAnythingV2Engine")
+        assertFalse(
+            "CustomVideoPipeline must NOT reference DepthAnythingV2Engine in Portrait Video",
+            pipeline.contains("DepthAnythingV2") || pipeline.contains("depthEngine")
+        )
+        assertFalse(
+            "CameraEngine must NOT pass depthEngine into Portrait Video",
+            engine.contains("depthEngine =")
         )
         assertTrue(
-            "DepthAnythingV2Engine must expose packed YUV submission and isUnavailable flag",
-            depth.contains("fun submitPackedYuvFrame(") &&
-                depth.contains("fun submitPackedSemiPlanarYuvFrame(") &&
-                depth.contains("var isUnavailable: Boolean")
+            "CameraEngine must pass shared portraitAiEngine into Portrait Video preview, live updates, and recording",
+            engine.split("portraitEngine = if (isPortraitVideo) portraitAiEngine else null").size - 1 >= 2 &&
+                engine.contains("portraitEngine = portraitAiEngine")
         )
         assertTrue(
-            "CustomVideoPipeline must select Depth Anything V2 when available and fall back to PortraitAiEngine",
-            pipeline.contains("val useDepthV2 = dEngine != null && !dEngine.isUnavailable") &&
-                pipeline.contains("dEngine!!.submitPackedSemiPlanarYuvFrame(") &&
-                pipeline.contains("aiEngine.submitPackedSemiPlanarYuvFrame(")
+            "Portrait Video must keep Back Portrait Photo depth engine untouched",
+            engine.contains("depthAnythingV2Engine.processBackPortraitCaptureWithResult(") &&
+                engine.contains("depthAnythingV2Engine.submitYuvImage(")
+        )
+        assertTrue(
+            "PortraitAiEngine must share the bundled selfie_segmenter.tflite model and preserve mask across same-lens restarts",
+            ai.contains("const val MODEL_REALTIME_ASSET = \"selfie_segmenter.tflite\"") &&
+                ai.contains("fun resetTemporalStateIfLensChanged(")
         )
         assertTrue(
             "CustomVideoPipeline must dynamically allocate maskTexId and set GL_UNPACK_ALIGNMENT = 1",
