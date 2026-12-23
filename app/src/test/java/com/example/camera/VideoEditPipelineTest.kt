@@ -44,7 +44,7 @@ class VideoEditPipelineTest {
         val shadowLift = VideoEditParams(shadows = 0.7f)
         val darkLiftDelta = VideoEditParams.applyToRgb(0.15f, 0.15f, 0.15f, shadowLift)[0] - 0.15f
         val brightLiftDelta = VideoEditParams.applyToRgb(0.90f, 0.90f, 0.90f, shadowLift)[0] - 0.90f
-        assertTrue("Expected shadow lift to raise darks", darkLiftDelta > 0.08f)
+        assertTrue("Expected Camera Pro shadow lift to raise darks", darkLiftDelta > 0.03f)
         assertTrue("Expected shadow lift to barely touch highlights", brightLiftDelta < 0.01f)
 
         // Shadow contrast increases separation inside shadow region
@@ -114,6 +114,30 @@ class VideoEditPipelineTest {
     }
 
     @Test
+    fun toneControlsPreserveChromaAndContrastUsesCameraProSCurve() {
+        val red = 0.24f
+        val green = 0.36f
+        val blue = 0.52f
+
+        val shadowContrast = VideoEditParams.applyToRgb(
+            red, green, blue, VideoEditParams(shadowContrast = 0.65f)
+        )
+        assertEquals(red / green, shadowContrast[0] / shadowContrast[1], 0.002f)
+        assertEquals(green / blue, shadowContrast[1] / shadowContrast[2], 0.002f)
+
+        val tonality = VideoEditParams.applyToRgb(
+            red, green, blue, VideoEditParams(tonality = 0.50f)
+        )
+        assertEquals(red / green, tonality[0] / tonality[1], 0.002f)
+        assertEquals(green / blue, tonality[1] / tonality[2], 0.002f)
+
+        val cameraProContrast = VideoEditParams.applyToRgb(
+            0.25f, 0.25f, 0.25f, VideoEditParams(contrast = 0.60f)
+        )[0]
+        assertTrue("Camera Pro S-curve should deepen values below middle gray", cameraProContrast < 0.23f)
+    }
+
+    @Test
     fun formattingAndEpsilonSnapping_workAsExpected() {
         val updated = VideoEditParams.NEUTRAL
             .withParam(VideoEditParam.CONTRAST, 0.25f)
@@ -137,6 +161,10 @@ class VideoEditPipelineTest {
     fun sharedGpuPipeline_andFloatingUi_areWiredWithoutSeparatePipeline() {
         val pipelineSrc = readProjectFile("app/src/main/java/com/example/camera/CustomVideoPipeline.kt")
         assertTrue(pipelineSrc.contains("private const val GLSL_VIDEO_EDIT_FUNCTIONS"))
+        assertTrue(pipelineSrc.contains("applyCameraProContrastSCurve"))
+        assertTrue(pipelineSrc.contains("setVideoEditLumaPreservingChroma"))
+        assertTrue(pipelineSrc.contains("applyCameraProShadowsHighlights"))
+        assertFalse(pipelineSrc.contains("smoothstep(0.60, 0.05, lum)"))
         assertTrue(pipelineSrc.contains("fun updateVideoEdit(params: VideoEditParams)"))
         assertTrue(pipelineSrc.contains("GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS"))
         // Both fused single-pass and blit two-pass paths must invoke applyVideoEdit behind uEditEnabled gate

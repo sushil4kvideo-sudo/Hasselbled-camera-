@@ -3755,40 +3755,97 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uEditSaturation;
             uniform float uEditWarmth;
 
+            float videoEditLuma(vec3 color) {
+                return dot(color, vec3(0.2126, 0.7152, 0.0722));
+            }
+
+            // Exact luminance-preserving chroma scaling used by Camera Pro's
+            // preview colour shader for shadow, midtone and highlight tone edits.
+            vec3 setVideoEditLumaPreservingChroma(vec3 rgb, float targetLuma) {
+                vec3 safeRgb = max(rgb, vec3(0.0));
+                float sourceLuma = videoEditLuma(safeRgb);
+                if (sourceLuma <= 0.0001) return vec3(max(targetLuma, 0.0));
+                return safeRgb * (max(targetLuma, 0.0) / sourceLuma);
+            }
+
+            // Camera Pro ContrastShader's normalized algebraic S-curve.
+            vec3 applyCameraProContrastSCurve(vec3 color, float normalizedContrast) {
+                float slope = clamp(1.0 + normalizedContrast * 0.5, 0.5, 1.5);
+                if (abs(slope - 1.0) < 0.0001) return color;
+                vec3 bounded = clamp(color, 0.0, 1.0);
+                vec3 centered = bounded * 2.0 - 1.0;
+                float slopeSquared = slope * slope;
+                vec3 curved = 0.5 + 0.5 * slope * centered *
+                    inversesqrt(vec3(1.0) + (slopeSquared - 1.0) * centered * centered);
+                return curved + (color - bounded) / slopeSquared;
+            }
+
+            // Camera Pro PreviewShadowsHighlightsShader semantics and masks.
+            vec3 applyCameraProShadowsHighlights(vec3 inputColor) {
+                vec3 color = inputColor;
+                float luma = videoEditLuma(color);
+                float highlights = clamp(uEditHighlights, -1.0, 1.0);
+                float shadows = clamp(uEditShadows, -1.0, 1.0);
+
+                if (abs(highlights) > 0.001 || abs(shadows) > 0.001) {
+                    float highlightMask = smoothstep(0.5, 1.0, luma);
+                    float shadowMask = 1.0 - smoothstep(0.0, 0.5, luma);
+
+                    if (abs(highlights) > 0.001) {
+                        float highlightFactor = 1.0 + highlights *
+                            (highlights > 0.0 ? 0.7 : 0.3);
+                        color = mix(color, color * highlightFactor, highlightMask);
+                    }
+
+                    if (abs(shadows) > 0.001) {
+                        vec3 shadowTarget = (shadows > 0.0)
+                            ? (mix(color, vec3(luma), shadows * 0.2) + color * shadows * 0.5)
+                            : (color * (1.0 + shadows * 0.5));
+                        color = mix(color, shadowTarget, shadowMask);
+                    }
+                }
+                return max(color, vec3(0.0));
+            }
+
             vec3 applyVideoEdit(vec3 rgb) {
                 vec3 c = clamp(rgb, 0.0, 1.0);
-                float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
 
-                // Shadows lift/recovery
-                float invLum = 1.0 - lum;
-                float shadowW = invLum * invLum * invLum;
-                c += vec3(uEditShadows * 0.28 * shadowW);
+                // Camera Pro grading order: shadows/highlights -> S-curve contrast.
+                c = applyCameraProShadowsHighlights(c);
+                c = applyCameraProContrastSCurve(c, uEditContrast);
 
-                // Highlights recovery/boost
-                float hiW = lum * lum * (3.0 - 2.0 * lum);
-                c += vec3(uEditHighlights * 0.28 * hiW);
+                // Shadow contrast is a luma-domain operation; avoid RGB-channel
+                // casts and the undefined reversed-edge smoothstep used previously.
+                float toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
+                if (abs(uEditShadowContrast) > 0.0001) {
+                    float shadowContrastMask =
+                        (1.0 - smoothstep(0.10, 0.58, toneLuma)) *
+                        smoothstep(0.005, 0.055, toneLuma);
+                    float contrastedShadow = clamp(
+                        0.20 + (toneLuma - 0.20) * (1.0 + uEditShadowContrast * 0.90),
+                        0.0, 1.0
+                    );
+                    float adjustedShadowLuma = mix(toneLuma, contrastedShadow, shadowContrastMask);
+                    c = setVideoEditLumaPreservingChroma(c, adjustedShadowLuma);
+                    toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
+                }
 
-                // Shadow contrast (pivot around 0.22 inside shadow mask)
-                float scMask = smoothstep(0.60, 0.05, lum);
-                float scScale = 1.0 + uEditShadowContrast * 0.90 * scMask;
-                c = (c - vec3(0.22)) * scScale + vec3(0.22);
+                // Keep the existing quadratic Tonality response, but bend only
+                // luminance and carry chroma by the same scalar ratio.
+                if (abs(uEditTonality) > 0.0001) {
+                    float toneAmount = uEditTonality * 0.22 * 4.0;
+                    float adjustedToneLuma = clamp(
+                        toneLuma + toneAmount * toneLuma * (1.0 - toneLuma),
+                        0.0, 1.0
+                    );
+                    c = setVideoEditLumaPreservingChroma(c, adjustedToneLuma);
+                }
 
-                // Tonality (smooth quadratic midtone bend around 0.5)
-                float toneAmt = uEditTonality * 0.22 * 4.0;
-                vec3 cc = clamp(c, 0.0, 1.0);
-                c = cc + toneAmt * cc * (vec3(1.0) - cc);
-
-                // Global contrast (pivot around 0.5)
-                c = (c - vec3(0.5)) * (1.0 + uEditContrast * 0.65) + vec3(0.5);
-
-                // Warmth (cool <-> warm)
-                c.r += uEditWarmth * 0.08;
-                c.g += uEditWarmth * 0.015;
-                c.b -= uEditWarmth * 0.08;
-
-                // Saturation around post-grade luminance
-                float finalLum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-                c = mix(vec3(finalLum), c, 1.0 + uEditSaturation * 0.85);
+                // Camera Pro temperature/saturation stage.
+                c.r += uEditWarmth * 0.1;
+                c.b -= uEditWarmth * 0.1;
+                float finalLuma = videoEditLuma(c);
+                c = mix(vec3(finalLuma), c, 1.0 + uEditSaturation * 0.85);
 
                 return clamp(c, 0.0, 1.0);
             }

@@ -136,57 +136,87 @@ data class VideoEditParams(
             var cg = g.coerceIn(0f, 1f)
             var cb = b.coerceIn(0f, 1f)
 
-            val lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb
+            // Match Camera Pro's preview grading order and shadow/highlight masks.
+            // One shared input luminance drives both masks, just like its shader.
+            val sourceLuma = luma(cr, cg, cb)
+            val highlightMask = smoothstep(0.5f, 1f, sourceLuma)
+            val shadowMask = 1f - smoothstep(0f, 0.5f, sourceLuma)
 
-            // Shadows lift/recovery (no pow(0) risk).
-            val invLum = 1f - lum
-            val shadowWeight = invLum * invLum * invLum
-            val shadowShift = params.shadows * 0.28f * shadowWeight
-            cr += shadowShift
-            cg += shadowShift
-            cb += shadowShift
+            if (abs(params.highlights) > EPSILON) {
+                val factor = 1f + params.highlights *
+                    if (params.highlights > 0f) 0.7f else 0.3f
+                val targetR = cr * factor
+                val targetG = cg * factor
+                val targetB = cb * factor
+                cr = mix(cr, targetR, highlightMask)
+                cg = mix(cg, targetG, highlightMask)
+                cb = mix(cb, targetB, highlightMask)
+            }
 
-            // Highlights recovery/boost.
-            val highlightWeight = lum * lum * (3f - 2f * lum)
-            val highlightShift = params.highlights * 0.28f * highlightWeight
-            cr += highlightShift
-            cg += highlightShift
-            cb += highlightShift
+            if (abs(params.shadows) > EPSILON) {
+                val amount = params.shadows.coerceIn(-1f, 1f)
+                val (targetR, targetG, targetB) = if (amount > 0f) {
+                    Triple(
+                        mix(cr, sourceLuma, amount * 0.2f) + cr * amount * 0.5f,
+                        mix(cg, sourceLuma, amount * 0.2f) + cg * amount * 0.5f,
+                        mix(cb, sourceLuma, amount * 0.2f) + cb * amount * 0.5f
+                    )
+                } else {
+                    val factor = 1f + amount * 0.5f
+                    Triple(cr * factor, cg * factor, cb * factor)
+                }
+                cr = mix(cr, targetR, shadowMask)
+                cg = mix(cg, targetG, shadowMask)
+                cb = mix(cb, targetB, shadowMask)
+            }
 
-            // Shadow contrast: local contrast pivot at 0.22 inside shadow mask.
-            val scMask = smoothstep(0.60f, 0.05f, lum)
-            val scScale = 1f + params.shadowContrast * 0.90f * scMask
-            cr = (cr - 0.22f) * scScale + 0.22f
-            cg = (cg - 0.22f) * scScale + 0.22f
-            cb = (cb - 0.22f) * scScale + 0.22f
+            // Camera Pro's normalized algebraic S-curve (not independent linear
+            // contrast multiplication). The slider's -100..+100 maps to slope .5..1.5.
+            val slope = (1f + params.contrast * 0.5f).coerceIn(0.5f, 1.5f)
+            cr = applyContrastSCurve(cr, slope)
+            cg = applyContrastSCurve(cg, slope)
+            cb = applyContrastSCurve(cb, slope)
 
-            // Tonality: smooth quadratic midtone bend around 0.5.
-            val toneAmt = params.tonality * 0.22f * 4f
-            val cRc = cr.coerceIn(0f, 1f)
-            val cGc = cg.coerceIn(0f, 1f)
-            val cBc = cb.coerceIn(0f, 1f)
-            cr = cRc + toneAmt * cRc * (1f - cRc)
-            cg = cGc + toneAmt * cGc * (1f - cGc)
-            cb = cBc + toneAmt * cBc * (1f - cBc)
+            // Shadow contrast only changes luminance and leaves RGB chroma ratios intact.
+            var toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
+            if (abs(params.shadowContrast) > EPSILON) {
+                val shadowContrastMask =
+                    (1f - smoothstep(0.10f, 0.58f, toneLuma)) *
+                        smoothstep(0.005f, 0.055f, toneLuma)
+                val contrastedShadow = (
+                    0.20f + (toneLuma - 0.20f) *
+                        (1f + params.shadowContrast * 0.90f)
+                    ).coerceIn(0f, 1f)
+                val adjustedLuma = mix(toneLuma, contrastedShadow, shadowContrastMask)
+                val adjusted = setLumaPreservingChroma(cr, cg, cb, adjustedLuma)
+                cr = adjusted[0]
+                cg = adjusted[1]
+                cb = adjusted[2]
+                toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
+            }
 
-            // Global contrast pivoted around 0.5.
-            val contrastScale = 1f + params.contrast * 0.65f
-            cr = (cr - 0.5f) * contrastScale + 0.5f
-            cg = (cg - 0.5f) * contrastScale + 0.5f
-            cb = (cb - 0.5f) * contrastScale + 0.5f
+            // Tonality keeps the existing midtone bend, but applies it to luminance
+            // instead of bending each RGB channel separately.
+            if (abs(params.tonality) > EPSILON) {
+                val toneAmount = params.tonality * 0.22f * 4f
+                val adjustedLuma = (
+                    toneLuma + toneAmount * toneLuma * (1f - toneLuma)
+                    ).coerceIn(0f, 1f)
+                val adjusted = setLumaPreservingChroma(cr, cg, cb, adjustedLuma)
+                cr = adjusted[0]
+                cg = adjusted[1]
+                cb = adjusted[2]
+            }
 
-            // Warmth shift (cool <-> warm).
-            val w = params.warmth
-            cr += w * 0.08f
-            cg += w * 0.015f
-            cb -= w * 0.08f
+            // Temperature and saturation follow the same display-RGB approach as Camera Pro.
+            cr += params.warmth * 0.1f
+            cb -= params.warmth * 0.1f
 
-            // Saturation around post-grade luminance.
-            val finalLum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb
-            val satScale = 1f + params.saturation * 0.85f
-            cr = finalLum + (cr - finalLum) * satScale
-            cg = finalLum + (cg - finalLum) * satScale
-            cb = finalLum + (cb - finalLum) * satScale
+            val finalLuma = luma(cr, cg, cb)
+            val saturationScale = 1f + params.saturation * 0.85f
+            cr = finalLuma + (cr - finalLuma) * saturationScale
+            cg = finalLuma + (cg - finalLuma) * saturationScale
+            cb = finalLuma + (cb - finalLuma) * saturationScale
 
             return floatArrayOf(
                 cr.coerceIn(0f, 1f),
@@ -195,22 +225,37 @@ data class VideoEditParams(
             )
         }
 
-        /**
-         * Software unsharp-mask luma delta matching the 4-tap cardinal kernel
-         * used inside `CustomVideoPipeline.kt`.
-         */
-        fun computeSharpnessDelta(
-            centerLuma: Float,
-            northLuma: Float,
-            southLuma: Float,
-            eastLuma: Float,
-            westLuma: Float,
-            sharpness: Float
-        ): Float {
-            if (sharpness <= EPSILON) return 0f
-            val avg = (northLuma + southLuma + eastLuma + westLuma) * 0.25f
-            val detail = (centerLuma - avg).coerceIn(-0.22f, 0.22f)
-            return detail * sharpness.coerceIn(0f, 1f) * 1.8f
+        private fun luma(r: Float, g: Float, b: Float): Float =
+            0.2126f * r + 0.7152f * g + 0.0722f * b
+
+        private fun mix(start: Float, end: Float, amount: Float): Float =
+            start + (end - start) * amount
+
+        private fun applyContrastSCurve(value: Float, slope: Float): Float {
+            val bounded = value.coerceIn(0f, 1f)
+            val centered = bounded * 2f - 1f
+            val slopeSquared = slope * slope
+            val curved = 0.5f + 0.5f * slope * centered /
+                kotlin.math.sqrt(1f + (slopeSquared - 1f) * centered * centered)
+            return curved + (value - bounded) / slopeSquared
+        }
+
+        private fun setLumaPreservingChroma(
+            r: Float,
+            g: Float,
+            b: Float,
+            targetLuma: Float
+        ): FloatArray {
+            val safeR = max(r, 0f)
+            val safeG = max(g, 0f)
+            val safeB = max(b, 0f)
+            val sourceLuma = luma(safeR, safeG, safeB)
+            val target = max(targetLuma, 0f)
+            if (sourceLuma <= 0.0001f) {
+                return floatArrayOf(target, target, target)
+            }
+            val scale = target / sourceLuma
+            return floatArrayOf(safeR * scale, safeG * scale, safeB * scale)
         }
 
         private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
