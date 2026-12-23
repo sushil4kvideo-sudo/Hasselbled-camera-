@@ -124,6 +124,28 @@ data class VideoEditParams(
          * Pure reference implementation mirroring GLSL `applyVideoEdit` in
          * `CustomVideoPipeline.kt`. Used by unit tests to verify math behavior.
          */
+        /**
+         * Pure reference for the four-neighbour luma unsharp mask used by both
+         * GPU video-edit shader passes in CustomVideoPipeline.kt.
+         *
+         * Keep the detail clamp and gain in the same order as GLSL:
+         * clamp(center - neighbourAverage, -0.22, 0.22) * sharpness * 1.8.
+         */
+        fun computeSharpnessDelta(
+            centerLuma: Float,
+            northLuma: Float,
+            southLuma: Float,
+            eastLuma: Float,
+            westLuma: Float,
+            sharpness: Float
+        ): Float {
+            if (sharpness <= EPSILON) return 0f
+            val neighbourAverage =
+                (northLuma + southLuma + eastLuma + westLuma) * 0.25f
+            val detail = (centerLuma - neighbourAverage).coerceIn(-0.22f, 0.22f)
+            return detail * sharpness.coerceIn(0f, 1f) * 1.8f
+        }
+
         fun applyToRgb(
             r: Float,
             g: Float,
