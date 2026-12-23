@@ -368,7 +368,7 @@ data class CameraUiState(
     val aiAeTeachingOriginalEv: Float = 0f,
     val aiAeTeachingTargetEv: Float = 0f,
     val aiAeLearnedCount: Int = 0,
-    val videoEdit: com.example.camera.VideoEditParams = com.example.camera.VideoEditParams.NEUTRAL,
+    val videoEdit: com.example.camera.VideoEditParams = com.example.camera.VideoEditParams.DEFAULT,
     val aiZoomDiagnostics: com.example.camera.AiZoomDiagnostics = com.example.camera.AiZoomDiagnostics(),
     val primaryModeOrder: List<PrimaryMode> = listOf(
         PrimaryMode.PRO,
