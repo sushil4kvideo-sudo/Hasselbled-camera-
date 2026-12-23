@@ -86,6 +86,9 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private var realtimeInitFailed = false
     private var realtimeInitFailCount = 0
     private var realtimeInitLastFailMs = 0L
+    private var realtimeGpuDisabled = false
+    private var consecutiveNonFiniteRealtime = 0
+    private var consecutiveCollapsedRealtime = 0
     private var captureInitFailed = false
 
     // Double-buffered pending/active YUV frame slots: prevents the GL/ingest thread from
@@ -182,6 +185,12 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     fun warmUpAsync() {
         if (isClosed.get()) return
         executor.execute {
+            // Allow retrying after a transient failure when the user re-enters Portrait Mode or switches lens.
+            if (realtimeSession == null && realtimeInitFailed && realtimeInitFailCount >= 3) {
+                realtimeInitFailCount = 0
+                realtimeInitFailed = false
+                realtimeInitLastFailMs = 0L
+            }
             runCatching { ensureRealtimeSession() }
                 .onFailure { Log.e(tag, "Portrait real-time warm-up failed", it) }
         }
@@ -402,7 +411,13 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                 while (!isClosed.get()) {
                     // Ensure LiteRT session is compiled BEFORE popping the latest frame slot so
                     // cold-start compilation time never ages the first mask past the freshness cutoff.
-                    val session = ensureRealtimeSession() ?: return@execute
+                    val session = ensureRealtimeSession() ?: run {
+                        // Clear pending flag so the worker sleeps during init backoff instead of spin-looping.
+                        synchronized(pendingLock) {
+                            hasPendingRealtime = false
+                        }
+                        return@execute
+                    }
 
                     val slot: PendingYuvSlot
                     synchronized(pendingLock) {
@@ -455,11 +470,43 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         )
                     }
 
-                    // 2. Real LiteRT GPU/CPU inference (selfie_segmenter.tflite)
-                    val rawOutput = session.run(inputTensorBuf)
+                    // 2. Real LiteRT GPU/CPU inference (selfie_segmenter.tflite) with runtime recovery
+                    val rawOutput = try {
+                        session.run(inputTensorBuf)
+                    } catch (t: Throwable) {
+                        Log.e(tag, "Realtime inference failed on ${session.label}; evicting session for fallback", t)
+                        handleRealtimeSessionFailure(session, disableGpu = session.accelerator == Accelerator.GPU)
+                        continue
+                    }
                     if (rawOutput.size < pixelCount) {
                         Log.w(tag, "Unexpected realtime mask output size=${rawOutput.size} (expected >= $pixelCount)")
+                        handleRealtimeSessionFailure(session, disableGpu = session.accelerator == Accelerator.GPU)
                         continue
+                    }
+                    val outStats = PortraitMaskMath.analyzeMaskOutput(rawOutput, pixelCount)
+                    if (!outStats.allFiniteInRange) {
+                        consecutiveNonFiniteRealtime++
+                        if (session.accelerator == Accelerator.GPU && consecutiveNonFiniteRealtime >= 2) {
+                            Log.w(tag, "GPU realtime mask non-finite/out-of-range x$consecutiveNonFiniteRealtime; switching to CPU/XNNPACK")
+                            handleRealtimeSessionFailure(session, disableGpu = true)
+                            continue
+                        }
+                    } else {
+                        consecutiveNonFiniteRealtime = 0
+                    }
+                    if (outStats.allFiniteInRange && outStats.isCollapsedConstant && session.accelerator == Accelerator.GPU) {
+                        consecutiveCollapsedRealtime++
+                        if (consecutiveCollapsedRealtime >= 8) {
+                            Log.w(
+                                tag,
+                                "GPU realtime mask collapsed to constant ${"%.4f".format(Locale.US, outStats.mean)} " +
+                                    "for $consecutiveCollapsedRealtime frames; falling back to CPU/XNNPACK"
+                            )
+                            handleRealtimeSessionFailure(session, disableGpu = true)
+                            continue
+                        }
+                    } else {
+                        consecutiveCollapsedRealtime = 0
                     }
 
                     // 3. Zero-GC alpha shaping + Guided Filter (tighter edge eps & wider O(W*H) window) + hair/ear/shoulder matte
@@ -541,7 +588,9 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
                         Log.i(
                             tag,
                             "seq=$seq accel=${session.label} frameMs=${"%.1f".format(Locale.US, dtMs)} " +
-                                "target33ms=${dtMs <= 33.3f} lens=$lensKey rot=${slot.rot}"
+                                "min=${"%.2f".format(Locale.US, outStats.min)} max=${"%.2f".format(Locale.US, outStats.max)} " +
+                                "fg=${"%.2f".format(Locale.US, outStats.fgRatio)} " +
+                                "target33ms=${dtMs <= 33.3f} lens=$lensKey rot=${slot.rot} mirror=${slot.mirror}"
                         )
                     }
                     val frame = PortraitMaskFrame(
@@ -893,6 +942,24 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         return created
     }
 
+    private fun handleRealtimeSessionFailure(failed: ModelSession, disableGpu: Boolean) {
+        if (realtimeSession === failed) {
+            realtimeSession = null
+        }
+        failed.close()
+        if (disableGpu) {
+            realtimeGpuDisabled = true
+        }
+        consecutiveNonFiniteRealtime = 0
+        consecutiveCollapsedRealtime = 0
+        hasPreviousFrame = false
+        hasPreviousDepth = false
+        realtimeInitFailed = false
+        realtimeInitFailCount = 0
+        realtimeInitLastFailMs = 0L
+        lastRealtimeAccelerator = "Recovering"
+    }
+
     private fun ensureRealtimeSession(): ModelSession? {
         realtimeSession?.let { return it }
         if (isClosed.get()) return null
@@ -903,7 +970,12 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             }
             realtimeInitFailed = false
         }
-        val created = createSessionWithFallback(MODEL_REALTIME_ASSET, REALTIME_VERSION, "Realtime")
+        val created = createSessionWithFallback(
+            assetName = MODEL_REALTIME_ASSET,
+            version = REALTIME_VERSION,
+            role = "Realtime",
+            allowGpu = !realtimeGpuDisabled
+        )
         if (created != null) {
             realtimeSession = created
             realtimeInitFailCount = 0
@@ -971,7 +1043,8 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private fun createSessionWithFallback(
         assetName: String,
         version: String,
-        role: String
+        role: String,
+        allowGpu: Boolean = true
     ): ModelSession? {
         val env = try {
             ensureEnvironment()
@@ -990,35 +1063,57 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
         val expectedOutputCount = if (zeroToOne) pixelCount else pixelCount * PortraitMaskMath.MULTICLASS_CHANNELS
         fillWarmupInput(inputTensorBuf, zeroToOne = zeroToOne)
 
-        // 1. Try GPU acceleration first (prefer assets overload matching LiteRT 2.3.0 engines,
-        //    then staged file path) and verify warm-up output is finite so broken GPU drivers
-        //    never silently produce NaN/corrupt masks.
-        val gpuAttempts = listOf(
-            "GPU-assets" to {
-                CompiledModel.create(context.assets, assetName, CompiledModel.Options(Accelerator.GPU), env)
-            },
-            "GPU-file" to {
-                checkNotNull(stagedFile) { "No staged file" }
-                CompiledModel.create(stagedFile.path, CompiledModel.Options(Accelerator.GPU), env)
-            }
-        )
-        for ((label, creator) in gpuAttempts) {
-            try {
-                val model = creator()
-                val inputs = model.createInputBuffers()
-                val outputs = model.createOutputBuffers()
-                val session = ModelSession(assetName, model, inputs, outputs, Accelerator.GPU)
-                val warmOut = session.run(inputTensorBuf)
-                if (!isWarmupOutputFinite(warmOut, expectedOutputCount)) {
-                    Log.w(tag, "[$role] $label returned non-finite/short output for $assetName; trying next backend")
-                    session.close()
-                    continue
+        // 1. Try GPU acceleration first with explicit LiteRT 2.3.0 GpuOptions matching the repo's
+        //    other LiteRT engines (FP16_WITH_FP32_ACCUM -> FP32 with program cache), then validate
+        //    warm-up output finiteness and non-collapse so broken drivers never emit blank/NaN masks.
+        if (allowGpu) {
+            val cacheDir = context.codeCacheDir.apply { if (!exists()) mkdirs() }
+            val gpuConfigs = listOf(
+                Triple("GPU-FP16A32", CompiledModel.GpuOptions.Precision.FP16_WITH_FP32_ACCUM, "${assetName}_${version}_fp16a32"),
+                Triple("GPU-FP32", CompiledModel.GpuOptions.Precision.FP32, "${assetName}_${version}_fp32")
+            )
+            for ((label, precision, cacheKey) in gpuConfigs) {
+                try {
+                    val gpuOpts = CompiledModel.GpuOptions(
+                        precision = precision,
+                        priority = CompiledModel.GpuOptions.Priority.HIGH,
+                        serializeProgramCache = true,
+                        serializationDir = cacheDir.path,
+                        modelCacheKey = cacheKey,
+                        allowSrcQuantizedFcConvOps = false
+                    )
+                    val opts = CompiledModel.Options(Accelerator.GPU).apply {
+                        gpuOptions = gpuOpts
+                    }
+                    val model = try {
+                        CompiledModel.create(context.assets, assetName, opts, env)
+                    } catch (assetsErr: Throwable) {
+                        val file = stagedFile ?: throw assetsErr
+                        CompiledModel.create(file.path, opts, env)
+                    }
+                    val inputs = model.createInputBuffers()
+                    val outputs = model.createOutputBuffers()
+                    val session = ModelSession(assetName, model, inputs, outputs, Accelerator.GPU)
+                    val warmOut = session.run(inputTensorBuf)
+                    val finiteOk = isWarmupOutputFinite(warmOut, expectedOutputCount)
+                    val stats = if (zeroToOne) PortraitMaskMath.analyzeMaskOutput(warmOut, expectedOutputCount) else null
+                    val collapsed = stats != null && (!stats.allFiniteInRange || stats.isCollapsedConstant)
+                    if (!finiteOk || collapsed) {
+                        Log.w(
+                            tag,
+                            "[$role] $label failed warm-up check (finite=$finiteOk stats=$stats) for $assetName; trying next backend"
+                        )
+                        session.close()
+                        continue
+                    }
+                    Log.i(tag, "[$role] Loaded $assetName on $label (LiteRT 2.3.0 warmStats=$stats)")
+                    return session
+                } catch (t: Throwable) {
+                    Log.w(tag, "[$role] $label unavailable for $assetName (${t.message})")
                 }
-                Log.i(tag, "[$role] Loaded $assetName on $label (LiteRT 2.3.0)")
-                return session
-            } catch (t: Throwable) {
-                Log.w(tag, "[$role] $label unavailable for $assetName (${t.message})")
             }
+        } else {
+            Log.i(tag, "[$role] GPU disabled after runtime failure; loading $assetName on CPU/XNNPACK")
         }
 
         // 2. Fallback to multi-threaded CPU with XNNPACK weight cache (0x23 preserves default 0x3 + 0x20!)

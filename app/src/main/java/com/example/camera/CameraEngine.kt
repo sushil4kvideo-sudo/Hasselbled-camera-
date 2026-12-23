@@ -1262,8 +1262,13 @@ class CameraEngine(private val context: Context) {
 
         if (!isPortraitActive || boundLensKey != targetLensKey) {
             glLutPreviewView?.clearPortraitMask()
-            portraitAiEngine.resetTemporalState(targetLensKey)
-            depthAnythingV2Engine.resetTemporalState(targetLensKey)
+            val temporalKey = if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO && activeLens != null) {
+                PortraitMaskMath.videoLensKey(activeLens.cameraId, activeLens.physicalId, state.isFrontCamera)
+            } else {
+                targetLensKey
+            }
+            portraitAiEngine.resetTemporalState(temporalKey)
+            depthAnythingV2Engine.resetTemporalState(temporalKey)
         }
         if (isPortraitActive && state.portraitBlurLevel > 0.05f) {
             if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
@@ -2297,6 +2302,7 @@ class CameraEngine(private val context: Context) {
                                 // before notifying Compose that the destination lens is ready.
                                 val liveState = latestCameraUiState ?: state
                                 applyLiveControls(liveState)
+                                updatePortraitEffects(liveState)
                                 updateGlLutPreview(latestGlLutPreviewView, liveState)
                                 onCapsDiscovered(enrichCapsForActiveMode(buildCapsFromLensConfigs(state.hardwareCaps, lens), lens, liveState))
                                 onCameraReady?.invoke()
@@ -5304,13 +5310,19 @@ class CameraEngine(private val context: Context) {
             matchedConfig.supportedFps.firstOrNull()?.value ?: 30
         }
         val bitrate = matchedConfig.maxBitrateBps
-        val displayRotDeg = rotationEnumToDegrees(latestPreviewView?.display?.rotation ?: Surface.ROTATION_0)
+        val displayRotDeg = rotationEnumToDegrees(
+            latestYuvPreviewView?.display?.rotation
+                ?: latestPreviewView?.display?.rotation
+                ?: Surface.ROTATION_0
+        )
         val metaCamId = targetLens?.physicalId ?: targetLens?.cameraId
         val orientationHint = computeOrientationHint(
             cameraId = metaCamId,
             isFront = state.isFrontCamera,
             displayRotDeg = displayRotDeg
         )
+        latestYuvPreviewDisplayRotation = displayRotDeg
+        latestYuvPreviewOrientationHint = orientationHint
         val probeChars = metaCamId?.let { id ->
             runCatching {
                 (context.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(id)
@@ -5430,7 +5442,7 @@ class CameraEngine(private val context: Context) {
                         // the same pipeline to it after its preview-only EGL context is replaced.
                         specialCapture.attachYuvPipelineToActiveSession(
                             yuvVideoPipeline,
-                            latestYuvPreviewOrientationHint
+                            orientationHint
                         )
                         usingNativeCam2Session = true
                         activeNativeRearLens = targetLens

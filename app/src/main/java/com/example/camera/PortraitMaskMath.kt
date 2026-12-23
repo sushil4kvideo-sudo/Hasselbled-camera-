@@ -45,6 +45,85 @@ object PortraitMaskMath {
     /** Hard cutoff after which an expired mask smoothly fades out rather than popping abruptly. */
     const val HARD_MAX_MASK_AGE_NS = 700_000_000L
 
+    /** Upper caps for latency-adaptive freshness windows when running on slower CPU fallback hardware. */
+    const val MAX_ADAPTIVE_SOFT_AGE_NS = 1_500_000_000L
+    const val MAX_ADAPTIVE_HARD_AGE_NS = 2_100_000_000L
+
+    /**
+     * Canonical lens key shared between [CameraEngine] and [CustomVideoPipeline] so Portrait Video
+     * temporal resets never mismatch and wipe filter history between frames.
+     */
+    fun videoLensKey(cameraId: String, physicalId: String?, isFrontCamera: Boolean): String =
+        "video_${cameraId}_${physicalId ?: ""}_$isFrontCamera"
+
+    /**
+     * Computes adaptive `(softAgeNs, hardAgeNs)` freshness bounds for a mask produced in
+     * [inferenceMs]. Fast GPU inference stays on the tight default `(280ms, 700ms)` window,
+     * while slower CPU/XNNPACK devices avoid dropping every newly produced mask forever.
+     */
+    fun computeAdaptiveMaskAgeBoundsNs(inferenceMs: Float): Pair<Long, Long> {
+        val safeMs = if (inferenceMs.isFinite() && inferenceMs > 0f) inferenceMs else 0f
+        val measuredSoftNs = (safeMs * 1.6f * 1_000_000f).toLong()
+        if (measuredSoftNs <= DEFAULT_MAX_MASK_AGE_NS) {
+            return DEFAULT_MAX_MASK_AGE_NS to HARD_MAX_MASK_AGE_NS
+        }
+        val softNs = measuredSoftNs.coerceAtMost(MAX_ADAPTIVE_SOFT_AGE_NS)
+        val hardNs = max(HARD_MAX_MASK_AGE_NS, softNs + 600_000_000L)
+            .coerceAtMost(MAX_ADAPTIVE_HARD_AGE_NS)
+        return softNs to hardNs
+    }
+
+    /** Summary statistics from a segmentation output tensor for finiteness and collapse checks. */
+    data class MaskOutputStats(
+        val allFiniteInRange: Boolean,
+        val min: Float,
+        val max: Float,
+        val mean: Float,
+        val fgRatio: Float
+    ) {
+        val dynamicRange: Float get() = max - min
+        val isCollapsedConstant: Boolean get() = dynamicRange < 1e-4f
+    }
+
+    /**
+     * Evaluates a strided sample of a model output tensor `[0..1]` for finiteness, valid
+     * probability range, dynamic range, and foreground ratio.
+     */
+    fun analyzeMaskOutput(output: FloatArray, expectedCount: Int, sampleTarget: Int = 256): MaskOutputStats {
+        if (expectedCount <= 0 || output.size < expectedCount) {
+            return MaskOutputStats(allFiniteInRange = false, min = 0f, max = 0f, mean = 0f, fgRatio = 0f)
+        }
+        val step = (expectedCount / sampleTarget.coerceAtLeast(16)).coerceAtLeast(1)
+        var minVal = Float.POSITIVE_INFINITY
+        var maxVal = Float.NEGATIVE_INFINITY
+        var sum = 0.0
+        var fg = 0
+        var count = 0
+        var i = 0
+        while (i < expectedCount) {
+            val v = output[i]
+            if (!v.isFinite() || v < -0.05f || v > 1.05f) {
+                return MaskOutputStats(allFiniteInRange = false, min = 0f, max = 0f, mean = 0f, fgRatio = 0f)
+            }
+            if (v < minVal) minVal = v
+            if (v > maxVal) maxVal = v
+            sum += v.toDouble()
+            if (v > 0.5f) fg++
+            count++
+            i += step
+        }
+        if (count == 0) {
+            return MaskOutputStats(allFiniteInRange = false, min = 0f, max = 0f, mean = 0f, fgRatio = 0f)
+        }
+        return MaskOutputStats(
+            allFiniteInRange = true,
+            min = minVal,
+            max = maxVal,
+            mean = (sum / count).toFloat(),
+            fgRatio = fg.toFloat() / count.toFloat()
+        )
+    }
+
     // Adaptive bokeh FBO long-side tiers (preserves exact aspect ratio; never reduces final video resolution!)
     const val BOKEH_SIDE_HIGH = 640
     const val BOKEH_SIDE_MEDIUM = 512

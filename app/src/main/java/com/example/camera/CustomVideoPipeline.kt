@@ -1242,7 +1242,7 @@ class CustomVideoPipeline(private val context: Context) {
     }
 
     private fun currentLensKey(): String =
-        "video_${activeCameraId}_${activePhysicalId ?: ""}_$activeIsFrontCamera"
+        PortraitMaskMath.videoLensKey(activeCameraId, activePhysicalId, activeIsFrontCamera)
 
     /**
      * Synchronizes active lens identity after an instant Camera2 rear-lens handoff so
@@ -2327,11 +2327,14 @@ class CustomVideoPipeline(private val context: Context) {
                 }
                 val latestMask = pendingMaskRef.get()
                 if (latestMask != null && maskTexId != 0) {
+                    val (softAgeNs, hardAgeNs) = PortraitMaskMath.computeAdaptiveMaskAgeBoundsNs(latestMask.inferenceMs)
                     val conf = PortraitMaskMath.maskFreshnessConfidence(
                         maskTimestampNs = latestMask.frameTimestampNs,
                         frameTimestampNs = frame.timestampNs,
                         maskLensKey = latestMask.lensKey,
-                        expectedLensKey = lensKey
+                        expectedLensKey = lensKey,
+                        softAgeNs = softAgeNs,
+                        hardAgeNs = hardAgeNs
                     )
                     currentMaskConfidence = conf
                     if (conf <= 0.001f) {
@@ -2344,6 +2347,7 @@ class CustomVideoPipeline(private val context: Context) {
                             Log.w(
                                 "[PORTRAIT_VIDEO]",
                                 "Mask rejected by freshness/lens check: ageMs=${"%.1f".format(Locale.US, ageMs)} " +
+                                    "hardMs=${hardAgeNs / 1_000_000L} inferMs=${"%.1f".format(Locale.US, latestMask.inferenceMs)} " +
                                     "maskLens=${latestMask.lensKey} expectedLens=$lensKey"
                             )
                         }
