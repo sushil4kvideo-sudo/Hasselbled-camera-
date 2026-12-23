@@ -95,7 +95,30 @@ data class VideoEditParams(
 
     companion object {
         const val EPSILON = 0.005f
-        val NEUTRAL = VideoEditParams()
+
+        /**
+         * First-run Video Edit preset matching the requested controls:
+         * Contrast -30, Shadow Contrast -20, Tonality +50, Shadows +19.
+         * Sharpness and the remaining controls stay at zero.
+         */
+        val DEFAULT = VideoEditParams(
+            contrast = -0.30f,
+            shadowContrast = -0.20f,
+            tonality = 0.50f,
+            shadows = 0.19f
+        )
+
+        /** Explicit all-zero values for a neutral GPU passthrough. */
+        val NEUTRAL = VideoEditParams(
+            contrast = 0f,
+            shadowContrast = 0f,
+            tonality = 0f,
+            shadows = 0f,
+            sharpness = 0f,
+            highlights = 0f,
+            saturation = 0f,
+            warmth = 0f
+        )
 
         /**
          * Pure reference implementation mirroring GLSL `applyVideoEdit` in
