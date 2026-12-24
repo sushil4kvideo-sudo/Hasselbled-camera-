@@ -285,8 +285,23 @@ class VideoDetailAndStabilizationTest {
 
         val cam2Src = resolveSourceFile("src/main/java/com/example/camera/Camera2SpecialCapture.kt").readText()
         assertTrue(
-            "Camera2SpecialCapture must route stabilization through VideoStabilizationCoordinator in all 4 request builders",
-            cam2Src.split("VideoStabilizationCoordinator.resolve(").size - 1 >= 4
+            "Camera2SpecialCapture must apply shared stabilization policy in all four YUV request builders",
+            cam2Src.split("applyStabilizationToRequest(").size - 1 >= 5 // one definition + four request paths
+        )
+        assertTrue(
+            "Logical-camera requests must include the selected physical sensor ID",
+            cam2Src.contains("device.createCaptureRequest(template, setOf(physicalId))") &&
+                cam2Src.contains("setPhysicalCameraKey(")
+        )
+        assertTrue(
+            "EIS+ must request OIS position telemetry when the HAL supports it",
+            cam2Src.contains("CaptureRequest.STATISTICS_OIS_DATA_MODE_ON") &&
+                cam2Src.contains("CaptureResult.STATISTICS_OIS_SAMPLES")
+        )
+        assertTrue(
+            "OIS diagnostics must read the active physical sensor result",
+            cam2Src.contains("result.physicalCameraResults[it]") &&
+                cam2Src.contains("oisActual=")
         )
         assertFalse(
             "Old broken applyHalEis OIS fallback must be completely removed from Camera2SpecialCapture",

@@ -235,6 +235,131 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     /**
+     * Create a Camera2 request scoped to the selected physical camera when streaming from
+     * a physical output of a logical multi-camera.
+     */
+    private fun createCaptureRequestForLens(
+        device: CameraDevice,
+        lens: DetectedLensInfo,
+        template: Int
+    ): CaptureRequest.Builder {
+        val physicalId = lens.physicalId
+        return if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            physicalId != null &&
+            device.id == lens.cameraId
+        ) {
+            device.createCaptureRequest(template, setOf(physicalId))
+        } else {
+            device.createCaptureRequest(template)
+        }
+    }
+
+    private fun isLogicalPhysicalRequest(device: CameraDevice, lens: DetectedLensInfo): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            lens.physicalId != null && device.id == lens.cameraId
+
+    private fun hasPhysicalRequestKey(device: CameraDevice, keyName: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        return runCatching {
+            cameraManager.getCameraCharacteristics(device.id)
+                .availablePhysicalCameraRequestKeys
+                .orEmpty()
+                .any { it.name == keyName }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Mirrors Camera Pro's EIS+ request policy and additionally targets the selected physical
+     * sensor on logical-camera sessions. The active physical result is checked after submission
+     * because some HALs silently retain OIS even after accepting the OFF request.
+     */
+    private fun applyStabilizationToRequest(
+        builder: CaptureRequest.Builder,
+        device: CameraDevice,
+        lens: DetectedLensInfo,
+        isVideoMode: Boolean,
+        stabilizationEnabled: Boolean,
+        eisPlusActive: Boolean
+    ): StabilizationRequestDecision {
+        val effectiveEisPlus = isVideoMode && stabilizationEnabled && eisPlusActive
+        val decision = VideoStabilizationCoordinator.resolve(
+            isVideoMode = isVideoMode,
+            userStabilizationEnabled = stabilizationEnabled || effectiveEisPlus,
+            gyroEisActive = effectiveEisPlus,
+            supportsHalEis = lens.supportsVideoStabilization,
+            supportsOis = lens.supportsOis
+        )
+        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, decision.halVideoStabMode)
+
+        val deviceChars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull()
+        val oisKeyName = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE.name
+        val logicalOisKeyAvailable = deviceChars?.availableCaptureRequestKeys
+            ?.any { it.name == oisKeyName } == true
+        val physicalOisKeyAvailable = isLogicalPhysicalRequest(device, lens) &&
+            hasPhysicalRequestKey(device, oisKeyName)
+        val oisMode = decision.oisMode
+        if (oisMode != null && logicalOisKeyAvailable) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
+        }
+        if (oisMode != null && physicalOisKeyAvailable) {
+            runCatching {
+                builder.setPhysicalCameraKey(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    oisMode,
+                    requireNotNull(lens.physicalId)
+                )
+            }.onFailure {
+                Log.e(yuvTag, "Physical sensor rejected OIS OFF request", it)
+            }
+        }
+        if (oisMode != null && !logicalOisKeyAvailable && !physicalOisKeyAvailable) {
+            Log.e(yuvTag, "No request key available to force OIS OFF for the active sensor")
+        }
+
+        // Camera Pro also requests OIS position samples during EIS+ so the HAL's actual
+        // optical state can be observed rather than assuming the OFF request was honored.
+        if (effectiveEisPlus) {
+            val sensorChars = getCharacteristicsForLens(lens)
+            val sensorSupportsSamples = sensorChars != null &&
+                sensorChars.availableCaptureRequestKeys.any {
+                    it.name == CaptureRequest.STATISTICS_OIS_DATA_MODE.name
+                } &&
+                sensorChars.availableCaptureResultKeys.any {
+                    it.name == CaptureResult.STATISTICS_OIS_SAMPLES.name
+                } &&
+                (sensorChars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES)
+                    ?: intArrayOf()).contains(CaptureRequest.STATISTICS_OIS_DATA_MODE_ON)
+            val sampleKeyName = CaptureRequest.STATISTICS_OIS_DATA_MODE.name
+            val logicalSampleKeyAvailable = deviceChars?.availableCaptureRequestKeys
+                ?.any { it.name == sampleKeyName } == true
+            val physicalSampleKeyAvailable = isLogicalPhysicalRequest(device, lens) &&
+                hasPhysicalRequestKey(device, sampleKeyName)
+            if (sensorSupportsSamples && logicalSampleKeyAvailable) {
+                builder.set(
+                    CaptureRequest.STATISTICS_OIS_DATA_MODE,
+                    CaptureRequest.STATISTICS_OIS_DATA_MODE_ON
+                )
+            }
+            if (sensorSupportsSamples && physicalSampleKeyAvailable) {
+                runCatching {
+                    builder.setPhysicalCameraKey(
+                        CaptureRequest.STATISTICS_OIS_DATA_MODE,
+                        CaptureRequest.STATISTICS_OIS_DATA_MODE_ON,
+                        requireNotNull(lens.physicalId)
+                    )
+                }.onFailure {
+                    Log.w(yuvTag, "Physical OIS telemetry request was rejected", it)
+                }
+            }
+            if (sensorSupportsSamples && !logicalSampleKeyAvailable && !physicalSampleKeyAvailable) {
+                Log.w(yuvTag, "OIS samples are supported by sensor but not requestable on this Camera2 route")
+            }
+        }
+        return decision
+    }
+
+    /**
      * Applies consistent video recording AE target FPS range, capture intent, antibanding,
      * and natural hardware ISP NR/edge modes for 4K/1080p Camera2 video sessions.
      */
@@ -1152,7 +1277,9 @@ class Camera2SpecialCapture(private val context: Context) {
         }
 
         return runCatching {
-            val request = device.createCaptureRequest(
+            val request = createCaptureRequestForLens(
+                device,
+                lens,
                 if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             ).apply {
                 previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
@@ -1173,17 +1300,14 @@ class Camera2SpecialCapture(private val context: Context) {
                     applyVideoRecordRequestOptions(this, lens, fps, isHighRes = isHighRes, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                val focusStab = VideoStabilizationCoordinator.resolve(
+                applyStabilizationToRequest(
+                    builder = this,
+                    device = device,
+                    lens = lens,
                     isVideoMode = useRecordTemplate,
-                    userStabilizationEnabled = videoStabilizationEnabled || eisPlusActive,
-                    gyroEisActive = eisPlusActive,
-                    supportsHalEis = lens.supportsVideoStabilization,
-                    supportsOis = lens.supportsOis
+                    stabilizationEnabled = videoStabilizationEnabled || eisPlusActive,
+                    eisPlusActive = eisPlusActive
                 )
-                set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, focusStab.halVideoStabMode)
-                focusStab.oisMode?.let { mode ->
-                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, mode)
-                }
                 set(
                     CaptureRequest.FLASH_MODE,
                     if (lastNativeTorchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
@@ -1272,7 +1396,9 @@ class Camera2SpecialCapture(private val context: Context) {
             aeRegion = lastNativeAeRegion
         }
         return runCatching {
-            val req = device.createCaptureRequest(
+            val req = createCaptureRequestForLens(
+                device,
+                lens,
                 if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             ).apply {
                 if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
@@ -1292,17 +1418,14 @@ class Camera2SpecialCapture(private val context: Context) {
                     applyVideoRecordRequestOptions(this, lens, fps, isHighRes = isHighRes, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                val stabDecision = VideoStabilizationCoordinator.resolve(
+                val stabDecision = applyStabilizationToRequest(
+                    builder = this,
+                    device = device,
+                    lens = lens,
                     isVideoMode = useRecordTemplate,
-                    userStabilizationEnabled = effectiveStabEnabled || effectiveEisPlusActive,
-                    gyroEisActive = effectiveEisPlusActive,
-                    supportsHalEis = lens.supportsVideoStabilization,
-                    supportsOis = lens.supportsOis
+                    stabilizationEnabled = effectiveStabEnabled || effectiveEisPlusActive,
+                    eisPlusActive = effectiveEisPlusActive
                 )
-                set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabDecision.halVideoStabMode)
-                stabDecision.oisMode?.let { mode ->
-                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, mode)
-                }
                 val stabKey = "${lens.identityKey}|${useRecordTemplate}|${effectiveEisPlusActive}|" +
                     "${stabDecision.halVideoStabMode}|${stabDecision.oisMode}"
                 if (stabKey != lastLoggedStabKey) {
@@ -1453,7 +1576,9 @@ class Camera2SpecialCapture(private val context: Context) {
                                             standbyChars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES),
                                             targetFps
                                         )
-                                        val request = device.createCaptureRequest(
+                                        val request = createCaptureRequestForLens(
+                                            device,
+                                            lens,
                                             if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD
                                             else CameraDevice.TEMPLATE_PREVIEW
                                         ).apply {
@@ -1516,20 +1641,14 @@ class Camera2SpecialCapture(private val context: Context) {
                                             val (standbyStabEnabled, standbyEisPlusActive) = synchronized(sessionLock) {
                                                 nativeYuvVideoStabilizationEnabled to nativeYuvEisPlusActive
                                             }
-                                            val standbyStab = VideoStabilizationCoordinator.resolve(
+                                            val standbyStab = applyStabilizationToRequest(
+                                                builder = this,
+                                                device = device,
+                                                lens = lens,
                                                 isVideoMode = useRecordTemplate,
-                                                userStabilizationEnabled = standbyStabEnabled || standbyEisPlusActive,
-                                                gyroEisActive = standbyEisPlusActive,
-                                                supportsHalEis = lens.supportsVideoStabilization,
-                                                supportsOis = lens.supportsOis
+                                                stabilizationEnabled = standbyStabEnabled || standbyEisPlusActive,
+                                                eisPlusActive = standbyEisPlusActive
                                             )
-                                            set(
-                                                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                                standbyStab.halVideoStabMode
-                                            )
-                                            standbyStab.oisMode?.let { mode ->
-                                                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, mode)
-                                            }
                                         }.build()
                                         session.setRepeatingRequest(request, null, handler)
                                         if (reader == null) {
@@ -1682,7 +1801,9 @@ class Camera2SpecialCapture(private val context: Context) {
                     onError("Preview Surface became unavailable before Camera2 repeating request")
                     return
                 }
-                val req = device.createCaptureRequest(
+                val req = createCaptureRequestForLens(
+                    device,
+                    lens,
                     if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
                 ).apply {
                     validPreviewTarget?.let { addTarget(it) }
@@ -1708,17 +1829,14 @@ class Camera2SpecialCapture(private val context: Context) {
                         )
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                    val initialStab = VideoStabilizationCoordinator.resolve(
+                    val initialStab = applyStabilizationToRequest(
+                        builder = this,
+                        device = device,
+                        lens = lens,
                         isVideoMode = useRecordTemplate,
-                        userStabilizationEnabled = videoStabilizationEnabled || eisPlusActive,
-                        gyroEisActive = eisPlusActive,
-                        supportsHalEis = lens.supportsVideoStabilization,
-                        supportsOis = lens.supportsOis
+                        stabilizationEnabled = videoStabilizationEnabled || eisPlusActive,
+                        eisPlusActive = eisPlusActive
                     )
-                    set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, initialStab.halVideoStabMode)
-                    initialStab.oisMode?.let { mode ->
-                        set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, mode)
-                    }
                     Log.i(
                         "[EIS+]",
                         "Camera2 session initial request lens=${lens.identityKey} video=$useRecordTemplate " +
@@ -1768,8 +1886,15 @@ class Camera2SpecialCapture(private val context: Context) {
                                         "[YUV_FPS] Hardware AE range $actualRange is below requested targetFps=$targetFps on lens=${lens.identityKey}"
                                     )
                                 }
-                                val actualStabResult = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
-                                val actualOisResult = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                                val physicalResult = requestedPhysicalId?.let {
+                                    result.physicalCameraResults[it]
+                                }
+                                val stabilizationResult = physicalResult ?: result
+                                val actualStabResult = stabilizationResult.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                                val actualOisResult = stabilizationResult.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                                val requestedOisResult = request.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)
+                                val requestedOisDataMode = request.get(CaptureRequest.STATISTICS_OIS_DATA_MODE)
+                                val oisSampleCount = stabilizationResult.get(CaptureResult.STATISTICS_OIS_SAMPLES)?.size ?: 0
                                 if (sensorFrames == 1L || sensorFrames % 90L == 0L) {
                                     val spanSec = (ts - windowStartNs) / 1_000_000_000.0
                                     val sensorFps = if (spanSec > 0.1 && windowFrames > 0L) windowFrames / spanSec else 0.0
@@ -1785,7 +1910,10 @@ class Camera2SpecialCapture(private val context: Context) {
                                         "[EIS+]",
                                         "CaptureResult lens=${lens.identityKey} " +
                                             "halEis=${VideoStabilizationCoordinator.formatVideoStabMode(actualStabResult)} " +
-                                            "ois=${VideoStabilizationCoordinator.formatOisMode(actualOisResult)} " +
+                                            "oisRequested=${VideoStabilizationCoordinator.formatOisMode(requestedOisResult)} " +
+                                            "oisActual=${VideoStabilizationCoordinator.formatOisMode(actualOisResult)} " +
+                                            "oisDataMode=$requestedOisDataMode oisSamples=$oisSampleCount " +
+                                            "physicalResult=" + (physicalResult != null) + " physicalId=$requestedPhysicalId " +
                                             "eisPlus=$eisPlusActive"
                                     )
                                     windowStartNs = ts
