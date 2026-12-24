@@ -231,8 +231,9 @@ class InstantSwitchOptimizationTest {
             Regex("yuvVideoPipeline\\.updateEisLensMetadata\\(").findAll(engine).count()
         )
 
-        // InstantLensPreviewView hides inactive after settle (INVISIBLE keeps SurfaceTexture alive)
-        assertTrue(preview.contains("inactive.visibility = INVISIBLE"))
+        // InstantLensPreviewView keeps BOTH TextureViews VISIBLE so Camera2 BufferQueues never stall
+        assertTrue(preview.contains("inactive.visibility = VISIBLE"))
+        assertFalse(preview.contains("visibility = INVISIBLE"))
 
         // CameraScreen uses async callback for video instant switch too
         assertTrue(screen.contains("return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->"))

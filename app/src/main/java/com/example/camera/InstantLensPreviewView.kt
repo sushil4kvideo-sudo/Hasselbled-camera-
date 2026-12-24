@@ -103,8 +103,16 @@ class InstantLensPreviewView @JvmOverloads constructor(
         mainConfig = StreamConfig(mainSize, mainSensorOrientation)
         ultraWideConfig = StreamConfig(ultraWideSize, ultraWideSensorOrientation)
         displayRotationEnum = displayRotation
+        lensTransitionGeneration++
+        lensTransitionAnimator?.cancel()
+        lensTransitionAnimator = null
+        lensTransitionRunning = false
         mainFirstFrame = false
         ultraWideFirstFrame = false
+        mainTextureView.visibility = VISIBLE
+        ultraWideTextureView.visibility = VISIBLE
+        mainTextureView.alpha = 0f
+        ultraWideTextureView.alpha = 0f
         pendingSurfaceCallback = onReady
 
         configureTexture(mainTextureView, mainTexture, mainConfig, isUltraWide = false)
@@ -205,29 +213,28 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val inactive = if (enabled) mainTextureView else ultraWideTextureView
         active.animate().cancel()
         inactive.animate().cancel()
+        // Keep BOTH TextureViews VISIBLE at all times. Setting View.INVISIBLE stops Android
+        // TextureView from updating its HardwareLayer/SurfaceTexture consumer, which breaks
+        // onSurfaceTextureUpdated() and can stall Camera2's multi-output repeating request
+        // (blacking out both native preview and the underlying YUV stream).
+        active.visibility = VISIBLE
+        inactive.visibility = VISIBLE
         val targetReady = isFrameReady(enabled)
         val fallbackReady = !targetReady && isFrameReady(!enabled)
         if (targetReady) {
-            active.visibility = VISIBLE
             active.alpha = 1f
             inactive.alpha = 0f
-            // INVISIBLE avoids redundant layer alpha composition while keeping SurfaceTexture alive & streaming!
-            inactive.visibility = INVISIBLE
             active.translationZ = 2f
             inactive.translationZ = 0f
         } else if (fallbackReady) {
             // Never show a black frame if the target lens briefly lacks a ready frame; keep previous visible.
-            inactive.visibility = VISIBLE
             inactive.alpha = 1f
             active.alpha = 0f
-            active.visibility = INVISIBLE
             inactive.translationZ = 2f
             active.translationZ = 0f
         } else {
-            active.visibility = VISIBLE
             active.alpha = 0f
             inactive.alpha = 0f
-            inactive.visibility = INVISIBLE
             active.translationZ = 2f
             inactive.translationZ = 0f
         }
@@ -295,10 +302,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
                     true
                 }
             }
+            val activeView = if (activeUltraWide) ultraWideTextureView else mainTextureView
+            if (isUltraWide == activeUltraWide && (first || (!lensTransitionRunning && activeView.alpha < 0.99f))) {
+                setActiveUltraWide(activeUltraWide)
+            }
             if (first) {
-                if (isUltraWide == activeUltraWide) {
-                    setActiveUltraWide(activeUltraWide)
-                }
                 onPreviewFrameAvailable?.invoke(isUltraWide)
             }
         }
@@ -365,6 +373,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
         mainTextureView.scaleY = 1f
         ultraWideTextureView.scaleX = 1f
         ultraWideTextureView.scaleY = 1f
+        mainTextureView.visibility = VISIBLE
+        ultraWideTextureView.visibility = VISIBLE
+        mainTextureView.alpha = 0f
+        ultraWideTextureView.alpha = 0f
         runCatching { mainSurface?.release() }
         runCatching { ultraWideSurface?.release() }
         mainSurface = null
