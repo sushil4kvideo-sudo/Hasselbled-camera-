@@ -4667,20 +4667,22 @@ class CustomVideoPipeline(private val context: Context) {
                 c = applyCameraProShadowsHighlights(c);
                 c = applyCameraProContrastSCurve(c, uEditContrast);
 
-                // Shadow contrast is a luma-domain operation; avoid RGB-channel
-                // casts and the undefined reversed-edge smoothstep used previously.
+                // Shadow contrast reuses the exact same Camera Pro S-curve as normal
+                // Contrast, smoothly masked strictly to shadows [0.0, 0.50] so midtones
+                // and highlights (>= 0.50) remain bit-exact untouched with zero
+                // black-level inversion or bright hump artifacts.
                 float toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
                 if (abs(uEditShadowContrast) > 0.0001) {
-                    float shadowContrastMask =
-                        (1.0 - smoothstep(0.10, 0.58, toneLuma)) *
-                        smoothstep(0.005, 0.055, toneLuma);
-                    float contrastedShadow = clamp(
-                        0.20 + (toneLuma - 0.20) * (1.0 + uEditShadowContrast * 0.90),
-                        0.0, 1.0
-                    );
-                    float adjustedShadowLuma = mix(toneLuma, contrastedShadow, shadowContrastMask);
-                    c = setVideoEditLumaPreservingChroma(c, adjustedShadowLuma);
-                    toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
+                    float shadowContrastMask = 1.0 - smoothstep(0.20, 0.50, toneLuma);
+                    if (shadowContrastMask > 0.0001) {
+                        float contrastedShadow = applyCameraProContrastSCurve(
+                            vec3(toneLuma),
+                            uEditShadowContrast
+                        ).x;
+                        float adjustedShadowLuma = mix(toneLuma, contrastedShadow, shadowContrastMask);
+                        c = setVideoEditLumaPreservingChroma(c, adjustedShadowLuma);
+                        toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
+                    }
                 }
 
                 // Keep the existing quadratic Tonality response, but bend only

@@ -294,22 +294,22 @@ data class VideoEditParams(
             cg = applyContrastSCurve(cg, slope)
             cb = applyContrastSCurve(cb, slope)
 
-            // Shadow contrast only changes luminance and leaves RGB chroma ratios intact.
+            // Shadow contrast reuses the exact same Camera Pro S-curve as normal
+            // Contrast, smoothly masked strictly to shadows [0.0, 0.50] so midtones
+            // and highlights (>= 0.50) remain completely untouched.
             var toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
             if (abs(params.shadowContrast) > EPSILON) {
-                val shadowContrastMask =
-                    (1f - smoothstep(0.10f, 0.58f, toneLuma)) *
-                        smoothstep(0.005f, 0.055f, toneLuma)
-                val contrastedShadow = (
-                    0.20f + (toneLuma - 0.20f) *
-                        (1f + params.shadowContrast * 0.90f)
-                    ).coerceIn(0f, 1f)
-                val adjustedLuma = mix(toneLuma, contrastedShadow, shadowContrastMask)
-                val adjusted = setLumaPreservingChroma(cr, cg, cb, adjustedLuma)
-                cr = adjusted[0]
-                cg = adjusted[1]
-                cb = adjusted[2]
-                toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
+                val shadowContrastMask = 1f - smoothstep(0.20f, 0.50f, toneLuma)
+                if (shadowContrastMask > 0.0001f) {
+                    val shadowSlope = (1f + params.shadowContrast * 0.5f).coerceIn(0.5f, 1.5f)
+                    val contrastedShadow = applyContrastSCurve(toneLuma, shadowSlope)
+                    val adjustedLuma = mix(toneLuma, contrastedShadow, shadowContrastMask)
+                    val adjusted = setLumaPreservingChroma(cr, cg, cb, adjustedLuma)
+                    cr = adjusted[0]
+                    cg = adjusted[1]
+                    cb = adjusted[2]
+                    toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
+                }
             }
 
             // Tonality keeps the existing midtone bend, but applies it to luminance

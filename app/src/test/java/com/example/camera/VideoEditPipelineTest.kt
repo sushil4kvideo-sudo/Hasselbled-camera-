@@ -47,12 +47,13 @@ class VideoEditPipelineTest {
         assertTrue("Expected Camera Pro shadow lift to raise darks", darkLiftDelta > 0.03f)
         assertTrue("Expected shadow lift to barely touch highlights", brightLiftDelta < 0.01f)
 
-        // Shadow contrast increases separation inside shadow region
+        // Shadow contrast matches normal contrast S-curve inside shadow region without lifting upper shadows
         val shContrast = VideoEditParams(shadowContrast = 0.8f)
         val deepSh = VideoEditParams.applyToRgb(0.12f, 0.12f, 0.12f, shContrast)[0]
         val upperSh = VideoEditParams.applyToRgb(0.32f, 0.32f, 0.32f, shContrast)[0]
-        assertTrue("Expected shadow contrast to deepen 0.12", deepSh < 0.12f)
-        assertTrue("Expected shadow contrast to raise 0.32", upperSh > 0.32f)
+        val normalAtDeep = VideoEditParams.applyToRgb(0.12f, 0.12f, 0.12f, VideoEditParams(contrast = 0.8f))[0]
+        assertEquals("Expected shadow contrast to match normal contrast in deep shadows", normalAtDeep, deepSh, 1e-4f)
+        assertTrue("Expected positive shadow contrast to deepen 0.32 like normal contrast", upperSh < 0.32f)
 
         // Tonality lifts midtones smoothly
         val tonality = VideoEditParams(tonality = 0.75f)
@@ -138,6 +139,42 @@ class VideoEditPipelineTest {
     }
 
     @Test
+    fun shadowContrast_matchesNormalContrastInShadowsAndLeavesRestUntouched() {
+        val amounts = listOf(-1.0f, -0.6f, 0.6f, 1.0f)
+        val deepShadows = listOf(0.02f, 0.08f, 0.12f, 0.18f, 0.20f)
+        val untouched = listOf(0.50f, 0.62f, 0.78f, 0.92f, 1.0f)
+
+        for (amount in amounts) {
+            val shParams = VideoEditParams(shadowContrast = amount)
+            val normalParams = VideoEditParams(contrast = amount)
+
+            // Exact 1:1 parity with normal Contrast inside deep shadows [0.0..0.20]
+            for (v in deepShadows) {
+                val shOut = VideoEditParams.applyToRgb(v, v, v, shParams)[0]
+                val normOut = VideoEditParams.applyToRgb(v, v, v, normalParams)[0]
+                assertEquals("shadowContrast=$amount at v=$v must match normal contrast", normOut, shOut, 1e-4f)
+            }
+
+            // Strictly zero difference on midtones & highlights [0.50..1.00]
+            for (v in untouched) {
+                val out = VideoEditParams.applyToRgb(v, v, v, shParams)
+                assertEquals("shadowContrast=$amount must not alter r at $v", v, out[0], 0f)
+                assertEquals("shadowContrast=$amount must not alter g at $v", v, out[1], 0f)
+                assertEquals("shadowContrast=$amount must not alter b at $v", v, out[2], 0f)
+            }
+
+            // Strictly monotonic across [0.0..1.0] — no black-level inversion or banding
+            var prev = -1f
+            for (i in 0..200) {
+                val v = i / 200f
+                val out = VideoEditParams.applyToRgb(v, v, v, shParams)[0]
+                assertTrue("Non-monotonic output for shadowContrast=$amount at $v ($out < $prev)", out >= prev)
+                prev = out
+            }
+        }
+    }
+
+    @Test
     fun formattingAndEpsilonSnapping_workAsExpected() {
         val updated = VideoEditParams.NEUTRAL
             .withParam(VideoEditParam.CONTRAST, 0.25f)
@@ -165,6 +202,9 @@ class VideoEditPipelineTest {
         assertTrue(pipelineSrc.contains("setVideoEditLumaPreservingChroma"))
         assertTrue(pipelineSrc.contains("applyCameraProShadowsHighlights"))
         assertFalse(pipelineSrc.contains("smoothstep(0.60, 0.05, lum)"))
+        assertFalse(pipelineSrc.contains("0.20 + (toneLuma - 0.20)"))
+        assertFalse(pipelineSrc.contains("smoothstep(0.005, 0.055, toneLuma)"))
+        assertTrue(pipelineSrc.contains("smoothstep(0.20, 0.50, toneLuma)"))
         assertTrue(pipelineSrc.contains("fun updateVideoEdit(params: VideoEditParams)"))
         assertTrue(pipelineSrc.contains("GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS"))
         // Both fused single-pass and blit two-pass paths must invoke applyVideoEdit behind uEditEnabled gate
