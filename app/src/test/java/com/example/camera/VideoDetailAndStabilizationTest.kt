@@ -156,11 +156,26 @@ class VideoDetailAndStabilizationTest {
     fun settingsRepository_persistsSharpnessAndNoiseReductionAndClamps() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = SettingsRepository(context)
-        val saved = VideoEditParams.NEUTRAL
-            .copy(sharpness = 0.72f, noiseReduction = 0.48f)
-        repo.saveVideoEditParams(saved)
+        assertEquals("first-run defaults must remain neutral", VideoEditParams.NEUTRAL, VideoEditParams.DEFAULT)
+        assertFalse("neutral defaults must not activate the grading shader", VideoEditParams.DEFAULT.isActive)
+
+        // Simulate values saved by the previous built-in preset. The one-time migration
+        // clears those exact preset values while preserving controls the user changed.
+        val legacyPreset = VideoEditParams(
+            contrast = -0.30f,
+            shadowContrast = -0.20f,
+            tonality = 0.50f,
+            shadows = 0.19f,
+            sharpness = 0.72f,
+            noiseReduction = 0.48f
+        )
+        repo.saveVideoEditParams(legacyPreset)
 
         val reloaded = repo.videoEditFlow.first()
+        assertEquals(0f, reloaded.contrast, 1e-4f)
+        assertEquals(0f, reloaded.shadowContrast, 1e-4f)
+        assertEquals(0f, reloaded.tonality, 1e-4f)
+        assertEquals(0f, reloaded.shadows, 1e-4f)
         assertEquals(0.72f, reloaded.sharpness, 1e-4f)
         assertEquals(0.48f, reloaded.noiseReduction, 1e-4f)
 
@@ -231,7 +246,15 @@ class VideoDetailAndStabilizationTest {
                         supportsHalEis = true,
                         supportsOis = false
                     )
-                    assertNull("Non-OIS lens must never receive LENS_OPTICAL_STABILIZATION_MODE", uwDecision.oisMode)
+                    if (isVideo && stabOn) {
+                        assertEquals(
+                            "stabilization must explicitly request OIS OFF even when lens metadata omits OIS",
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                            uwDecision.oisMode
+                        )
+                    } else {
+                        assertNull("Non-OIS lens without video stabilization must not receive an OIS mode", uwDecision.oisMode)
+                    }
                 }
             }
         }

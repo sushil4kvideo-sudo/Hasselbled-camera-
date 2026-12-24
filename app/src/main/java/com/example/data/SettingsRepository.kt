@@ -73,6 +73,8 @@ class SettingsRepository(private val context: Context) {
         val VIDEO_EDIT_HIGHLIGHTS = floatPreferencesKey("video_edit_highlights")
         val VIDEO_EDIT_SATURATION = floatPreferencesKey("video_edit_saturation")
         val VIDEO_EDIT_WARMTH = floatPreferencesKey("video_edit_warmth")
+        val VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED =
+            booleanPreferencesKey("video_edit_neutral_defaults_migrated_v1")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data
@@ -138,9 +140,29 @@ class SettingsRepository(private val context: Context) {
 
     /**
      * Video Edit adjustments are persisted independently from the screen lifecycle.
-     * Missing keys use the screenshot-matched default preset on existing installs.
+     * Missing values default to zero. Migrate only values matching the old built-in preset;
+     * genuine user adjustments are preserved.
      */
     val videoEditFlow: Flow<VideoEditParams> = context.cameraSettingsDataStore.data
+        .onStart {
+            context.cameraSettingsDataStore.edit { prefs ->
+                if (prefs[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] != true) {
+                    if (prefs[Keys.VIDEO_EDIT_CONTRAST] == -0.30f) {
+                        prefs[Keys.VIDEO_EDIT_CONTRAST] = 0f
+                    }
+                    if (prefs[Keys.VIDEO_EDIT_SHADOW_CONTRAST] == -0.20f) {
+                        prefs[Keys.VIDEO_EDIT_SHADOW_CONTRAST] = 0f
+                    }
+                    if (prefs[Keys.VIDEO_EDIT_TONALITY] == 0.50f) {
+                        prefs[Keys.VIDEO_EDIT_TONALITY] = 0f
+                    }
+                    if (prefs[Keys.VIDEO_EDIT_SHADOWS] == 0.19f) {
+                        prefs[Keys.VIDEO_EDIT_SHADOWS] = 0f
+                    }
+                    prefs[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] = true
+                }
+            }
+        }
         .map { prefs ->
             val defaults = VideoEditParams.DEFAULT
             VideoEditParams(

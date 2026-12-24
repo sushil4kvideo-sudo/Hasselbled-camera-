@@ -21,12 +21,10 @@ data class StabilizationRequestDecision(
  * GPU EIS+ so two stabilizers never fight on the same lens.
  *
  * Rules:
- * - Video + EIS+ active (`userStabilizationEnabled && gyroEisActive`):
- *   HAL EIS OFF, OIS explicitly OFF (prevents double stabilization on the main lens).
- * - Video + HAL EIS fallback (`userStabilizationEnabled && !gyroEisActive && supportsHalEis`):
- *   HAL EIS ON, OIS explicitly OFF (prevents double stabilization).
- * - Video + EIS+ OFF (`!userStabilizationEnabled` or no EIS available):
- *   HAL EIS OFF, OIS restored to ON when supported by the lens.
+ * - Video stabilization requested: HAL EIS is enabled only as a fallback when gyro EIS is
+ *   unavailable; OIS is explicitly requested OFF for every lens so incorrect/missing logical
+ *   camera OIS metadata cannot leave the active sensor's OIS enabled.
+ * - Video stabilization disabled: HAL EIS OFF and OIS restored to ON only when advertised.
  * - Photo / non-video:
  *   HAL EIS OFF, OIS ON when supported by the lens (device default behavior).
  * - Lenses without OIS (`!supportsOis`):
@@ -46,19 +44,20 @@ object VideoStabilizationCoordinator {
                 oisMode = if (supportsOis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else null
             )
         }
-        val eisPlusActive = userStabilizationEnabled && gyroEisActive
         val halEisActive = userStabilizationEnabled && !gyroEisActive && supportsHalEis
-        val anyEisActive = eisPlusActive || halEisActive
         return StabilizationRequestDecision(
             halVideoStabMode = if (halEisActive) {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             } else {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             },
+            // Always submit OFF while video stabilization is enabled. OFF is also the only
+            // advertised OIS mode for lenses without an OIS actuator; this covers logical
+            // cameras whose reported OIS capabilities do not match the active physical sensor.
             oisMode = when {
-                !supportsOis -> null
-                anyEisActive -> CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                else -> CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                userStabilizationEnabled -> CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                supportsOis -> CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else -> null
             }
         )
     }
