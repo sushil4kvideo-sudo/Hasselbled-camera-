@@ -639,6 +639,29 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             if (useRecordTemplate) {
                 val pipe = activeYuvPipeline
+                val standbyLensNow = synchronized(sessionLock) {
+                    yuvStandbyLens to yuvStandbyUsesSeparateDevice
+                }
+                val activeZoomNow = synchronized(sessionLock) { lastNativeZoomRatio }
+                val activeLensNow = synchronized(sessionLock) {
+                    if (standbyLensNow.first != null && activeYuvInputIdentity == standbyLensNow.first?.identityKey) {
+                        standbyLensNow.first
+                    } else {
+                        yuvLens
+                    }
+                }
+                fun computeStandbyMatchedZoom(targetStandby: DetectedLensInfo): Float {
+                    val primaryEq = (activeLensNow?.zoomEquivalent ?: 1.0f) * activeZoomNow
+                    val standbyMaxZoom = getCharacteristicsForLens(targetStandby)
+                        ?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                        ?.coerceAtLeast(1.0f) ?: 10.0f
+                    return lensHandoffStartZoom(
+                        currentEquivalentZoom = primaryEq.coerceAtLeast(0.5f),
+                        targetLensEquivalent = targetStandby.zoomEquivalent.coerceAtLeast(0.1f),
+                        minLocalZoom = 1.0f,
+                        maxLocalZoom = standbyMaxZoom
+                    )
+                }
                 if (isActiveLens) {
                     val resultAeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
                     if (resultIso > 0 || resultExpNs > 0L) {
@@ -647,6 +670,54 @@ class Camera2SpecialCapture(private val context: Context) {
                             exposureTimeNs = resultExpNs,
                             aeState = resultAeState
                         )
+                    }
+                    // On same-logical-device multi-cam sessions, extract the standby physical
+                    // sensor's metadata from physicalCameraResults so its EIS+ stays warm too.
+                    val logicalStandby = standbyLensNow.first
+                    val standbyPhysId = logicalStandby?.physicalId
+                    if (pipe != null && logicalStandby != null && !standbyLensNow.second &&
+                        standbyPhysId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ) {
+                        val physRes = result.physicalCameraResults[standbyPhysId]
+                        if (physRes != null) {
+                            val pTs = physRes.get(CaptureResult.SENSOR_TIMESTAMP) ?: resultTs
+                            val pExp = physRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: resultExpNs
+                            val pSkew = physRes.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: resultSkewNs
+                            val pIso = physRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                            val pWb = physRes.get(CaptureResult.COLOR_CORRECTION_GAINS)
+                            if (pTs > 0L && (pExp > 0L || pSkew > 0L || pIso > 0)) {
+                                recordFrameTimingForLens(
+                                    isStandby = true,
+                                    sensorTs = pTs,
+                                    exposureNs = pExp,
+                                    skewNs = pSkew,
+                                    iso = pIso,
+                                    wbR = pWb?.red ?: 0f,
+                                    wbG = pWb?.let { (it.greenEven + it.greenOdd) * 0.5f } ?: 0f,
+                                    wbB = pWb?.blue ?: 0f
+                                )
+                            }
+                            val stride = pipe.standbyEisMetadataStride()
+                            val count = ++standbyMetadataFrameCounter
+                            if (pTs > 0L && (stride <= 1 || (count % stride == 0L))) {
+                                val bgLensKey = PortraitMaskMath.videoLensKey(
+                                    logicalStandby.cameraId,
+                                    logicalStandby.physicalId,
+                                    logicalStandby.isFront
+                                )
+                                pipe.ingestBackgroundLensMetadata(
+                                    lensKey = bgLensKey,
+                                    frameTimestampNs = pTs,
+                                    exposureTimeNs = pExp,
+                                    rollingShutterSkewNs = pSkew,
+                                    sensorOrientationDeg = logicalStandby.sensorOrientation,
+                                    isFrontCamera = logicalStandby.isFront,
+                                    isTimestampSourceRealtime = logicalStandby.isTimestampSourceRealtime,
+                                    focalLength35mmEquiv = logicalStandby.focalLength35mmEquiv ?: 24,
+                                    standbyZoomRatio = computeStandbyMatchedZoom(logicalStandby)
+                                )
+                            }
+                        }
                     }
                 } else if (pipe != null && resultTs > 0L) {
                     // Continuously pre-warm background lens EIS+ stabilization with lightweight
@@ -667,7 +738,8 @@ class Camera2SpecialCapture(private val context: Context) {
                             sensorOrientationDeg = lens.sensorOrientation,
                             isFrontCamera = lens.isFront,
                             isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
-                            focalLength35mmEquiv = lens.focalLength35mmEquiv ?: 24
+                            focalLength35mmEquiv = lens.focalLength35mmEquiv ?: 24,
+                            standbyZoomRatio = computeStandbyMatchedZoom(lens)
                         )
                     }
                 }
@@ -859,7 +931,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 true
             }
             standby != null && lens.identityKey == standby.identityKey &&
-                yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+                ((yuvStandbyReader != null && yuvStandbyFirstFrameReceived) ||
+                    (yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true)) &&
                 (yuvStandbyReader == null || yuvStandbyFirstFrameReceived) &&
                 (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null)) -> {
                 if (yuvStandbyUsesSeparateDevice) {
@@ -881,13 +954,16 @@ class Camera2SpecialCapture(private val context: Context) {
 
     fun isInstantYuvInputReady(): Boolean = synchronized(sessionLock) {
         val standbyStreamReady = if (yuvStandbyReader != null) {
-            yuvStandbyFirstFrameReceived
-        } else {
             yuvStandbyFirstFrameReceived &&
                 (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
+        } else {
+            yuvStandbyFirstFrameReceived &&
+                yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+                (!yuvStandbyUsesSeparateDevice || (yuvStandbyDevice != null && yuvStandbySession != null))
         }
+        val primarySurfaceOrYuvReady = yuvReader != null || yuvPreviewSurface?.isValid == true
         yuvStandbyLens != null && yuvPrimarySession != null &&
-            yuvPreviewSurface?.isValid == true && yuvStandbyPreviewSurface?.isValid == true &&
+            primarySurfaceOrYuvReady &&
             standbyStreamReady
     }
 
@@ -1090,11 +1166,13 @@ class Camera2SpecialCapture(private val context: Context) {
             val yuvConsumer = activeYuvFrameConsumer
             if (selected && pipe != null) {
                 val imgTs = img.timestamp
+                val lensKey = PortraitMaskMath.videoLensKey(lens.cameraId, lens.physicalId, lens.isFront)
                 pipe.submitYuvImage(
                     img,
                     rotHint,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
-                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false)
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
+                    sourceLensKey = lensKey
                 )
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
@@ -1119,11 +1197,16 @@ class Camera2SpecialCapture(private val context: Context) {
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
                 val imgTs = img.timestamp
+                val sb = effectiveStandby
+                val sbKey = if (sb != null) {
+                    PortraitMaskMath.videoLensKey(sb.cameraId, sb.physicalId, sb.isFront)
+                } else ""
                 pipe.submitYuvImage(
                     img,
                     standbyRotation,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = true),
-                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true)
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true),
+                    sourceLensKey = sbKey
                 )
             } else {
                 // Close immediately with zero 4K CPU copy; standby EIS+ stays warm via CaptureResult metadata!

@@ -65,8 +65,9 @@ class PortraitVideoBlurAndInstantSwitchTest {
             engineSrc.contains("if (instantStandbyPair != null && state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO)")
         )
         assertTrue(
-            "CameraScreen must not mount InstantLensPreviewView over Portrait Video preview",
-            screenSrc.contains("if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO)")
+            "CameraScreen must not mount InstantLensPreviewView over Portrait Video or live EIS+ Video preview",
+            screenSrc.contains("state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&") &&
+                screenSrc.contains("!state.isVideoActive &&")
         )
     }
 

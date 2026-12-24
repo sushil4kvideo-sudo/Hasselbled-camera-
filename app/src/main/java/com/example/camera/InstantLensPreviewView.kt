@@ -51,8 +51,13 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var lensTransitionRunning = false
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
-    private val lensTransitionDurationMs = 300L
-    private val lensTransitionInterpolator = PathInterpolator(0.22f, 0f, 0f, 1f)
+    private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
+    private val lensTransitionInterpolator = PathInterpolator(
+        ZoomBezierX1,
+        ZoomBezierY1,
+        ZoomBezierX2,
+        ZoomBezierY2
+    )
 
     var onPreviewFrameAvailable: ((isUltraWide: Boolean) -> Unit)? = null
     var onPreviewSurfaceDestroyed: ((isUltraWide: Boolean) -> Unit)? = null

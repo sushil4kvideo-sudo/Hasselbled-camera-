@@ -123,6 +123,11 @@ class InstantSwitchOptimizationTest {
             integrateSignedFn = fakeGyro
         )
         assertTrue("Frame 0 after switch must have lookaheadActive=true", frame0Tx.lookaheadActive)
+        assertEquals(
+            "Frame 0 EIS+ transform must match the exact incoming frame timestamp (zero 200ms gyro lag)",
+            ts,
+            frame0Tx.matchedFrameTimestampNs
+        )
         assertTrue("Frame 0 crop zoom must stay valid", frame0Tx.zoomInv in 0.5f..1.0f)
 
         // Verify Main lens independent state was NOT wiped by UW activity
@@ -137,7 +142,7 @@ class InstantSwitchOptimizationTest {
         val uwRing = PerLensTimingRing(8).apply {
             record(1000L, expNs = 12_000_000L, rollingShutterSkewNs = 20_000_000L, iso = 125, redGain = 1.6f, greenGain = 1.0f, blueGain = 1.7f)
         }
-        val engine = SeamlessLensTransitionEngine(durationMs = 300L)
+        val engine = SeamlessLensTransitionEngine()
         val out = SeamlessTransitionState()
 
         val startNs = 5_000_000_000L
@@ -156,7 +161,7 @@ class InstantSwitchOptimizationTest {
         assertTrue("Zoom-in should start slightly above 1.0", startScale > 1.01f)
         assertTrue("Start exposure gain must be gently clamped", startGain in 0.85f..1.18f)
 
-        val sMid = engine.sample(out, startNs + 150_000_000L)
+        val sMid = engine.sample(out, startNs + 200_000_000L)
         assertTrue(sMid.active)
         assertTrue("Scale must settle monotonically toward 1.0", sMid.scale < startScale && sMid.scale > 1.0f)
         assertTrue(
@@ -164,7 +169,10 @@ class InstantSwitchOptimizationTest {
             abs(sMid.exposureGain - 1.0f) < abs(startGain - 1.0f)
         )
 
-        val sEnd = engine.sample(out, startNs + 310_000_000L)
+        val sStillActive = engine.sample(out, startNs + 380_000_000L)
+        assertTrue("Transition must still be completing cleanly before 400ms", sStillActive.active)
+
+        val sEnd = engine.sample(out, startNs + 410_000_000L)
         assertFalse(sEnd.active)
         assertEquals(1.0f, sEnd.scale, 0.0001f)
         assertEquals(1.0f, sEnd.exposureGain, 0.0001f)
@@ -235,7 +243,17 @@ class InstantSwitchOptimizationTest {
         assertTrue(preview.contains("inactive.visibility = VISIBLE"))
         assertFalse(preview.contains("visibility = INVISIBLE"))
 
-        // CameraScreen uses async callback for video instant switch too
+        // CameraScreen uses async callback for video instant switch too, never covers live EIS+ video
+        // preview with raw TextureViews, and removes dimming/pre-zoom delay overlaps.
         assertTrue(screen.contains("return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->"))
+        assertTrue(screen.contains("!state.isVideoActive &&"))
+        assertTrue(screen.contains("if (canPreZoomOnSource && !instantSessionReady)"))
+        assertTrue(screen.contains("val previewHandoffAlpha = 1f"))
+
+        // Same-logical-device standby EIS+ metadata + stale-frame generation rejection + layout cache
+        assertTrue(capture.contains("result.physicalCameraResults[standbyPhysId]"))
+        assertTrue(capture.contains("sourceLensKey ="))
+        assertTrue(pipeline.contains("activeLensGeneration.incrementAndGet()"))
+        assertTrue(pipeline.contains("cachedUvLayoutKey"))
     }
 }

@@ -1011,8 +1011,7 @@ private fun CameraMainViewport(
             if (switched) {
                 pendingLensZoomTransition = null
                 // Keep the instant native session. Start the target sensor at the
-                // matched zoom, then run the same 300 ms log-space settle used by
-                // the non-instant path.
+                // matched zoom, then run the exact 400 ms monotonic ease-out settle.
                 viewModel.selectRearLens(
                     index,
                     targetLocalFinal,
@@ -1110,11 +1109,9 @@ private fun CameraMainViewport(
             return
         }
 
-        if (canPreZoomOnSource) {
-            // 0.7x -> 1x: first animate the currently active ultra-wide sensor to
-            // the 1x-equivalent field of view. Only then switch to the main sensor.
-            // This step used to be skipped because Instant Switch returned before
-            // canPreZoomOnSource was evaluated.
+        if (canPreZoomOnSource && !instantSessionReady) {
+            // Non-instant fallback only: pre-zoom the source sensor before reopening Camera2.
+            // Instant Switch hands off immediately without introducing an artificial 400 ms delay.
             zoomStopJob = lensTransitionScope.launch {
                 zoomStopProgress.snapTo(0f)
                 zoomStopProgress.animateTo(
@@ -1156,9 +1153,8 @@ private fun CameraMainViewport(
         }
 
         if (instantSessionReady) {
-            // 1x -> 0.7x: switch immediately to the warm ultra-wide stream at the
-            // equivalent 1x framing (about 1.43x local zoom on a 0.7x sensor), then
-            // animate that local zoom down to native 1x over exactly 300 ms.
+            // Synchronized zero-delay handoff: switch immediately to the warm pre-stabilized
+            // stream at matched FOV and animate smoothly over exactly 400 ms ease-out.
             val started = attemptInstantSwitch(
                 switchZoom = targetLocalStart,
                 targetStartZoom = targetLocalStart,
@@ -1175,7 +1171,7 @@ private fun CameraMainViewport(
         }
 
         // Safe Camera2 rebind fallback when an always-warm instant stream is unavailable.
-        // It preserves the same matched-framing start and 300 ms settle animation.
+        // It preserves the same matched-framing start and exact 400 ms settle animation.
         bindLensWithHandoff(targetLocalStart, animateAfterReady = true)
     }
     fun applyZoomFromUser(globalZoom: Float) {
@@ -1266,11 +1262,10 @@ private fun CameraMainViewport(
         }
     }
 
-    val handoffEnvelope = kotlin.math.sin(kotlin.math.PI * previewHandoffProgress.value)
-        .toFloat().coerceIn(0f, 1f)
-    // Keep the preview at native scale during sensor handoff; the retained frame handles continuity.
+    // Keep the preview at full native scale and opacity during lens handoff —
+    // no dimming dip or redundant scale pulse fighting the shader transition.
     val previewHandoffScale = 1f
-    val previewHandoffAlpha = 1f - (0.12f * handoffEnvelope)
+    val previewHandoffAlpha = 1f
 
     // Measured root bounds for continuous liquid-glass pill-to-menu morph animations
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -1455,10 +1450,14 @@ private fun CameraMainViewport(
                                     alpha = previewHandoffAlpha
                                 }
                             )
-                            // Both native sensor TextureViews stay mounted and streaming outside
-                            // Portrait Video. Portrait Video always displays the GPU-blurred
-                            // yuvPreviewView directly so raw/stale frames never cover bokeh.
-                            if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                            // Video mode ALWAYS shows the GPU EIS+-stabilized yuvPreviewView directly
+                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 400 ms
+                            // optical transition on both Main and Ultra-Wide lenses). Raw TextureViews
+                            // are mounted only for instant Photo preview outside Portrait Video.
+                            if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
+                                !state.isVideoActive &&
+                                instantPhotoPreviewActive
+                            ) {
                                 AndroidView(
                                     factory = {
                                         (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
@@ -1467,8 +1466,6 @@ private fun CameraMainViewport(
                                     update = {
                                         it.setActiveUltraWide(instantNativePreviewIsUltraWide)
                                     },
-                                    // Keep the parent drawn from the first frame. Each child
-                                    // TextureView hides itself until its own first real sensor frame.
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }

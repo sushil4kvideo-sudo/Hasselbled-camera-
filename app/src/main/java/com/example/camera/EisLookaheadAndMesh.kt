@@ -341,6 +341,23 @@ internal class EisLookaheadStabilizer(
     fun canEmit(): Boolean = emittedCursorOffset >= lookaheadFrames.coerceAtLeast(1)
 
     /**
+     * Emits the newest enqueued frame using ALL available past gyro pose history while advancing
+     * past any un-rendered metadata-only warm-up entries. Guarantees `matchedFrameTimestampNs`
+     * equals the exact real frame being displayed/encoded (zero stale 200 ms gyro lag!).
+     */
+    fun emitLatestExact(
+        config: EisConfig,
+        integrateSignedFn: (fromNs: Long, toNs: Long, outDeltaRad: DoubleArray) -> Boolean
+    ): EisFrameTransform {
+        if (emittedCursorOffset <= 0 || size <= 0) {
+            return outputTransform
+        }
+        // Keep the pose history continuous, then point emission strictly at the newest real frame.
+        emittedCursorOffset = 1
+        return emitNext(config = config, flushing = false, integrateSignedFn = integrateSignedFn)
+    }
+
+    /**
      * Evaluates and emits the oldest un-emitted frame using ALL available past + future
      * frames in the lookahead window.
      *

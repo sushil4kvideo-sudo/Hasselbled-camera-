@@ -645,6 +645,8 @@ class CustomVideoPipeline(private val context: Context) {
         var exposureTimeNs: Long = 0L
         var rollingShutterSkewNs: Long = 0L
         var sequenceId: Long = 0L
+        var lensKey: String = ""
+        var lensGeneration: Long = 0L
         var ingestStartNs: Long = 0L
         var packDurationNs: Long = 0L
 
@@ -737,6 +739,9 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var prewarmedSwitchActive: Boolean = false
     @Volatile private var lastSwitchedFromLensKey: String = ""
     @Volatile private var lastBackgroundPrewarmLogMs: Long = 0L
+    private val activeLensGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var cachedUvLayoutKey: String = ""
+    @Volatile private var cachedUvLayout: YuvPlanePacker.SemiPlanarLayout = YuvPlanePacker.SemiPlanarLayout.NONE
     val eisDiagnostics = EisDiagnosticsHolder()
     private val pendingEisReset = AtomicBoolean(false)
     private val lookaheadSlots = ArrayDeque<YuvFrameSlot>()
@@ -1440,7 +1445,8 @@ class CustomVideoPipeline(private val context: Context) {
         sensorOrientationDeg: Int,
         isFrontCamera: Boolean,
         isTimestampSourceRealtime: Boolean,
-        focalLength35mmEquiv: Int
+        focalLength35mmEquiv: Int,
+        standbyZoomRatio: Float = 1.0f
     ) {
         if (!gyroEisEnabled) return
         val tracker = gyroTrackerForEis ?: return
@@ -1448,6 +1454,9 @@ class CustomVideoPipeline(private val context: Context) {
         val refWidth = if (encoderWidth > 0) encoderWidth else 1920
         val refHeight = if (encoderHeight > 0) encoderHeight else 1080
         val focalPx = (refWidth * focalLength35mmEquiv.coerceIn(12, 200) / 36f).coerceAtLeast(1f)
+        val safeStandbyZoom = if (standbyZoomRatio.isFinite() && standbyZoomRatio > 0f) {
+            standbyZoomRatio.coerceAtLeast(1.0f)
+        } else 1.0f
         val cal = PerLensEisCalibration(
             lensKey = lensKey,
             focalLengthPx = focalPx,
@@ -1456,7 +1465,7 @@ class CustomVideoPipeline(private val context: Context) {
             isTimestampSourceRealtime = isTimestampSourceRealtime,
             width = refWidth,
             height = refHeight,
-            zoomRatio = eisZoomRatio
+            zoomRatio = safeStandbyZoom
         )
         dualLensEisCoordinator.registerLens(cal)
         val depth = effectiveLookaheadDepth(refWidth, refHeight)
@@ -1508,8 +1517,22 @@ class CustomVideoPipeline(private val context: Context) {
     ): Boolean {
         val prevKey = currentLensKey()
         lastSwitchedFromLensKey = prevKey
+        activeLensGeneration.incrementAndGet()
+        cachedUvLayoutKey = ""
         updateActiveLens(cameraId, physicalId, isFrontCamera)
         val nextKey = currentLensKey()
+        // Drop any queued frame captured on the previous lens so the first rendered frame
+        // after handoff is guaranteed to come from the destination sensor with matching crop.
+        synchronized(slotLock) {
+            val stalePending = pendingSlot
+            if (stalePending != null) {
+                pendingSlot = null
+                recycledSlotQueue.addLast(stalePending)
+            }
+            while (lookaheadSlots.isNotEmpty()) {
+                recycledSlotQueue.addLast(lookaheadSlots.removeFirst())
+            }
+        }
 
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
@@ -1544,10 +1567,16 @@ class CustomVideoPipeline(private val context: Context) {
         return isWarm
     }
 
-    private fun resetEisState() {
-        prewarmedSwitchActive = false
-        transitionEngine.cancel()
-        dualLensEisCoordinator.resetAll()
+    private fun resetEisState(preserveCoordinator: Boolean = false) {
+        if (!preserveCoordinator) {
+            prewarmedSwitchActive = false
+            transitionEngine.cancel()
+            dualLensEisCoordinator.resetAll()
+        } else {
+            val active = dualLensEisCoordinator.activeState()
+            prewarmedSwitchActive = active?.isPrewarmed == true
+            transitionEngine.cancel()
+        }
         eisClockSync.reset()
         eisEngine.reset()
         eisLastTransform.setIdentity()
@@ -1788,7 +1817,11 @@ class CustomVideoPipeline(private val context: Context) {
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
-        resetEisState()
+        cachedUvLayoutKey = ""
+        val keepWarmEis = enableGyroEis &&
+            dualLensEisCoordinator.activeLensKey == recordLensKey &&
+            dualLensEisCoordinator.activeState()?.isPrewarmed == true
+        resetEisState(preserveCoordinator = keepWarmEis)
         previewOnly = false
         previewOutputWidth = previewWidth.coerceAtLeast(0)
         previewOutputHeight = previewHeight.coerceAtLeast(0)
@@ -2009,10 +2042,18 @@ class CustomVideoPipeline(private val context: Context) {
         image: Image,
         rotationDegrees: Int,
         exposureTimeNs: Long = 0L,
-        rollingShutterSkewNs: Long = 0L
+        rollingShutterSkewNs: Long = 0L,
+        sourceLensKey: String = ""
     ) {
         try {
             if (!isRecording.get() || isStopping.get() || !glReady.get()) return
+            val expectedKey = currentLensKey()
+            if (sourceLensKey.isNotEmpty() && expectedKey.isNotEmpty() && sourceLensKey != expectedKey) {
+                // Reject stale frame delivered from the previous lens after an instant handoff.
+                droppedFrames.incrementAndGet()
+                return
+            }
+            val captureGeneration = activeLensGeneration.get()
             if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
                 droppedFrames.incrementAndGet()
                 Log.w(tag, "Rejected non-YUV_420_888 Camera2 Image: format=${image.format} planes=${image.planes.size}")
@@ -2082,7 +2123,9 @@ class CustomVideoPipeline(private val context: Context) {
                 exposureTimeNs = exposureTimeNs,
                 rollingShutterSkewNs = rollingShutterSkewNs,
                 colorMatrixMode = frameColorMatrixMode,
-                colorRangeLimited = frameColorRangeLimited
+                colorRangeLimited = frameColorRangeLimited,
+                sourceLensKey = sourceLensKey,
+                sourceLensGeneration = captureGeneration
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -2104,7 +2147,9 @@ class CustomVideoPipeline(private val context: Context) {
         exposureTimeNs: Long = 0L,
         rollingShutterSkewNs: Long = 0L,
         colorMatrixMode: Int = 0,
-        colorRangeLimited: Int = 0
+        colorRangeLimited: Int = 0,
+        sourceLensKey: String = "",
+        sourceLensGeneration: Long = activeLensGeneration.get()
     ) {
         val packStartNs = System.nanoTime()
         val mappedMotionTimestampNs = eisClockSync.mapToMotionTimestampNs(
@@ -2122,13 +2167,21 @@ class CustomVideoPipeline(private val context: Context) {
             uvW * 2
         ).coerceAtLeast(cropW)
 
-        // Always unlock the zero-deinterleave NV12/NV21 GL_LUMINANCE_ALPHA fast path!
-        // PortraitAiEngine natively samples interleaved NV12/NV21 planes directly (saves 3-10 ms/frame CPU).
-        val uvLayout = YuvPlanePacker.detectSemiPlanarLayout(
-            uBufSrc, uRowStride, uPixStride,
-            vBufSrc, vRowStride, vPixStride,
-            uvW, uvH, cropL / 2, cropT / 2
-        )
+        // Cache semi-planar NV12/NV21 detection keyed by buffer geometry/strides so 4K ingest
+        // avoids 32 random ByteBuffer.get() probes on every frame.
+        val layoutKey = "$sourceLensKey|$uvW|$uvH|$uRowStride|$uPixStride|$vRowStride|$vPixStride|$cropL|$cropT"
+        val uvLayout = if (layoutKey == cachedUvLayoutKey) {
+            cachedUvLayout
+        } else {
+            YuvPlanePacker.detectSemiPlanarLayout(
+                uBufSrc, uRowStride, uPixStride,
+                vBufSrc, vRowStride, vPixStride,
+                uvW, uvH, cropL / 2, cropT / 2
+            ).also {
+                cachedUvLayout = it
+                cachedUvLayoutKey = layoutKey
+            }
+        }
         val useSemiPlanar = uvLayout != YuvPlanePacker.SemiPlanarLayout.NONE
 
         // Pack completely OUTSIDE slotLock so Camera2 ingest NEVER blocks the GL render thread!
@@ -2204,6 +2257,8 @@ class CustomVideoPipeline(private val context: Context) {
         slot.uPixelStride = uPixStride
         slot.vRowStride = vRowStride
         slot.vPixelStride = vPixStride
+        slot.lensKey = sourceLensKey
+        slot.lensGeneration = sourceLensGeneration
         slot.ingestStartNs = packStartNs
         slot.packDurationNs = System.nanoTime() - packStartNs
 
@@ -2382,6 +2437,13 @@ class CustomVideoPipeline(private val context: Context) {
                     incoming = next
                 }
 
+                // Drop stale frames packed right before an instant lens handoff completed.
+                if (incoming.lensGeneration != activeLensGeneration.get()) {
+                    droppedFrames.incrementAndGet()
+                    recycleSlot(incoming)
+                    continue
+                }
+
                 val tracker = gyroTrackerForEis
                 val useLookahead = gyroEisEnabled && tracker != null && tracker.isActive && eisFocalLengthPx > 1f
                 if (useLookahead) {
@@ -2390,7 +2452,7 @@ class CustomVideoPipeline(private val context: Context) {
                     val activeEisState = dualLensEisCoordinator.activeState()
                     if (prewarmedSwitchActive && activeEisState != null && activeEisState.isPrewarmed) {
                         // Zero-delay handoff: render frame 0 immediately using the pre-warmed
-                        // background lens EIS+ window (no 7-frame stall!).
+                        // background lens EIS+ pose history with exact frame timestamp alignment.
                         val config = buildEisConfig(incoming.width, incoming.height)
                         val eis = dualLensEisCoordinator.emitImmediateForPrewarmedFrame(
                             state = activeEisState,
@@ -2402,11 +2464,14 @@ class CustomVideoPipeline(private val context: Context) {
                         ) { fromNs, toNs, outDeltaRad ->
                             tracker.integrateSignedInterval(fromNs, toNs, outDeltaRad)
                         }
-                        lastMatchedFrameOk = true
+                        val exactMatch = eis.matchedFrameTimestampNs == incoming.timestampNs
+                        lastMatchedFrameOk = exactMatch
+                        if (!exactMatch) {
+                            lastTransformMismatchCount++
+                        }
                         lastRenderedRollingShutterSkewNs = incoming.rollingShutterSkewNs
                         renderAndEncodeFrame(incoming, precomputedEis = eis)
                         recycleSlot(incoming)
-                        // Hand smoothly back to normal frame-buffered lookahead once queue refills cleanly.
                         continue
                     }
                     val seq = ++frameSequenceCounter

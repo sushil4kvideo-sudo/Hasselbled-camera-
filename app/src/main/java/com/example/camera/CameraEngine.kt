@@ -385,12 +385,14 @@ class CameraEngine(private val context: Context) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         _instantNativePreviewIsUltraWide.value = isUltraWide
         val view = latestInstantLensPreviewView
+        val liveState = latestCameraUiState
+        // Video mode ALWAYS renders through the GPU YuvPreviewView so live EIS+ stabilization,
+        // rolling-shutter mesh, crop, LUT/Log, and transition matching match the encoded MP4.
         _instantNativePreviewVisible.value =
-            latestCameraUiState?.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
+            liveState?.isVideoActive != true &&
+                latestCameraUiState?.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
                 view?.isFrameReady(isUltraWide) == true
-        if (view != null) {
-            // The normal selector action runs on the main thread. Flip alpha/Z immediately
-            // in that same frame; only marshal when a Camera2 callback invokes this method.
+        if (view != null && liveState?.isVideoActive != true) {
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 if (latestInstantLensPreviewView === view) view.setActiveUltraWide(isUltraWide)
             } else {
@@ -980,7 +982,7 @@ class CameraEngine(private val context: Context) {
         if (activeNativeRearLens?.identityKey == target.identityKey) return false
         val previousLens = activeNativeRearLens ?: return false
         val targetIsUltraWide = target.lensType == LensType.ULTRA_WIDE
-        if (latestInstantLensPreviewView?.isFrameReady(targetIsUltraWide) != true) return false
+        if (!state.isVideoActive && latestInstantLensPreviewView?.isFrameReady(targetIsUltraWide) != true) return false
         if (!specialCapture.switchActiveYuvInput(target)) return false
 
         val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
@@ -1444,7 +1446,7 @@ class CameraEngine(private val context: Context) {
             usingNativeCam2Session &&
             activeNativeRearLens?.identityKey != activeRearLens?.identityKey &&
             activeRearLens != null &&
-            latestInstantLensPreviewView?.isFrameReady(activeRearLens.lensType == LensType.ULTRA_WIDE) == true &&
+            (state.isVideoActive || latestInstantLensPreviewView?.isFrameReady(activeRearLens.lensType == LensType.ULTRA_WIDE) == true) &&
             specialCapture.isInstantYuvInputReady() &&
             specialCapture.switchActiveYuvInput(activeRearLens)
         ) {
@@ -2405,7 +2407,9 @@ class CameraEngine(private val context: Context) {
                                 usingNativeCam2Session = true
                                 activeNativeRearLens = lens
                                 if (instantStandbyPair != null && state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
-                                    setInstantNativePreviewSource(lens)
+                                    // Keep standby metadata warm; Video preview always uses GPU EIS+ YuvPreviewView.
+                                    _instantNativePreviewVisible.value = false
+                                    _instantNativePreviewIsUltraWide.value = lens.lensType == LensType.ULTRA_WIDE
                                 } else {
                                     _instantNativePreviewVisible.value = false
                                 }
@@ -2426,7 +2430,7 @@ class CameraEngine(private val context: Context) {
                                 lastYuvStageLabel = "YUV GPU viewfinder active"
                                 lastVideoPipelineStatus =
                                     if (specialCapture.isInstantYuvInputReady()) {
-                                        "Live YUV instant lens switch ready · input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps"
+                                        "Live YUV instant lens switch ready · EIS+ live · input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps"
                                     } else {
                                         "Live YUV input ${config.width}x${config.height} -> preview ${config.outputWidth}x${config.outputHeight} @ ${fps}fps · lens handoff"
                                     }
@@ -2450,18 +2454,10 @@ class CameraEngine(private val context: Context) {
                             }
                         )
                         }
-                        if (instantStandbyPair != null) {
-                            prepareInstantLensPreviewSurfaces(
-                                primaryLens = lens,
-                                standbyLens = instantStandbyPair.first,
-                                state = state,
-                                displayRotationEnum = previewView.display?.rotation ?: Surface.ROTATION_0
-                            ) { primaryPreviewSurface, standbyPreviewSurface ->
-                                startNativeSession(primaryPreviewSurface, standbyPreviewSurface)
-                            }
-                        } else {
-                            startNativeSession(null, null)
-                        }
+                        // Video mode renders exclusively through GPU YuvPreviewView so EIS+
+                        // stabilization is visible live on both Main and Ultra-Wide lenses and
+                        // eliminates two redundant 1080p raw TextureView streams during 4K Instant Switch.
+                        startNativeSession(null, null)
                     },
                     onError = { err ->
                         usingNativeCam2Session = false

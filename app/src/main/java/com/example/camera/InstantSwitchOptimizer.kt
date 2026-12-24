@@ -413,12 +413,15 @@ internal class DualLensEisCoordinator(
             state.lastExposureTimeNs = exposureTimeNs
             state.lastRollingShutterSkewNs = rollingShutterSkewNs
 
-            // Emit immediately using the pre-warmed gyro pose window so there is NO 7-frame stall!
-            val tx = state.lookahead.emitNext(
+            // Emit the exact newly enqueued frame using the pre-warmed gyro pose history so there
+            // is NO 7-frame stall AND NO stale 200 ms timestamp lag between gyro and pixels!
+            val tx = state.lookahead.emitLatestExact(
                 config = config,
-                flushing = false,
                 integrateSignedFn = integrateSignedFn
             )
+            val exactMatch = tx.matchedFrameTimestampNs == frameTimestampNs
+            state.lastMatchedFrameOk = exactMatch
+            if (!exactMatch) state.transformMismatchCount++
             state.lastTransform = tx
             state.isPrewarmed = true
             return tx
@@ -518,7 +521,7 @@ internal class SeamlessTransitionState(
 )
 
 /**
- * Flagship-grade 300 ms optical handoff interpolator shared by both the live preview
+ * Flagship-grade 400 ms optical handoff interpolator shared by both the live preview
  * and the encoded MP4 shader pipeline so 0.7x <-> 1x feels like a single continuous zoom lens.
  *
  * Uses zero per-frame allocations and log-space zoom settling with exposure/WB matching.
@@ -545,8 +548,8 @@ internal class SeamlessLensTransitionEngine(
     ) {
         val zoomingIn = toEquivalentZoom >= fromEquivalentZoom
         lastDirectionZoomIn = zoomingIn
-        // Subtle optical settle in the same direction as the zoom (matches InstantLensPreviewView).
-        startScale = if (zoomingIn) 1.038f else 0.968f
+        // Subtle optical settle in the same direction as the zoom (zero bounce/overshoot).
+        startScale = if (zoomingIn) 1.032f else 0.972f
         matcher.captureTransitionTrim(fromTiming, toTiming)
         startTimeNs = nowNs
         running = true
@@ -595,12 +598,8 @@ internal class SeamlessLensTransitionEngine(
     }
 
     companion object {
-        /** Fast monotonic ease-out curve approximating cubic-bezier(0.22, 0, 0, 1). */
-        fun easeOutFlagship(t: Float): Float {
-            val x = t.coerceIn(0f, 1f)
-            val inv = 1f - x
-            return 1f - inv * inv * inv
-        }
+        /** Exact monotonic ease-out curve matching cubic-bezier(0.22, 0.0, 0.0, 1.0). */
+        fun easeOutFlagship(t: Float): Float = evaluateZoomBezier(t)
     }
 }
 
