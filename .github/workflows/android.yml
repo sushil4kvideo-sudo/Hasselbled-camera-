@@ -51,6 +51,7 @@ jobs:
             --tests com.example.camera.PortraitMaskMathTest \
             --tests com.example.camera.PortraitAssetsTest \
             --tests com.example.camera.MasterAndPortraitTest \
+            --tests com.example.camera.VideoDetailAndStabilizationTest \
             --stacktrace
 
       - name: Build Debug APK

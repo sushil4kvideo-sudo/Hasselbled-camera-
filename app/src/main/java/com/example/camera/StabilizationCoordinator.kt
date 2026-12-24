@@ -28,7 +28,8 @@ data class StabilizationRequestDecision(
  * - Photo / non-video:
  *   HAL EIS OFF, OIS ON when supported by the lens (device default behavior).
  * - Lenses without OIS (`!supportsOis`):
- *   `oisMode = null` so non-OIS lenses (e.g. ultra-wide) are never passed an unsupported key.
+ *   Camera2 advertises OFF as the only supported mode; OFF is explicitly requested while
+ *   video stabilization is enabled, and no OIS mode is written otherwise.
  */
 object VideoStabilizationCoordinator {
     fun resolve(
