@@ -241,11 +241,39 @@ data class VideoEditParams(
             return mix(centerU, sumU / wSum, strength) to mix(centerV, sumV / wSum, strength)
         }
 
+        /**
+         * Strictly monotonic perceptual HDR highlight shoulder curve.
+         * - Shadows & midtones (`luma <= 0.50`) remain bit-exact untouched (zero global flattening!).
+         * - Negative values pull bright regions down strongly (up to ~2+ stops linear pullback at `-1.0`)
+         *   while keeping `f(1.0) > f(0.95) > ... > f(0.50)` with zero inversion halos.
+         */
+        fun computeHighlightCurveLuma(luma: Float, highlights: Float): Float {
+            val l = luma.coerceIn(0f, 1f)
+            val h = highlights.coerceIn(-1f, 1f)
+            if (abs(h) <= 0.001f || l <= 0.50f) return l
+            val u = ((l - 0.50f) / 0.50f).coerceIn(0f, 1f)
+            return if (h < 0f) {
+                val pull = -h
+                // At pull = 1.0, 1.00 -> 0.58 display (~0.30 linear, deep crisp recovery)
+                // while preserving strictly positive slope across the entire range.
+                val maxOut = 1.0f - 0.42f * pull
+                val shape = u * (0.34f + 0.66f * u)
+                val target = 0.50f + (maxOut - 0.50f) * shape
+                // Linear blend for small adjustments; smooth progressive pull toward target.
+                mix(l, target, pull).coerceIn(0.50f, 1f)
+            } else {
+                val boost = h
+                val lifted = l + 0.28f * boost * u * (2.0f - u)
+                lifted.coerceIn(0f, 1f)
+            }
+        }
+
         fun applyToRgb(
             r: Float,
             g: Float,
             b: Float,
-            params: VideoEditParams
+            params: VideoEditParams,
+            localLumaAvg: Float = -1f
         ): FloatArray {
             if (!params.isActive) return floatArrayOf(r, g, b)
 
@@ -253,23 +281,44 @@ data class VideoEditParams(
             var cg = g.coerceIn(0f, 1f)
             var cb = b.coerceIn(0f, 1f)
 
-            // Match Camera Pro's preview grading order and shadow/highlight masks.
-            // One shared input luminance drives both masks, just like its shader.
-            val sourceLuma = luma(cr, cg, cb)
-            val highlightMask = smoothstep(0.5f, 1f, sourceLuma)
+            val sourceLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
             val shadowMask = 1f - smoothstep(0f, 0.5f, sourceLuma)
+            val hasLocal = localLumaAvg >= 0f
 
-            if (abs(params.highlights) > EPSILON) {
-                val factor = 1f + params.highlights *
-                    if (params.highlights > 0f) 0.7f else 0.3f
-                val targetR = cr * factor
-                val targetG = cg * factor
-                val targetB = cb * factor
-                cr = mix(cr, targetR, highlightMask)
-                cg = mix(cg, targetG, highlightMask)
-                cb = mix(cb, targetB, highlightMask)
+            // 1. Midtone-preserving HDR highlight recovery (zero flattening below 0.50).
+            if (abs(params.highlights) > EPSILON && sourceLuma > 0.50f) {
+                val h = params.highlights.coerceIn(-1f, 1f)
+                val baseCurveLuma = computeHighlightCurveLuma(sourceLuma, h)
+                var targetLuma = baseCurveLuma
+                if (h < 0f) {
+                    val pull = -h
+                    val hiMask = smoothstep(0.50f, 0.90f, sourceLuma)
+                    if (hasLocal) {
+                        val safeLocal = localLumaAvg.coerceIn(0f, 1f)
+                        val broadHi = smoothstep(0.58f, 0.98f, safeLocal)
+                        // Broad bright-area dimming simulates wide HDR roll-off without touching midtones.
+                        val broadDim = broadHi * hiMask * pull * 0.22f
+                        // Local micro-contrast restoration brings out clouds, lamps & bright textures cleanly.
+                        val rawDetail = (sourceLuma - safeLocal).coerceIn(-0.22f, 0.22f)
+                        val detailBoost = rawDetail * hiMask * pull * 2.0f
+                        targetLuma = (targetLuma - broadDim + detailBoost).coerceIn(0.08f, 1f)
+                    }
+                    // Preserve highlight chroma smoothly so skies/sunsets stay rich instead of grey.
+                    val lumScaled = setLumaPreservingChroma(cr, cg, cb, targetLuma)
+                    val ratioProtect = mix(1f, 1.12f, hiMask * pull * 0.65f)
+                    val outL = luma(lumScaled[0], lumScaled[1], lumScaled[2])
+                    cr = (outL + (lumScaled[0] - outL) * ratioProtect).coerceAtLeast(0f)
+                    cg = (outL + (lumScaled[1] - outL) * ratioProtect).coerceAtLeast(0f)
+                    cb = (outL + (lumScaled[2] - outL) * ratioProtect).coerceAtLeast(0f)
+                } else {
+                    val lumScaled = setLumaPreservingChroma(cr, cg, cb, targetLuma)
+                    cr = lumScaled[0]
+                    cg = lumScaled[1]
+                    cb = lumScaled[2]
+                }
             }
 
+            // 2. Shadow lift/depth (unchanged Camera Pro mask behavior).
             if (abs(params.shadows) > EPSILON) {
                 val amount = params.shadows.coerceIn(-1f, 1f)
                 val (targetR, targetG, targetB) = if (amount > 0f) {
@@ -287,33 +336,64 @@ data class VideoEditParams(
                 cb = mix(cb, targetB, shadowMask)
             }
 
-            // Camera Pro's normalized algebraic S-curve (not independent linear
-            // contrast multiplication). The slider's -100..+100 maps to slope .5..1.5.
+            // 3. Global S-curve contrast (per RGB channel).
             val slope = (1f + params.contrast * 0.5f).coerceIn(0.5f, 1.5f)
             cr = applyContrastSCurve(cr, slope)
             cg = applyContrastSCurve(cg, slope)
             cb = applyContrastSCurve(cb, slope)
 
-            // Shadow contrast reuses the exact same Camera Pro S-curve as normal
-            // Contrast, smoothly masked strictly to shadows [0.0, 0.50] so midtones
-            // and highlights (>= 0.50) remain completely untouched.
+            // 4. Shadow contrast strictly masked to shadows [0.0, 0.50].
+            // - Negative shadowContrast uses the EXACT SAME per-channel S-curve as normal Contrast
+            //   (prevents 2x-3.4x chroma-ratio explosion / neon oversaturation!), adds deep-shadow
+            //   chroma-noise damping, and restores noise-gated local texture when localLumaAvg is available.
+            // - Positive shadowContrast keeps luminance-preserving chroma scaling.
             var toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
             if (abs(params.shadowContrast) > EPSILON) {
                 val shadowContrastMask = 1f - smoothstep(0.20f, 0.50f, toneLuma)
                 if (shadowContrastMask > 0.0001f) {
                     val shadowSlope = (1f + params.shadowContrast * 0.5f).coerceIn(0.5f, 1.5f)
-                    val contrastedShadow = applyContrastSCurve(toneLuma, shadowSlope)
-                    val adjustedLuma = mix(toneLuma, contrastedShadow, shadowContrastMask)
-                    val adjusted = setLumaPreservingChroma(cr, cg, cb, adjustedLuma)
-                    cr = adjusted[0]
-                    cg = adjusted[1]
-                    cb = adjusted[2]
+                    if (params.shadowContrast < 0f) {
+                        val origToneLuma = toneLuma
+                        val curvedR = applyContrastSCurve(cr, shadowSlope)
+                        val curvedG = applyContrastSCurve(cg, shadowSlope)
+                        val curvedB = applyContrastSCurve(cb, shadowSlope)
+                        cr = mix(cr, curvedR, shadowContrastMask)
+                        cg = mix(cg, curvedG, shadowContrastMask)
+                        cb = mix(cb, curvedB, shadowContrastMask)
+
+                        // Deep-shadow chroma-noise guard (zero effect on neutral grey; eliminates colored grain).
+                        val negAmt = (-params.shadowContrast).coerceIn(0f, 1f)
+                        val afterLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
+                        val chromaNoiseMask = (1f - smoothstep(0.02f, 0.22f, origToneLuma)) *
+                            shadowContrastMask * negAmt * 0.58f
+                        cr = mix(cr, afterLuma, chromaNoiseMask)
+                        cg = mix(cg, afterLuma, chromaNoiseMask)
+                        cb = mix(cb, afterLuma, chromaNoiseMask)
+
+                        // Noise-gated local texture preservation (keeps real shadow detail crisp without grain).
+                        if (hasLocal) {
+                            val safeLocal = localLumaAvg.coerceIn(0f, 1f)
+                            val rawDetail = (sourceLuma - safeLocal).coerceIn(-0.15f, 0.15f)
+                            val floorGate = smoothstep(0.035f, 0.14f, origToneLuma)
+                            val coring = smoothstep(0.008f, 0.035f, abs(rawDetail))
+                            val texBoost = rawDetail * coring * floorGate * shadowContrastMask * negAmt * 0.95f
+                            cr = (cr + texBoost).coerceIn(0f, 1f)
+                            cg = (cg + texBoost).coerceIn(0f, 1f)
+                            cb = (cb + texBoost).coerceIn(0f, 1f)
+                        }
+                    } else {
+                        val contrastedShadow = applyContrastSCurve(toneLuma, shadowSlope)
+                        val adjustedLuma = mix(toneLuma, contrastedShadow, shadowContrastMask)
+                        val adjusted = setLumaPreservingChroma(cr, cg, cb, adjustedLuma)
+                        cr = adjusted[0]
+                        cg = adjusted[1]
+                        cb = adjusted[2]
+                    }
                     toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
                 }
             }
 
-            // Tonality keeps the existing midtone bend, but applies it to luminance
-            // instead of bending each RGB channel separately.
+            // 5. Tonality (midtone bend, chroma-preserving).
             if (abs(params.tonality) > EPSILON) {
                 val toneAmount = params.tonality * 0.22f * 4f
                 val adjustedLuma = (
@@ -325,7 +405,7 @@ data class VideoEditParams(
                 cb = adjusted[2]
             }
 
-            // Temperature and saturation follow the same display-RGB approach as Camera Pro.
+            // 6. Warmth & saturation.
             cr += params.warmth * 0.1f
             cb -= params.warmth * 0.1f
 

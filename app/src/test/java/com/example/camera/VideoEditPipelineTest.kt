@@ -175,6 +175,107 @@ class VideoEditPipelineTest {
     }
 
     @Test
+    fun shadowContrastNegative_preventsOversaturationDampsColorNoiseAndPreservesTexture() {
+        val softSh = VideoEditParams(shadowContrast = -0.8f)
+        val softNorm = VideoEditParams(contrast = -0.8f)
+
+        // Dark green pixel: old luma-scaling blew chroma spread up proportionally to luma (~2x-3x);
+        // per-channel S-curve + chroma-noise guard lowers relative saturation and stays cleaner than normal Contrast.
+        val r = 0.05f; val g = 0.12f; val b = 0.04f
+        val shOut = VideoEditParams.applyToRgb(r, g, b, softSh)
+        val normOut = VideoEditParams.applyToRgb(r, g, b, softNorm)
+        val inputLuma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        val shLuma = 0.2126f * shOut[0] + 0.7152f * shOut[1] + 0.0722f * shOut[2]
+        val inputSpread = g - b
+        val shSpread = shOut[1] - shOut[2]
+        val normSpread = normOut[1] - normOut[2]
+        val oldRatioSpread = inputSpread * (shLuma / inputLuma)
+        val inputRelSat = inputSpread / inputLuma
+        val shRelSat = shSpread / shLuma
+        assertTrue(
+            "Negative shadow contrast must lower relative saturation ($shRelSat vs input $inputRelSat)",
+            shRelSat < inputRelSat
+        )
+        assertTrue(
+            "Negative shadow contrast must avoid old luma-ratio chroma blow-up ($shSpread vs old $oldRatioSpread)",
+            shSpread < oldRatioSpread * 0.85f
+        )
+        assertTrue(
+            "Negative shadow contrast must stay cleaner than normal Contrast ($shSpread vs norm $normSpread)",
+            shSpread <= normSpread
+        )
+
+        // Deep noisy color speckle gets damped below its raw input spread (0.060) instead of turning neon.
+        val speckle = VideoEditParams.applyToRgb(0.06f, 0.03f, 0.09f, VideoEditParams(shadowContrast = -1.0f))
+        val speckleNorm = VideoEditParams.applyToRgb(0.06f, 0.03f, 0.09f, VideoEditParams(contrast = -1.0f))
+        val speckleSpread = speckle[2] - speckle[1]
+        assertTrue(
+            "Deep shadow color noise spread should be damped below input ($speckleSpread vs 0.060)",
+            speckleSpread < 0.052f
+        )
+        assertTrue(
+            "Deep shadow color noise spread should be far lower than normal Contrast ($speckleSpread vs ${speckleNorm[2] - speckleNorm[1]})",
+            speckleSpread < (speckleNorm[2] - speckleNorm[1]) * 0.55f
+        )
+
+        // Real texture edge in lifted shadows stays crisper than flat noise.
+        val edgeHi = VideoEditParams.applyToRgb(0.14f, 0.14f, 0.14f, softSh, localLumaAvg = 0.09f)[0]
+        val edgeLo = VideoEditParams.applyToRgb(0.14f, 0.14f, 0.14f, softSh, localLumaAvg = 0.14f)[0]
+        assertTrue("Real shadow edge should receive gated texture boost", edgeHi > edgeLo + 0.01f)
+
+        // Tiny sub-threshold grain (delta 0.004) must NOT be amplified.
+        val grainPx = VideoEditParams.applyToRgb(0.10f, 0.10f, 0.10f, softSh, localLumaAvg = 0.096f)[0]
+        val flatPx = VideoEditParams.applyToRgb(0.10f, 0.10f, 0.10f, softSh, localLumaAvg = 0.10f)[0]
+        assertEquals("Sub-threshold grain must be gated out", flatPx, grainPx, 0.0005f)
+    }
+
+    @Test
+    fun highlightsNegative_dimsBrightAreasStronglyWithDetailAndNoMidtoneFlattening() {
+        val hiMin = VideoEditParams(highlights = -1.0f)
+
+        // Shadows and midtones [0.0..0.50] must remain bit-exact untouched (zero global flattening!).
+        for (v in listOf(0.0f, 0.15f, 0.30f, 0.45f, 0.50f)) {
+            val out = VideoEditParams.applyToRgb(v, v, v, hiMin)
+            assertEquals("highlights=-1 must not flatten midtone/shadow at $v", v, out[0], 0f)
+        }
+
+        // Global highlight curve pulls peak white dramatically down while remaining strictly monotonic.
+        val peak = VideoEditParams.computeHighlightCurveLuma(1.0f, -1.0f)
+        assertTrue("Peak white must drop dramatically at highlights=-1 (got $peak)", peak <= 0.59f)
+        var prev = -1f
+        for (i in 0..200) {
+            val l = i / 200f
+            val y = VideoEditParams.computeHighlightCurveLuma(l, -1.0f)
+            assertTrue("Highlight curve must stay strictly monotonic at $l ($y < $prev)", y >= prev)
+            prev = y
+        }
+
+        // Broad bright region (e.g. blown sky/lamp) dims strongly when localLumaAvg is available.
+        val broadBright = VideoEditParams.applyToRgb(0.95f, 0.95f, 0.95f, hiMin, localLumaAvg = 0.94f)[0]
+        assertTrue("Broad bright region should dim deeply (got $broadBright)", broadBright <= 0.42f)
+
+        // Local highlight micro-detail pops sharply instead of flattening to grey.
+        val cloudEdge = VideoEditParams.applyToRgb(0.95f, 0.95f, 0.95f, hiMin, localLumaAvg = 0.85f)[0]
+        val cloudBase = VideoEditParams.applyToRgb(0.85f, 0.85f, 0.85f, hiMin, localLumaAvg = 0.92f)[0]
+        assertTrue(
+            "Highlight micro-detail separation must be crisp ($cloudEdge vs $cloudBase)",
+            cloudEdge - cloudBase > 0.30f
+        )
+
+        // Bright sunset/sky color retains rich relative chroma rather than turning muddy grey.
+        val inputSkyLuma = 0.2126f * 0.72f + 0.7152f * 0.85f + 0.0722f * 1.0f
+        val sky = VideoEditParams.applyToRgb(0.72f, 0.85f, 1.0f, hiMin, localLumaAvg = 0.88f)
+        val skyLuma = 0.2126f * sky[0] + 0.7152f * sky[1] + 0.0722f * sky[2]
+        val inputRelBlue = (1.0f - 0.72f) / inputSkyLuma
+        val outRelBlue = (sky[2] - sky[0]) / skyLuma
+        assertTrue(
+            "Blue sky must retain relative blue chroma after highlight recovery ($outRelBlue vs $inputRelBlue)",
+            outRelBlue >= inputRelBlue
+        )
+        assertTrue("Blue sky must stay distinctly blue after highlight recovery", sky[2] > sky[0] + 0.08f)
+    }
+
+    @Test
     fun formattingAndEpsilonSnapping_workAsExpected() {
         val updated = VideoEditParams.NEUTRAL
             .withParam(VideoEditParam.CONTRAST, 0.25f)
@@ -208,8 +309,9 @@ class VideoEditPipelineTest {
         assertTrue(pipelineSrc.contains("fun updateVideoEdit(params: VideoEditParams)"))
         assertTrue(pipelineSrc.contains("GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS"))
         // Both fused single-pass and blit two-pass paths must invoke applyVideoEdit behind uEditEnabled gate
-        val applyCalls = Regex("workRgb = applyVideoEdit\\(workRgb\\)").findAll(pipelineSrc).count()
+        val applyCalls = Regex("workRgb = applyVideoEdit\\(workRgb,").findAll(pipelineSrc).count()
         assertEquals("Expected applyVideoEdit in both fused and blit shaders", 2, applyCalls)
+        assertTrue(pipelineSrc.contains("computeHighlightCurveLuma("))
         val sharpCalls = Regex("uEditSharpness > 0\\.005").findAll(pipelineSrc).count()
         assertEquals("Expected software sharpness in both fused and blit shaders", 2, sharpCalls)
         val uploadCalls = Regex("uploadVideoEditUniforms\\(").findAll(pipelineSrc).count()

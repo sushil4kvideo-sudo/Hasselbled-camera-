@@ -4698,54 +4698,110 @@ class CustomVideoPipeline(private val context: Context) {
                 return curved + (color - bounded) / slopeSquared;
             }
 
-            // Camera Pro PreviewShadowsHighlightsShader semantics and masks.
-            vec3 applyCameraProShadowsHighlights(vec3 inputColor) {
+            // Strictly monotonic perceptual HDR highlight shoulder curve matching VideoEditParams.computeHighlightCurveLuma.
+            float computeHighlightCurveLuma(float luma, float highlights) {
+                float l = clamp(luma, 0.0, 1.0);
+                float h = clamp(highlights, -1.0, 1.0);
+                if (abs(h) <= 0.001 || l <= 0.50) return l;
+                float u = clamp((l - 0.50) / 0.50, 0.0, 1.0);
+                if (h < 0.0) {
+                    float pull = -h;
+                    float maxOut = 1.0 - 0.42 * pull;
+                    float shape = u * (0.34 + 0.66 * u);
+                    float target = 0.50 + (maxOut - 0.50) * shape;
+                    return clamp(mix(l, target, pull), 0.50, 1.0);
+                } else {
+                    float lifted = l + 0.28 * h * u * (2.0 - u);
+                    return clamp(lifted, 0.0, 1.0);
+                }
+            }
+
+            // Camera Pro PreviewShadowsHighlightsShader masks upgraded with midtone-preserving HDR highlight recovery.
+            vec3 applyCameraProShadowsHighlights(vec3 inputColor, float localLumaAvg) {
                 vec3 color = inputColor;
-                float luma = videoEditLuma(color);
+                float sourceLuma = clamp(videoEditLuma(color), 0.0, 1.0);
                 float highlights = clamp(uEditHighlights, -1.0, 1.0);
                 float shadows = clamp(uEditShadows, -1.0, 1.0);
 
-                if (abs(highlights) > 0.001 || abs(shadows) > 0.001) {
-                    float highlightMask = smoothstep(0.5, 1.0, luma);
-                    float shadowMask = 1.0 - smoothstep(0.0, 0.5, luma);
-
-                    if (abs(highlights) > 0.001) {
-                        float highlightFactor = 1.0 + highlights *
-                            (highlights > 0.0 ? 0.7 : 0.3);
-                        color = mix(color, color * highlightFactor, highlightMask);
+                if (abs(highlights) > 0.001 && sourceLuma > 0.50) {
+                    float targetLuma = computeHighlightCurveLuma(sourceLuma, highlights);
+                    if (highlights < 0.0) {
+                        float pull = -highlights;
+                        float hiMask = smoothstep(0.50, 0.90, sourceLuma);
+                        if (localLumaAvg >= 0.0) {
+                            float safeLocal = clamp(localLumaAvg, 0.0, 1.0);
+                            float broadHi = smoothstep(0.58, 0.98, safeLocal);
+                            // Deeply dim broad bright regions without flattening midtones/shadows.
+                            float broadDim = broadHi * hiMask * pull * 0.22;
+                            // Restore highlight micro-contrast for crisp clouds, lamps & bright textures.
+                            float rawDetail = clamp(sourceLuma - safeLocal, -0.22, 0.22);
+                            float detailBoost = rawDetail * hiMask * pull * 2.0;
+                            targetLuma = clamp(targetLuma - broadDim + detailBoost, 0.08, 1.0);
+                        }
+                        vec3 lumScaled = setVideoEditLumaPreservingChroma(color, targetLuma);
+                        float ratioProtect = mix(1.0, 1.12, hiMask * pull * 0.65);
+                        float outL = videoEditLuma(lumScaled);
+                        color = max(vec3(outL) + (lumScaled - vec3(outL)) * ratioProtect, vec3(0.0));
+                    } else {
+                        color = setVideoEditLumaPreservingChroma(color, targetLuma);
                     }
+                }
 
-                    if (abs(shadows) > 0.001) {
-                        vec3 shadowTarget = (shadows > 0.0)
-                            ? (mix(color, vec3(luma), shadows * 0.2) + color * shadows * 0.5)
-                            : (color * (1.0 + shadows * 0.5));
-                        color = mix(color, shadowTarget, shadowMask);
-                    }
+                if (abs(shadows) > 0.001) {
+                    float shadowMask = 1.0 - smoothstep(0.0, 0.5, sourceLuma);
+                    vec3 shadowTarget = (shadows > 0.0)
+                        ? (mix(color, vec3(sourceLuma), shadows * 0.2) + color * shadows * 0.5)
+                        : (color * (1.0 + shadows * 0.5));
+                    color = mix(color, shadowTarget, shadowMask);
                 }
                 return max(color, vec3(0.0));
             }
 
-            vec3 applyVideoEdit(vec3 rgb) {
+            vec3 applyVideoEdit(vec3 rgb, float localLumaAvg) {
                 vec3 c = clamp(rgb, 0.0, 1.0);
+                float inputSourceLuma = clamp(videoEditLuma(c), 0.0, 1.0);
 
                 // Camera Pro grading order: shadows/highlights -> S-curve contrast.
-                c = applyCameraProShadowsHighlights(c);
+                c = applyCameraProShadowsHighlights(c, localLumaAvg);
                 c = applyCameraProContrastSCurve(c, uEditContrast);
 
-                // Shadow contrast reuses the exact same Camera Pro S-curve as normal
-                // Contrast, smoothly masked strictly to shadows [0.0, 0.50] so midtones
-                // and highlights (>= 0.50) remain bit-exact untouched with zero
-                // black-level inversion or bright hump artifacts.
+                // Shadow contrast strictly masked to shadows [0.0, 0.50] so midtones and highlights
+                // (>= 0.50) remain bit-exact untouched.
+                // - Negative shadow contrast applies the S-curve per RGB channel (identical to normal
+                //   Contrast, avoiding 2x-3.4x chroma explosion / oversaturation), suppresses deep-shadow
+                //   colored noise, and restores noise-gated local texture without amplifying flat grain.
+                // - Positive shadow contrast keeps luminance-preserving chroma scaling.
                 float toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
                 if (abs(uEditShadowContrast) > 0.0001) {
                     float shadowContrastMask = 1.0 - smoothstep(0.20, 0.50, toneLuma);
                     if (shadowContrastMask > 0.0001) {
-                        float contrastedShadow = applyCameraProContrastSCurve(
-                            vec3(toneLuma),
-                            uEditShadowContrast
-                        ).x;
-                        float adjustedShadowLuma = mix(toneLuma, contrastedShadow, shadowContrastMask);
-                        c = setVideoEditLumaPreservingChroma(c, adjustedShadowLuma);
+                        if (uEditShadowContrast < 0.0) {
+                            float origToneLuma = toneLuma;
+                            vec3 curvedRgb = applyCameraProContrastSCurve(c, uEditShadowContrast);
+                            c = mix(c, curvedRgb, shadowContrastMask);
+
+                            float negAmt = clamp(-uEditShadowContrast, 0.0, 1.0);
+                            float afterLuma = clamp(videoEditLuma(c), 0.0, 1.0);
+                            float chromaNoiseMask = (1.0 - smoothstep(0.02, 0.22, origToneLuma)) *
+                                shadowContrastMask * negAmt * 0.58;
+                            c = mix(c, vec3(afterLuma), chromaNoiseMask);
+
+                            if (localLumaAvg >= 0.0) {
+                                float safeLocal = clamp(localLumaAvg, 0.0, 1.0);
+                                float rawDetail = clamp(inputSourceLuma - safeLocal, -0.15, 0.15);
+                                float floorGate = smoothstep(0.035, 0.14, origToneLuma);
+                                float coring = smoothstep(0.008, 0.035, abs(rawDetail));
+                                float texBoost = rawDetail * coring * floorGate * shadowContrastMask * negAmt * 0.95;
+                                c = clamp(c + vec3(texBoost), 0.0, 1.0);
+                            }
+                        } else {
+                            float contrastedShadow = applyCameraProContrastSCurve(
+                                vec3(toneLuma),
+                                uEditShadowContrast
+                            ).x;
+                            float adjustedShadowLuma = mix(toneLuma, contrastedShadow, shadowContrastMask);
+                            c = setVideoEditLumaPreservingChroma(c, adjustedShadowLuma);
+                        }
                         toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
                     }
                 }
@@ -5023,7 +5079,10 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
-                if (uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004) {
+                float sharedLocalLuma = -1.0;
+                bool needAutoLocal = uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004;
+                bool needEditLocal = uEditEnabled > 0.5 && (uEditHighlights < -0.005 || uEditShadowContrast < -0.005);
+                if (needAutoLocal || needEditLocal) {
                     vec2 locStep = vec2(12.0) / max(uFrameSize, vec2(1.0));
                     vec2 locMin = vec2(0.001);
                     vec2 locMax = vec2(0.999);
@@ -5035,13 +5094,15 @@ class CustomVideoPipeline(private val context: Context) {
                     float ly2 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, -locStep.y), locMin, locMax)).r;
                     float ly3 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, -locStep.y), locMin, locMax)).r;
                     float lyAvgRaw = (lyC * 1.4 + ly0 + ly1 + ly2 + ly3) / 5.4;
-                    float lyAvg = (uColorRangeLimited == 1)
+                    sharedLocalLuma = (uColorRangeLimited == 1)
                         ? clamp((lyAvgRaw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
                         : lyAvgRaw;
-                    workRgb = applyAdaptiveLocalShadowRecovery(workRgb, lyAvg);
+                    if (needAutoLocal) {
+                        workRgb = applyAdaptiveLocalShadowRecovery(workRgb, sharedLocalLuma);
+                    }
                 }
                 if (uEditEnabled > 0.5) {
-                    workRgb = applyVideoEdit(workRgb);
+                    workRgb = applyVideoEdit(workRgb, sharedLocalLuma);
                 }
                 if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
                     workRgb = clamp(workRgb * uTransitionRgbGain * uTransitionGain, 0.0, 1.0);
@@ -5623,7 +5684,19 @@ class CustomVideoPipeline(private val context: Context) {
                         );
                         workRgb = clamp(workRgb + vec3(sharpL - cL), 0.0, 1.0);
                     }
-                    workRgb = applyVideoEdit(workRgb);
+                    float blitLocalLuma = -1.0;
+                    if (uEditHighlights < -0.005 || uEditShadowContrast < -0.005) {
+                        vec2 eStepB = uTexelSize * 12.0;
+                        vec2 eMinB = vec2(0.001);
+                        vec2 eMaxB = vec2(0.999);
+                        float ecL = dot(workRgb, lumaWB);
+                        float e0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e3 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        blitLocalLuma = (ecL * 1.4 + e0 + e1 + e2 + e3) / 5.4;
+                    }
+                    workRgb = applyVideoEdit(workRgb, blitLocalLuma);
                 }
                 if (uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004) {
                     vec2 locStepB = uTexelSize * 12.0;
