@@ -78,4 +78,52 @@ object VideoStabilizationCoordinator {
         null -> "UNSET"
         else -> "MODE($mode)"
     }
+
+    /**
+     * Result of checking actual CaptureResult stabilization state and OIS actuator telemetry
+     * against the requested EIS+ policy.
+     */
+    data class OisConflictAssessment(
+        val conflictDetected: Boolean,
+        val reason: String?
+    )
+
+    /**
+     * Detects double-stabilization conflicts:
+     * - EIS+ requested OIS OFF, yet CaptureResult reports OIS ON.
+     * - EIS+ requested OIS OFF, yet OIS sample telemetry shows active lens shift (> 1.5 um).
+     * - EIS+ requested HAL EIS OFF, yet CaptureResult reports HAL EIS ON.
+     */
+    fun assessOisConflict(
+        eisPlusActive: Boolean,
+        requestedOisMode: Int?,
+        actualOisMode: Int?,
+        requestedHalEisMode: Int?,
+        actualHalEisMode: Int?,
+        oisSampleCount: Int,
+        oisMaxShiftUm: Float
+    ): OisConflictAssessment {
+        if (!eisPlusActive) return OisConflictAssessment(false, null)
+        val reasons = ArrayList<String>(3)
+        if (requestedOisMode == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF &&
+            actualOisMode == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+        ) {
+            reasons.add("HAL reported OIS=ON despite OFF request")
+        }
+        if (requestedOisMode == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF &&
+            oisSampleCount > 0 && oisMaxShiftUm > 1.5f
+        ) {
+            reasons.add("OIS actuator moved (${String.format("%.2f", oisMaxShiftUm)}um across $oisSampleCount samples) while OFF requested")
+        }
+        if (requestedHalEisMode == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF &&
+            actualHalEisMode == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+        ) {
+            reasons.add("HAL EIS stayed ON alongside software EIS+")
+        }
+        return if (reasons.isEmpty()) {
+            OisConflictAssessment(false, null)
+        } else {
+            OisConflictAssessment(true, reasons.joinToString("; "))
+        }
+    }
 }

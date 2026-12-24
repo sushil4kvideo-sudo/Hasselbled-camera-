@@ -372,6 +372,11 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     private var count = 0
     private val historyWindowNs = 6_000_000_000L
     private val maxGapNs = 50_000_000L
+    private var gapEventThresholdNs = 20_000_000L
+    private var gyroGapEvents = 0L
+    private var maxObservedGapNs = 0L
+    private var duplicateSamples = 0L
+    private var outOfOrderSamples = 0L
 
     private val lock = Any()
     private val lifecycleLock = Any()
@@ -383,6 +388,11 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
     val sampleCount: Int get() = synchronized(lock) { count }
     val isActive: Boolean get() = active
     val isAvailable: Boolean get() = gyroSensor != null
+    val sensorTypeName: String get() = gyroSensor?.stringType ?: "unavailable"
+    val gyroGapCount: Long get() = synchronized(lock) { gyroGapEvents }
+    val maxGyroGapMs: Float get() = synchronized(lock) { maxObservedGapNs / 1_000_000f }
+    val duplicateSampleCount: Long get() = synchronized(lock) { duplicateSamples }
+    val outOfOrderSampleCount: Long get() = synchronized(lock) { outOfOrderSamples }
 
     val estimatedHz: Float
         get() = synchronized(lock) {
@@ -396,7 +406,8 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
 
     val status: String
         get() = "sensor=${gyroSensor?.stringType ?: "unavailable"} active=$active " +
-            "rate=${registeredDelayLabel} hz=${"%.0f".format(estimatedHz)} samples=$sampleCount"
+            "rate=${registeredDelayLabel} hz=${"%.0f".format(estimatedHz)} samples=$sampleCount " +
+            "gaps=$gyroGapCount maxGap=${"%.1f".format(maxGyroGapMs)}ms"
 
     private fun indexAt(logicalIndex: Int): Int = (head + logicalIndex) % capacity
 
@@ -414,6 +425,10 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
         synchronized(lock) {
             head = 0
             count = 0
+            gyroGapEvents = 0L
+            maxObservedGapNs = 0L
+            duplicateSamples = 0L
+            outOfOrderSamples = 0L
         }
         val thread = sensorThread?.takeIf { it.isAlive } ?: HandlerThread("ProCamGyroscope").also {
             it.start()
@@ -460,6 +475,32 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
             runCatching { sensorThread?.quitSafely() }
             sensorThread = null
             sensorHandler = null
+        }
+    }
+
+    /**
+     * Signed zero-alloc continuous 3-axis trapezoidal gyro integration supporting both forward
+     * (`toNs > fromNs`) and backward (`toNs < fromNs`) intervals for rolling-shutter rows around
+     * frame center. Writes `(0, 0, 0)` and returns `true` when `toNs == fromNs`.
+     */
+    fun integrateSignedInterval(fromNs: Long, toNs: Long, outDeltaRad: DoubleArray): Boolean {
+        if (fromNs <= 0L || toNs <= 0L || outDeltaRad.size < 3) return false
+        if (fromNs == toNs) {
+            outDeltaRad[0] = 0.0
+            outDeltaRad[1] = 0.0
+            outDeltaRad[2] = 0.0
+            return true
+        }
+        return if (toNs > fromNs) {
+            integrateInterval(fromNs, toNs, outDeltaRad)
+        } else {
+            val ok = integrateInterval(toNs, fromNs, outDeltaRad)
+            if (ok) {
+                outDeltaRad[0] = -outDeltaRad[0]
+                outDeltaRad[1] = -outDeltaRad[1]
+                outDeltaRad[2] = -outDeltaRad[2]
+            }
+            ok
         }
     }
 
@@ -627,7 +668,20 @@ class GyroMotionTracker(context: Context) : SensorEventListener {
 
         synchronized(lock) {
             val timestamp = event.timestamp
-            if (count > 0 && timestamp <= timestamps[indexAt(count - 1)]) return
+            if (count > 0) {
+                val prevTs = timestamps[indexAt(count - 1)]
+                if (timestamp == prevTs) {
+                    duplicateSamples++
+                    return
+                }
+                if (timestamp < prevTs) {
+                    outOfOrderSamples++
+                    return
+                }
+                val dtNs = timestamp - prevTs
+                if (dtNs > maxObservedGapNs) maxObservedGapNs = dtNs
+                if (dtNs > gapEventThresholdNs) gyroGapEvents++
+            }
 
             if (count == capacity) {
                 head = (head + 1) % capacity

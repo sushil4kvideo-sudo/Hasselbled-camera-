@@ -35,6 +35,7 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlin.math.hypot
 
 data class HiResCaptureResult(
     val uri: Uri,
@@ -310,10 +311,12 @@ class Camera2SpecialCapture(private val context: Context) {
                     requireNotNull(lens.physicalId)
                 )
             }.onFailure {
+                lastOisRejectionDetail = "Physical sensor rejected OIS OFF request: ${it.localizedMessage ?: it.javaClass.simpleName}"
                 Log.e(yuvTag, "Physical sensor rejected OIS OFF request", it)
             }
         }
         if (oisMode != null && !logicalOisKeyAvailable && !physicalOisKeyAvailable) {
+            lastOisRejectionDetail = "No request key available to force OIS OFF for ${lens.identityKey}"
             Log.e(yuvTag, "No request key available to force OIS OFF for the active sensor")
         }
 
@@ -494,6 +497,13 @@ class Camera2SpecialCapture(private val context: Context) {
     private val timingRingExpNs = LongArray(timingRingSize)
     private val timingRingSkewNs = LongArray(timingRingSize)
     private var timingRingWriteIdx = 0
+    @Volatile private var timingMatchCount: Long = 0L
+    @Volatile private var timingFallbackCount: Long = 0L
+    @Volatile private var lastOisRejectionDetail: String? = null
+    @Volatile private var activeRepeatingCaptureCallback: CameraCaptureSession.CaptureCallback? = null
+    @Volatile var onOisTelemetryUpdated: ((OisRuntimeTelemetry) -> Unit)? = null
+    @Volatile var lastOisTelemetry: OisRuntimeTelemetry = OisRuntimeTelemetry()
+        private set
 
     private fun recordFrameTiming(sensorTs: Long, exposureNs: Long, skewNs: Long) {
         synchronized(timingRingLock) {
@@ -510,11 +520,13 @@ class Camera2SpecialCapture(private val context: Context) {
             synchronized(timingRingLock) {
                 for (i in 0 until timingRingSize) {
                     if (timingRingTs[i] == imageTimestampNs && timingRingExpNs[i] > 0L) {
+                        timingMatchCount++
                         return timingRingExpNs[i]
                     }
                 }
             }
         }
+        timingFallbackCount++
         return lastCapturedExposureTimeNs
     }
 
@@ -534,11 +546,158 @@ class Camera2SpecialCapture(private val context: Context) {
     private fun clearFrameTiming() {
         lastCapturedExposureTimeNs = 0L
         lastCapturedRollingShutterSkewNs = 0L
+        lastOisRejectionDetail = null
+        lastOisTelemetry = OisRuntimeTelemetry()
         synchronized(timingRingLock) {
             timingRingTs.fill(0L)
             timingRingExpNs.fill(0L)
             timingRingSkewNs.fill(0L)
             timingRingWriteIdx = 0
+            timingMatchCount = 0L
+            timingFallbackCount = 0L
+        }
+        onOisTelemetryUpdated?.invoke(lastOisTelemetry)
+    }
+
+    private fun buildRepeatingCaptureCallback(
+        lens: DetectedLensInfo,
+        useRecordTemplate: Boolean,
+        targetFps: Int,
+        requestedPhysicalId: String?,
+        eisPlusActiveProvider: () -> Boolean,
+        onActivePhysicalId: ((String) -> Unit)? = null
+    ): CameraCaptureSession.CaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        private var sensorFrames = 0L
+        private var windowStartNs = 0L
+        private var windowFrames = 0L
+        private var loggedAeMismatch = false
+        private var lastPhysReported: String? = null
+        private var lastConflictState = false
+
+        override fun onCaptureCompleted(
+            s: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val resultTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+            val resultExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val resultSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+            if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
+            if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
+            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L)) {
+                recordFrameTiming(resultTs, resultExpNs, resultSkewNs)
+            }
+            if (useRecordTemplate) {
+                val eisPlusNow = eisPlusActiveProvider()
+                val ts = resultTs
+                sensorFrames++
+                if (windowStartNs == 0L && ts > 0L) {
+                    windowStartNs = ts
+                    windowFrames = 0L
+                } else if (ts > windowStartNs) {
+                    windowFrames++
+                }
+                val actualRange = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
+                if (!loggedAeMismatch && actualRange != null && actualRange.upper < targetFps) {
+                    loggedAeMismatch = true
+                    Log.w(
+                        yuvTag,
+                        "[YUV_FPS] Hardware AE range $actualRange is below requested targetFps=$targetFps on lens=${lens.identityKey}"
+                    )
+                }
+                val physicalResult = requestedPhysicalId?.let {
+                    result.physicalCameraResults[it]
+                }
+                val stabilizationResult = physicalResult ?: result
+                val actualStabResult = stabilizationResult.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                val requestedStabResult = request.get(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE)
+                val actualOisResult = stabilizationResult.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                val requestedOisResult = request.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)
+                val requestedOisDataMode = request.get(CaptureRequest.STATISTICS_OIS_DATA_MODE)
+                val oisSamples = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    stabilizationResult.get(CaptureResult.STATISTICS_OIS_SAMPLES)
+                } else null
+                val oisSampleCount = oisSamples?.size ?: 0
+                var oisMaxShiftUm = 0f
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && oisSamples != null) {
+                    for (sample in oisSamples) {
+                        val shift = hypot(sample.xshift.toDouble(), sample.yshift.toDouble()).toFloat()
+                        if (shift.isFinite() && shift > oisMaxShiftUm) {
+                            oisMaxShiftUm = shift
+                        }
+                    }
+                }
+                val conflict = VideoStabilizationCoordinator.assessOisConflict(
+                    eisPlusActive = eisPlusNow,
+                    requestedOisMode = requestedOisResult,
+                    actualOisMode = actualOisResult,
+                    requestedHalEisMode = requestedStabResult,
+                    actualHalEisMode = actualStabResult,
+                    oisSampleCount = oisSampleCount,
+                    oisMaxShiftUm = oisMaxShiftUm
+                )
+                val conflictChanged = conflict.conflictDetected != lastConflictState
+                lastConflictState = conflict.conflictDetected
+                if (sensorFrames == 1L || conflictChanged || sensorFrames % 30L == 0L) {
+                    val telemetry = OisRuntimeTelemetry(
+                        oisRequestedState = VideoStabilizationCoordinator.formatOisMode(requestedOisResult),
+                        oisActualState = VideoStabilizationCoordinator.formatOisMode(actualOisResult),
+                        oisConflictDetected = conflict.conflictDetected,
+                        oisRejectionDetail = conflict.reason ?: lastOisRejectionDetail,
+                        oisSampleCount = oisSampleCount,
+                        oisMaxShiftUm = oisMaxShiftUm,
+                        physicalResultPresent = physicalResult != null,
+                        halEisRequestedState = VideoStabilizationCoordinator.formatVideoStabMode(requestedStabResult),
+                        halEisActualState = VideoStabilizationCoordinator.formatVideoStabMode(actualStabResult),
+                        timingMatchCount = timingMatchCount,
+                        timingFallbackCount = timingFallbackCount
+                    )
+                    lastOisTelemetry = telemetry
+                    onOisTelemetryUpdated?.invoke(telemetry)
+                    if (conflict.conflictDetected && (conflictChanged || sensorFrames % 90L == 0L)) {
+                        Log.w(
+                            "[EIS+]",
+                            "OIS/HAL EIS conflict detected on lens=${lens.identityKey}: ${conflict.reason}"
+                        )
+                    }
+                }
+                if (sensorFrames == 1L || sensorFrames % 90L == 0L) {
+                    val spanSec = (ts - windowStartNs) / 1_000_000_000.0
+                    val sensorFps = if (spanSec > 0.1 && windowFrames > 0L) windowFrames / spanSec else 0.0
+                    val frameDurMs = (result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L) / 1_000_000.0
+                    Log.i(
+                        yuvTag,
+                        "[YUV_FPS] lens=${lens.identityKey} target=${targetFps}fps " +
+                            "actualSensor=${String.format(Locale.US, "%.2f", sensorFps)}fps " +
+                            "aeRange=$actualRange frameDur=${String.format(Locale.US, "%.1f", frameDurMs)}ms " +
+                            "nr=${result.get(CaptureResult.NOISE_REDUCTION_MODE)} edge=${result.get(CaptureResult.EDGE_MODE)}"
+                    )
+                    Log.i(
+                        "[EIS+]",
+                        "CaptureResult lens=${lens.identityKey} " +
+                            "halEis=${VideoStabilizationCoordinator.formatVideoStabMode(actualStabResult)} " +
+                            "oisRequested=${VideoStabilizationCoordinator.formatOisMode(requestedOisResult)} " +
+                            "oisActual=${VideoStabilizationCoordinator.formatOisMode(actualOisResult)} " +
+                            "oisDataMode=$requestedOisDataMode oisSamples=$oisSampleCount " +
+                            "oisMaxShiftUm=${String.format(Locale.US, "%.2f", oisMaxShiftUm)} " +
+                            "physicalResult=" + (physicalResult != null) + " physicalId=$requestedPhysicalId " +
+                            "eisPlus=$eisPlusNow conflict=${conflict.conflictDetected}"
+                    )
+                    windowStartNs = ts
+                    windowFrames = 0L
+                }
+            }
+            if (onActivePhysicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                if (phys != null && phys != lastPhysReported) {
+                    lastPhysReported = phys
+                    Log.i(
+                        lensTag,
+                        "Verified active physical ID (Camera2): '$phys' (requested='${requestedPhysicalId ?: "none"}')"
+                    )
+                    onActivePhysicalId(phys)
+                }
+            }
         }
     }
 
@@ -1443,7 +1602,14 @@ class Camera2SpecialCapture(private val context: Context) {
                     if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
                 )
             }
-            session.setRepeatingRequest(req.build(), null, handler)
+            val callback = activeRepeatingCaptureCallback ?: buildRepeatingCaptureCallback(
+                lens = lens,
+                useRecordTemplate = useRecordTemplate,
+                targetFps = fps,
+                requestedPhysicalId = lens.physicalId,
+                eisPlusActiveProvider = { synchronized(sessionLock) { nativeYuvEisPlusActive } }
+            ).also { activeRepeatingCaptureCallback = it }
+            session.setRepeatingRequest(req.build(), callback, handler)
             true
         }.onFailure {
             Log.w(yuvTag, "Failed applying live Camera2 controls", it)
@@ -1650,7 +1816,14 @@ class Camera2SpecialCapture(private val context: Context) {
                                                 eisPlusActive = standbyEisPlusActive
                                             )
                                         }.build()
-                                        session.setRepeatingRequest(request, null, handler)
+                                        val standbyCallback = buildRepeatingCaptureCallback(
+                                            lens = lens,
+                                            useRecordTemplate = useRecordTemplate,
+                                            targetFps = targetFps,
+                                            requestedPhysicalId = lens.physicalId,
+                                            eisPlusActiveProvider = { synchronized(sessionLock) { nativeYuvEisPlusActive } }
+                                        )
+                                        session.setRepeatingRequest(request, standbyCallback, handler)
                                         if (reader == null) {
                                             synchronized(sessionLock) {
                                                 if (yuvStandbyDevice === device && yuvStandbySession === session) {
@@ -1848,91 +2021,18 @@ class Camera2SpecialCapture(private val context: Context) {
                     // until Compose starts the post-ready zoom animation.
                     applyZoomToRequest(this, lens, initialZoomRatio)
                 }
+                val repeatingCallback = buildRepeatingCaptureCallback(
+                    lens = lens,
+                    useRecordTemplate = useRecordTemplate,
+                    targetFps = targetFps,
+                    requestedPhysicalId = requestedPhysicalId,
+                    eisPlusActiveProvider = { synchronized(sessionLock) { nativeYuvEisPlusActive } },
+                    onActivePhysicalId = onActivePhysicalId
+                )
+                activeRepeatingCaptureCallback = repeatingCallback
                 session.setRepeatingRequest(
                     req.build(),
-                    object : CameraCaptureSession.CaptureCallback() {
-                        private var sensorFrames = 0L
-                        private var windowStartNs = 0L
-                        private var windowFrames = 0L
-                        private var loggedAeMismatch = false
-
-                        override fun onCaptureCompleted(
-                            s: CameraCaptureSession,
-                            request: CaptureRequest,
-                            result: TotalCaptureResult
-                        ) {
-                            val resultTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
-                            val resultExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-                            val resultSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
-                            if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
-                            if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
-                            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L)) {
-                                recordFrameTiming(resultTs, resultExpNs, resultSkewNs)
-                            }
-                            if (useRecordTemplate) {
-                                val ts = resultTs
-                                sensorFrames++
-                                if (windowStartNs == 0L && ts > 0L) {
-                                    windowStartNs = ts
-                                    windowFrames = 0L
-                                } else if (ts > windowStartNs) {
-                                    windowFrames++
-                                }
-                                val actualRange = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
-                                if (!loggedAeMismatch && actualRange != null && actualRange.upper < targetFps) {
-                                    loggedAeMismatch = true
-                                    Log.w(
-                                        yuvTag,
-                                        "[YUV_FPS] Hardware AE range $actualRange is below requested targetFps=$targetFps on lens=${lens.identityKey}"
-                                    )
-                                }
-                                val physicalResult = requestedPhysicalId?.let {
-                                    result.physicalCameraResults[it]
-                                }
-                                val stabilizationResult = physicalResult ?: result
-                                val actualStabResult = stabilizationResult.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
-                                val actualOisResult = stabilizationResult.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
-                                val requestedOisResult = request.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)
-                                val requestedOisDataMode = request.get(CaptureRequest.STATISTICS_OIS_DATA_MODE)
-                                val oisSampleCount = stabilizationResult.get(CaptureResult.STATISTICS_OIS_SAMPLES)?.size ?: 0
-                                if (sensorFrames == 1L || sensorFrames % 90L == 0L) {
-                                    val spanSec = (ts - windowStartNs) / 1_000_000_000.0
-                                    val sensorFps = if (spanSec > 0.1 && windowFrames > 0L) windowFrames / spanSec else 0.0
-                                    val frameDurMs = (result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L) / 1_000_000.0
-                                    Log.i(
-                                        yuvTag,
-                                        "[YUV_FPS] lens=${lens.identityKey} target=${targetFps}fps " +
-                                            "actualSensor=${String.format(Locale.US, "%.2f", sensorFps)}fps " +
-                                            "aeRange=$actualRange frameDur=${String.format(Locale.US, "%.1f", frameDurMs)}ms " +
-                                            "nr=${result.get(CaptureResult.NOISE_REDUCTION_MODE)} edge=${result.get(CaptureResult.EDGE_MODE)}"
-                                    )
-                                    Log.i(
-                                        "[EIS+]",
-                                        "CaptureResult lens=${lens.identityKey} " +
-                                            "halEis=${VideoStabilizationCoordinator.formatVideoStabMode(actualStabResult)} " +
-                                            "oisRequested=${VideoStabilizationCoordinator.formatOisMode(requestedOisResult)} " +
-                                            "oisActual=${VideoStabilizationCoordinator.formatOisMode(actualOisResult)} " +
-                                            "oisDataMode=$requestedOisDataMode oisSamples=$oisSampleCount " +
-                                            "physicalResult=" + (physicalResult != null) + " physicalId=$requestedPhysicalId " +
-                                            "eisPlus=$eisPlusActive"
-                                    )
-                                    windowStartNs = ts
-                                    windowFrames = 0L
-                                }
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                val phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-                                if (phys != null && phys != lastPhysReported) {
-                                    lastPhysReported = phys
-                                    Log.i(
-                                        lensTag,
-                                        "Verified active physical ID (Camera2): '$phys' (requested='${requestedPhysicalId ?: "none"}')"
-                                    )
-                                    onActivePhysicalId(phys)
-                                }
-                            }
-                        }
-                    },
+                    repeatingCallback,
                     handler
                 )
                 onStarted()
@@ -2031,6 +2131,7 @@ class Camera2SpecialCapture(private val context: Context) {
             nativeYuvVideoStabilizationEnabled = false
             nativeYuvEisPlusActive = false
             lastLoggedStabKey = ""
+            activeRepeatingCaptureCallback = null
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
             lastNativeZoomRatio = 1.0f

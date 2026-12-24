@@ -201,6 +201,7 @@ fun CameraScreen(
     val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
     val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
     val aiZoomDiagnostics by cameraEngine.aiZoomDiagnostics.collectAsStateWithLifecycle()
+    val eisDiagnostics by cameraEngine.eisDiagnostics.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
     val previewView = remember {
         PreviewView(context).apply {
@@ -633,6 +634,7 @@ fun CameraScreen(
                     learnedAiExposureCount = state.aiAeLearnedCount,
                     onClearLearnedAiExposures = viewModel::clearLearnedAiExposures,
                     aiZoomDiagnostics = aiZoomDiagnostics,
+                    eisDiagnostics = eisDiagnostics,
                     onWarmUpAiZoom = cameraEngine::warmUpAiZoomEnhance,
                     videoEdit = state.videoEdit,
                     onVideoEditParamChange = viewModel::setVideoEditParam

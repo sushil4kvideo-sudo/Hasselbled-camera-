@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -53,10 +54,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +69,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.R
 import com.example.camera.AiZoomDiagnostics
 import com.example.camera.AiZoomModelStatus
+import com.example.camera.EisDiagnosticsSnapshot
 import com.example.camera.VideoEditParam
 import com.example.camera.VideoEditParams
 import com.example.data.CameraSettings
@@ -97,7 +101,8 @@ private enum class ActiveSettingsDialog {
     VOLUME_ACTION,
     PHOTO_ORIENTATION,
     LENS_DIAGNOSTICS,
-    AI_ZOOM_DIAGNOSTICS
+    AI_ZOOM_DIAGNOSTICS,
+    EIS_DIAGNOSTICS
 }
 
 /**
@@ -118,6 +123,7 @@ fun SettingsScreen(
     learnedAiExposureCount: Int = 0,
     onClearLearnedAiExposures: () -> Unit = {},
     aiZoomDiagnostics: AiZoomDiagnostics = AiZoomDiagnostics(),
+    eisDiagnostics: EisDiagnosticsSnapshot = EisDiagnosticsSnapshot(),
     onWarmUpAiZoom: () -> Unit = {},
     videoEdit: VideoEditParams = VideoEditParams.NEUTRAL,
     onVideoEditParamChange: (VideoEditParam, Float) -> Unit = { _, _ -> },
@@ -382,6 +388,13 @@ fun SettingsScreen(
                             valueTestTag = "setting_video_noise_reduction_value",
                             resetTestTag = "setting_video_noise_reduction_reset"
                         )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = "EIS+ diagnostics",
+                            value = eisDiagnostics.toCompactStatus(),
+                            onClick = { activeDialog = ActiveSettingsDialog.EIS_DIAGNOSTICS },
+                            testTag = "setting_eis_diagnostics"
+                        )
                     }
                 }
 
@@ -589,6 +602,12 @@ fun SettingsScreen(
         ActiveSettingsDialog.AI_ZOOM_DIAGNOSTICS -> {
             AiZoomDiagnosticsDialog(
                 report = aiZoomDiagnostics.toDetailedReport(),
+                onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.EIS_DIAGNOSTICS -> {
+            EisDiagnosticsDialog(
+                report = eisDiagnostics.toDetailedReport(),
                 onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
             )
         }
@@ -1181,3 +1200,81 @@ private fun AiZoomDiagnosticsDialog(
         }
     }
 }
+
+@Composable
+private fun EisDiagnosticsDialog(
+    report: String,
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(SettingsCardBg)
+                .border(0.7.dp, Color(0x28FFFFFF), RoundedCornerShape(24.dp))
+                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .testTag("eis_diagnostics_dialog")
+        ) {
+            Text(
+                text = "EIS+ Stabilization Diagnostics",
+                fontFamily = JakartaFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp,
+                color = PrimaryWhite
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF0D0D10))
+                    .border(0.5.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                    .padding(12.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = report,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = Color(0xFFE5E5EA)
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Text(
+                    text = "Copy full report",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = PrimaryWhite,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { clipboard.setText(AnnotatedString(report)) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("eis_diagnostics_copy")
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Close",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = AccentOrange,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("eis_diagnostics_close")
+                )
+            }
+        }
+    }
+}
+

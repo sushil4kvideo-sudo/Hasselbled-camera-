@@ -51,6 +51,10 @@ internal class EisFrameTransform {
     @JvmField var holding: Boolean = false
     @JvmField var rawCorrectionPxX: Float = 0f
     @JvmField var rawCorrectionPxY: Float = 0f
+    @JvmField var matchedFrameTimestampNs: Long = 0L
+    @JvmField var matchedMotionTimestampNs: Long = 0L
+    @JvmField var lookaheadActive: Boolean = false
+    @JvmField val mesh: EisRowMeshTransform = EisRowMeshTransform()
 
     fun setIdentity() {
         offsetU = 0f
@@ -64,6 +68,10 @@ internal class EisFrameTransform {
         holding = false
         rawCorrectionPxX = 0f
         rawCorrectionPxY = 0f
+        matchedFrameTimestampNs = 0L
+        matchedMotionTimestampNs = 0L
+        lookaheadActive = false
+        mesh.setIdentity()
     }
 }
 
@@ -88,6 +96,14 @@ internal class EisClockSynchronizer(
     private var minLatencyAnchorNs: Long = Long.MAX_VALUE
     private var lastRawImageTimestampNs: Long = 0L
     private var framesSinceReset: Int = 0
+    @Volatile var lastCameraGapMs: Float = 0f
+        private set
+    @Volatile var maxCameraGapMs: Float = 0f
+        private set
+    @Volatile var duplicateFrameCount: Long = 0L
+        private set
+    @Volatile var outOfOrderFrameCount: Long = 0L
+        private set
 
     val isRealtimeSource: Boolean get() = timestampSourceRealtime
 
@@ -99,6 +115,10 @@ internal class EisClockSynchronizer(
                 minLatencyAnchorNs = Long.MAX_VALUE
                 lastRawImageTimestampNs = 0L
                 framesSinceReset = 0
+                lastCameraGapMs = 0f
+                maxCameraGapMs = 0f
+                duplicateFrameCount = 0L
+                outOfOrderFrameCount = 0L
             }
         }
     }
@@ -109,6 +129,10 @@ internal class EisClockSynchronizer(
             minLatencyAnchorNs = Long.MAX_VALUE
             lastRawImageTimestampNs = 0L
             framesSinceReset = 0
+            lastCameraGapMs = 0f
+            maxCameraGapMs = 0f
+            duplicateFrameCount = 0L
+            outOfOrderFrameCount = 0L
         }
     }
 
@@ -130,6 +154,18 @@ internal class EisClockSynchronizer(
         val rollingHalfNs = if (rollingShutterSkewNs in 1L..50_000_000L) rollingShutterSkewNs / 2L else 0L
         val midpointShiftNs = exposureHalfNs + rollingHalfNs
         synchronized(lock) {
+            val priorRaw = lastRawImageTimestampNs
+            if (priorRaw > 0L) {
+                when {
+                    imageTimestampNs == priorRaw -> duplicateFrameCount++
+                    imageTimestampNs < priorRaw -> outOfOrderFrameCount++
+                    else -> {
+                        val gapMs = (imageTimestampNs - priorRaw) / 1_000_000f
+                        lastCameraGapMs = gapMs
+                        if (gapMs > maxCameraGapMs) maxCameraGapMs = gapMs
+                    }
+                }
+            }
             if (timestampSourceRealtime) {
                 // Verify clock sanity: if a buggy HAL claims REALTIME but uses a totally unrelated
                 // epoch (>5s away from elapsedRealtimeNanos), fall back cleanly to bridged mode.
@@ -282,6 +318,7 @@ internal class EisStabilizerEngine {
         outputTransform.rollRadians = lastRollRad
         outputTransform.active = false
         outputTransform.holding = false
+        outputTransform.mesh.setUniform(lastOffsetU, lastOffsetV, outputTransform.cosRoll, outputTransform.sinRoll)
         return outputTransform
     }
 
@@ -585,6 +622,9 @@ internal class EisStabilizerEngine {
         outputTransform.holding = false
         outputTransform.rawCorrectionPxX = clampedU * wf
         outputTransform.rawCorrectionPxY = clampedV * hf
+        outputTransform.matchedMotionTimestampNs = motionTimestampNs
+        outputTransform.lookaheadActive = false
+        outputTransform.mesh.setUniform(clampedU, clampedV, outputTransform.cosRoll, outputTransform.sinRoll)
         return outputTransform
     }
 
@@ -648,6 +688,7 @@ internal class EisStabilizerEngine {
         outputTransform.holding = true
         outputTransform.rawCorrectionPxX = lastOffsetU * wf
         outputTransform.rawCorrectionPxY = lastOffsetV * hf
+        outputTransform.mesh.setUniform(lastOffsetU, lastOffsetV, outputTransform.cosRoll, outputTransform.sinRoll)
         return outputTransform
     }
 

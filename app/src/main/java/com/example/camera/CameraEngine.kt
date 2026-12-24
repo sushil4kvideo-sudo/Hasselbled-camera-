@@ -116,7 +116,11 @@ class CameraEngine(private val context: Context) {
     private val portraitAiEngine = PortraitAiEngine(context)
     private val depthAnythingV2Engine = DepthAnythingV2Engine(context)
     private val aiZoomEngine = RealEsrganZoomEngine(context)
-    private val specialCapture = Camera2SpecialCapture(context)
+    private val specialCapture = Camera2SpecialCapture(context).apply {
+        onOisTelemetryUpdated = { telemetry ->
+            yuvVideoPipeline.updateOisTelemetry(telemetry)
+        }
+    }
     private val masterRawCapture = MasterRawCapture(context)
     private val lutRepository = LutRepository(context)
     private val gyroTracker = GyroMotionTracker(context)
@@ -149,6 +153,7 @@ class CameraEngine(private val context: Context) {
     private var isCapturingHiRes = false
     private var isCapturingAiZoom = false
     val aiZoomDiagnostics: StateFlow<AiZoomDiagnostics> = aiZoomEngine.diagnostics
+    val eisDiagnostics: StateFlow<EisDiagnosticsSnapshot> = yuvVideoPipeline.eisDiagnostics.snapshot
 
     fun warmUpAiZoomEnhance() {
         aiZoomEngine.warmUpAsync()
