@@ -473,6 +473,8 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvHandler: Handler? = null
     private var yuvImageThread: HandlerThread? = null
     private var yuvImageHandler: Handler? = null
+    private var yuvStandbyImageThread: HandlerThread? = null
+    private var yuvStandbyImageHandler: Handler? = null
     private var yuvDevice: CameraDevice? = null
     private var yuvActiveDevice: CameraDevice? = null
     private var yuvSession: CameraCaptureSession? = null
@@ -513,72 +515,68 @@ class Camera2SpecialCapture(private val context: Context) {
     private var lastNativeZoomRatio: Float = 1.0f
     @Volatile private var lastCapturedExposureTimeNs: Long = 0L
     @Volatile private var lastCapturedRollingShutterSkewNs: Long = 0L
-    // Zero-alloc ring buffer matching CaptureResult exposure/readout timing by SENSOR_TIMESTAMP.
-    private val timingRingSize = 16
-    private val timingRingLock = Any()
-    private val timingRingTs = LongArray(timingRingSize)
-    private val timingRingExpNs = LongArray(timingRingSize)
-    private val timingRingSkewNs = LongArray(timingRingSize)
-    private var timingRingWriteIdx = 0
+    // Isolated per-lens zero-alloc ring buffers matching CaptureResult timing by SENSOR_TIMESTAMP.
+    // Prevents standby 30fps bursts from evicting or overwriting the primary lens's rolling-shutter skew.
+    private val primaryTimingRing = PerLensTimingRing(16)
+    private val standbyTimingRing = PerLensTimingRing(16)
     @Volatile private var timingMatchCount: Long = 0L
     @Volatile private var timingFallbackCount: Long = 0L
     @Volatile private var lastOisRejectionDetail: String? = null
     @Volatile private var activeRepeatingCaptureCallback: CameraCaptureSession.CaptureCallback? = null
+    @Volatile private var standbyMetadataFrameCounter: Long = 0L
     @Volatile var onOisTelemetryUpdated: ((OisRuntimeTelemetry) -> Unit)? = null
     @Volatile var lastOisTelemetry: OisRuntimeTelemetry = OisRuntimeTelemetry()
         private set
 
-    private fun recordFrameTiming(sensorTs: Long, exposureNs: Long, skewNs: Long) {
-        synchronized(timingRingLock) {
-            val idx = timingRingWriteIdx
-            timingRingTs[idx] = sensorTs
-            timingRingExpNs[idx] = exposureNs
-            timingRingSkewNs[idx] = skewNs
-            timingRingWriteIdx = (idx + 1) % timingRingSize
+    internal fun timingRingForLens(lensKey: String?): PerLensTimingRing? {
+        if (lensKey.isNullOrBlank()) return null
+        return synchronized(sessionLock) {
+            when (lensKey) {
+                yuvLens?.identityKey -> primaryTimingRing
+                yuvStandbyLens?.identityKey -> standbyTimingRing
+                else -> null
+            }
         }
     }
 
-    private fun lookupExposureTimeNs(imageTimestampNs: Long): Long {
-        if (imageTimestampNs > 0L) {
-            synchronized(timingRingLock) {
-                for (i in 0 until timingRingSize) {
-                    if (timingRingTs[i] == imageTimestampNs && timingRingExpNs[i] > 0L) {
-                        timingMatchCount++
-                        return timingRingExpNs[i]
-                    }
-                }
-            }
-        }
-        timingFallbackCount++
-        return lastCapturedExposureTimeNs
+    private fun recordFrameTimingForLens(
+        isStandby: Boolean,
+        sensorTs: Long,
+        exposureNs: Long,
+        skewNs: Long,
+        iso: Int = 0,
+        wbR: Float = 0f,
+        wbG: Float = 0f,
+        wbB: Float = 0f
+    ) {
+        val ring = if (isStandby) standbyTimingRing else primaryTimingRing
+        ring.record(sensorTs, exposureNs, skewNs, iso, wbR, wbG, wbB)
     }
 
-    private fun lookupRollingShutterSkewNs(imageTimestampNs: Long): Long {
-        if (imageTimestampNs > 0L) {
-            synchronized(timingRingLock) {
-                for (i in 0 until timingRingSize) {
-                    if (timingRingTs[i] == imageTimestampNs && timingRingSkewNs[i] > 0L) {
-                        return timingRingSkewNs[i]
-                    }
-                }
-            }
-        }
-        return lastCapturedRollingShutterSkewNs
+    private fun lookupExposureTimeNs(imageTimestampNs: Long, isStandby: Boolean = false): Long {
+        val ring = if (isStandby) standbyTimingRing else primaryTimingRing
+        val exp = ring.lookupExposureTimeNs(imageTimestampNs)
+        timingMatchCount = primaryTimingRing.matchCount + standbyTimingRing.matchCount
+        timingFallbackCount = primaryTimingRing.fallbackCount + standbyTimingRing.fallbackCount
+        return if (exp > 0L) exp else lastCapturedExposureTimeNs
+    }
+
+    private fun lookupRollingShutterSkewNs(imageTimestampNs: Long, isStandby: Boolean = false): Long {
+        val ring = if (isStandby) standbyTimingRing else primaryTimingRing
+        val skew = ring.lookupRollingShutterSkewNs(imageTimestampNs)
+        return if (skew > 0L) skew else lastCapturedRollingShutterSkewNs
     }
 
     private fun clearFrameTiming() {
         lastCapturedExposureTimeNs = 0L
         lastCapturedRollingShutterSkewNs = 0L
+        standbyMetadataFrameCounter = 0L
         lastOisRejectionDetail = null
         lastOisTelemetry = OisRuntimeTelemetry()
-        synchronized(timingRingLock) {
-            timingRingTs.fill(0L)
-            timingRingExpNs.fill(0L)
-            timingRingSkewNs.fill(0L)
-            timingRingWriteIdx = 0
-            timingMatchCount = 0L
-            timingFallbackCount = 0L
-        }
+        primaryTimingRing.clear()
+        standbyTimingRing.clear()
+        timingMatchCount = 0L
+        timingFallbackCount = 0L
         onOisTelemetryUpdated?.invoke(lastOisTelemetry)
     }
 
@@ -605,20 +603,64 @@ class Camera2SpecialCapture(private val context: Context) {
             val resultTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
             val resultExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val resultSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
-            if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
-            if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
-            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L)) {
-                recordFrameTiming(resultTs, resultExpNs, resultSkewNs)
+            val resultIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val wbGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+            val wbR = wbGains?.red ?: 0f
+            val wbG = wbGains?.let { (it.greenEven + it.greenOdd) * 0.5f } ?: 0f
+            val wbB = wbGains?.blue ?: 0f
+            val isStandbyLens = synchronized(sessionLock) {
+                yuvStandbyLens?.identityKey == lens.identityKey
+            }
+            val isActiveLens = activeYuvInputIdentity == lens.identityKey
+            if (isActiveLens) {
+                if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
+                if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
+            }
+            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0)) {
+                recordFrameTimingForLens(
+                    isStandby = isStandbyLens,
+                    sensorTs = resultTs,
+                    exposureNs = resultExpNs,
+                    skewNs = resultSkewNs,
+                    iso = resultIso,
+                    wbR = wbR,
+                    wbG = wbG,
+                    wbB = wbB
+                )
             }
             if (useRecordTemplate) {
-                val resultIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-                val resultAeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
-                if (resultIso > 0 || resultExpNs > 0L) {
-                    activeYuvPipeline?.updateSensorExposureMetadata(
-                        iso = resultIso,
-                        exposureTimeNs = resultExpNs,
-                        aeState = resultAeState
-                    )
+                val pipe = activeYuvPipeline
+                if (isActiveLens) {
+                    val resultAeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
+                    if (resultIso > 0 || resultExpNs > 0L) {
+                        pipe?.updateSensorExposureMetadata(
+                            iso = resultIso,
+                            exposureTimeNs = resultExpNs,
+                            aeState = resultAeState
+                        )
+                    }
+                } else if (pipe != null && resultTs > 0L) {
+                    // Continuously pre-warm background lens EIS+ stabilization with lightweight
+                    // CaptureResult metadata + live gyro integration (ZERO 4K pixel copies!).
+                    val stride = pipe.standbyEisMetadataStride()
+                    val count = ++standbyMetadataFrameCounter
+                    if (stride <= 1 || (count % stride == 0L)) {
+                        val bgLensKey = PortraitMaskMath.videoLensKey(
+                            lens.cameraId,
+                            lens.physicalId,
+                            lens.isFront
+                        )
+                        pipe.ingestBackgroundLensMetadata(
+                            lensKey = bgLensKey,
+                            frameTimestampNs = resultTs,
+                            exposureTimeNs = resultExpNs,
+                            rollingShutterSkewNs = resultSkewNs,
+                            sensorOrientationDeg = lens.sensorOrientation,
+                            isFrontCamera = lens.isFront,
+                            isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
+                            focalLength35mmEquiv = lens.focalLength35mmEquiv ?: 24
+                        )
+                    }
                 }
             }
             if (useRecordTemplate) {
@@ -956,7 +998,8 @@ class Camera2SpecialCapture(private val context: Context) {
         val standbyReader = if (includeYuvOutput && includeStandbyYuvOutput && effectiveStandby != null) {
             val sw = requireNotNull(standbyYuvWidth)
             val sh = requireNotNull(standbyYuvHeight)
-            val standbyMaxImages = if (sw >= 3200 || sh >= 1800) 6 else 5
+            // Keep standby 4K queue compact (4 vs 6) to save ~24 MB of DMA buffers while staying stall-free.
+            val standbyMaxImages = if (sw >= 3200 || sh >= 1800) 4 else 4
             ImageReader.newInstance(sw, sh, ImageFormat.YUV_420_888, standbyMaxImages)
         } else null
         val jpegReader = if (includeJpegOutput) {
@@ -976,12 +1019,20 @@ class Camera2SpecialCapture(private val context: Context) {
             HandlerThread("ProCamCam2YuvIngest", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         } else null
         val imageHandler = imageThread?.let { Handler(it.looper) }
+        // Isolate standby ImageReader & JPEG wakeups onto a default-priority thread so
+        // discarded background frames never stall active 4K plane-packing.
+        val standbyImageThread = if (standbyReader != null || standbyJpegReader != null) {
+            HandlerThread("ProCamCam2StandbyIngest", Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+        } else null
+        val standbyImageHandler = standbyImageThread?.let { Handler(it.looper) }
 
         synchronized(sessionLock) {
             yuvThread = thread
             yuvHandler = handler
             yuvImageThread = imageThread
             yuvImageHandler = imageHandler
+            yuvStandbyImageThread = standbyImageThread
+            yuvStandbyImageHandler = standbyImageHandler
             yuvReader = reader
             yuvStandbyReader = standbyReader
             yuvJpegReader = jpegReader
@@ -1032,8 +1083,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 pipe.submitYuvImage(
                     img,
                     rotHint,
-                    exposureTimeNs = lookupExposureTimeNs(imgTs),
-                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs)
+                    exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false)
                 )
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
@@ -1061,13 +1112,14 @@ class Camera2SpecialCapture(private val context: Context) {
                 pipe.submitYuvImage(
                     img,
                     standbyRotation,
-                    exposureTimeNs = lookupExposureTimeNs(imgTs),
-                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs)
+                    exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = true),
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true)
                 )
             } else {
+                // Close immediately with zero 4K CPU copy; standby EIS+ stays warm via CaptureResult metadata!
                 img.close()
             }
-        }, imageHandler ?: handler)
+        }, standbyImageHandler ?: imageHandler ?: handler)
 
         fun consumeJpeg(rdr: ImageReader) {
             val img = rdr.acquireLatestImage() ?: return
@@ -1087,7 +1139,7 @@ class Camera2SpecialCapture(private val context: Context) {
             }
         }
         jpegReader?.setOnImageAvailableListener({ rdr -> consumeJpeg(rdr) }, handler)
-        standbyJpegReader?.setOnImageAvailableListener({ rdr -> consumeJpeg(rdr) }, imageHandler ?: handler)
+        standbyJpegReader?.setOnImageAvailableListener({ rdr -> consumeJpeg(rdr) }, standbyImageHandler ?: handler)
 
         val primarySessionStarted: () -> Unit = {
             onStarted()
@@ -1838,7 +1890,10 @@ class Camera2SpecialCapture(private val context: Context) {
                         val surfaces = buildList {
                             previewSurface?.takeIf { it.isValid }?.let { add(it) }
                             reader?.let { add(it.surface) }
-                            jpegReader?.let { add(it.surface) }
+                            // Omit unused JPEG surface during video recording to save ISP stream bandwidth.
+                            if (!useRecordTemplate) {
+                                jpegReader?.let { add(it.surface) }
+                            }
                         }
                         if (surfaces.isEmpty()) {
                             throw IllegalStateException("Concurrent standby has no valid output surface")
@@ -1880,7 +1935,20 @@ class Camera2SpecialCapture(private val context: Context) {
                                             standbyFpsRange?.let {
                                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
                                             }
-                                            applyZoomToRequest(this, lens, initialZoomRatio)
+                                            // Match standby zoom to the primary lens's equivalent FOV so switching doesn't snap FOV.
+                                            val primaryEquivZoom = synchronized(sessionLock) {
+                                                (yuvLens?.zoomEquivalent ?: 1.0f) * initialZoomRatio
+                                            }
+                                            val standbyMaxZoom = standbyChars
+                                                ?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                                                ?.coerceAtLeast(1.0f) ?: 1.0f
+                                            val standbyMatchedZoom = lensHandoffStartZoom(
+                                                currentEquivalentZoom = primaryEquivZoom.coerceAtLeast(0.5f),
+                                                targetLensEquivalent = lens.zoomEquivalent.coerceAtLeast(0.1f),
+                                                minLocalZoom = 1.0f,
+                                                maxLocalZoom = standbyMaxZoom
+                                            )
+                                            applyZoomToRequest(this, lens, standbyMatchedZoom)
                                             set(
                                                 CaptureRequest.CONTROL_AF_MODE,
                                                 if (useRecordTemplate) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -1920,9 +1988,10 @@ class Camera2SpecialCapture(private val context: Context) {
                                                     },
                                                     targetFps = targetFps
                                                 )?.let { set(CaptureRequest.COLOR_CORRECTION_MODE, it) }
-                                                AeFpsRangeSelector.chooseBestVideoTonemapMode(
+                                                Camera2HdrDynamicRangeHelper.chooseDynamicRangeTonemapMode(
                                                     standbyChars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
-                                                    targetFps = targetFps
+                                                    targetFps = targetFps,
+                                                    hdrEnabled = nativeYuvHdrEnabled
                                                 )?.let { set(CaptureRequest.TONEMAP_MODE, it) }
                                                 AeFpsRangeSelector.chooseBestVideoShadingMode(
                                                     standbyChars?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES),
@@ -1931,6 +2000,21 @@ class Camera2SpecialCapture(private val context: Context) {
                                             }
                                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                            val (standbyEvIndex, standbyTorchOn, standbyAutoAe) = synchronized(sessionLock) {
+                                                Triple(lastNativeEvIndex, lastNativeTorchOn, lastAutoAeRegions)
+                                            }
+                                            set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, standbyEvIndex)
+                                            val standbyHasFlash =
+                                                standbyChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                                            if (standbyTorchOn && standbyHasFlash) {
+                                                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                                            }
+                                            if (standbyAutoAe != null && standbyAutoAe.isNotEmpty()) {
+                                                val maxAe = standbyChars?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                                                if (maxAe > 0) {
+                                                    set(CaptureRequest.CONTROL_AE_REGIONS, standbyAutoAe.take(maxAe).toTypedArray())
+                                                }
+                                            }
                                             val (standbyStabEnabled, standbyEisPlusActive) = synchronized(sessionLock) {
                                                 nativeYuvVideoStabilizationEnabled to nativeYuvEisPlusActive
                                             }
@@ -2220,6 +2304,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val oldThread: HandlerThread?
         val oldStandbyThread: HandlerThread?
         val oldImageThread: HandlerThread?
+        val oldStandbyImageThread: HandlerThread?
         synchronized(sessionLock) {
             activeYuvPipeline = null
             activeYuvFrameConsumer = null
@@ -2243,6 +2328,8 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvStandbyHandler = null
             oldImageThread = yuvImageThread; yuvImageThread = null
             yuvImageHandler = null
+            oldStandbyImageThread = yuvStandbyImageThread; yuvStandbyImageThread = null
+            yuvStandbyImageHandler = null
             yuvPreviewSurface = null
             yuvStandbyPreviewSurface = null
             yuvLens = null
@@ -2277,6 +2364,7 @@ class Camera2SpecialCapture(private val context: Context) {
         runCatching { oldStandbyReader?.close() }
         runCatching { oldJpegReader?.close() }
         runCatching { oldStandbyJpegReader?.close() }
+        runCatching { oldStandbyImageThread?.quitSafely() }
         runCatching { oldImageThread?.quitSafely() }
         runCatching { oldStandbyThread?.quitSafely() }
         runCatching { oldThread?.quitSafely() }

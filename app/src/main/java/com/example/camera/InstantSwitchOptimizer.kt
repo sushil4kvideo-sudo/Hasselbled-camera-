@@ -1,0 +1,682 @@
+package com.example.camera
+
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+
+/**
+ * Isolated, zero-allocation per-lens Camera2 CaptureResult timing ring buffer.
+ *
+ * Fixes cross-sensor corruption when Main and Ultra-Wide stream simultaneously:
+ * each physical/logical lens tracks its own SENSOR_TIMESTAMP -> (exposureTimeNs,
+ * rollingShutterSkewNs, iso, wb gains) mapping so standby bursts can never evict
+ * or overwrite the primary lens's rolling-shutter skew or exposure metadata.
+ */
+internal class PerLensTimingRing(
+    private val capacity: Int = 16
+) {
+    private val lock = Any()
+    private val timestamps = LongArray(capacity)
+    private val exposureNs = LongArray(capacity)
+    private val skewNs = LongArray(capacity)
+    private val isoValues = IntArray(capacity)
+    private val wbR = FloatArray(capacity) { 1f }
+    private val wbG = FloatArray(capacity) { 1f }
+    private val wbB = FloatArray(capacity) { 1f }
+    private var writeIdx = 0
+
+    @Volatile var lastExposureTimeNs: Long = 0L
+        private set
+    @Volatile var lastRollingShutterSkewNs: Long = 0L
+        private set
+    @Volatile var lastIso: Int = 0
+        private set
+    @Volatile var lastSensorTimestampNs: Long = 0L
+        private set
+    @Volatile var lastExposureProduct: Double = 0.0
+        private set
+    @Volatile var lastWbRed: Float = 1f
+        private set
+    @Volatile var lastWbGreen: Float = 1f
+        private set
+    @Volatile var lastWbBlue: Float = 1f
+        private set
+    @Volatile var matchCount: Long = 0L
+        private set
+    @Volatile var fallbackCount: Long = 0L
+        private set
+
+    fun record(
+        sensorTsNs: Long,
+        expNs: Long,
+        rollingShutterSkewNs: Long,
+        iso: Int = 0,
+        redGain: Float = 0f,
+        greenGain: Float = 0f,
+        blueGain: Float = 0f
+    ) {
+        if (expNs > 0L) lastExposureTimeNs = expNs
+        if (rollingShutterSkewNs > 0L) lastRollingShutterSkewNs = rollingShutterSkewNs
+        if (iso > 0) lastIso = iso
+        if (sensorTsNs > 0L) lastSensorTimestampNs = sensorTsNs
+
+        val effIso = if (iso > 0) iso else lastIso
+        val effExp = if (expNs > 0L) expNs else lastExposureTimeNs
+        if (effIso > 0 && effExp > 0L) {
+            val product = effIso.toDouble() * (effExp.toDouble() / 1_000_000_000.0)
+            lastExposureProduct = if (lastExposureProduct <= 0.0) {
+                product
+            } else {
+                lastExposureProduct + (product - lastExposureProduct) * 0.2
+            }
+        }
+
+        val validWb = redGain > 0.1f && greenGain > 0.1f && blueGain > 0.1f &&
+            redGain.isFinite() && greenGain.isFinite() && blueGain.isFinite()
+        if (validWb) {
+            lastWbRed += (redGain - lastWbRed) * 0.2f
+            lastWbGreen += (greenGain - lastWbGreen) * 0.2f
+            lastWbBlue += (blueGain - lastWbBlue) * 0.2f
+        }
+
+        if (sensorTsNs > 0L && (expNs > 0L || rollingShutterSkewNs > 0L)) {
+            synchronized(lock) {
+                val idx = writeIdx
+                timestamps[idx] = sensorTsNs
+                exposureNs[idx] = expNs
+                skewNs[idx] = rollingShutterSkewNs
+                isoValues[idx] = iso
+                if (validWb) {
+                    wbR[idx] = redGain
+                    wbG[idx] = greenGain
+                    wbB[idx] = blueGain
+                } else {
+                    wbR[idx] = 1f
+                    wbG[idx] = 1f
+                    wbB[idx] = 1f
+                }
+                writeIdx = (idx + 1) % capacity
+            }
+        }
+    }
+
+    fun lookupExposureTimeNs(imageTimestampNs: Long): Long {
+        if (imageTimestampNs > 0L) {
+            synchronized(lock) {
+                for (i in 0 until capacity) {
+                    if (timestamps[i] == imageTimestampNs && exposureNs[i] > 0L) {
+                        matchCount++
+                        return exposureNs[i]
+                    }
+                }
+            }
+        }
+        fallbackCount++
+        return lastExposureTimeNs
+    }
+
+    fun lookupRollingShutterSkewNs(imageTimestampNs: Long): Long {
+        if (imageTimestampNs > 0L) {
+            synchronized(lock) {
+                for (i in 0 until capacity) {
+                    if (timestamps[i] == imageTimestampNs && skewNs[i] > 0L) {
+                        return skewNs[i]
+                    }
+                }
+            }
+        }
+        return lastRollingShutterSkewNs
+    }
+
+    fun clear() {
+        lastExposureTimeNs = 0L
+        lastRollingShutterSkewNs = 0L
+        lastIso = 0
+        lastSensorTimestampNs = 0L
+        lastExposureProduct = 0.0
+        lastWbRed = 1f
+        lastWbGreen = 1f
+        lastWbBlue = 1f
+        matchCount = 0L
+        fallbackCount = 0L
+        synchronized(lock) {
+            timestamps.fill(0L)
+            exposureNs.fill(0L)
+            skewNs.fill(0L)
+            isoValues.fill(0)
+            wbR.fill(1f)
+            wbG.fill(1f)
+            wbB.fill(1f)
+            writeIdx = 0
+        }
+    }
+}
+
+/**
+ * Calibration snapshot for a single physical/logical camera lens.
+ */
+internal data class PerLensEisCalibration(
+    val lensKey: String,
+    val focalLengthPx: Float,
+    val sensorOrientationDeg: Int,
+    val isFrontCamera: Boolean,
+    val isTimestampSourceRealtime: Boolean,
+    val width: Int = 1920,
+    val height: Int = 1080,
+    val zoomRatio: Float = 1.0f
+) {
+    fun toEisConfig(
+        overrideWidth: Int = width,
+        overrideHeight: Int = height,
+        overrideZoom: Float = zoomRatio
+    ): EisConfig = EisConfig(
+        width = overrideWidth.coerceAtLeast(16),
+        height = overrideHeight.coerceAtLeast(16),
+        sensorOrientationDegrees = sensorOrientationDeg,
+        isFrontCamera = isFrontCamera,
+        focalLengthPx = focalLengthPx.coerceAtLeast(1f),
+        zoomRatio = overrideZoom.coerceAtLeast(1.0f)
+    )
+}
+
+/**
+ * Independent EIS+ stabilization context owned by a single lens (Main OR Ultra-Wide).
+ *
+ * Each context keeps its own:
+ * - [EisClockSynchronizer] (timestamp domain bridge)
+ * - [EisLookaheadStabilizer] (pose history, rolling-shutter deltas, Gaussian smoothing, crop)
+ * - [EisStabilizerEngine] (fallback when disabled/flushing)
+ * - Sequence counter and rolling-shutter skew tracking
+ * - Pre-warmed frame count so Instant Switch knows stabilization is hot on frame 0
+ */
+internal class PerLensEisState(
+    val lookaheadDepth: Int = EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES
+) {
+    val clockSync = EisClockSynchronizer(timestampSourceRealtime = false)
+    val lookahead = EisLookaheadStabilizer(lookaheadDepth)
+    val fallbackEngine = EisStabilizerEngine()
+
+    @Volatile var calibration: PerLensEisCalibration? = null
+    @Volatile var sequenceCounter: Long = 0L
+    @Volatile var prewarmedFrames: Long = 0L
+    @Volatile var isPrewarmed: Boolean = false
+    @Volatile var lastTransform: EisFrameTransform = EisFrameTransform()
+    @Volatile var lastRollingShutterSkewNs: Long = 0L
+    @Volatile var lastMotionTimestampNs: Long = 0L
+    @Volatile var lastExposureTimeNs: Long = 0L
+    @Volatile var lastMatchedFrameOk: Boolean = true
+    @Volatile var transformMismatchCount: Long = 0L
+
+    fun updateCalibration(next: PerLensEisCalibration) {
+        val prev = calibration
+        calibration = next
+        if (prev == null || prev.isTimestampSourceRealtime != next.isTimestampSourceRealtime) {
+            clockSync.setTimestampSourceRealtime(next.isTimestampSourceRealtime)
+        }
+        // Only reset if the sensor orientation or clock source genuinely changed for the SAME key.
+        if (prev != null &&
+            prev.lensKey == next.lensKey &&
+            (prev.sensorOrientationDeg != next.sensorOrientationDeg ||
+                prev.isFrontCamera != next.isFrontCamera ||
+                prev.isTimestampSourceRealtime != next.isTimestampSourceRealtime)
+        ) {
+            reset()
+        }
+    }
+
+    fun reset() {
+        clockSync.reset()
+        lookahead.reset()
+        fallbackEngine.reset()
+        sequenceCounter = 0L
+        prewarmedFrames = 0L
+        isPrewarmed = false
+        lastTransform.setIdentity()
+        lastRollingShutterSkewNs = 0L
+        lastMotionTimestampNs = 0L
+        lastExposureTimeNs = 0L
+        lastMatchedFrameOk = true
+        transformMismatchCount = 0L
+    }
+}
+
+/**
+ * Coordinates independent continuous EIS+ stabilization across TWO lenses simultaneously
+ * (e.g., Main 1x and Ultra-Wide 0.7x) so switching lenses never resets stabilization or
+ * introduces the 7-frame lookahead delay.
+ *
+ * Key design (zero extra 4K pixel copies for the standby lens):
+ * - While the standby lens streams in the background, lightweight CaptureResult metadata
+ *   (SENSOR_TIMESTAMP, exposureTimeNs, rollingShutterSkewNs) continuously feeds
+ *   [ingestBackgroundFrameMetadata].
+ * - That integrates REAL gyro motion quaternions, rolling-shutter 12-row deltas, smoothed
+ *   poses, and crop envelope inside the standby lens's independent [EisLookaheadStabilizer].
+ * - When [switchActiveLens] is called, the coordinator performs an O(1) active-pointer swap
+ *   with ZERO reset and ZERO lookahead flush on the incoming lens — so frame 0 after switch
+ *   is already stabilized with full motion history!
+ */
+internal class DualLensEisCoordinator(
+    private val defaultLookaheadDepth: Int = EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES
+) {
+    private val statesLock = Any()
+    private val states = LinkedHashMap<String, PerLensEisState>(4)
+
+    @Volatile var activeLensKey: String = ""
+        private set
+
+    @Volatile var lastSwitchElapsedNs: Long = 0L
+        private set
+
+    @Volatile var seamlessSwitchCount: Long = 0L
+        private set
+
+    @Volatile var coldSwitchCount: Long = 0L
+        private set
+
+    fun getOrCreateState(lensKey: String): PerLensEisState {
+        synchronized(statesLock) {
+            return states.getOrPut(lensKey) {
+                // Keep at most 2-3 lens states to stay strictly bounded in memory.
+                if (states.size >= 3) {
+                    val evictKey = states.keys.firstOrNull { it != activeLensKey && it != lensKey }
+                    if (evictKey != null) states.remove(evictKey)
+                }
+                PerLensEisState(defaultLookaheadDepth)
+            }
+        }
+    }
+
+    fun registerLens(calibration: PerLensEisCalibration) {
+        val state = getOrCreateState(calibration.lensKey)
+        state.updateCalibration(calibration)
+        if (activeLensKey.isEmpty()) {
+            activeLensKey = calibration.lensKey
+        }
+    }
+
+    fun activeState(): PerLensEisState? {
+        val key = activeLensKey
+        return if (key.isNotEmpty()) getOrCreateState(key) else null
+    }
+
+    fun stateFor(lensKey: String): PerLensEisState? = synchronized(statesLock) { states[lensKey] }
+
+    /**
+     * Continuously pre-warms the background (standby) lens's EIS+ stabilizer using lightweight
+     * CaptureResult metadata and live gyro samples — zero 4K pixel copies required.
+     *
+     * Maintains a rolling pre-warmed window of real gyro-integrated poses so that the very
+     * first frame delivered after switching to this lens is immediately stabilized.
+     */
+    fun ingestBackgroundFrameMetadata(
+        lensKey: String,
+        frameTimestampNs: Long,
+        exposureTimeNs: Long,
+        rollingShutterSkewNs: Long,
+        sensorElapsedRealtimeNs: Long,
+        integrateSignedFn: (fromNs: Long, toNs: Long, outDeltaRad: DoubleArray) -> Boolean,
+        targetDepth: Int = defaultLookaheadDepth
+    ): Boolean {
+        if (lensKey.isBlank() || frameTimestampNs <= 0L) return false
+        val state = synchronized(statesLock) { states[lensKey] } ?: return false
+        val cal = state.calibration ?: return false
+
+        val motionTsNs = state.clockSync.mapToMotionTimestampNs(
+            imageTimestampNs = frameTimestampNs,
+            realtimeAtIngestNs = sensorElapsedRealtimeNs,
+            exposureTimeNs = exposureTimeNs,
+            rollingShutterSkewNs = rollingShutterSkewNs
+        )
+        synchronized(state) {
+            val seq = ++state.sequenceCounter
+            val accepted = state.lookahead.enqueueFrame(
+                sequenceId = seq,
+                frameTimestampNs = frameTimestampNs,
+                motionTimestampNs = motionTsNs,
+                exposureTimeNs = exposureTimeNs,
+                rollingShutterSkewNs = rollingShutterSkewNs
+            )
+            if (!accepted) return false
+
+            state.lastMotionTimestampNs = motionTsNs
+            state.lastExposureTimeNs = exposureTimeNs
+            state.lastRollingShutterSkewNs = rollingShutterSkewNs
+            state.prewarmedFrames++
+
+            // Keep the lookahead queue perpetually warm at targetDepth by continuously solving
+            // and advancing older metadata entries with real gyro integration!
+            val keepWarm = targetDepth.coerceAtLeast(1)
+            while (state.lookahead.pendingEmitCount >= keepWarm) {
+                val tx = state.lookahead.emitNext(
+                    config = cal.toEisConfig(),
+                    flushing = false,
+                    integrateSignedFn = integrateSignedFn
+                )
+                state.lastTransform = tx
+                state.isPrewarmed = true
+            }
+            if (!state.isPrewarmed && state.lookahead.pendingEmitCount >= (keepWarm - 1).coerceAtLeast(1)) {
+                state.isPrewarmed = true
+            }
+            return true
+        }
+    }
+
+    /**
+     * Switches the active EIS+ context in O(1) without resetting either lens.
+     *
+     * Returns `true` if the target lens was already pre-warmed (zero stabilization delay!),
+     * `false` if it was cold (first frame on an unwarmed lens).
+     */
+    fun switchActiveLens(targetCalibration: PerLensEisCalibration): Boolean {
+        val startNs = System.nanoTime()
+        val prevKey = activeLensKey
+        val targetState = getOrCreateState(targetCalibration.lensKey)
+        targetState.updateCalibration(targetCalibration)
+        val warm = targetState.isPrewarmed ||
+            targetState.lookahead.pendingEmitCount >= (defaultLookaheadDepth - 2).coerceAtLeast(2)
+        activeLensKey = targetCalibration.lensKey
+        if (prevKey != targetCalibration.lensKey) {
+            if (warm) seamlessSwitchCount++ else coldSwitchCount++
+        }
+        lastSwitchElapsedNs = (System.nanoTime() - startNs).coerceAtLeast(0L)
+        return warm
+    }
+
+    /**
+     * Evaluates the stabilized transform for a real rendered frame on the active lens.
+     * When the lens was pre-warmed in the background, [EisLookaheadStabilizer] already has
+     * full past+future gyro history so stabilization begins on frame 0 without waiting 7 frames!
+     */
+    fun emitImmediateForPrewarmedFrame(
+        state: PerLensEisState,
+        config: EisConfig,
+        frameTimestampNs: Long,
+        motionTimestampNs: Long,
+        exposureTimeNs: Long,
+        rollingShutterSkewNs: Long,
+        integrateSignedFn: (fromNs: Long, toNs: Long, outDeltaRad: DoubleArray) -> Boolean
+    ): EisFrameTransform {
+        synchronized(state) {
+            val seq = ++state.sequenceCounter
+            val accepted = state.lookahead.enqueueFrame(
+                sequenceId = seq,
+                frameTimestampNs = frameTimestampNs,
+                motionTimestampNs = motionTimestampNs,
+                exposureTimeNs = exposureTimeNs,
+                rollingShutterSkewNs = rollingShutterSkewNs
+            )
+            if (!accepted) {
+                return state.lastTransform
+            }
+            state.lastMotionTimestampNs = motionTimestampNs
+            state.lastExposureTimeNs = exposureTimeNs
+            state.lastRollingShutterSkewNs = rollingShutterSkewNs
+
+            // Emit immediately using the pre-warmed gyro pose window so there is NO 7-frame stall!
+            val tx = state.lookahead.emitNext(
+                config = config,
+                flushing = false,
+                integrateSignedFn = integrateSignedFn
+            )
+            state.lastTransform = tx
+            state.isPrewarmed = true
+            return tx
+        }
+    }
+
+    fun resetAll() {
+        synchronized(statesLock) {
+            states.values.forEach { it.reset() }
+        }
+    }
+
+    fun clearAll() {
+        synchronized(statesLock) {
+            states.values.forEach { it.reset() }
+            states.clear()
+            activeLensKey = ""
+        }
+    }
+}
+
+/**
+ * Matches exposure brightness and white-balance smoothly across a physical lens handoff so
+ * switching between Main (e.g., f/1.8) and Ultra-Wide (e.g., f/2.2) does not flash brighter,
+ * darker, warmer, or cooler in preview or encoded video.
+ */
+internal class LensExposureAndColorMatcher {
+    @Volatile private var gainOffset: Float = 1.0f
+    @Volatile private var redTrim: Float = 1.0f
+    @Volatile private var greenTrim: Float = 1.0f
+    @Volatile private var blueTrim: Float = 1.0f
+
+    fun captureTransitionTrim(
+        fromTiming: PerLensTimingRing?,
+        toTiming: PerLensTimingRing?
+    ) {
+        if (fromTiming == null || toTiming == null) {
+            reset()
+            return
+        }
+        val fromProd = fromTiming.lastExposureProduct
+        val toProd = toTiming.lastExposureProduct
+        if (fromProd > 1e-7 && toProd > 1e-7) {
+            // Gentle EV trim (clamped strictly to +-0.35 stops so noise never explodes).
+            val ratio = (fromProd / toProd).toFloat().coerceIn(0.78f, 1.28f)
+            // Soften toward unity to keep natural camera science intact.
+            gainOffset = (1.0f + (ratio - 1.0f) * 0.55f).coerceIn(0.85f, 1.18f)
+        } else {
+            gainOffset = 1.0f
+        }
+
+        val fr = fromTiming.lastWbRed; val fg = fromTiming.lastWbGreen; val fb = fromTiming.lastWbBlue
+        val tr = toTiming.lastWbRed; val tg = toTiming.lastWbGreen; val tb = toTiming.lastWbBlue
+        if (fr > 0.2f && fg > 0.2f && fb > 0.2f && tr > 0.2f && tg > 0.2f && tb > 0.2f) {
+            redTrim = (1.0f + ((fr / tr) - 1.0f) * 0.40f).coerceIn(0.90f, 1.12f)
+            greenTrim = (1.0f + ((fg / tg) - 1.0f) * 0.40f).coerceIn(0.94f, 1.06f)
+            blueTrim = (1.0f + ((fb / tb) - 1.0f) * 0.40f).coerceIn(0.90f, 1.12f)
+        } else {
+            redTrim = 1.0f; greenTrim = 1.0f; blueTrim = 1.0f
+        }
+    }
+
+    /** Returns smoothly decaying exposure gain trim for normalized transition progress [0..1]. */
+    fun gainAt(progress: Float): Float {
+        val p = progress.coerceIn(0f, 1f)
+        // Smooth ease-out decay toward 1.0 as the target sensor's own AE settles.
+        val remain = (1f - p) * (1f - p)
+        return 1.0f + (gainOffset - 1.0f) * remain
+    }
+
+    fun rgbGainAt(progress: Float, outRgb: FloatArray) {
+        val p = progress.coerceIn(0f, 1f)
+        val remain = (1f - p) * (1f - p)
+        outRgb[0] = 1.0f + (redTrim - 1.0f) * remain
+        outRgb[1] = 1.0f + (greenTrim - 1.0f) * remain
+        outRgb[2] = 1.0f + (blueTrim - 1.0f) * remain
+    }
+
+    fun reset() {
+        gainOffset = 1.0f
+        redTrim = 1.0f
+        greenTrim = 1.0f
+        blueTrim = 1.0f
+    }
+}
+
+/**
+ * Shared state snapshot for GPU preview + encoder seamless lens transition rendering.
+ */
+internal class SeamlessTransitionState(
+    @JvmField var active: Boolean = false,
+    @JvmField var scale: Float = 1.0f,
+    @JvmField var exposureGain: Float = 1.0f,
+    @JvmField var rgbR: Float = 1.0f,
+    @JvmField var rgbG: Float = 1.0f,
+    @JvmField var rgbB: Float = 1.0f
+)
+
+/**
+ * Flagship-grade 300 ms optical handoff interpolator shared by both the live preview
+ * and the encoded MP4 shader pipeline so 0.7x <-> 1x feels like a single continuous zoom lens.
+ *
+ * Uses zero per-frame allocations and log-space zoom settling with exposure/WB matching.
+ */
+internal class SeamlessLensTransitionEngine(
+    private val durationMs: Long = ZoomStopAnimationDurationMillis.toLong()
+) {
+    private val matcher = LensExposureAndColorMatcher()
+    private val rgbScratch = FloatArray(3)
+
+    @Volatile private var startTimeNs: Long = 0L
+    @Volatile private var startScale: Float = 1.0f
+    @Volatile private var running: Boolean = false
+    @Volatile private var lastDirectionZoomIn: Boolean = true
+
+    val isActive: Boolean get() = running
+
+    fun trigger(
+        fromEquivalentZoom: Float,
+        toEquivalentZoom: Float,
+        fromTiming: PerLensTimingRing? = null,
+        toTiming: PerLensTimingRing? = null,
+        nowNs: Long = System.nanoTime()
+    ) {
+        val zoomingIn = toEquivalentZoom >= fromEquivalentZoom
+        lastDirectionZoomIn = zoomingIn
+        // Subtle optical settle in the same direction as the zoom (matches InstantLensPreviewView).
+        startScale = if (zoomingIn) 1.038f else 0.968f
+        matcher.captureTransitionTrim(fromTiming, toTiming)
+        startTimeNs = nowNs
+        running = true
+    }
+
+    /** Evaluates current transition uniforms into [outState] with zero heap allocations. */
+    fun sample(outState: SeamlessTransitionState, nowNs: Long = System.nanoTime()): SeamlessTransitionState {
+        if (!running) {
+            outState.active = false
+            outState.scale = 1.0f
+            outState.exposureGain = 1.0f
+            outState.rgbR = 1.0f
+            outState.rgbG = 1.0f
+            outState.rgbB = 1.0f
+            return outState
+        }
+        val elapsedMs = ((nowNs - startTimeNs).coerceAtLeast(0L)) / 1_000_000.0
+        val linearT = (elapsedMs / durationMs.coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
+        if (linearT >= 1f) {
+            running = false
+            outState.active = false
+            outState.scale = 1.0f
+            outState.exposureGain = 1.0f
+            outState.rgbR = 1.0f
+            outState.rgbG = 1.0f
+            outState.rgbB = 1.0f
+            return outState
+        }
+        // Smooth flagship ease-out cubic curve matching PathInterpolator(0.22, 0, 0, 1).
+        val eased = easeOutFlagship(linearT)
+        // Log-space scale settle back to 1.0 so FOV speed stays perceptually uniform.
+        outState.active = true
+        outState.scale = exp(ln(startScale.toDouble()) * (1.0 - eased)).toFloat()
+            .coerceIn(0.95f, 1.06f)
+        outState.exposureGain = matcher.gainAt(eased)
+        matcher.rgbGainAt(eased, rgbScratch)
+        outState.rgbR = rgbScratch[0]
+        outState.rgbG = rgbScratch[1]
+        outState.rgbB = rgbScratch[2]
+        return outState
+    }
+
+    fun cancel() {
+        running = false
+        matcher.reset()
+    }
+
+    companion object {
+        /** Fast monotonic ease-out curve approximating cubic-bezier(0.22, 0, 0, 1). */
+        fun easeOutFlagship(t: Float): Float {
+            val x = t.coerceIn(0f, 1f)
+            val inv = 1f - x
+            return 1f - inv * inv * inv
+        }
+    }
+}
+
+/**
+ * Monitors thermal status, JVM/native memory pressure, and rolling GPU frame time
+ * to shed non-destructive overhead during 4K dual-lens recording — NEVER disables the
+ * standby lens and NEVER lowers 4K recording resolution.
+ */
+internal class ThermalAndMemoryAdaptiveGovernor {
+    enum class PressureTier { NORMAL, ELEVATED, CRITICAL }
+
+    @Volatile private var thermalStatus: Int = 0 // PowerManager.THERMAL_STATUS_NONE
+    @Volatile private var avgGpuMs: Float = 0f
+    @Volatile private var maxHeapRatio: Float = 0f
+    @Volatile var currentTier: PressureTier = PressureTier.NORMAL
+        private set
+
+    fun updateThermalStatus(status: Int) {
+        thermalStatus = status.coerceAtLeast(0)
+        recomputeTier()
+    }
+
+    fun recordGpuFrameTimeMs(frameMs: Float) {
+        if (!frameMs.isFinite() || frameMs < 0f) return
+        avgGpuMs = if (avgGpuMs <= 0f) frameMs else avgGpuMs + (frameMs - avgGpuMs) * 0.12f
+        recomputeTier()
+    }
+
+    fun updateMemoryUsage(usedBytes: Long, maxBytes: Long) {
+        if (maxBytes <= 0L) return
+        maxHeapRatio = (usedBytes.toFloat() / maxBytes.toFloat()).coerceIn(0f, 1f)
+        recomputeTier()
+    }
+
+    private fun recomputeTier() {
+        currentTier = when {
+            thermalStatus >= 3 || avgGpuMs > 29f || maxHeapRatio > 0.88f -> PressureTier.CRITICAL
+            thermalStatus >= 2 || avgGpuMs > 24f || maxHeapRatio > 0.76f -> PressureTier.ELEVATED
+            else -> PressureTier.NORMAL
+        }
+    }
+
+    /**
+     * Maximum idle 4K YuvFrameSlots retained in pool.
+     * Drops excess spare memory under pressure without affecting active lookahead or standby lens.
+     */
+    fun maxRecycledSlots(isUhd: Boolean): Int = when (currentTier) {
+        PressureTier.NORMAL -> if (isUhd) 9 else 12
+        PressureTier.ELEVATED -> if (isUhd) 6 else 9
+        PressureTier.CRITICAL -> if (isUhd) 4 else 6
+    }
+
+    /**
+     * Decimation interval for background EIS+ metadata updates:
+     * 1 = every frame (30 Hz full rate), 2 = every 2nd frame (15 Hz) only under critical thermal load.
+     */
+    fun standbyEisMetadataStride(): Int = when (currentTier) {
+        PressureTier.CRITICAL -> 2
+        else -> 1
+    }
+
+    /** Keep GL error polling strictly off hot path when elevated or critical. */
+    fun glErrorCheckInterval(): Long = when (currentTier) {
+        PressureTier.NORMAL -> 60L
+        PressureTier.ELEVATED -> 240L
+        PressureTier.CRITICAL -> 600L
+    }
+
+    /** Adaptive local shadow sampling cadence (lower CPU cost under thermal load). */
+    fun spatialAnalysisIntervalMs(): Long = when (currentTier) {
+        PressureTier.NORMAL -> 100L
+        PressureTier.ELEVATED -> 200L
+        PressureTier.CRITICAL -> 350L
+    }
+
+    /** Never disables the standby lens or lowers 4K resolution. */
+    val shouldKeepStandbyLensWarm: Boolean get() = true
+    val shouldPreserveFullResolution: Boolean get() = true
+}

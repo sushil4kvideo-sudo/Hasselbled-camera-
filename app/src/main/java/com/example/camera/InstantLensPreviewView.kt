@@ -119,8 +119,6 @@ class InstantLensPreviewView @JvmOverloads constructor(
      * animate=false is reserved for initial session setup; live lens changes use the animation.
      */
     fun setActiveUltraWide(enabled: Boolean, animate: Boolean = true) {
-        mainTextureView.visibility = VISIBLE
-        ultraWideTextureView.visibility = VISIBLE
         val previous = activeUltraWide
         if (previous == enabled) {
             // Compose can call this from both AndroidView.update and camera callbacks.
@@ -128,6 +126,9 @@ class InstantLensPreviewView @JvmOverloads constructor(
             if (!lensTransitionRunning) applyFinalLensLayer(enabled)
             return
         }
+        // Keep both views VISIBLE during the crossfade so frames render smoothly.
+        mainTextureView.visibility = VISIBLE
+        ultraWideTextureView.visibility = VISIBLE
 
         val source = if (previous) ultraWideTextureView else mainTextureView
         val target = if (enabled) ultraWideTextureView else mainTextureView
@@ -204,14 +205,36 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val inactive = if (enabled) mainTextureView else ultraWideTextureView
         active.animate().cancel()
         inactive.animate().cancel()
-        active.alpha = if (isFrameReady(enabled)) 1f else 0f
-        inactive.alpha = 0f
+        val targetReady = isFrameReady(enabled)
+        val fallbackReady = !targetReady && isFrameReady(!enabled)
+        if (targetReady) {
+            active.visibility = VISIBLE
+            active.alpha = 1f
+            inactive.alpha = 0f
+            // INVISIBLE avoids redundant layer alpha composition while keeping SurfaceTexture alive & streaming!
+            inactive.visibility = INVISIBLE
+            active.translationZ = 2f
+            inactive.translationZ = 0f
+        } else if (fallbackReady) {
+            // Never show a black frame if the target lens briefly lacks a ready frame; keep previous visible.
+            inactive.visibility = VISIBLE
+            inactive.alpha = 1f
+            active.alpha = 0f
+            active.visibility = INVISIBLE
+            inactive.translationZ = 2f
+            active.translationZ = 0f
+        } else {
+            active.visibility = VISIBLE
+            active.alpha = 0f
+            inactive.alpha = 0f
+            inactive.visibility = INVISIBLE
+            active.translationZ = 2f
+            inactive.translationZ = 0f
+        }
         active.scaleX = 1f
         active.scaleY = 1f
         inactive.scaleX = 1f
         inactive.scaleY = 1f
-        active.translationZ = 2f
-        inactive.translationZ = 0f
         lensTransitionRunning = false
     }
 

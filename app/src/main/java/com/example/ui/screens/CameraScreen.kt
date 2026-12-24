@@ -1041,24 +1041,14 @@ private fun CameraMainViewport(
             fallbackStartZoom: Float,
             animateFallbackAfterReady: Boolean
         ): Boolean {
-            if (!latestState.isVideoActive) {
-                // Photo applies controls asynchronously so the UI thread is never
-                // blocked. The completion callback performs the same zoom handoff.
-                return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->
-                    completeInstantSwitch(
-                        switched, targetStartZoom, animateTargetAfterSwitch,
-                        fallbackStartZoom, animateFallbackAfterReady
-                    )
-                }
-            }
-            val switched = cameraEngine.switchRearLensInstantly(index, switchZoom)
-            if (switched) {
+            // Both Photo and Video dispatch Camera2 repeating-request updates off-main so the
+            // UI thread and active 4K recording cadence never stall during lens handoff.
+            return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->
                 completeInstantSwitch(
-                    true, targetStartZoom, animateTargetAfterSwitch,
+                    switched, targetStartZoom, animateTargetAfterSwitch,
                     fallbackStartZoom, animateFallbackAfterReady
                 )
             }
-            return switched
         }
 
         fun handleRecordingLensSwitch() {

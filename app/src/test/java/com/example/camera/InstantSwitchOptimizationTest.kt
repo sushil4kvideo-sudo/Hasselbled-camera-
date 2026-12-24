@@ -1,0 +1,240 @@
+package com.example.camera
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import kotlin.math.abs
+
+class InstantSwitchOptimizationTest {
+
+    private fun readCameraSource(name: String): String {
+        val candidates = listOf(
+            File("app/src/main/java/com/example/camera/$name"),
+            File("src/main/java/com/example/camera/$name")
+        )
+        return candidates.first { it.exists() }.readText()
+    }
+
+    private fun readScreenSource(name: String): String {
+        val candidates = listOf(
+            File("app/src/main/java/com/example/ui/screens/$name"),
+            File("src/main/java/com/example/ui/screens/$name")
+        )
+        return candidates.first { it.exists() }.readText()
+    }
+
+    @Test
+    fun perLensTimingRings_remainIsolatedUnderInterleavedDualSensorWrites() {
+        val mainRing = PerLensTimingRing(16)
+        val uwRing = PerLensTimingRing(16)
+
+        // Simulate 20 interleaved frames at 30fps with distinct exposure & rolling-shutter skew
+        for (i in 1L..20L) {
+            val mainTs = 1_000_000_000L + i * 33_333_333L
+            val uwTs = 1_000_005_000L + i * 33_333_333L
+            mainRing.record(mainTs, expNs = 8_000_000L + i, rollingShutterSkewNs = 16_000_000L, iso = 100)
+            uwRing.record(uwTs, expNs = 12_000_000L + i, rollingShutterSkewNs = 22_000_000L, iso = 200)
+        }
+
+        // Latest 16 frames must resolve to their exact lens-specific values without cross-contamination
+        val checkMainTs = 1_000_000_000L + 19L * 33_333_333L
+        val checkUwTs = 1_000_005_000L + 19L * 33_333_333L
+        assertEquals(8_000_019L, mainRing.lookupExposureTimeNs(checkMainTs))
+        assertEquals(16_000_000L, mainRing.lookupRollingShutterSkewNs(checkMainTs))
+        assertEquals(12_000_019L, uwRing.lookupExposureTimeNs(checkUwTs))
+        assertEquals(22_000_000L, uwRing.lookupRollingShutterSkewNs(checkUwTs))
+        assertEquals(100, mainRing.lastIso)
+        assertEquals(200, uwRing.lastIso)
+    }
+
+    @Test
+    fun dualLensEisCoordinator_prewarmsStandbyAndEliminatesSevenFrameDelay() {
+        val coordinator = DualLensEisCoordinator(defaultLookaheadDepth = 7)
+        val mainCal = PerLensEisCalibration(
+            lensKey = "cam0_phys2",
+            focalLengthPx = 2560f,
+            sensorOrientationDeg = 90,
+            isFrontCamera = false,
+            isTimestampSourceRealtime = true,
+            width = 3840,
+            height = 2160,
+            zoomRatio = 1.0f
+        )
+        val uwCal = PerLensEisCalibration(
+            lensKey = "cam0_phys3",
+            focalLengthPx = 1536f,
+            sensorOrientationDeg = 90,
+            isFrontCamera = false,
+            isTimestampSourceRealtime = true,
+            width = 3840,
+            height = 2160,
+            zoomRatio = 1.0f
+        )
+        coordinator.registerLens(mainCal)
+        coordinator.registerLens(uwCal)
+
+        val fakeGyro: (Long, Long, DoubleArray) -> Boolean = { fromNs, toNs, out ->
+            val dtSec = (toNs - fromNs) / 1_000_000_000.0
+            out[0] = 0.08 * dtSec // realistic handheld pitch wobble
+            out[1] = -0.05 * dtSec // yaw drift
+            out[2] = 0.02 * dtSec // subtle roll
+            true
+        }
+
+        // Pre-warm Ultra-Wide continuously in background using 10 metadata-only frames (0 MB 4K pixel copy)
+        var ts = 10_000_000_000L
+        for (i in 0 until 10) {
+            ts += 33_333_333L
+            val ok = coordinator.ingestBackgroundFrameMetadata(
+                lensKey = uwCal.lensKey,
+                frameTimestampNs = ts,
+                exposureTimeNs = 10_000_000L,
+                rollingShutterSkewNs = 18_000_000L,
+                sensorElapsedRealtimeNs = ts,
+                integrateSignedFn = fakeGyro,
+                targetDepth = 7
+            )
+            assertTrue("Background frame $i should be accepted", ok)
+        }
+
+        val uwState = coordinator.stateFor(uwCal.lensKey)
+        assertNotNull(uwState)
+        assertTrue("Standby UW must be pre-warmed BEFORE switch", uwState!!.isPrewarmed)
+        assertTrue("Pre-warmed frame count should be >= 7", uwState.prewarmedFrames >= 7L)
+
+        // Switch immediately to Ultra-Wide -> must report WARM (no 7-frame delay!)
+        val warmOnSwitch = coordinator.switchActiveLens(uwCal)
+        assertTrue("Switch to pre-warmed UW must be warm immediately", warmOnSwitch)
+        assertEquals(1L, coordinator.seamlessSwitchCount)
+        assertEquals(0L, coordinator.coldSwitchCount)
+
+        // Frame 0 right after switch MUST immediately emit a stabilized transform
+        ts += 33_333_333L
+        val frame0Tx = coordinator.emitImmediateForPrewarmedFrame(
+            state = coordinator.activeState()!!,
+            config = uwCal.toEisConfig(),
+            frameTimestampNs = ts,
+            motionTimestampNs = ts,
+            exposureTimeNs = 10_000_000L,
+            rollingShutterSkewNs = 18_000_000L,
+            integrateSignedFn = fakeGyro
+        )
+        assertTrue("Frame 0 after switch must have lookaheadActive=true", frame0Tx.lookaheadActive)
+        assertTrue("Frame 0 crop zoom must stay valid", frame0Tx.zoomInv in 0.5f..1.0f)
+
+        // Verify Main lens independent state was NOT wiped by UW activity
+        assertEquals(0L, coordinator.stateFor(mainCal.lensKey)?.prewarmedFrames)
+    }
+
+    @Test
+    fun seamlessTransitionEngine_andExposureMatcher_interpolateSmoothlyWithoutOvershoot() {
+        val mainRing = PerLensTimingRing(8).apply {
+            record(1000L, expNs = 10_000_000L, rollingShutterSkewNs = 16_000_000L, iso = 100, redGain = 1.8f, greenGain = 1.0f, blueGain = 1.5f)
+        }
+        val uwRing = PerLensTimingRing(8).apply {
+            record(1000L, expNs = 12_000_000L, rollingShutterSkewNs = 20_000_000L, iso = 125, redGain = 1.6f, greenGain = 1.0f, blueGain = 1.7f)
+        }
+        val engine = SeamlessLensTransitionEngine(durationMs = 300L)
+        val out = SeamlessTransitionState()
+
+        val startNs = 5_000_000_000L
+        engine.trigger(
+            fromEquivalentZoom = 0.7f,
+            toEquivalentZoom = 1.0f,
+            fromTiming = uwRing,
+            toTiming = mainRing,
+            nowNs = startNs
+        )
+
+        val s0 = engine.sample(out, startNs)
+        assertTrue(s0.active)
+        val startScale = s0.scale
+        val startGain = s0.exposureGain
+        assertTrue("Zoom-in should start slightly above 1.0", startScale > 1.01f)
+        assertTrue("Start exposure gain must be gently clamped", startGain in 0.85f..1.18f)
+
+        val sMid = engine.sample(out, startNs + 150_000_000L)
+        assertTrue(sMid.active)
+        assertTrue("Scale must settle monotonically toward 1.0", sMid.scale < startScale && sMid.scale > 1.0f)
+        assertTrue(
+            "Exposure gain must decay monotonically toward 1.0",
+            abs(sMid.exposureGain - 1.0f) < abs(startGain - 1.0f)
+        )
+
+        val sEnd = engine.sample(out, startNs + 310_000_000L)
+        assertFalse(sEnd.active)
+        assertEquals(1.0f, sEnd.scale, 0.0001f)
+        assertEquals(1.0f, sEnd.exposureGain, 0.0001f)
+        assertEquals(1.0f, sEnd.rgbR, 0.0001f)
+        assertEquals(1.0f, sEnd.rgbB, 0.0001f)
+    }
+
+    @Test
+    fun thermalGovernor_adaptsOverheadWithoutDisablingStandbyOrLowering4k() {
+        val gov = ThermalAndMemoryAdaptiveGovernor()
+        assertEquals(ThermalAndMemoryAdaptiveGovernor.PressureTier.NORMAL, gov.currentTier)
+        assertEquals(1, gov.standbyEisMetadataStride())
+        assertEquals(9, gov.maxRecycledSlots(isUhd = true))
+        assertTrue(gov.shouldKeepStandbyLensWarm)
+        assertTrue(gov.shouldPreserveFullResolution)
+
+        gov.updateThermalStatus(2) // THERMAL_STATUS_MODERATE
+        assertEquals(ThermalAndMemoryAdaptiveGovernor.PressureTier.ELEVATED, gov.currentTier)
+        assertEquals(6, gov.maxRecycledSlots(isUhd = true))
+        assertTrue(gov.shouldKeepStandbyLensWarm)
+        assertTrue(gov.shouldPreserveFullResolution)
+
+        gov.updateThermalStatus(3) // THERMAL_STATUS_SEVERE
+        assertEquals(ThermalAndMemoryAdaptiveGovernor.PressureTier.CRITICAL, gov.currentTier)
+        assertEquals(2, gov.standbyEisMetadataStride())
+        assertEquals(4, gov.maxRecycledSlots(isUhd = true))
+        assertTrue("Must NEVER disable standby lens", gov.shouldKeepStandbyLensWarm)
+        assertTrue("Must NEVER reduce 4K resolution", gov.shouldPreserveFullResolution)
+    }
+
+    @Test
+    fun sourceWiring_confirmsInstantSwitchEisAndTimingFixes() {
+        val capture = readCameraSource("Camera2SpecialCapture.kt")
+        val pipeline = readCameraSource("CustomVideoPipeline.kt")
+        val engine = readCameraSource("CameraEngine.kt")
+        val preview = readCameraSource("InstantLensPreviewView.kt")
+        val screen = readScreenSource("CameraScreen.kt")
+
+        // Isolated per-lens timing rings + separate standby thread + reduced standby 4K buffer count
+        assertTrue(capture.contains("private val primaryTimingRing = PerLensTimingRing(16)"))
+        assertTrue(capture.contains("private val standbyTimingRing = PerLensTimingRing(16)"))
+        assertTrue(capture.contains("ProCamCam2StandbyIngest"))
+        assertTrue(capture.contains("ingestBackgroundLensMetadata("))
+        assertTrue(capture.contains("Camera2HdrDynamicRangeHelper.chooseDynamicRangeTonemapMode("))
+        assertTrue(capture.contains("lensHandoffStartZoom("))
+        assertTrue(capture.contains("lastNativeEvIndex"))
+
+        // Continuous dual-lens EIS+ + shader transition uniforms
+        assertTrue(pipeline.contains("private val dualLensEisCoordinator = DualLensEisCoordinator"))
+        assertTrue(pipeline.contains("fun switchToPrewarmedLens("))
+        assertTrue(pipeline.contains("fun ingestBackgroundLensMetadata("))
+        assertTrue(pipeline.contains("uTransitionScale"))
+        assertTrue(pipeline.contains("uTransitionGain"))
+        assertTrue(pipeline.contains("uTransitionRgbGain"))
+        assertTrue(pipeline.contains("thermalGovernor.maxRecycledSlots("))
+
+        // CameraEngine wires switchToPrewarmedLens + caps cache + thermal listener
+        assertTrue(engine.contains("nativeHardwareCapsCache"))
+        assertTrue(engine.contains("OnThermalStatusChangedListener"))
+        assertTrue(Regex("yuvVideoPipeline\\.switchToPrewarmedLens\\(").findAll(engine).count() >= 2)
+        assertEquals(
+            "Only non-instant session reopen may call updateEisLensMetadata",
+            1,
+            Regex("yuvVideoPipeline\\.updateEisLensMetadata\\(").findAll(engine).count()
+        )
+
+        // InstantLensPreviewView hides inactive after settle (INVISIBLE keeps SurfaceTexture alive)
+        assertTrue(preview.contains("inactive.visibility = INVISIBLE"))
+
+        // CameraScreen uses async callback for video instant switch too
+        assertTrue(screen.contains("return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->"))
+    }
+}

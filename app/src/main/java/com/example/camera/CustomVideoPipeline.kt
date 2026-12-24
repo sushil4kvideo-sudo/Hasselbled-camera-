@@ -730,6 +730,13 @@ class CustomVideoPipeline(private val context: Context) {
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
     private val eisEngine = EisStabilizerEngine()
     private val eisLookahead = EisLookaheadStabilizer(EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES)
+    private val dualLensEisCoordinator = DualLensEisCoordinator(EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES)
+    private val transitionEngine = SeamlessLensTransitionEngine()
+    private val transitionScratch = SeamlessTransitionState()
+    private val thermalGovernor = ThermalAndMemoryAdaptiveGovernor()
+    @Volatile private var prewarmedSwitchActive: Boolean = false
+    @Volatile private var lastSwitchedFromLensKey: String = ""
+    @Volatile private var lastBackgroundPrewarmLogMs: Long = 0L
     val eisDiagnostics = EisDiagnosticsHolder()
     private val pendingEisReset = AtomicBoolean(false)
     private val lookaheadSlots = ArrayDeque<YuvFrameSlot>()
@@ -892,6 +899,9 @@ class CustomVideoPipeline(private val context: Context) {
     private var bAutoHighlightGuardUniform = -1
     private var bAutoShadowNoiseGuardUniform = -1
     private var bAutoLocalContrastMixUniform = -1
+    private var bTransitionScaleUniform = -1
+    private var bTransitionGainUniform = -1
+    private var bTransitionRgbGainUniform = -1
 
     // Fused single-pass YUV -> Optional Low-Light Lift -> Log -> 3D LUT shader locations
     private var fPosLoc = -1
@@ -937,6 +947,9 @@ class CustomVideoPipeline(private val context: Context) {
     private var fAutoHighlightGuardUniform = -1
     private var fAutoShadowNoiseGuardUniform = -1
     private var fAutoLocalContrastMixUniform = -1
+    private var fTransitionScaleUniform = -1
+    private var fTransitionGainUniform = -1
+    private var fTransitionRgbGainUniform = -1
 
     private var lutTexId = 0
     private var lutTexSize = 2
@@ -1021,7 +1034,13 @@ class CustomVideoPipeline(private val context: Context) {
     private var onStageChangedCallback: ((YuvPipelineStage, String) -> Unit)? = null
 
     private fun shouldCheckGlError(frameNumber: Long): Boolean =
-        frameNumber <= 5L || (frameNumber % 60L == 0L)
+        frameNumber <= 5L || (frameNumber % thermalGovernor.glErrorCheckInterval() == 0L)
+
+    fun standbyEisMetadataStride(): Int = thermalGovernor.standbyEisMetadataStride()
+
+    fun updateThermalStatus(status: Int) {
+        thermalGovernor.updateThermalStatus(status)
+    }
 
     val isActive: Boolean
         get() = isRecording.get()
@@ -1372,7 +1391,7 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    /** Updates active sensor calibration after an instant physical lens switch. */
+    /** Updates active sensor calibration after a full session change (resets EIS+ state). */
     fun updateEisLensMetadata(
         focalLengthPx: Float,
         sensorOrientationDegrees: Int,
@@ -1383,10 +1402,143 @@ class CustomVideoPipeline(private val context: Context) {
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         activeIsFrontCamera = isFrontCamera
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
+        val lk = currentLensKey()
+        dualLensEisCoordinator.registerLens(
+            PerLensEisCalibration(
+                lensKey = lk,
+                focalLengthPx = eisFocalLengthPx,
+                sensorOrientationDeg = eisSensorOrientationDeg,
+                isFrontCamera = isFrontCamera,
+                isTimestampSourceRealtime = isTimestampSourceRealtime,
+                width = encoderWidth,
+                height = encoderHeight,
+                zoomRatio = eisZoomRatio
+            )
+        )
         resetEisState()
     }
 
+    /**
+     * Continuously pre-warms the background (standby) lens's independent EIS+ stabilizer using
+     * lightweight CaptureResult metadata and live gyro integration — ZERO 4K pixel copies!
+     * Ensures the incoming lens already has a full lookahead window ready before switching.
+     */
+    fun ingestBackgroundLensMetadata(
+        lensKey: String,
+        frameTimestampNs: Long,
+        exposureTimeNs: Long,
+        rollingShutterSkewNs: Long,
+        sensorOrientationDeg: Int,
+        isFrontCamera: Boolean,
+        isTimestampSourceRealtime: Boolean,
+        focalLength35mmEquiv: Int
+    ) {
+        if (!gyroEisEnabled) return
+        val tracker = gyroTrackerForEis ?: return
+        if (!tracker.isActive) return
+        val refWidth = if (encoderWidth > 0) encoderWidth else 1920
+        val refHeight = if (encoderHeight > 0) encoderHeight else 1080
+        val focalPx = (refWidth * focalLength35mmEquiv.coerceIn(12, 200) / 36f).coerceAtLeast(1f)
+        val cal = PerLensEisCalibration(
+            lensKey = lensKey,
+            focalLengthPx = focalPx,
+            sensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDeg),
+            isFrontCamera = isFrontCamera,
+            isTimestampSourceRealtime = isTimestampSourceRealtime,
+            width = refWidth,
+            height = refHeight,
+            zoomRatio = eisZoomRatio
+        )
+        dualLensEisCoordinator.registerLens(cal)
+        val depth = effectiveLookaheadDepth(refWidth, refHeight)
+        val warmed = dualLensEisCoordinator.ingestBackgroundFrameMetadata(
+            lensKey = lensKey,
+            frameTimestampNs = frameTimestampNs,
+            exposureTimeNs = exposureTimeNs,
+            rollingShutterSkewNs = rollingShutterSkewNs,
+            sensorElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos(),
+            integrateSignedFn = { fromNs, toNs, outDeltaRad ->
+                tracker.integrateSignedInterval(fromNs, toNs, outDeltaRad)
+            },
+            targetDepth = depth
+        )
+        if (warmed) {
+            val nowMs = SystemClock.uptimeMillis()
+            if (nowMs - lastBackgroundPrewarmLogMs >= 5000L) {
+                lastBackgroundPrewarmLogMs = nowMs
+                val st = dualLensEisCoordinator.stateFor(lensKey)
+                Log.d(
+                    "[EIS+]",
+                    "Standby EIS+ warm lens=$lensKey prewarmed=${st?.prewarmedFrames ?: 0} " +
+                        "queue=${st?.lookahead?.pendingEmitCount ?: 0} ready=${st?.isPrewarmed == true}"
+                )
+            }
+        }
+    }
+
+    /**
+     * Switches instantaneously to a pre-warmed lens in O(1) WITHOUT calling [resetEisState].
+     * Eliminates the ~7-frame stabilization delay by keeping the incoming lens's independent
+     * gyro pose history, rolling-shutter deltas, and crop state alive across the handoff.
+     *
+     * Also triggers the shared 300 ms optical settle + exposure/WB gain matching curve used
+     * by the encoded MP4 shader pipeline so the recorded file matches the seamless preview.
+     */
+    internal fun switchToPrewarmedLens(
+        cameraId: String,
+        physicalId: String?,
+        isFrontCamera: Boolean,
+        focalLengthPx: Float,
+        sensorOrientationDegrees: Int,
+        isTimestampSourceRealtime: Boolean,
+        zoomRatio: Float,
+        fromEquivalentZoom: Float = 1.0f,
+        toEquivalentZoom: Float = 1.0f,
+        fromTiming: PerLensTimingRing? = null,
+        toTiming: PerLensTimingRing? = null
+    ): Boolean {
+        val prevKey = currentLensKey()
+        lastSwitchedFromLensKey = prevKey
+        updateActiveLens(cameraId, physicalId, isFrontCamera)
+        val nextKey = currentLensKey()
+
+        eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
+        activeIsFrontCamera = isFrontCamera
+        eisZoomRatio = if (zoomRatio.isFinite() && zoomRatio > 0f) zoomRatio.coerceAtLeast(1.0f) else eisZoomRatio
+        eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
+
+        val targetCal = PerLensEisCalibration(
+            lensKey = nextKey,
+            focalLengthPx = eisFocalLengthPx,
+            sensorOrientationDeg = eisSensorOrientationDeg,
+            isFrontCamera = isFrontCamera,
+            isTimestampSourceRealtime = isTimestampSourceRealtime,
+            width = encoderWidth.coerceAtLeast(16),
+            height = encoderHeight.coerceAtLeast(16),
+            zoomRatio = eisZoomRatio
+        )
+        val isWarm = dualLensEisCoordinator.switchActiveLens(targetCal)
+        prewarmedSwitchActive = isWarm
+        transitionEngine.trigger(
+            fromEquivalentZoom = fromEquivalentZoom,
+            toEquivalentZoom = toEquivalentZoom,
+            fromTiming = fromTiming,
+            toTiming = toTiming
+        )
+        Log.i(
+            "[EIS+]",
+            "Instant lens handoff $prevKey -> $nextKey warm=$isWarm " +
+                "switchUs=${dualLensEisCoordinator.lastSwitchElapsedNs / 1_000L} " +
+                "seamless=${dualLensEisCoordinator.seamlessSwitchCount} cold=${dualLensEisCoordinator.coldSwitchCount}"
+        )
+        return isWarm
+    }
+
     private fun resetEisState() {
+        prewarmedSwitchActive = false
+        transitionEngine.cancel()
+        dualLensEisCoordinator.resetAll()
         eisClockSync.reset()
         eisEngine.reset()
         eisLastTransform.setIdentity()
@@ -2159,8 +2311,10 @@ class CustomVideoPipeline(private val context: Context) {
     private val recycledSlotQueue = ArrayDeque<YuvFrameSlot>()
 
     private fun recycleSlot(slot: YuvFrameSlot) {
+        val isUhd = slot.width.toLong() * slot.height.toLong() >= 3840L * 2000L
+        val maxSlots = thermalGovernor.maxRecycledSlots(isUhd)
         synchronized(slotLock) {
-            if (recycledSlotQueue.size < 12) {
+            if (recycledSlotQueue.size < maxSlots) {
                 recycledSlotQueue.addLast(slot)
             }
         }
@@ -2224,6 +2378,28 @@ class CustomVideoPipeline(private val context: Context) {
                 if (useLookahead) {
                     val targetDepth = effectiveLookaheadDepth(incoming.width, incoming.height)
                     lastActiveLookaheadDepth = targetDepth
+                    val activeEisState = dualLensEisCoordinator.activeState()
+                    if (prewarmedSwitchActive && activeEisState != null && activeEisState.isPrewarmed) {
+                        // Zero-delay handoff: render frame 0 immediately using the pre-warmed
+                        // background lens EIS+ window (no 7-frame stall!).
+                        val config = buildEisConfig(incoming.width, incoming.height)
+                        val eis = dualLensEisCoordinator.emitImmediateForPrewarmedFrame(
+                            state = activeEisState,
+                            config = config,
+                            frameTimestampNs = incoming.timestampNs,
+                            motionTimestampNs = incoming.motionTimestampNs,
+                            exposureTimeNs = incoming.exposureTimeNs,
+                            rollingShutterSkewNs = incoming.rollingShutterSkewNs
+                        ) { fromNs, toNs, outDeltaRad ->
+                            tracker.integrateSignedInterval(fromNs, toNs, outDeltaRad)
+                        }
+                        lastMatchedFrameOk = true
+                        lastRenderedRollingShutterSkewNs = incoming.rollingShutterSkewNs
+                        renderAndEncodeFrame(incoming, precomputedEis = eis)
+                        recycleSlot(incoming)
+                        // Hand smoothly back to normal frame-buffered lookahead once queue refills cleanly.
+                        continue
+                    }
                     val seq = ++frameSequenceCounter
                     incoming.sequenceId = seq
                     val accepted = eisLookahead.enqueueFrame(
@@ -2524,6 +2700,11 @@ class CustomVideoPipeline(private val context: Context) {
             noiseGuardLoc = bAutoShadowNoiseGuardUniform,
             localMixLoc = bAutoLocalContrastMixUniform
         )
+        uploadTransitionUniforms(
+            scaleLoc = bTransitionScaleUniform,
+            gainLoc = bTransitionGainUniform,
+            rgbGainLoc = bTransitionRgbGainUniform
+        )
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("pass2_blit")
     }
@@ -2599,6 +2780,11 @@ class CustomVideoPipeline(private val context: Context) {
             noiseGuardLoc = fAutoShadowNoiseGuardUniform,
             localMixLoc = fAutoLocalContrastMixUniform
         )
+        uploadTransitionUniforms(
+            scaleLoc = fTransitionScaleUniform,
+            gainLoc = fTransitionGainUniform,
+            rgbGainLoc = fTransitionRgbGainUniform
+        )
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("fused_yuv_pass")
@@ -2649,6 +2835,17 @@ class CustomVideoPipeline(private val context: Context) {
         if (highlightGuardLoc >= 0) GLES20.glUniform1f(highlightGuardLoc, p.highlightGuard)
         if (noiseGuardLoc >= 0) GLES20.glUniform1f(noiseGuardLoc, p.noiseGuard)
         if (localMixLoc >= 0) GLES20.glUniform1f(localMixLoc, p.localContrastMix)
+    }
+
+    private fun uploadTransitionUniforms(
+        scaleLoc: Int,
+        gainLoc: Int,
+        rgbGainLoc: Int
+    ) {
+        val ts = transitionEngine.sample(transitionScratch)
+        if (scaleLoc >= 0) GLES20.glUniform1f(scaleLoc, ts.scale)
+        if (gainLoc >= 0) GLES20.glUniform1f(gainLoc, ts.exposureGain)
+        if (rgbGainLoc >= 0) GLES20.glUniform3f(rgbGainLoc, ts.rgbR, ts.rgbG, ts.rgbB)
     }
 
     private fun renderAndEncodeFrame(
@@ -3078,6 +3275,11 @@ class CustomVideoPipeline(private val context: Context) {
                 lastAvgGpuMsForDiag = snap.avgGpuMs
                 lastPeakGpuMsForDiag = snap.peakTotalMs
                 lastAvgTotalMsForDiag = snap.avgTotalMs
+                thermalGovernor.recordGpuFrameTimeMs(snap.avgGpuMs)
+                thermalGovernor.updateMemoryUsage(
+                    usedBytes = runtimeMem.totalMemory() - runtimeMem.freeMemory(),
+                    maxBytes = runtimeMem.maxMemory()
+                )
                 publishEisDiagnosticsSnapshot(frame, eis, totalOk)
                 // Dynamically adjust bokeh FBO tier to maintain stable 30 FPS without reducing final video resolution!
                 if (activeBokehLevel > 0.05f && snap.avgTotalMs > 0f) {
@@ -3782,6 +3984,9 @@ class CustomVideoPipeline(private val context: Context) {
         bAutoHighlightGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoHighlightGuard")
         bAutoShadowNoiseGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowNoiseGuard")
         bAutoLocalContrastMixUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoLocalContrastMix")
+        bTransitionScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionScale")
+        bTransitionGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionGain")
+        bTransitionRgbGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionRgbGain")
 
         fusedProgram = buildProgram(YUV_FUSED_VERTEX_SHADER, YUV_FUSED_FRAGMENT_SHADER)
         fPosLoc = GLES20.glGetAttribLocation(fusedProgram, "aPosition")
@@ -3827,6 +4032,9 @@ class CustomVideoPipeline(private val context: Context) {
         fAutoHighlightGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoHighlightGuard")
         fAutoShadowNoiseGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowNoiseGuard")
         fAutoLocalContrastMixUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoLocalContrastMix")
+        fTransitionScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionScale")
+        fTransitionGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionGain")
+        fTransitionRgbGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionRgbGain")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val extraTexIds = IntArray(3)
@@ -4560,6 +4768,9 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uLutMaxIdx;
             uniform float uLutInvSize;
             uniform float uLutInvAtlasW;
+            uniform float uTransitionScale;
+            uniform float uTransitionGain;
+            uniform vec3 uTransitionRgbGain;
             varying vec2 vYuvCoord;
         """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
@@ -4617,7 +4828,11 @@ class CustomVideoPipeline(private val context: Context) {
             }
 
             void main() {
-                vec2 sampleCoord = applyEisRowMesh(vYuvCoord);
+                vec2 baseUv = vYuvCoord;
+                if (abs(uTransitionScale - 1.0) > 0.001) {
+                    baseUv = clamp((baseUv - vec2(0.5)) / max(uTransitionScale, 0.5) + vec2(0.5), vec2(0.001), vec2(0.999));
+                }
+                vec2 sampleCoord = applyEisRowMesh(baseUv);
 
                 vec3 rawYuv = sampleYuvRawF(sampleCoord);
                 if (uEditEnabled > 0.5) {
@@ -4744,6 +4959,9 @@ class CustomVideoPipeline(private val context: Context) {
                 }
                 if (uEditEnabled > 0.5) {
                     workRgb = applyVideoEdit(workRgb);
+                }
+                if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
+                    workRgb = clamp(workRgb * uTransitionRgbGain * uTransitionGain, 0.0, 1.0);
                 }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
@@ -5047,6 +5265,8 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uEisRot;
             uniform vec2 uFrameSize;
             uniform vec2 uTexelSize;
+            uniform float uTransitionGain;
+            uniform vec3 uTransitionRgbGain;
             varying vec2 vTexCoord;
         """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
@@ -5334,6 +5554,9 @@ class CustomVideoPipeline(private val context: Context) {
                     float bl3 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-locStepB.x, -locStepB.y), locMinB, locMaxB)).rgb, lW);
                     float blAvg = (blC * 1.4 + bl0 + bl1 + bl2 + bl3) / 5.4;
                     workRgb = applyAdaptiveLocalShadowRecovery(workRgb, blAvg);
+                }
+                if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
+                    workRgb = clamp(workRgb * uTransitionRgbGain * uTransitionGain, 0.0, 1.0);
                 }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);

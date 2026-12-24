@@ -20,8 +20,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
+import java.util.concurrent.ConcurrentHashMap
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -122,6 +124,16 @@ class CameraEngine(private val context: Context) {
         }
     }
     private val masterRawCapture = MasterRawCapture(context)
+    private val nativeHardwareCapsCache = ConcurrentHashMap<String, CameraHardwareCaps>()
+    private val powerManager: PowerManager? =
+        runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+    private val thermalStatusListener: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && powerManager != null) {
+        PowerManager.OnThermalStatusChangedListener { status ->
+            yuvVideoPipeline.updateThermalStatus(status)
+        }.also { listener ->
+            runCatching { powerManager?.addThermalStatusListener(listener) }
+        }
+    } else null
     private val lutRepository = LutRepository(context)
     private val gyroTracker = GyroMotionTracker(context)
     val aiAeController = AiAutoExposureController()
@@ -923,16 +935,36 @@ class CameraEngine(private val context: Context) {
             boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
             activePhysicalIdVerified = target.physicalId
             if (!state.isVideoActive) skipNextPhotoNativeLiveControls = true
+            val previousZoomRatio = lastAppliedZoomRatio ?: state.zoomRatio
             lastLensSwitchError = null
             lastAppliedZoomRatio = zoom
+            if (state.isVideoActive) {
+                val cfg = resolveVerifiedVideoConfig(target, state.videoResolution)
+                val targetFocalPx = (cfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
+                    (target.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+                val fromEq = previousLens.zoomEquivalent * previousZoomRatio
+                val toEq = target.zoomEquivalent * zoom
+                yuvVideoPipeline.switchToPrewarmedLens(
+                    cameraId = target.cameraId,
+                    physicalId = target.physicalId,
+                    isFrontCamera = false,
+                    focalLengthPx = targetFocalPx,
+                    sensorOrientationDegrees = target.sensorOrientation,
+                    isTimestampSourceRealtime = target.isTimestampSourceRealtime,
+                    zoomRatio = zoom,
+                    fromEquivalentZoom = fromEq.coerceAtLeast(0.5f),
+                    toEquivalentZoom = toEq.coerceAtLeast(0.5f),
+                    fromTiming = specialCapture.timingRingForLens(previousLens.identityKey),
+                    toTiming = specialCapture.timingRingForLens(target.identityKey)
+                )
+            }
         }
 
         // Photo preview was freezing briefly because Camera2 replaced its repeating request
-        // synchronously from the UI thread. Dispatch this Photo-only request off-main; once the
-        // camera accepts it, reveal the already-streaming destination TextureView. Video keeps
-        // its proven synchronous path so recording handoff timing is unchanged.
-        if (!state.isVideoActive && onComplete != null) {
-            instantPhotoLensSwitchPending = true
+        // synchronously from the UI thread. Dispatch both Photo AND Video control updates
+        // off-main when a completion callback is supplied so the UI/recording thread never stalls.
+        if (onComplete != null) {
+            instantPhotoLensSwitchPending = !state.isVideoActive
             scope.launch {
                 var requestAccepted = false
                 try {
@@ -952,23 +984,31 @@ class CameraEngine(private val context: Context) {
                     }
 
                     commitTargetLens()
-                    val caps = runCatching {
-                        withContext(Dispatchers.Default) { queryHardwareCapsNative(target) }
-                    }.getOrNull()
-                    if (caps != null) runCatching { onCapsCallback?.invoke(caps) }
+                    val cachedCaps = nativeHardwareCapsCache[target.identityKey]
+                    if (cachedCaps != null) {
+                        runCatching { onCapsCallback?.invoke(cachedCaps) }
+                    } else {
+                        val caps = runCatching {
+                            withContext(Dispatchers.Default) {
+                                queryHardwareCapsNative(target).also {
+                                    nativeHardwareCapsCache[target.identityKey] = it
+                                }
+                            }
+                        }.getOrNull()
+                        if (caps != null) runCatching { onCapsCallback?.invoke(caps) }
+                    }
                     runCatching { onComplete(true) }
                 } catch (error: Throwable) {
                     if (requestAccepted) {
-                        // The camera accepted its request; keep the valid target stream selected.
                         commitTargetLens()
                         runCatching { onComplete(true) }
                     } else {
                         restorePreviousLens()
-                        Log.w(lensTag, "Photo instant lens handoff failed before request acceptance", error)
+                        Log.w(lensTag, "Instant lens handoff failed before request acceptance", error)
                         runCatching { onComplete(false) }
                     }
                 } finally {
-                    instantPhotoLensSwitchPending = false
+                    if (!state.isVideoActive) instantPhotoLensSwitchPending = false
                 }
             }
             return true
@@ -987,7 +1027,8 @@ class CameraEngine(private val context: Context) {
         }
 
         commitTargetLens()
-        runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(target)) }
+        val caps = nativeHardwareCapsCache.getOrPut(target.identityKey) { queryHardwareCapsNative(target) }
+        runCatching { onCapsCallback?.invoke(caps) }
         onComplete?.invoke(true)
         return true
     }
@@ -1336,6 +1377,7 @@ class CameraEngine(private val context: Context) {
             specialCapture.isInstantYuvInputReady() &&
             specialCapture.switchActiveYuvInput(activeRearLens)
         ) {
+            val previousInstantLens = activeNativeRearLens
             activeNativeRearLens = activeRearLens
             latestYuvPreviewLens = activeRearLens
             setInstantNativePreviewSource(activeRearLens)
@@ -1347,20 +1389,27 @@ class CameraEngine(private val context: Context) {
             val switchedCfg = resolveVerifiedVideoConfig(activeRearLens, liveState.videoResolution)
             val switchedFocalPx = (switchedCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
                 (activeRearLens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
-            yuvVideoPipeline.updateActiveLens(
+            // Zero-delay handoff: swap to the pre-warmed per-lens EIS+ context without resetting!
+            val fromEq = (previousInstantLens?.zoomEquivalent ?: 1.0f) * (lastAppliedZoomRatio ?: 1.0f)
+            val toEq = activeRearLens.zoomEquivalent * liveState.zoomRatio
+            yuvVideoPipeline.switchToPrewarmedLens(
                 cameraId = activeRearLens.cameraId,
                 physicalId = activeRearLens.physicalId,
-                isFrontCamera = false
-            )
-            yuvVideoPipeline.updateEisLensMetadata(
+                isFrontCamera = false,
                 focalLengthPx = switchedFocalPx,
                 sensorOrientationDegrees = activeRearLens.sensorOrientation,
-                isFrontCamera = false,
-                isTimestampSourceRealtime = activeRearLens.isTimestampSourceRealtime
+                isTimestampSourceRealtime = activeRearLens.isTimestampSourceRealtime,
+                zoomRatio = liveState.zoomRatio,
+                fromEquivalentZoom = fromEq.coerceAtLeast(0.5f),
+                toEquivalentZoom = toEq.coerceAtLeast(0.5f),
+                fromTiming = specialCapture.timingRingForLens(previousInstantLens?.identityKey),
+                toTiming = specialCapture.timingRingForLens(activeRearLens.identityKey)
             )
-            yuvVideoPipeline.updateEisZoomRatio(liveState.zoomRatio)
             applyLiveControls(liveState)
-            onCapsDiscovered(queryHardwareCapsNative(activeRearLens))
+            val cachedCaps = nativeHardwareCapsCache.getOrPut(activeRearLens.identityKey) {
+                queryHardwareCapsNative(activeRearLens)
+            }
+            onCapsDiscovered(cachedCaps)
             updateGlLutPreview(glLutPreviewView, liveState)
             onCameraReady?.invoke()
             return
@@ -5709,6 +5758,10 @@ class CameraEngine(private val context: Context) {
         _instantNativePreviewIsUltraWide.value = false
         latestInstantLensPreviewView?.setActiveUltraWide(false)
         runCatching { latestInstantLensPreviewView?.releasePreviewSurfaces() }
+        val thermalListener = thermalStatusListener
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener is PowerManager.OnThermalStatusChangedListener) {
+            runCatching { powerManager?.removeThermalStatusListener(thermalListener) }
+        }
         runCatching { gyroTracker.close() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()
