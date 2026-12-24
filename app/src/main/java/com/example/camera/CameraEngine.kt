@@ -141,6 +141,30 @@ class CameraEngine(private val context: Context) {
     @Volatile private var activeAiEvDelta = 0f
     @Volatile private var teachingOverrideEv: Float? = null
     @Volatile private var lastAppliedEvIdx: Int? = null
+    @Volatile private var lastAppliedAwbLock: Boolean = false
+    @Volatile private var devicePitchDownDeg: Float = 0f
+    private val sensorManagerForTilt: android.hardware.SensorManager? by lazy {
+        runCatching { context.getSystemService(Context.SENSOR_SERVICE) as? android.hardware.SensorManager }.getOrNull()
+    }
+    private val tiltSensorListener = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(event: android.hardware.SensorEvent?) {
+            val v = event?.values ?: return
+            if (v.size < 3) return
+            val gx = v[0]
+            val gy = v[1]
+            val gz = v[2]
+            val norm = kotlin.math.sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(1e-4f)
+            // Rear camera optical axis points along -Z. When pointing straight down at the ground,
+            // gravity pulls along -Z so -gz/norm -> +1.0 (pitchDown = 90 deg).
+            // When held upright facing the horizon, gz ≈ 0 (pitchDown ≈ 0 deg).
+            val cosFromDown = (-gz / norm).coerceIn(-1f, 1f)
+            val degFromStraightDown = Math.toDegrees(kotlin.math.acos(cosFromDown).toDouble()).toFloat()
+            val rawPitchDown = (90f - degFromStraightDown).coerceIn(-90f, 90f)
+            devicePitchDownDeg += (rawPitchDown - devicePitchDownDeg) * 0.25f
+        }
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
+    }
+    @Volatile private var tiltListenerRegistered = false
     @Volatile private var aiAeDecisionCallback: ((AiExposureDecision) -> Unit)? = null
     private val yuvAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ProCamYuvAnalyzer").apply { priority = Thread.NORM_PRIORITY + 1 }
@@ -486,7 +510,7 @@ class CameraEngine(private val context: Context) {
         }
     }
 
-    /** Enables or disables the on-device ~5 FPS AI Auto Exposure loop and restores normal AE cleanly when off. */
+    /** Enables or disables the on-device ~15 FPS AI Auto Exposure & Ground-Consistent AWB loop. */
     fun configureAiAutoExposure(
         enabled: Boolean,
         state: CameraUiState,
@@ -498,20 +522,45 @@ class CameraEngine(private val context: Context) {
         yuvVideoPipeline.aiSceneSamplingEnabled = aiAeEnabled
 
         if (aiAeEnabled) {
+            registerTiltSensorIfNeeded()
             yuvVideoPipeline.onSceneFeaturesSampled = { features ->
                 handleAiAeSceneSample(features)
             }
         } else {
+            unregisterTiltSensor()
             yuvVideoPipeline.onSceneFeaturesSampled = null
-            if (wasEnabled || activeAiEvDelta != 0f || teachingOverrideEv != null) {
+            yuvVideoPipeline.setAiWhiteBalanceTrim(1f, 1f, 1f)
+            if (wasEnabled || activeAiEvDelta != 0f || teachingOverrideEv != null || lastAppliedAwbLock) {
                 aiAeController.resetState()
                 activeAiEvDelta = 0f
                 teachingOverrideEv = null
                 lastAppliedEvIdx = null
+                if (lastAppliedAwbLock) {
+                    lastAppliedAwbLock = false
+                    applyExposureAndAwbOnly(state, evIdx = (state.evValue / (state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f)).roundToInt(), awbLock = false)
+                }
                 applyLiveControls(state)
                 onDecision?.invoke(AiExposureDecision(sceneLabel = "Normal AE"))
             }
         }
+    }
+
+    private fun registerTiltSensorIfNeeded() {
+        if (tiltListenerRegistered) return
+        val sm = sensorManagerForTilt ?: return
+        val sensor = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY)
+            ?: sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+            ?: return
+        tiltListenerRegistered = runCatching {
+            sm.registerListener(tiltSensorListener, sensor, android.hardware.SensorManager.SENSOR_DELAY_NORMAL)
+        }.getOrDefault(false)
+    }
+
+    private fun unregisterTiltSensor() {
+        if (!tiltListenerRegistered) return
+        tiltListenerRegistered = false
+        runCatching { sensorManagerForTilt?.unregisterListener(tiltSensorListener) }
+        devicePitchDownDeg = 0f
     }
 
     /** Temporarily overrides hardware EV while the user previews their manual teaching choice live. */
@@ -539,15 +588,29 @@ class CameraEngine(private val context: Context) {
         val minEv = caps.evMinIndex * evStep
         val maxEv = caps.evMaxIndex * evStep
         val lensKey = activeLensKeyForAiAe(state)
+        val (wbR, wbG, wbB) = specialCapture.activeLensWbGains()
 
         val decision = aiAeController.analyze(
             features = features,
             lensKey = lensKey,
             baseManualEv = state.evValue,
             minEv = minEv,
-            maxEv = maxEv
+            maxEv = maxEv,
+            liveWbRedGain = wbR,
+            liveWbGreenGain = wbG,
+            liveWbBlueGain = wbB,
+            pitchDownDeg = devicePitchDownDeg,
+            nowMs = SystemClock.uptimeMillis()
         )
         activeAiEvDelta = decision.smoothedDeltaEv
+
+        val allowAiAwb = state.wbAuto || !state.isProActive
+        val awb = if (allowAiAwb) decision.awbDecision else null
+        if (awb != null) {
+            yuvVideoPipeline.setAiWhiteBalanceTrim(awb.trimRed, awb.trimGreen, awb.trimBlue)
+        } else {
+            yuvVideoPipeline.setAiWhiteBalanceTrim(1f, 1f, 1f)
+        }
 
         val targetEv = (state.evValue + decision.smoothedDeltaEv).coerceIn(minEv, maxEv)
         val evIdx = if (caps.evMaxIndex > caps.evMinIndex) {
@@ -556,20 +619,23 @@ class CameraEngine(private val context: Context) {
             0
         }
 
-        val shouldApplyHw = caps.evMaxIndex > caps.evMinIndex && evIdx != lastAppliedEvIdx
+        val wantAwbLock = awb?.shouldLockHardwareAwb == true
+        val awbLockChanged = usingNativeCam2Session && wantAwbLock != lastAppliedAwbLock
+        val shouldApplyHw = (caps.evMaxIndex > caps.evMinIndex && evIdx != lastAppliedEvIdx) || awbLockChanged
         val cb = aiAeDecisionCallback
         zoomDispatchHandler.post {
             if (!aiAeEnabled || teachingOverrideEv != null) return@post
             if (shouldApplyHw) {
                 lastAppliedEvIdx = evIdx
+                lastAppliedAwbLock = wantAwbLock
                 val liveState = latestCameraUiState ?: state
-                applyExposureIndexOnly(liveState, evIdx)
+                applyExposureAndAwbOnly(liveState, evIdx, if (usingNativeCam2Session) wantAwbLock else null)
             }
             cb?.invoke(decision)
         }
     }
 
-    private fun applyExposureIndexOnly(state: CameraUiState, evIdx: Int) {
+    private fun applyExposureAndAwbOnly(state: CameraUiState, evIdx: Int, awbLock: Boolean? = null) {
         val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
             (state.isVideoActive && state.flashMode == FlashMode.ON)
         when {
@@ -577,7 +643,12 @@ class CameraEngine(private val context: Context) {
                 nativeVideoRecorder.applyControls(evIdx, torchOn, state.zoomRatio)
             }
             usingNativeCam2Session -> {
-                specialCapture.applyNativeControls(evIdx, torchOn, state.zoomRatio)
+                specialCapture.applyNativeControls(
+                    evIndex = evIdx,
+                    torchOn = torchOn,
+                    zoomRatio = state.zoomRatio,
+                    awbLock = awbLock
+                )
             }
             else -> {
                 val cam = camera ?: return
@@ -5762,6 +5833,7 @@ class CameraEngine(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener is PowerManager.OnThermalStatusChangedListener) {
             runCatching { powerManager?.removeThermalStatusListener(thermalListener) }
         }
+        unregisterTiltSensor()
         runCatching { gyroTracker.close() }
         runCatching {
             yuvImageAnalysis?.clearAnalyzer()

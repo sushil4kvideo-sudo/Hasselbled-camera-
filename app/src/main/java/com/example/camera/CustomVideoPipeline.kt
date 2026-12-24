@@ -986,6 +986,15 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile var aiSceneSamplingEnabled: Boolean = false
     @Volatile var onSceneFeaturesSampled: ((SceneLightingFeatures) -> Unit)? = null
     @Volatile private var lastSceneSampleMs: Long = 0L
+    @Volatile private var aiWbTrimR: Float = 1f
+    @Volatile private var aiWbTrimG: Float = 1f
+    @Volatile private var aiWbTrimB: Float = 1f
+
+    fun setAiWhiteBalanceTrim(r: Float, g: Float, b: Float) {
+        aiWbTrimR = if (r.isFinite()) r.coerceIn(0.80f, 1.25f) else 1f
+        aiWbTrimG = if (g.isFinite()) g.coerceIn(0.80f, 1.25f) else 1f
+        aiWbTrimB = if (b.isFinite()) b.coerceIn(0.80f, 1.25f) else 1f
+    }
 
     // Adaptive local shadow recovery & multi-region AE metering (shared identically by preview + MP4 encoder)
     private val spatialSceneAnalyzer = SpatialSceneAnalyzer()
@@ -2198,8 +2207,8 @@ class CustomVideoPipeline(private val context: Context) {
         slot.ingestStartNs = packStartNs
         slot.packDurationNs = System.nanoTime() - packStartNs
 
-        // Throttled ~5 FPS (200 ms) on-device AI Auto Exposure scene sampling directly from packed YUV.
-        // Zero overhead when AI Auto Exposure is disabled; ~0.05 ms strided read when active.
+        // Throttled ~15 FPS (67 ms) on-device AI Auto Exposure & AWB scene sampling directly from packed YUV.
+        // Zero overhead when AI Auto Exposure is disabled; ~0.08 ms strided read when active.
         val sceneCallback = onSceneFeaturesSampled
         if (aiSceneSamplingEnabled && sceneCallback != null) {
             val nowMs = android.os.SystemClock.uptimeMillis()
@@ -2845,7 +2854,14 @@ class CustomVideoPipeline(private val context: Context) {
         val ts = transitionEngine.sample(transitionScratch)
         if (scaleLoc >= 0) GLES20.glUniform1f(scaleLoc, ts.scale)
         if (gainLoc >= 0) GLES20.glUniform1f(gainLoc, ts.exposureGain)
-        if (rgbGainLoc >= 0) GLES20.glUniform3f(rgbGainLoc, ts.rgbR, ts.rgbG, ts.rgbB)
+        if (rgbGainLoc >= 0) {
+            GLES20.glUniform3f(
+                rgbGainLoc,
+                ts.rgbR * aiWbTrimR,
+                ts.rgbG * aiWbTrimG,
+                ts.rgbB * aiWbTrimB
+            )
+        }
     }
 
     private fun renderAndEncodeFrame(

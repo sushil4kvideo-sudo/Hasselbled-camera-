@@ -143,7 +143,7 @@
     <!-- Experimental Features -->
     <string name="settings_section_experimental">Experimental features</string>
     <string name="settings_ai_auto_exposure">AI Auto Exposure</string>
-    <string name="settings_ai_auto_exposure_desc">Analyzes live lighting (~5 FPS) to recover blown highlights, gently lift shadows, and learn your preferred exposure locally.</string>
+    <string name="settings_ai_auto_exposure_desc">Analyzes live lighting (~15 FPS) to recover highlights, lift shadows, keep farm/ground white balance consistent, and learn your preferred exposure locally.</string>
     <string name="settings_ai_ae_clear_learned">Clear learned exposure preferences</string>
     <string name="cd_ai_auto_exposure_teach">Teach AI Auto Exposure</string>
     <string name="ai_ae_teach_title">Teach AI Exposure</string>

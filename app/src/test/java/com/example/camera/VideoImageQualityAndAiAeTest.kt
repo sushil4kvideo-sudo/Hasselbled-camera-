@@ -45,11 +45,12 @@ class VideoImageQualityAndAiAeTest {
     }
 
     @Test
-    fun aiAutoExposureController_correctsScenesSmoothlyAndRespects5FpsCadence() {
+    fun aiAutoExposureController_correctsScenesSmoothlyAndRespects15FpsCadence() {
         val controller = AiAutoExposureController()
+        assertEquals(67L, AiAutoExposureController.ANALYSIS_INTERVAL_MS)
         assertTrue(controller.shouldSample(1000L))
-        assertTrue("must throttle within 200ms", !controller.shouldSample(1100L))
-        assertTrue("must allow next tick at 200ms", controller.shouldSample(1200L))
+        assertTrue("must throttle within 67ms", !controller.shouldSample(1030L))
+        assertTrue("must allow next tick at 67ms (~15 FPS)", controller.shouldSample(1067L))
 
         val w = 64
         val h = 48
@@ -59,7 +60,7 @@ class VideoImageQualityAndAiAeTest {
 
         val dBright = controller.analyze(brightF, "rear_main", 0f, -2f, 2f)
         assertTrue("bright scene should recommend negative EV", dBright.targetDeltaEv < -0.4f)
-        assertTrue("single 200ms tick must be rate-limited", abs(dBright.smoothedDeltaEv) <= 0.161f)
+        assertTrue("single 15 FPS tick must be smoothly rate-limited", abs(dBright.smoothedDeltaEv) <= 0.061f)
         assertEquals("Highlight recovery", dBright.sceneLabel)
 
         val dDark = controller.analyze(darkF, "rear_main", 0f, -2f, 2f)
@@ -74,6 +75,65 @@ class VideoImageQualityAndAiAeTest {
         val unsupported = balancedCtrl.analyze(brightF, "rear_main", 0f, 0f, 0f)
         assertEquals(0f, unsupported.smoothedDeltaEv, 1e-4f)
         assertEquals("EV unsupported", unsupported.sceneLabel)
+    }
+
+    @Test
+    fun aiWhiteBalanceController_locksFarmSoilAndCropsAndReleasesOnHorizonOrIndoorShift() {
+        val w = 64
+        val h = 48
+        val uvLen = (w / 2) * (h / 2)
+
+        // 1. Balanced horizon scene with neutral sky highlights (Y=205, U=0, V=0)
+        val horizonY = ByteArray(w * h) { 185.toByte() }
+        val horizonU = ByteArray(uvLen) { 128.toByte() }
+        val horizonV = ByteArray(uvLen) { 128.toByte() }
+        val horizonF = SceneFeatureExtractor.extractFromPackedYuv(
+            yData = horizonY, width = w, height = h, uData = horizonU, vData = horizonV
+        )!!
+        assertTrue("Neutral sky/horizon must NOT trigger gray-world trap", !horizonF.isGrayWorldTrap)
+
+        // 2. Warm brown farm soil scene filling the frame (Y=110, U=110 [-0.07], V=152 [+0.094])
+        val soilY = ByteArray(w * h) { 110.toByte() }
+        val soilU = ByteArray(uvLen) { 110.toByte() }
+        val soilV = ByteArray(uvLen) { 152.toByte() }
+        val soilF = SceneFeatureExtractor.extractFromPackedYuv(
+            yData = soilY, width = w, height = h, uData = soilU, vData = soilV
+        )!!
+        assertTrue("Warm farm soil must raise warmEarthRatio", soilF.warmEarthRatio > 0.8f)
+        assertTrue("Soil-only frame without neutral highlights must trigger gray-world trap", soilF.isGrayWorldTrap)
+
+        // 3. Green farm crops scene (Y=115, U=112 [-0.06], V=116 [-0.047])
+        val cropY = ByteArray(w * h) { 115.toByte() }
+        val cropU = ByteArray(uvLen) { 112.toByte() }
+        val cropV = ByteArray(uvLen) { 116.toByte() }
+        val cropF = SceneFeatureExtractor.extractFromPackedYuv(
+            yData = cropY, width = w, height = h, uData = cropU, vData = cropV
+        )!!
+        assertTrue("Green crop frame must raise greenFoliageRatio", cropF.greenFoliageRatio > 0.8f)
+        assertTrue("Crop-only frame must trigger gray-world trap", cropF.isGrayWorldTrap)
+
+        val awb = AiWhiteBalanceController()
+        // Anchor true daylight WB on horizon view
+        var d = awb.update(horizonF, liveRedGain = 1.90f, liveGreenGain = 1.00f, liveBlueGain = 1.50f, pitchDownDeg = 5f)
+        assertEquals(AiWhiteBalanceMode.TRACKING, d.mode)
+        assertTrue(!d.shouldLockHardwareAwb)
+        assertEquals(1.90f, d.anchorRedGain, 0.01f)
+        assertEquals(1.50f, d.anchorBlueGain, 0.01f)
+
+        // Tilt phone down onto brown farm soil while Camera2 AWB drifts cool/white (1.55 R, 1.85 B)
+        awb.update(soilF, liveRedGain = 1.65f, liveGreenGain = 1.00f, liveBlueGain = 1.75f, pitchDownDeg = 55f)
+        d = awb.update(soilF, liveRedGain = 1.55f, liveGreenGain = 1.00f, liveBlueGain = 1.85f, pitchDownDeg = 60f)
+        assertEquals(AiWhiteBalanceMode.GROUND_LOCKED, d.mode)
+        assertTrue("Hardware CONTROL_AWB_LOCK must engage on ground", d.shouldLockHardwareAwb)
+        assertTrue("Residual GPU trim must restore warmth (R > 1.0)", d.trimRed > 1.02f)
+        assertTrue("Residual GPU trim must counter blue bleaching (B < 1.0)", d.trimBlue < 0.98f)
+
+        // Tilt phone back upright to horizon -> smoothly unlocks after confirmation ticks
+        repeat(5) {
+            d = awb.update(horizonF, liveRedGain = 1.90f, liveGreenGain = 1.00f, liveBlueGain = 1.50f, pitchDownDeg = 4f)
+        }
+        assertEquals(AiWhiteBalanceMode.TRACKING, d.mode)
+        assertTrue(!d.shouldLockHardwareAwb)
     }
 
     @Test

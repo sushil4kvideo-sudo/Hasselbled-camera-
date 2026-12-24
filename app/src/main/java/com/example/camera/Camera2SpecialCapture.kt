@@ -512,6 +512,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private var lastLoggedStabKey: String = ""
     private var lastNativeEvIndex: Int = 0
     private var lastNativeTorchOn: Boolean = false
+    private var lastNativeAwbLock: Boolean = false
     private var lastNativeZoomRatio: Float = 1.0f
     @Volatile private var lastCapturedExposureTimeNs: Long = 0L
     @Volatile private var lastCapturedRollingShutterSkewNs: Long = 0L
@@ -527,6 +528,14 @@ class Camera2SpecialCapture(private val context: Context) {
     @Volatile var onOisTelemetryUpdated: ((OisRuntimeTelemetry) -> Unit)? = null
     @Volatile var lastOisTelemetry: OisRuntimeTelemetry = OisRuntimeTelemetry()
         private set
+
+    internal fun activeLensWbGains(): Triple<Float, Float, Float> = synchronized(sessionLock) {
+        val ring = when (activeYuvInputIdentity) {
+            yuvStandbyLens?.identityKey -> standbyTimingRing
+            else -> primaryTimingRing
+        }
+        Triple(ring.lastWbRed, ring.lastWbGreen, ring.lastWbBlue)
+    }
 
     internal fun timingRingForLens(lensKey: String?): PerLensTimingRing? {
         if (lensKey.isNullOrBlank()) return null
@@ -1058,6 +1067,7 @@ class Camera2SpecialCapture(private val context: Context) {
             lastLoggedStabKey = ""
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
+            lastNativeAwbLock = false
             lastNativeZoomRatio = initialZoomRatio
             activeYuvRotHint = rotHint
             activeYuvPipeline = pipeline
@@ -1590,7 +1600,8 @@ class Camera2SpecialCapture(private val context: Context) {
         torchOn: Boolean,
         zoomRatio: Float = 1.0f,
         videoStabilizationEnabled: Boolean? = null,
-        eisPlusActive: Boolean? = null
+        eisPlusActive: Boolean? = null,
+        awbLock: Boolean? = null
     ): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
@@ -1644,6 +1655,9 @@ class Camera2SpecialCapture(private val context: Context) {
             lens = if (selectedStandby) yuvStandbyLens ?: return false else yuvLens ?: return false
             lastNativeEvIndex = evIndex
             lastNativeTorchOn = torchOn
+            if (awbLock != null) {
+                lastNativeAwbLock = awbLock
+            }
             lastNativeZoomRatio = zoomRatio
             afRegion = lastNativeAfRegion
             aeRegion = lastNativeAeRegion
@@ -1676,6 +1690,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     applyVideoRecordRequestOptions(this, lens, fps, isHighRes = isHighRes, logMismatch = false)
                 }
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                val lockAwbNow = synchronized(sessionLock) { lastNativeAwbLock }
+                set(CaptureRequest.CONTROL_AWB_LOCK, lockAwbNow)
                 val stabDecision = applyStabilizationToRequest(
                     builder = this,
                     device = device,
@@ -2351,6 +2367,7 @@ class Camera2SpecialCapture(private val context: Context) {
             activeRepeatingCaptureCallback = null
             lastNativeEvIndex = 0
             lastNativeTorchOn = false
+            lastNativeAwbLock = false
             lastNativeZoomRatio = 1.0f
         }
         clearFrameTiming()

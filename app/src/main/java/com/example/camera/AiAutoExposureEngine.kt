@@ -6,8 +6,8 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Compact, privacy-preserving on-device scene lighting descriptor extracted from a subsampled
- * YUV camera frame (<= 768 Y samples per tick at ~5 FPS). Zero cloud dependency.
+ * Compact, privacy-preserving on-device scene lighting & chromaticity descriptor extracted from
+ * a subsampled YUV camera frame (<= 768 Y + 108 UV samples per tick at ~15 FPS). Zero cloud dependency.
  */
 data class SceneLightingFeatures(
     val meanLuma: Float,
@@ -24,7 +24,14 @@ data class SceneLightingFeatures(
     val backlightRatio: Float,
     val dynamicRange: Float,
     val histogram8: FloatArray,
-    val chromaSpread: Float = 0f
+    val chromaSpread: Float = 0f,
+    val meanU: Float = 0f,
+    val meanV: Float = 0f,
+    val warmEarthRatio: Float = 0f,
+    val greenFoliageRatio: Float = 0f,
+    val neutralHighlightRatio: Float = 0f,
+    val groundColorDominance: Float = 0f,
+    val isGrayWorldTrap: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -71,7 +78,25 @@ data class LearnedExposureProfile(
     val updatedAtMs: Long
 )
 
-/** Latest result produced by the 5 FPS on-device AI Auto Exposure analyzer. */
+/** Live state of the ground-consistent AI Auto White Balance safeguard. */
+enum class AiWhiteBalanceMode { TRACKING, GROUND_LOCKED, ADAPTING }
+
+/** Latest AI White Balance decision fused from scene chromaticity, live ISP gains, and device tilt. */
+data class AiWhiteBalanceDecision(
+    val mode: AiWhiteBalanceMode = AiWhiteBalanceMode.TRACKING,
+    val shouldLockHardwareAwb: Boolean = false,
+    val anchorRedGain: Float = 0f,
+    val anchorGreenGain: Float = 0f,
+    val anchorBlueGain: Float = 0f,
+    val trimRed: Float = 1f,
+    val trimGreen: Float = 1f,
+    val trimBlue: Float = 1f,
+    val groundConfidence: Float = 0f,
+    val pitchDownDeg: Float = 0f,
+    val statusLabel: String = "AWB Auto"
+)
+
+/** Latest result produced by the ~15 FPS on-device AI Auto Exposure & AWB analyzer. */
 data class AiExposureDecision(
     val targetDeltaEv: Float = 0f,
     val smoothedDeltaEv: Float = 0f,
@@ -80,7 +105,8 @@ data class AiExposureDecision(
     val sceneLabel: String = "Normal AE",
     val highlightRisk: Float = 0f,
     val shadowRisk: Float = 0f,
-    val features: SceneLightingFeatures? = null
+    val features: SceneLightingFeatures? = null,
+    val awbDecision: AiWhiteBalanceDecision? = null
 )
 
 /**
@@ -172,7 +198,7 @@ object SceneFeatureExtractor {
         val borderMean = if (borderCount > 0) (borderSum / borderCount / 255.0).toFloat() else meanLuma
         val backlightRatio = (borderMean / max(centerMean, 0.05f)).coerceIn(0f, 8f)
 
-        val chromaSpread = computeChromaSpread(uvData, uData, vData, width, height, isNv12)
+        val chroma = computeChromaMetrics(yData, uvData, uData, vData, width, height, isNv12)
 
         return SceneLightingFeatures(
             meanLuma = meanLuma,
@@ -189,7 +215,14 @@ object SceneFeatureExtractor {
             backlightRatio = backlightRatio,
             dynamicRange = (p90 - p10).coerceIn(0f, 1f),
             histogram8 = hist8,
-            chromaSpread = chromaSpread
+            chromaSpread = chroma.chromaSpread,
+            meanU = chroma.meanU,
+            meanV = chroma.meanV,
+            warmEarthRatio = chroma.warmEarthRatio,
+            greenFoliageRatio = chroma.greenFoliageRatio,
+            neutralHighlightRatio = chroma.neutralHighlightRatio,
+            groundColorDominance = chroma.groundColorDominance,
+            isGrayWorldTrap = chroma.isGrayWorldTrap
         )
     }
 
@@ -277,6 +310,12 @@ object SceneFeatureExtractor {
         val uvW = width / 2
         val uvH = height / 2
         var sumMag = 0.0
+        var sumU = 0.0
+        var sumV = 0.0
+        var warmEarthCount = 0
+        var greenFoliageCount = 0
+        var brightSampleCount = 0
+        var neutralBrightCount = 0
         var cCount = 0
         if (uvW >= 2 && uvH >= 2) {
             val cCols = min(12, uvW)
@@ -285,14 +324,26 @@ object SceneFeatureExtractor {
                 for (ry in 0 until cRows) {
                     val y = ((ry + 0.5f) * uvH / cRows).toInt().coerceIn(0, uvH - 1)
                     val rowOff = y * uvW * 2
+                    val ly = (y * 2).coerceIn(0, height - 1) * width
                     for (rx in 0 until cCols) {
                         val x = ((rx + 0.5f) * uvW / cCols).toInt().coerceIn(0, uvW - 1)
                         val idx = rowOff + x * 2
                         val b0 = (uvBuf.get(idx).toInt() and 0xFF) - 128
                         val b1 = (uvBuf.get(idx + 1).toInt() and 0xFF) - 128
-                        val u = if (isNv12) b0 else b1
-                        val v = if (isNv12) b1 else b0
-                        sumMag += sqrt((u * u + v * v).toDouble()) / 181.0
+                        val u = (if (isNv12) b0 else b1) / 255f
+                        val v = (if (isNv12) b1 else b0) / 255f
+                        val luma = yBuf.get(ly + (x * 2).coerceIn(0, width - 1)).toInt() and 0xFF
+                        sumMag += sqrt((u * u + v * v).toDouble()) / 0.7098
+                        sumU += u
+                        sumV += v
+                        // Warm soil / brown earth / terracotta / dry stubble signature in YUV
+                        if (v > 0.022f && u < -0.012f && luma in 24..215) warmEarthCount++
+                        // Green crops / grass / foliage signature in YUV (R & B suppressed relative to G)
+                        if (u < -0.018f && v < 0.018f && luma in 24..215) greenFoliageCount++
+                        if (luma >= 168) {
+                            brightSampleCount++
+                            if (abs(u) < 0.036f && abs(v) < 0.036f) neutralBrightCount++
+                        }
                         cCount++
                     }
                 }
@@ -300,17 +351,36 @@ object SceneFeatureExtractor {
                 for (ry in 0 until cRows) {
                     val y = ((ry + 0.5f) * uvH / cRows).toInt().coerceIn(0, uvH - 1)
                     val rowOff = y * uvW
+                    val ly = (y * 2).coerceIn(0, height - 1) * width
                     for (rx in 0 until cCols) {
                         val x = ((rx + 0.5f) * uvW / cCols).toInt().coerceIn(0, uvW - 1)
-                        val u = (uBuf.get(rowOff + x).toInt() and 0xFF) - 128
-                        val v = (vBuf.get(rowOff + x).toInt() and 0xFF) - 128
-                        sumMag += sqrt((u * u + v * v).toDouble()) / 181.0
+                        val u = ((uBuf.get(rowOff + x).toInt() and 0xFF) - 128) / 255f
+                        val v = ((vBuf.get(rowOff + x).toInt() and 0xFF) - 128) / 255f
+                        val luma = yBuf.get(ly + (x * 2).coerceIn(0, width - 1)).toInt() and 0xFF
+                        sumMag += sqrt((u * u + v * v).toDouble()) / 0.7098
+                        sumU += u
+                        sumV += v
+                        if (v > 0.022f && u < -0.012f && luma in 24..215) warmEarthCount++
+                        if (u < -0.018f && v < 0.018f && luma in 24..215) greenFoliageCount++
+                        if (luma >= 168) {
+                            brightSampleCount++
+                            if (abs(u) < 0.036f && abs(v) < 0.036f) neutralBrightCount++
+                        }
                         cCount++
                     }
                 }
             }
         }
-        val chromaSpread = if (cCount > 0) (sumMag / cCount).toFloat().coerceIn(0f, 1f) else 0f
+        val chroma = finalizeChromaMetrics(
+            cCount = cCount,
+            sumMag = sumMag,
+            sumU = sumU,
+            sumV = sumV,
+            warmEarthCount = warmEarthCount,
+            greenFoliageCount = greenFoliageCount,
+            brightSampleCount = brightSampleCount,
+            neutralBrightCount = neutralBrightCount
+        )
 
         return SceneLightingFeatures(
             meanLuma = meanLuma,
@@ -327,7 +397,71 @@ object SceneFeatureExtractor {
             backlightRatio = backlightRatio,
             dynamicRange = (p90 - p10).coerceIn(0f, 1f),
             histogram8 = hist8,
-            chromaSpread = chromaSpread
+            chromaSpread = chroma.chromaSpread,
+            meanU = chroma.meanU,
+            meanV = chroma.meanV,
+            warmEarthRatio = chroma.warmEarthRatio,
+            greenFoliageRatio = chroma.greenFoliageRatio,
+            neutralHighlightRatio = chroma.neutralHighlightRatio,
+            groundColorDominance = chroma.groundColorDominance,
+            isGrayWorldTrap = chroma.isGrayWorldTrap
+        )
+    }
+
+    private data class ChromaMetrics(
+        val chromaSpread: Float,
+        val meanU: Float,
+        val meanV: Float,
+        val warmEarthRatio: Float,
+        val greenFoliageRatio: Float,
+        val neutralHighlightRatio: Float,
+        val groundColorDominance: Float,
+        val isGrayWorldTrap: Boolean
+    )
+
+    private fun finalizeChromaMetrics(
+        cCount: Int,
+        sumMag: Double,
+        sumU: Double,
+        sumV: Double,
+        warmEarthCount: Int,
+        greenFoliageCount: Int,
+        brightSampleCount: Int,
+        neutralBrightCount: Int
+    ): ChromaMetrics {
+        if (cCount <= 0) {
+            return ChromaMetrics(0f, 0f, 0f, 0f, 0f, 0f, 0f, false)
+        }
+        val inv = 1f / cCount.toFloat()
+        val spread = (sumMag / cCount).toFloat().coerceIn(0f, 1f)
+        val meanU = (sumU / cCount).toFloat().coerceIn(-0.5f, 0.5f)
+        val meanV = (sumV / cCount).toFloat().coerceIn(-0.5f, 0.5f)
+        val warmRatio = (warmEarthCount * inv).coerceIn(0f, 1f)
+        val greenRatio = (greenFoliageCount * inv).coerceIn(0f, 1f)
+        val neutralHiRatio = if (brightSampleCount > 0) {
+            (neutralBrightCount.toFloat() / cCount.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+
+        val dominantGround = max(warmRatio, greenRatio)
+        val combinedGround = (warmRatio + greenRatio).coerceIn(0f, 1f)
+        val lacksNeutralRef = neutralHiRatio < 0.06f
+        val hasRealChroma = spread >= 0.032f
+        val biasStrength = ((combinedGround - 0.34f) / 0.42f).coerceIn(0f, 1f)
+        val neutralPenalty = (1f - (neutralHiRatio / 0.10f).coerceIn(0f, 1f))
+        val dominance = if (hasRealChroma) {
+            (biasStrength * (0.65f + 0.35f * neutralPenalty)).coerceIn(0f, 1f)
+        } else 0f
+        val isTrap = hasRealChroma && lacksNeutralRef && (dominantGround >= 0.42f || combinedGround >= 0.56f)
+
+        return ChromaMetrics(
+            chromaSpread = spread,
+            meanU = meanU,
+            meanV = meanV,
+            warmEarthRatio = warmRatio,
+            greenFoliageRatio = greenRatio,
+            neutralHighlightRatio = neutralHiRatio,
+            groundColorDominance = dominance,
+            isGrayWorldTrap = isTrap
         )
     }
 
@@ -341,19 +475,26 @@ object SceneFeatureExtractor {
         return hist.lastIndex
     }
 
-    private fun computeChromaSpread(
+    private fun computeChromaMetrics(
+        yData: ByteArray,
         uvData: ByteArray?,
         uData: ByteArray?,
         vData: ByteArray?,
         width: Int,
         height: Int,
         isNv12: Boolean
-    ): Float {
+    ): ChromaMetrics {
         val uvW = width / 2
         val uvH = height / 2
-        if (uvW < 2 || uvH < 2) return 0f
+        if (uvW < 2 || uvH < 2) return ChromaMetrics(0f, 0f, 0f, 0f, 0f, 0f, 0f, false)
 
         var sumMag = 0.0
+        var sumU = 0.0
+        var sumV = 0.0
+        var warmEarthCount = 0
+        var greenFoliageCount = 0
+        var brightSampleCount = 0
+        var neutralBrightCount = 0
         var count = 0
         val cols = min(12, uvW)
         val rows = min(9, uvH)
@@ -362,14 +503,24 @@ object SceneFeatureExtractor {
             for (ry in 0 until rows) {
                 val y = ((ry + 0.5f) * uvH / rows).toInt().coerceIn(0, uvH - 1)
                 val rowOff = y * uvW * 2
+                val ly = (y * 2).coerceIn(0, height - 1) * width
                 for (rx in 0 until cols) {
                     val x = ((rx + 0.5f) * uvW / cols).toInt().coerceIn(0, uvW - 1)
                     val idx = rowOff + x * 2
                     val b0 = (uvData[idx].toInt() and 0xFF) - 128
                     val b1 = (uvData[idx + 1].toInt() and 0xFF) - 128
-                    val u = if (isNv12) b0 else b1
-                    val v = if (isNv12) b1 else b0
-                    sumMag += sqrt((u * u + v * v).toDouble()) / 181.0
+                    val u = (if (isNv12) b0 else b1) / 255f
+                    val v = (if (isNv12) b1 else b0) / 255f
+                    val luma = yData[ly + (x * 2).coerceIn(0, width - 1)].toInt() and 0xFF
+                    sumMag += sqrt((u * u + v * v).toDouble()) / 0.7098
+                    sumU += u
+                    sumV += v
+                    if (v > 0.022f && u < -0.012f && luma in 24..215) warmEarthCount++
+                    if (u < -0.018f && v < 0.018f && luma in 24..215) greenFoliageCount++
+                    if (luma >= 168) {
+                        brightSampleCount++
+                        if (abs(u) < 0.036f && abs(v) < 0.036f) neutralBrightCount++
+                    }
                     count++
                 }
             }
@@ -377,17 +528,36 @@ object SceneFeatureExtractor {
             for (ry in 0 until rows) {
                 val y = ((ry + 0.5f) * uvH / rows).toInt().coerceIn(0, uvH - 1)
                 val rowOff = y * uvW
+                val ly = (y * 2).coerceIn(0, height - 1) * width
                 for (rx in 0 until cols) {
                     val x = ((rx + 0.5f) * uvW / cols).toInt().coerceIn(0, uvW - 1)
-                    val u = (uData[rowOff + x].toInt() and 0xFF) - 128
-                    val v = (vData[rowOff + x].toInt() and 0xFF) - 128
-                    sumMag += sqrt((u * u + v * v).toDouble()) / 181.0
+                    val u = ((uData[rowOff + x].toInt() and 0xFF) - 128) / 255f
+                    val v = ((vData[rowOff + x].toInt() and 0xFF) - 128) / 255f
+                    val luma = yData[ly + (x * 2).coerceIn(0, width - 1)].toInt() and 0xFF
+                    sumMag += sqrt((u * u + v * v).toDouble()) / 0.7098
+                    sumU += u
+                    sumV += v
+                    if (v > 0.022f && u < -0.012f && luma in 24..215) warmEarthCount++
+                    if (u < -0.018f && v < 0.018f && luma in 24..215) greenFoliageCount++
+                    if (luma >= 168) {
+                        brightSampleCount++
+                        if (abs(u) < 0.036f && abs(v) < 0.036f) neutralBrightCount++
+                    }
                     count++
                 }
             }
         }
 
-        return if (count > 0) (sumMag / count).toFloat().coerceIn(0f, 1f) else 0f
+        return finalizeChromaMetrics(
+            cCount = count,
+            sumMag = sumMag,
+            sumU = sumU,
+            sumV = sumV,
+            warmEarthCount = warmEarthCount,
+            greenFoliageCount = greenFoliageCount,
+            brightSampleCount = brightSampleCount,
+            neutralBrightCount = neutralBrightCount
+        )
     }
 }
 
@@ -485,25 +655,29 @@ object AiExposureProfileCodec {
 }
 
 /**
- * Intelligent ~5 FPS on-device Auto Exposure controller with highlight recovery, restrained
- * shadow lift, backlight compensation, confidence-based manual teaching recall, and
- * rate-limited temporal smoothing to eliminate brightness jumps, flicker, and pumping.
+ * Intelligent ~15 FPS on-device Auto Exposure & consistent ground-aware Auto White Balance
+ * controller with highlight recovery, restrained shadow lift, backlight compensation,
+ * confidence-based manual teaching recall, and time-scaled temporal smoothing to eliminate
+ * brightness jumps, flicker, pumping, and gray-world ground color bleaching.
  */
 class AiAutoExposureController {
     companion object {
-        const val ANALYSIS_INTERVAL_MS = 200L // ~5 FPS
+        const val ANALYSIS_INTERVAL_MS = 67L // ~15 FPS (1000 / 15 ≈ 66.7 ms)
         const val SIMILARITY_THRESHOLD = 0.72f
         const val MERGE_THRESHOLD = 0.88f
         const val MAX_PROFILES = 40
-        private const val DEADBAND_EV = 0.06f
-        private const val MAX_STEP_PER_TICK_EV = 0.16f
-        private const val SMOOTHING_ALPHA = 0.45f
+        private const val DEADBAND_EV = 0.05f
+        // Scaled smoothly from 5 FPS (0.16 EV / 200 ms) -> 15 FPS (0.06 EV / 67 ms) so
+        // response is immediate and 3x finer with zero flicker or brightness pumping.
+        private const val MAX_STEP_PER_TICK_EV = 0.06f
+        private const val SMOOTHING_ALPHA = 0.19f
         private const val MAX_AUTO_HIGHLIGHT_CUT_EV = -1.65f
         private const val MAX_AUTO_SHADOW_LIFT_EV = 1.30f
     }
 
     private val lock = Any()
     private val profiles = ArrayList<LearnedExposureProfile>()
+    val awbController = AiWhiteBalanceController()
     private var lastAnalysisMs: Long = 0L
     private var smoothedDeltaEv: Float = 0f
     private var lastDecision = AiExposureDecision()
@@ -535,6 +709,7 @@ class AiAutoExposureController {
         lastAnalysisMs = 0L
         smoothedDeltaEv = 0f
         activeLensKey = ""
+        awbController.reset()
         lastDecision = AiExposureDecision()
     }
 
@@ -547,11 +722,17 @@ class AiAutoExposureController {
         lensKey: String,
         baseManualEv: Float,
         minEv: Float,
-        maxEv: Float
+        maxEv: Float,
+        liveWbRedGain: Float = 0f,
+        liveWbGreenGain: Float = 0f,
+        liveWbBlueGain: Float = 0f,
+        pitchDownDeg: Float = 0f,
+        nowMs: Long = 0L
     ): AiExposureDecision = synchronized(lock) {
         if (lensKey != activeLensKey) {
             activeLensKey = lensKey
             smoothedDeltaEv = 0f
+            awbController.reset()
         }
 
         val minDelta = (minEv - baseManualEv).coerceAtMost(0f)
@@ -620,6 +801,15 @@ class AiAutoExposureController {
             smoothedDeltaEv = (smoothedDeltaEv + step).coerceIn(minDelta, maxDelta)
         }
 
+        val awbDecision = awbController.update(
+            features = features,
+            liveRedGain = liveWbRedGain,
+            liveGreenGain = liveWbGreenGain,
+            liveBlueGain = liveWbBlueGain,
+            pitchDownDeg = pitchDownDeg,
+            nowMs = nowMs
+        )
+
         val decision = AiExposureDecision(
             targetDeltaEv = rawTargetDelta,
             smoothedDeltaEv = smoothedDeltaEv,
@@ -628,7 +818,8 @@ class AiAutoExposureController {
             sceneLabel = sceneLabel,
             highlightRisk = highlightRisk,
             shadowRisk = shadowRisk,
-            features = features
+            features = features,
+            awbDecision = awbDecision
         )
         lastDecision = decision
         return decision
@@ -802,7 +993,211 @@ class AiAutoExposureController {
             backlightRatio = oldF.backlightRatio * inv + newF.backlightRatio * alpha,
             dynamicRange = oldF.dynamicRange * inv + newF.dynamicRange * alpha,
             histogram8 = hist,
-            chromaSpread = oldF.chromaSpread * inv + newF.chromaSpread * alpha
+            chromaSpread = oldF.chromaSpread * inv + newF.chromaSpread * alpha,
+            meanU = oldF.meanU * inv + newF.meanU * alpha,
+            meanV = oldF.meanV * inv + newF.meanV * alpha,
+            warmEarthRatio = oldF.warmEarthRatio * inv + newF.warmEarthRatio * alpha,
+            greenFoliageRatio = oldF.greenFoliageRatio * inv + newF.greenFoliageRatio * alpha,
+            neutralHighlightRatio = oldF.neutralHighlightRatio * inv + newF.neutralHighlightRatio * alpha,
+            groundColorDominance = oldF.groundColorDominance * inv + newF.groundColorDominance * alpha,
+            isGrayWorldTrap = newF.isGrayWorldTrap
         )
     }
 }
+
+/**
+ * Ground-consistent Auto White Balance controller built specifically to prevent gray-world AWB
+ * from neutralizing brown farm soil, dry earth, and green crops into fake white when tilting the
+ * camera down toward the same land.
+ *
+ * Strategy:
+ * 1. While viewing a balanced/horizon scene (upright or with neutral highlights/sky), smoothly
+ *    learns the true ambient illuminant gains (`anchorR/G/B`) via slow EMA.
+ * 2. When tilting down toward the ground (`pitchDownDeg >= 28°`) OR detecting a gray-world trap
+ *    (soil/crop dominance with scarce neutral highlights), locks hardware `CONTROL_AWB_LOCK`
+ *    and computes a gentle residual GPU RGB gain trim (`anchor / live`, safely clamped) so
+ *    both preview and recorded video keep true, consistent natural ground color.
+ * 3. Releases the lock smoothly if the phone returns upright with neutral references OR if a
+ *    sustained major lighting change occurs (e.g., walking from sunny farm into an indoor barn).
+ */
+class AiWhiteBalanceController {
+    companion object {
+        private const val ANCHOR_EMA_ALPHA = 0.08f
+        private const val TRIM_EMA_ALPHA = 0.22f
+        private const val MIN_TRIM_GAIN = 0.82f
+        private const val MAX_TRIM_GAIN = 1.22f
+        private const val PITCH_ENTER_GROUND_DEG = 28f
+        private const val PITCH_EXIT_GROUND_DEG = 18f
+        private const val ENTER_CONFIRM_TICKS = 2
+        private const val EXIT_CONFIRM_TICKS = 4
+        private const val SUSTAINED_LIGHT_SHIFT_TICKS = 22 // ~1.5 s at 15 FPS
+    }
+
+    private var anchorR = 0f
+    private var anchorG = 0f
+    private var anchorB = 0f
+    private var anchorLuma = 0f
+    private var hasAnchor = false
+
+    private var mode = AiWhiteBalanceMode.TRACKING
+    private var enterCounter = 0
+    private var exitCounter = 0
+    private var lightShiftCounter = 0
+
+    private var smoothedTrimR = 1f
+    private var smoothedTrimG = 1f
+    private var smoothedTrimB = 1f
+
+    @Volatile var lastDecision = AiWhiteBalanceDecision()
+        private set
+
+    fun reset() {
+        anchorR = 0f
+        anchorG = 0f
+        anchorB = 0f
+        anchorLuma = 0f
+        hasAnchor = false
+        mode = AiWhiteBalanceMode.TRACKING
+        enterCounter = 0
+        exitCounter = 0
+        lightShiftCounter = 0
+        smoothedTrimR = 1f
+        smoothedTrimG = 1f
+        smoothedTrimB = 1f
+        lastDecision = AiWhiteBalanceDecision()
+    }
+
+    fun update(
+        features: SceneLightingFeatures,
+        liveRedGain: Float,
+        liveGreenGain: Float,
+        liveBlueGain: Float,
+        pitchDownDeg: Float,
+        nowMs: Long = 0L
+    ): AiWhiteBalanceDecision {
+        val validGains = liveRedGain > 0.2f && liveGreenGain > 0.2f && liveBlueGain > 0.2f &&
+            liveRedGain.isFinite() && liveGreenGain.isFinite() && liveBlueGain.isFinite()
+
+        val pitchGroundScore = ((pitchDownDeg - 18f) / 28f).coerceIn(0f, 1f)
+        val groundConfidence = max(
+            features.groundColorDominance,
+            if (features.warmEarthRatio + features.greenFoliageRatio > 0.22f) pitchGroundScore else pitchGroundScore * 0.5f
+        ).coerceIn(0f, 1f)
+
+        val likelyGround = (pitchDownDeg >= PITCH_ENTER_GROUND_DEG &&
+            (features.warmEarthRatio + features.greenFoliageRatio >= 0.22f || features.neutralHighlightRatio < 0.08f)) ||
+            features.isGrayWorldTrap
+        val clearReferenceScene = pitchDownDeg < PITCH_EXIT_GROUND_DEG &&
+            !features.isGrayWorldTrap &&
+            (features.neutralHighlightRatio >= 0.05f || features.groundColorDominance < 0.30f)
+
+        // Detect sustained major exposure/illuminant transition (e.g., sunny farm -> dark indoor shed)
+        val majorLumaShift = hasAnchor && abs(features.meanLuma - anchorLuma) > 0.28f
+        if (majorLumaShift) {
+            lightShiftCounter++
+        } else {
+            lightShiftCounter = max(0, lightShiftCounter - 1)
+        }
+
+        when (mode) {
+            AiWhiteBalanceMode.TRACKING -> {
+                if (likelyGround && hasAnchor) {
+                    enterCounter++
+                    if (enterCounter >= ENTER_CONFIRM_TICKS) {
+                        mode = AiWhiteBalanceMode.GROUND_LOCKED
+                        enterCounter = 0
+                        exitCounter = 0
+                    }
+                } else {
+                    enterCounter = max(0, enterCounter - 1)
+                }
+
+                // Update anchor illuminant smoothly only when seeing a trustworthy balanced scene.
+                if (validGains && !likelyGround && (!hasAnchor || clearReferenceScene || features.neutralHighlightRatio >= 0.04f)) {
+                    if (!hasAnchor) {
+                        anchorR = liveRedGain
+                        anchorG = liveGreenGain
+                        anchorB = liveBlueGain
+                        anchorLuma = features.meanLuma
+                        hasAnchor = true
+                    } else {
+                        anchorR += (liveRedGain - anchorR) * ANCHOR_EMA_ALPHA
+                        anchorG += (liveGreenGain - anchorG) * ANCHOR_EMA_ALPHA
+                        anchorB += (liveBlueGain - anchorB) * ANCHOR_EMA_ALPHA
+                        anchorLuma += (features.meanLuma - anchorLuma) * ANCHOR_EMA_ALPHA
+                    }
+                }
+            }
+            AiWhiteBalanceMode.GROUND_LOCKED -> {
+                if (lightShiftCounter >= SUSTAINED_LIGHT_SHIFT_TICKS) {
+                    mode = AiWhiteBalanceMode.ADAPTING
+                    lightShiftCounter = 0
+                    exitCounter = 0
+                } else if (clearReferenceScene) {
+                    exitCounter++
+                    if (exitCounter >= EXIT_CONFIRM_TICKS) {
+                        mode = AiWhiteBalanceMode.TRACKING
+                        exitCounter = 0
+                    }
+                } else {
+                    exitCounter = max(0, exitCounter - 1)
+                }
+            }
+            AiWhiteBalanceMode.ADAPTING -> {
+                // Re-anchor smoothly to the new genuine illuminant (e.g., indoor lighting)
+                if (validGains) {
+                    anchorR += (liveRedGain - anchorR) * 0.20f
+                    anchorG += (liveGreenGain - anchorG) * 0.20f
+                    anchorB += (liveBlueGain - anchorB) * 0.20f
+                    anchorLuma += (features.meanLuma - anchorLuma) * 0.20f
+                }
+                if (!majorLumaShift || clearReferenceScene) {
+                    mode = AiWhiteBalanceMode.TRACKING
+                }
+            }
+        }
+
+        // Compute gentle residual GPU RGB trim if Camera2 drifted before hardware lock engaged.
+        var targetTrimR = 1f
+        var targetTrimG = 1f
+        var targetTrimB = 1f
+        if (mode == AiWhiteBalanceMode.GROUND_LOCKED && hasAnchor && validGains) {
+            val rawR = (anchorR / liveRedGain).coerceIn(MIN_TRIM_GAIN, MAX_TRIM_GAIN)
+            val rawG = (anchorG / liveGreenGain).coerceIn(MIN_TRIM_GAIN, MAX_TRIM_GAIN)
+            val rawB = (anchorB / liveBlueGain).coerceIn(MIN_TRIM_GAIN, MAX_TRIM_GAIN)
+            // Normalize around green so luminance stays rock-steady while chroma matches the horizon anchor!
+            val norm = rawG.coerceAtLeast(0.5f)
+            targetTrimR = (rawR / norm).coerceIn(MIN_TRIM_GAIN, MAX_TRIM_GAIN)
+            targetTrimG = 1f
+            targetTrimB = (rawB / norm).coerceIn(MIN_TRIM_GAIN, MAX_TRIM_GAIN)
+        }
+
+        smoothedTrimR += (targetTrimR - smoothedTrimR) * TRIM_EMA_ALPHA
+        smoothedTrimG += (targetTrimG - smoothedTrimG) * TRIM_EMA_ALPHA
+        smoothedTrimB += (targetTrimB - smoothedTrimB) * TRIM_EMA_ALPHA
+
+        val shouldLock = mode == AiWhiteBalanceMode.GROUND_LOCKED
+        val label = when (mode) {
+            AiWhiteBalanceMode.GROUND_LOCKED -> "AWB Land Lock"
+            AiWhiteBalanceMode.ADAPTING -> "AWB Adapting"
+            AiWhiteBalanceMode.TRACKING -> "AWB Auto"
+        }
+
+        val decision = AiWhiteBalanceDecision(
+            mode = mode,
+            shouldLockHardwareAwb = shouldLock,
+            anchorRedGain = anchorR,
+            anchorGreenGain = anchorG,
+            anchorBlueGain = anchorB,
+            trimRed = smoothedTrimR,
+            trimGreen = smoothedTrimG,
+            trimBlue = smoothedTrimB,
+            groundConfidence = groundConfidence,
+            pitchDownDeg = pitchDownDeg,
+            statusLabel = label
+        )
+        lastDecision = decision
+        return decision
+    }
+}
+

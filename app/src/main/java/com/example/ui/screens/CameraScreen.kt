@@ -415,7 +415,7 @@ fun CameraScreen(
         }
     }
 
-    // Experimental ~5 FPS on-device AI Auto Exposure loop (Video modes only).
+    // Experimental ~15 FPS on-device AI Auto Exposure & ground-consistent AWB loop (Video modes only).
     LaunchedEffect(
         hasCameraPermission,
         state.settings.aiAutoExposureEnabled,
