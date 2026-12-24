@@ -605,11 +605,18 @@ class AiAutoExposureController {
             matchedId = null
         }
 
-        // Smooth temporal filtering: deadband + exponential smoothing + max slew rate per tick.
+        // Smooth asymmetric temporal filtering: deadband + EMA + max slew rate per tick.
+        // Outdoor -> indoor lift ramps slightly slower to avoid brightness pumping while HAL AE settles.
         val diff = rawTargetDelta - smoothedDeltaEv
         if (abs(diff) >= DEADBAND_EV || (abs(rawTargetDelta) < 0.03f && abs(smoothedDeltaEv) > 0.02f)) {
-            val blended = smoothedDeltaEv + diff * SMOOTHING_ALPHA
-            val step = (blended - smoothedDeltaEv).coerceIn(-MAX_STEP_PER_TICK_EV, MAX_STEP_PER_TICK_EV)
+            val alpha = when {
+                diff > 0f && features.darkRatio > 0.40f -> SMOOTHING_ALPHA * 0.65f
+                diff < 0f && highlightRisk > 0.35f -> SMOOTHING_ALPHA
+                else -> SMOOTHING_ALPHA * 0.85f
+            }
+            val maxUp = if (diff > 0f && features.darkRatio > 0.40f) MAX_STEP_PER_TICK_EV * 0.72f else MAX_STEP_PER_TICK_EV
+            val blended = smoothedDeltaEv + diff * alpha
+            val step = (blended - smoothedDeltaEv).coerceIn(-MAX_STEP_PER_TICK_EV, maxUp)
             smoothedDeltaEv = (smoothedDeltaEv + step).coerceIn(minDelta, maxDelta)
         }
 
@@ -741,25 +748,31 @@ class AiAutoExposureController {
         shadowRisk: Float
     ): Pair<Float, String> {
         val isBacklit = f.backlightRatio > 1.75f && f.centerMeanLuma < 0.42f && f.borderMeanLuma > 0.50f
+        val hasBrightSkyEvidence = f.p90Luma >= 0.68f || f.brightRatio >= 0.10f || f.borderMeanLuma >= 0.50f
+        val hasShadowedSubjectWithSky = hasBrightSkyEvidence &&
+            f.centerMeanLuma < 0.36f &&
+            f.darkRatio > 0.34f &&
+            f.highlightClipRatio < 0.14f &&
+            f.meanLuma < 0.62f
 
-        // Priority 1: Overexposed / washed-out highlights
-        if (highlightRisk > 0.28f || f.meanLuma > 0.64f) {
+        // Priority 1: Overexposed / washed-out highlights (do not crush shadowed subjects for moderate sky)
+        if ((highlightRisk > 0.28f || f.meanLuma > 0.64f) && !hasShadowedSubjectWithSky) {
             val excessMean = ((f.meanLuma - 0.58f) / 0.30f).coerceIn(0f, 1f)
             val severity = max(highlightRisk, excessMean)
             val cut = (-severity * 1.55f).coerceIn(MAX_AUTO_HIGHLIGHT_CUT_EV, -0.15f)
             return cut to "Highlight recovery"
         }
 
-        // Priority 2: Strong backlight — lift subject slightly only if highlight clipping stays controlled
-        if (isBacklit && f.highlightClipRatio < 0.09f) {
-            val lift = ((0.44f - f.centerMeanLuma) * 2.1f).coerceIn(0.20f, 0.85f)
-            val highlightGuard = (1f - f.highlightClipRatio / 0.10f).coerceIn(0.25f, 1f)
+        // Priority 2: Strong backlight or outdoor tree-shadow under bright sky — lift gently with highlight guard
+        if ((isBacklit || hasShadowedSubjectWithSky) && f.highlightClipRatio < 0.14f) {
+            val lift = ((0.42f - f.centerMeanLuma) * 1.65f).coerceIn(0.14f, 0.72f)
+            val highlightGuard = (1f - f.highlightClipRatio / 0.16f).coerceIn(0.22f, 1f)
             return (lift * highlightGuard) to "Backlight balance"
         }
 
-        // Priority 3: Unnecessarily dark shadows with highlight headroom
-        if (shadowRisk > 0.28f && f.highlightClipRatio < 0.04f && f.p99Luma < 0.90f) {
-            val headroom = (1f - (f.p90Luma - 0.55f) / 0.38f).coerceIn(0.25f, 1f)
+        // Priority 3: Unnecessarily dark shadows with highlight headroom (including small dappled highlights)
+        if (shadowRisk > 0.28f && f.highlightClipRatio < 0.08f && f.p99Luma < 0.96f) {
+            val headroom = (1f - ((f.p90Luma - 0.55f) / 0.42f).coerceIn(0f, 1f)).coerceIn(0.22f, 1f)
             val lift = (shadowRisk * MAX_AUTO_SHADOW_LIFT_EV * headroom).coerceIn(0.15f, MAX_AUTO_SHADOW_LIFT_EV)
             return lift to "Shadow lift"
         }

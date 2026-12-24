@@ -2641,6 +2641,17 @@ class CameraEngine(private val context: Context) {
         val beauty = if (isPortraitVideo) state.settings.portraitFaceBeautyLevel.coerceIn(0f, 1f) else 0f
         val bokeh = if (isPortraitVideo) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
 
+        specialCapture.setNativeVideoHdrEnabled(state.settings.hdrEnabled)
+        yuvVideoPipeline.setAdaptiveShadowConfig(enabled = true, hardwareHdrActive = false)
+        yuvVideoPipeline.onAutoMeteringRegionsChanged = { regions ->
+            zoomDispatchHandler.post {
+                if (usingNativeCam2Session && (latestCameraUiState?.isVideoActive == true)) {
+                    specialCapture.applyAutoAeMeteringRegions(regions)
+                }
+            }
+        }
+        yuvVideoPipeline.maxAeRegionsForAutoMetering = specialCapture.getActiveMaxAeRegions()
+
         yuvVideoPipeline.startPreview(
             // Render the viewfinder with the same crop/aspect as the selected recording output.
             // The Camera2 ImageReader below still receives the verified native YUV input size.
@@ -5436,6 +5447,17 @@ class CameraEngine(private val context: Context) {
             false
         }
 
+        specialCapture.setNativeVideoHdrEnabled(state.settings.hdrEnabled)
+        yuvVideoPipeline.setAdaptiveShadowConfig(enabled = true, hardwareHdrActive = false)
+        yuvVideoPipeline.onAutoMeteringRegionsChanged = { regions ->
+            zoomDispatchHandler.post {
+                if (usingNativeCam2Session && (latestCameraUiState?.isVideoActive == true)) {
+                    specialCapture.applyAutoAeMeteringRegions(regions)
+                }
+            }
+        }
+        yuvVideoPipeline.maxAeRegionsForAutoMetering = specialCapture.getActiveMaxAeRegions()
+
         yuvVideoPipeline.prepareAndStart(
             width = targetW,
             height = targetH,
@@ -5529,6 +5551,7 @@ class CameraEngine(private val context: Context) {
                                 onStarted = {
                                     usingNativeCam2Session = true
                                     activeNativeRearLens = targetLens
+                                    yuvVideoPipeline.maxAeRegionsForAutoMetering = specialCapture.getActiveMaxAeRegions()
                                     onStarted()
                                 },
                                 onError = { err ->

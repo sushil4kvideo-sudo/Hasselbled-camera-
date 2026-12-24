@@ -887,6 +887,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var bEditNoiseReductionUniform = -1
     private var bEditSaturationUniform = -1
     private var bEditWarmthUniform = -1
+    private var bAutoShadowRecoveryUniform = -1
+    private var bAutoShadowCeilingUniform = -1
+    private var bAutoHighlightGuardUniform = -1
+    private var bAutoShadowNoiseGuardUniform = -1
+    private var bAutoLocalContrastMixUniform = -1
 
     // Fused single-pass YUV -> Optional Low-Light Lift -> Log -> 3D LUT shader locations
     private var fPosLoc = -1
@@ -927,6 +932,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var fEditNoiseReductionUniform = -1
     private var fEditSaturationUniform = -1
     private var fEditWarmthUniform = -1
+    private var fAutoShadowRecoveryUniform = -1
+    private var fAutoShadowCeilingUniform = -1
+    private var fAutoHighlightGuardUniform = -1
+    private var fAutoShadowNoiseGuardUniform = -1
+    private var fAutoLocalContrastMixUniform = -1
 
     private var lutTexId = 0
     private var lutTexSize = 2
@@ -963,6 +973,16 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile var aiSceneSamplingEnabled: Boolean = false
     @Volatile var onSceneFeaturesSampled: ((SceneLightingFeatures) -> Unit)? = null
     @Volatile private var lastSceneSampleMs: Long = 0L
+
+    // Adaptive local shadow recovery & multi-region AE metering (shared identically by preview + MP4 encoder)
+    private val spatialSceneAnalyzer = SpatialSceneAnalyzer()
+    private val adaptiveShadowController = AdaptiveShadowToneController()
+    private val multiRegionAePlanner = MultiRegionAeMeteringPlanner()
+    @Volatile private var adaptiveShadowEnabled: Boolean = true
+    @Volatile private var hardwareHdrActiveForShadow: Boolean = false
+    @Volatile var maxAeRegionsForAutoMetering: Int = 0
+    @Volatile var onAutoMeteringRegionsChanged: ((List<NormalizedMeteringRegion>) -> Unit)? = null
+    @Volatile private var lastAutoShadowLogMs: Long = 0L
 
     private var encoderWidth = 1280
     private var encoderHeight = 720
@@ -1252,6 +1272,26 @@ class CustomVideoPipeline(private val context: Context) {
             )
         }
     }
+
+    /** Configures adaptive local shadow recovery without resetting the active GL/recording pipeline. */
+    fun setAdaptiveShadowConfig(enabled: Boolean, hardwareHdrActive: Boolean = false) {
+        adaptiveShadowEnabled = enabled
+        hardwareHdrActiveForShadow = hardwareHdrActive
+        if (!enabled) {
+            adaptiveShadowController.reset()
+            multiRegionAePlanner.reset()
+            onAutoMeteringRegionsChanged?.invoke(emptyList())
+        }
+    }
+
+    /** Forwards real Camera2 ISO/exposure/AE state so shadow recovery stays noise-aware. */
+    fun updateSensorExposureMetadata(iso: Int, exposureTimeNs: Long, aeState: Int = 0) {
+        adaptiveShadowController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
+    }
+
+    /** Current adaptive local shadow recovery parameters (exposed for diagnostics and verification). */
+    fun currentAdaptiveShadowParams(): AdaptiveShadowToneParams =
+        if (adaptiveShadowEnabled) adaptiveShadowController.currentParams else AdaptiveShadowToneParams.NEUTRAL
 
     /**
      * Lock-free live update for Portrait Face Beauty, bokeh blur strength, and bokeh style.
@@ -1758,6 +1798,28 @@ class CustomVideoPipeline(private val context: Context) {
             val uPlane = image.planes[1]
             val vPlane = image.planes[2]
 
+            var frameColorMatrixMode = 0
+            var frameColorRangeLimited = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val rawImg = image.image
+                if (rawImg != null) {
+                    val ds = runCatching { rawImg.dataSpace }.getOrDefault(DataSpace.DATASPACE_UNKNOWN)
+                    val std = DataSpace.getStandard(ds)
+                    val rng = DataSpace.getRange(ds)
+                    frameColorMatrixMode = when (std) {
+                        DataSpace.STANDARD_BT601_625,
+                        DataSpace.STANDARD_BT601_625_UNADJUSTED,
+                        DataSpace.STANDARD_BT601_525,
+                        DataSpace.STANDARD_BT601_525_UNADJUSTED -> 1
+                        else -> 0
+                    }
+                    frameColorRangeLimited = when (rng) {
+                        DataSpace.RANGE_LIMITED -> 1
+                        else -> 0
+                    }
+                }
+            }
+
             enqueuePackedPlanes(
                 yBufSrc = yPlane.buffer, yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
                 uBufSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
@@ -1766,7 +1828,9 @@ class CustomVideoPipeline(private val context: Context) {
                 cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = image.imageInfo.timestamp,
                 rotationDegrees = image.imageInfo.rotationDegrees,
-                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos()
+                realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos(),
+                colorMatrixMode = frameColorMatrixMode,
+                colorRangeLimited = frameColorRangeLimited
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -2000,6 +2064,54 @@ class CustomVideoPipeline(private val context: Context) {
                 )
                 if (features != null) {
                     sceneCallback(features)
+                }
+            }
+        }
+
+        // Throttled ~10 Hz (100 ms) zero-allocation spatial scene analysis powering adaptive
+        // local shadow recovery (preview + encoded MP4) and intelligent multi-region AE metering.
+        if (adaptiveShadowEnabled) {
+            val nowMs = SystemClock.uptimeMillis()
+            if (adaptiveShadowController.shouldSample(nowMs)) {
+                val grid = spatialSceneAnalyzer.extractFromPackedYBuffer(
+                    yBuf = slot.yBuf,
+                    width = cropW,
+                    height = cropH,
+                    rotationDegrees = previewOutputRotationDegrees,
+                    mirrorHorizontal = activeMirrorPreview,
+                    colorRangeLimited = colorRangeLimited == 1
+                )
+                if (grid != null) {
+                    val updated = adaptiveShadowController.update(
+                        grid = grid,
+                        nowMs = nowMs,
+                        hardwareHdrActive = hardwareHdrActiveForShadow
+                    )
+                    val regionsCb = onAutoMeteringRegionsChanged
+                    val maxRegions = maxAeRegionsForAutoMetering
+                    if (regionsCb != null && maxRegions > 0) {
+                        val planned = multiRegionAePlanner.planIfChanged(
+                            grid = grid,
+                            maxAeRegions = maxRegions,
+                            nowMs = nowMs
+                        )
+                        if (planned != null) {
+                            regionsCb(planned)
+                        }
+                    }
+                    if (updated.isActive && (lastAutoShadowLogMs == 0L || nowMs - lastAutoShadowLogMs >= 3_000L)) {
+                        lastAutoShadowLogMs = nowMs
+                        Log.i(
+                            tag,
+                            "[AUTO_SHADOW] recovery=${"%.2f".format(Locale.US, updated.shadowRecovery)} " +
+                                "hiGuard=${"%.2f".format(Locale.US, updated.highlightGuard)} " +
+                                "noiseGuard=${"%.2f".format(Locale.US, updated.noiseGuard)} " +
+                                "skyGap=${"%.2f".format(Locale.US, grid.skyShadowGap)} " +
+                                "subj=${"%.2f".format(Locale.US, grid.subjectMeanLuma)} " +
+                                "upper=${"%.2f".format(Locale.US, grid.upperMeanLuma)} " +
+                                "skyShadow=${grid.isOutdoorSkyShadow} indoorLow=${grid.isIndoorLowLight}"
+                        )
+                    }
                 }
             }
         }
@@ -2405,6 +2517,13 @@ class CustomVideoPipeline(private val context: Context) {
             saturationLoc = bEditSaturationUniform,
             warmthLoc = bEditWarmthUniform
         )
+        uploadAdaptiveShadowUniforms(
+            recoveryLoc = bAutoShadowRecoveryUniform,
+            ceilingLoc = bAutoShadowCeilingUniform,
+            highlightGuardLoc = bAutoHighlightGuardUniform,
+            noiseGuardLoc = bAutoShadowNoiseGuardUniform,
+            localMixLoc = bAutoLocalContrastMixUniform
+        )
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("pass2_blit")
     }
@@ -2473,6 +2592,13 @@ class CustomVideoPipeline(private val context: Context) {
             saturationLoc = fEditSaturationUniform,
             warmthLoc = fEditWarmthUniform
         )
+        uploadAdaptiveShadowUniforms(
+            recoveryLoc = fAutoShadowRecoveryUniform,
+            ceilingLoc = fAutoShadowCeilingUniform,
+            highlightGuardLoc = fAutoHighlightGuardUniform,
+            noiseGuardLoc = fAutoShadowNoiseGuardUniform,
+            localMixLoc = fAutoLocalContrastMixUniform
+        )
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("fused_yuv_pass")
@@ -2508,6 +2634,21 @@ class CustomVideoPipeline(private val context: Context) {
         if (noiseReductionLoc >= 0) GLES20.glUniform1f(noiseReductionLoc, edit.noiseReduction.coerceIn(0f, 1f))
         if (saturationLoc >= 0) GLES20.glUniform1f(saturationLoc, edit.saturation)
         if (warmthLoc >= 0) GLES20.glUniform1f(warmthLoc, edit.warmth)
+    }
+
+    private fun uploadAdaptiveShadowUniforms(
+        recoveryLoc: Int,
+        ceilingLoc: Int,
+        highlightGuardLoc: Int,
+        noiseGuardLoc: Int,
+        localMixLoc: Int
+    ) {
+        val p = if (adaptiveShadowEnabled) adaptiveShadowController.currentParams else AdaptiveShadowToneParams.NEUTRAL
+        if (recoveryLoc >= 0) GLES20.glUniform1f(recoveryLoc, p.shadowRecovery)
+        if (ceilingLoc >= 0) GLES20.glUniform1f(ceilingLoc, p.shadowCeiling)
+        if (highlightGuardLoc >= 0) GLES20.glUniform1f(highlightGuardLoc, p.highlightGuard)
+        if (noiseGuardLoc >= 0) GLES20.glUniform1f(noiseGuardLoc, p.noiseGuard)
+        if (localMixLoc >= 0) GLES20.glUniform1f(localMixLoc, p.localContrastMix)
     }
 
     private fun renderAndEncodeFrame(
@@ -3636,6 +3777,11 @@ class CustomVideoPipeline(private val context: Context) {
         bEditNoiseReductionUniform = GLES20.glGetUniformLocation(blitProgram, "uEditNoiseReduction")
         bEditSaturationUniform = GLES20.glGetUniformLocation(blitProgram, "uEditSaturation")
         bEditWarmthUniform = GLES20.glGetUniformLocation(blitProgram, "uEditWarmth")
+        bAutoShadowRecoveryUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowRecovery")
+        bAutoShadowCeilingUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowCeiling")
+        bAutoHighlightGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoHighlightGuard")
+        bAutoShadowNoiseGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowNoiseGuard")
+        bAutoLocalContrastMixUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoLocalContrastMix")
 
         fusedProgram = buildProgram(YUV_FUSED_VERTEX_SHADER, YUV_FUSED_FRAGMENT_SHADER)
         fPosLoc = GLES20.glGetAttribLocation(fusedProgram, "aPosition")
@@ -3676,6 +3822,11 @@ class CustomVideoPipeline(private val context: Context) {
         fEditNoiseReductionUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditNoiseReduction")
         fEditSaturationUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditSaturation")
         fEditWarmthUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditWarmth")
+        fAutoShadowRecoveryUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowRecovery")
+        fAutoShadowCeilingUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowCeiling")
+        fAutoHighlightGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoHighlightGuard")
+        fAutoShadowNoiseGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowNoiseGuard")
+        fAutoLocalContrastMixUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoLocalContrastMix")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val extraTexIds = IntArray(3)
@@ -4329,6 +4480,63 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
+        // Shared GLSL ES 1.00 adaptive local shadow recovery & highlight shoulder guard.
+        // Zero-cost skip when balanced (uAutoShadowRecovery <= 0.004 && uAutoHighlightGuard <= 0.004).
+        // Mirrors AdaptiveShadowToneParams.applyToRgb exactly so live preview and encoded MP4 match.
+        private const val GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS = """
+            uniform float uAutoShadowRecovery;
+            uniform float uAutoShadowCeiling;
+            uniform float uAutoHighlightGuard;
+            uniform float uAutoShadowNoiseGuard;
+            uniform float uAutoLocalContrastMix;
+
+            vec3 applyAdaptiveLocalShadowRecovery(vec3 rgb, float localLumaAvg) {
+                float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                if (luma <= 0.0001) return rgb;
+                float safeLocal = clamp(localLumaAvg, 0.0, 1.0);
+                float mixAmt = clamp(uAutoLocalContrastMix, 0.0, 0.9);
+                float effectiveLuma = mix(luma, safeLocal, mixAmt);
+                float targetLuma = luma;
+
+                if (uAutoShadowRecovery > 0.004) {
+                    float ceilL = clamp(uAutoShadowCeiling, 0.32, 0.56);
+                    float localMask = 1.0 - smoothstep(ceilL * 0.26, ceilL, effectiveLuma);
+                    float pixelGuard = 1.0 - smoothstep(ceilL * 0.78, ceilL + 0.14, luma);
+                    float ng = clamp(uAutoShadowNoiseGuard, 0.0, 1.0);
+                    float floorStart = 0.004 + ng * 0.020;
+                    float floorEnd = 0.032 + ng * 0.085;
+                    float noiseFloorGate = smoothstep(floorStart, floorEnd, luma);
+                    float floorBlend = 1.0 - ng * 0.58;
+                    float effectiveFloor = mix(floorBlend, 1.0, noiseFloorGate);
+
+                    float mask = localMask * pixelGuard * effectiveFloor;
+                    float darkDeficit = max(ceilL - luma, 0.0) / ceilL;
+                    float liftShape = darkDeficit * (1.0 - darkDeficit * 0.28);
+                    float gainLimit = uAutoShadowRecovery * (1.0 - ng * 0.34);
+                    float localDetail = (luma - safeLocal) * (0.14 * uAutoShadowRecovery * (1.0 - ng * 0.65));
+                    float lift = (luma * 0.42 + 0.055) * liftShape * gainLimit * 2.15;
+                    targetLuma = clamp(luma + lift * mask + localDetail * mask, 0.0, 1.0);
+                }
+
+                if (uAutoHighlightGuard > 0.004 && targetLuma > 0.84) {
+                    float hiT = clamp((targetLuma - 0.84) / 0.16, 0.0, 1.0);
+                    float compressed = hiT * hiT * uAutoHighlightGuard * 0.42;
+                    targetLuma = clamp(targetLuma - compressed * 0.16, 0.0, 1.0);
+                }
+
+                float ratio = clamp(targetLuma / luma, 0.4, 3.2);
+                vec3 outRgb = clamp(rgb * ratio, 0.0, 1.0);
+
+                // Subtle noise-aware chroma suppression strictly in deeply lifted high-ISO shadows.
+                if (uAutoShadowNoiseGuard > 0.15 && uAutoShadowRecovery > 0.05 && luma < 0.14) {
+                    float chMask = (1.0 - smoothstep(0.03, 0.14, luma)) *
+                        uAutoShadowNoiseGuard * uAutoShadowRecovery * 0.45;
+                    outRgb = mix(outRgb, vec3(targetLuma), clamp(chMask, 0.0, 0.45));
+                }
+                return outRgb;
+            }
+        """
+
         // Single-pass GPU YUV -> Log -> 3D LUT shader
         private const val YUV_FUSED_FRAGMENT_SHADER = """
             precision highp float;
@@ -4353,7 +4561,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uLutInvSize;
             uniform float uLutInvAtlasW;
             varying vec2 vYuvCoord;
-        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + """
+        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -4517,6 +4725,23 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
+                if (uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004) {
+                    vec2 locStep = vec2(12.0) / max(uFrameSize, vec2(1.0));
+                    vec2 locMin = vec2(0.001);
+                    vec2 locMax = vec2(0.999);
+                    float lyC = (uColorRangeLimited == 1)
+                        ? clamp((rawYuv.x - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
+                        : rawYuv.x;
+                    float ly0 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, locStep.y), locMin, locMax)).r;
+                    float ly1 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, locStep.y), locMin, locMax)).r;
+                    float ly2 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, -locStep.y), locMin, locMax)).r;
+                    float ly3 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, -locStep.y), locMin, locMax)).r;
+                    float lyAvgRaw = (lyC * 1.4 + ly0 + ly1 + ly2 + ly3) / 5.4;
+                    float lyAvg = (uColorRangeLimited == 1)
+                        ? clamp((lyAvgRaw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
+                        : lyAvgRaw;
+                    workRgb = applyAdaptiveLocalShadowRecovery(workRgb, lyAvg);
+                }
                 if (uEditEnabled > 0.5) {
                     workRgb = applyVideoEdit(workRgb);
                 }
@@ -4823,7 +5048,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uFrameSize;
             uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
-        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + """
+        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -5096,6 +5321,19 @@ class CustomVideoPipeline(private val context: Context) {
                         workRgb = clamp(workRgb + vec3(sharpL - cL), 0.0, 1.0);
                     }
                     workRgb = applyVideoEdit(workRgb);
+                }
+                if (uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004) {
+                    vec2 locStepB = uTexelSize * 12.0;
+                    vec2 locMinB = vec2(0.001);
+                    vec2 locMaxB = vec2(0.999);
+                    vec3 lW = vec3(0.2126, 0.7152, 0.0722);
+                    float blC = dot(workRgb, lW);
+                    float bl0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(locStepB.x, locStepB.y), locMinB, locMaxB)).rgb, lW);
+                    float bl1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-locStepB.x, locStepB.y), locMinB, locMaxB)).rgb, lW);
+                    float bl2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(locStepB.x, -locStepB.y), locMinB, locMaxB)).rgb, lW);
+                    float bl3 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-locStepB.x, -locStepB.y), locMinB, locMaxB)).rgb, lW);
+                    float blAvg = (blC * 1.4 + bl0 + bl1 + bl2 + bl3) / 5.4;
+                    workRgb = applyAdaptiveLocalShadowRecovery(workRgb, blAvg);
                 }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);

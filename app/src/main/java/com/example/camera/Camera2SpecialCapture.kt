@@ -411,9 +411,10 @@ class Camera2SpecialCapture(private val context: Context) {
             targetFps = targetFps
         )
         ccMode?.let { builder.set(CaptureRequest.COLOR_CORRECTION_MODE, it) }
-        val tonemapMode = AeFpsRangeSelector.chooseBestVideoTonemapMode(
-            chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
-            targetFps = targetFps
+        val tonemapMode = Camera2HdrDynamicRangeHelper.chooseDynamicRangeTonemapMode(
+            availableModes = chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
+            targetFps = targetFps,
+            hdrEnabled = nativeYuvHdrEnabled
         )
         tonemapMode?.let { builder.set(CaptureRequest.TONEMAP_MODE, it) }
         val shadingMode = AeFpsRangeSelector.chooseBestVideoShadingMode(
@@ -421,6 +422,26 @@ class Camera2SpecialCapture(private val context: Context) {
             targetFps = targetFps
         )
         shadingMode?.let { builder.set(CaptureRequest.SHADING_MODE, it) }
+        if (logMismatch) {
+            val sceneModes = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+            val safeSceneHdr = nativeYuvHdrEnabled && Camera2HdrDynamicRangeHelper.canSafelyUseSceneModeHdr(
+                availableSceneModes = sceneModes,
+                useSceneModeHdrConstant = CaptureRequest.CONTROL_SCENE_MODE_HDR,
+                eisPlusOrStabilizationActive = nativeYuvVideoStabilizationEnabled || nativeYuvEisPlusActive,
+                multiRegionAeActive = lastAutoAeRegions != null || lastNativeAeRegion != null
+            )
+            val hasHlg10 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                chars?.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                    ?.supportedProfiles
+                    ?.contains(android.hardware.camera2.params.DynamicRangeProfiles.HLG10) == true
+            } else false
+            Log.i(
+                yuvTag,
+                "[HDR_DR] lens=${lens.identityKey} hdrPref=$nativeYuvHdrEnabled " +
+                    "hlg10Supported=${Camera2HdrDynamicRangeHelper.supportsHardwareHlg10(hasHlg10, Build.VERSION.SDK_INT)} " +
+                    "sceneHdrSafe=$safeSceneHdr tonemapMode=$tonemapMode"
+            )
+        }
 
         if (logMismatch) {
             val isExactFixed = chosenRange.lower == targetFps && chosenRange.upper == targetFps
@@ -476,6 +497,8 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvStandbyFirstFrameReceived: Boolean = false
     private var lastNativeAfRegion: android.hardware.camera2.params.MeteringRectangle? = null
     private var lastNativeAeRegion: android.hardware.camera2.params.MeteringRectangle? = null
+    private var lastAutoAeRegions: Array<android.hardware.camera2.params.MeteringRectangle>? = null
+    @Volatile private var nativeYuvHdrEnabled: Boolean = true
     private var lastNativeDisplayRotationDegrees: Int = 0
     private var yuvFirstFrameNotified: Boolean = false
     // Preserve the exact session request topology when applying live zoom/EV/torch updates.
@@ -586,6 +609,17 @@ class Camera2SpecialCapture(private val context: Context) {
             if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
             if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L)) {
                 recordFrameTiming(resultTs, resultExpNs, resultSkewNs)
+            }
+            if (useRecordTemplate) {
+                val resultIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                val resultAeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
+                if (resultIso > 0 || resultExpNs > 0L) {
+                    activeYuvPipeline?.updateSensorExposureMetadata(
+                        iso = resultIso,
+                        exposureTimeNs = resultExpNs,
+                        aeState = resultAeState
+                    )
+                }
             }
             if (useRecordTemplate) {
                 val eisPlusNow = eisPlusActiveProvider()
@@ -768,6 +802,9 @@ class Camera2SpecialCapture(private val context: Context) {
                 activeYuvRotHint = yuvPrimaryRotHint
                 lastNativeAfRegion = null
                 lastNativeAeRegion = null
+                lastAutoAeRegions = null
+                activeYuvPipeline?.maxAeRegionsForAutoMetering =
+                    getCharacteristicsForLens(primary)?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
                 true
             }
             standby != null && lens.identityKey == standby.identityKey &&
@@ -782,6 +819,9 @@ class Camera2SpecialCapture(private val context: Context) {
                 activeYuvRotHint = yuvStandbyRotHint
                 lastNativeAfRegion = null
                 lastNativeAeRegion = null
+                lastAutoAeRegions = null
+                activeYuvPipeline?.maxAeRegionsForAutoMetering =
+                    getCharacteristicsForLens(standby)?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
                 true
             }
             else -> false
@@ -1433,6 +1473,7 @@ class Camera2SpecialCapture(private val context: Context) {
             if (yuvActiveDevice !== device || yuvSession !== session) return false
             lastNativeAfRegion = afRegion
             lastNativeAeRegion = aeRegion
+            lastAutoAeRegions = null
         }
 
         return runCatching {
@@ -1513,6 +1554,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val effectiveEisPlusActive: Boolean
         val afRegion: android.hardware.camera2.params.MeteringRectangle?
         val aeRegion: android.hardware.camera2.params.MeteringRectangle?
+        val autoAeRegions: Array<android.hardware.camera2.params.MeteringRectangle>?
         val isHighRes: Boolean
         synchronized(sessionLock) {
             val selectedStandby = yuvStandbyLens != null &&
@@ -1553,6 +1595,7 @@ class Camera2SpecialCapture(private val context: Context) {
             lastNativeZoomRatio = zoomRatio
             afRegion = lastNativeAfRegion
             aeRegion = lastNativeAeRegion
+            autoAeRegions = lastAutoAeRegions
         }
         return runCatching {
             val req = createCaptureRequestForLens(
@@ -1572,7 +1615,11 @@ class Camera2SpecialCapture(private val context: Context) {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
                 afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
-                aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+                when {
+                    aeRegion != null -> set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(aeRegion))
+                    autoAeRegions != null && autoAeRegions.isNotEmpty() ->
+                        set(CaptureRequest.CONTROL_AE_REGIONS, autoAeRegions)
+                }
                 if (useRecordTemplate) {
                     applyVideoRecordRequestOptions(this, lens, fps, isHighRes = isHighRes, logMismatch = false)
                 }
@@ -1622,6 +1669,86 @@ class Camera2SpecialCapture(private val context: Context) {
             lastNativeEvIndex to lastNativeTorchOn
         }
         return applyNativeControls(controls.first, controls.second, zoomRatio)
+    }
+
+    /** Updates the user's HDR video preference for safe Camera2 dynamic-range tonemap selection. */
+    fun setNativeVideoHdrEnabled(enabled: Boolean) {
+        nativeYuvHdrEnabled = enabled
+    }
+
+    /** Maximum hardware AE metering regions supported by the currently active native lens. */
+    fun getActiveMaxAeRegions(): Int {
+        val lens = synchronized(sessionLock) {
+            val standbyActive = yuvStandbyLens != null && activeYuvInputIdentity == yuvStandbyLens?.identityKey
+            if (standbyActive) yuvStandbyLens else yuvLens
+        } ?: return 0
+        return getCharacteristicsForLens(lens)?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+    }
+
+    /**
+     * Applies intelligent multi-region AE metering onto the active repeating video request
+     * ONLY when no manual tap-to-focus/AE region is active. Passing an empty list restores
+     * the Camera2 HAL's default metering cleanly.
+     */
+    fun applyAutoAeMeteringRegions(regions: List<NormalizedMeteringRegion>): Boolean {
+        val lens: DetectedLensInfo
+        val zoomRatio: Float
+        val evIdx: Int
+        val torchOn: Boolean
+        synchronized(sessionLock) {
+            if (yuvActiveDevice == null || yuvSession == null || !nativeYuvUseRecordTemplate) return false
+            // Never override an explicit user tap-to-focus / tap-to-meter region.
+            if (lastNativeAeRegion != null || lastNativeAfRegion != null) return false
+            val standbyActive = yuvStandbyLens != null && activeYuvInputIdentity == yuvStandbyLens?.identityKey
+            lens = (if (standbyActive) yuvStandbyLens else yuvLens) ?: return false
+            zoomRatio = lastNativeZoomRatio
+            evIdx = lastNativeEvIndex
+            torchOn = lastNativeTorchOn
+        }
+
+        val chars = getCharacteristicsForLens(lens) ?: return false
+        val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        if (maxAeRegions <= 0) return false
+
+        val converted: Array<android.hardware.camera2.params.MeteringRectangle>? = if (regions.isEmpty()) {
+            null
+        } else {
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return false
+            val zoom = zoomRatio.takeIf { it.isFinite() && it > 1f } ?: 1f
+            val cropW = (activeArray.width() / zoom).toInt().coerceAtLeast(1)
+            val cropH = (activeArray.height() / zoom).toInt().coerceAtLeast(1)
+            val cropL = (activeArray.centerX() - cropW / 2).coerceAtLeast(activeArray.left)
+            val cropT = (activeArray.centerY() - cropH / 2).coerceAtLeast(activeArray.top)
+            val cropR = (cropL + cropW).coerceAtMost(activeArray.right)
+            val cropB = (cropT + cropH).coerceAtMost(activeArray.bottom)
+            val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val isFront = lens.isFront
+
+            regions.take(maxAeRegions).mapNotNull { nr ->
+                val p0 = MultiRegionAeMeteringPlanner.mapUprightToSensor(nr.left, nr.top, sensorOrient, isFront)
+                val p1 = MultiRegionAeMeteringPlanner.mapUprightToSensor(nr.right, nr.bottom, sensorOrient, isFront)
+                val minX = minOf(p0.first, p1.first).coerceIn(0f, 1f)
+                val maxX = maxOf(p0.first, p1.first).coerceIn(0f, 1f)
+                val minY = minOf(p0.second, p1.second).coerceIn(0f, 1f)
+                val maxY = maxOf(p0.second, p1.second).coerceIn(0f, 1f)
+                val rl = (cropL + minX * (cropR - cropL)).toInt().coerceIn(cropL, (cropR - 2).coerceAtLeast(cropL))
+                val rt = (cropT + minY * (cropB - cropT)).toInt().coerceIn(cropT, (cropB - 2).coerceAtLeast(cropT))
+                val rr = (cropL + maxX * (cropR - cropL)).toInt().coerceIn(rl + 1, cropR)
+                val rb = (cropT + maxY * (cropB - cropT)).toInt().coerceIn(rt + 1, cropB)
+                val weight = nr.weight.coerceIn(
+                    android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MIN,
+                    android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+                )
+                if (rr - rl < 2 || rb - rt < 2) null
+                else android.hardware.camera2.params.MeteringRectangle(Rect(rl, rt, rr, rb), weight)
+            }.takeIf { it.isNotEmpty() }?.toTypedArray()
+        }
+
+        synchronized(sessionLock) {
+            if (lastNativeAeRegion != null || lastNativeAfRegion != null) return false
+            lastAutoAeRegions = converted
+        }
+        return applyNativeControls(evIdx, torchOn, zoomRatio)
     }
 
     /**
@@ -2035,6 +2162,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     repeatingCallback,
                     handler
                 )
+                activeYuvPipeline?.maxAeRegionsForAutoMetering =
+                    getCharacteristicsForLens(lens)?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
                 onStarted()
             } catch (t: Throwable) {
                 lastNativeSessionFailureDetails = buildString {
@@ -2125,6 +2254,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvStandbyRotHint = 0
             lastNativeAfRegion = null
             lastNativeAeRegion = null
+            lastAutoAeRegions = null
             yuvFirstFrameNotified = false
             nativeYuvIncludeYuvInRepeatingRequest = true
             nativeYuvUseRecordTemplate = true
