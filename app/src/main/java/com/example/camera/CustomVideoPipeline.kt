@@ -4692,7 +4692,8 @@ class CustomVideoPipeline(private val context: Context) {
             ) {
                 float s = clamp(sharpness, 0.0, 1.0);
                 float rawDetail = centerLuma - avgLuma;
-                float coring = 0.008 * rangeScale * (1.0 - 0.55 * clamp(noiseReduction, 0.0, 1.0));
+                // Fixed clean coring gate keeps Sharpening strictly independent of Noise Reduction.
+                float coring = 0.008 * rangeScale;
                 float gate = smoothstep(coring * 0.4, coring * 2.2, abs(rawDetail));
                 float sharpened = centerLuma + rawDetail * gate * (s * 3.0);
                 float haloMargin = (0.035 + s * 0.065) * rangeScale;
@@ -4791,33 +4792,18 @@ class CustomVideoPipeline(private val context: Context) {
 
                 // Shadow contrast strictly masked to shadows [0.0, 0.50] so midtones and highlights
                 // (>= 0.50) remain bit-exact untouched.
+                // Pure tonal S-curve ONLY — strictly independent of Texture Enhancement, Sharpening,
+                // and Noise Reduction (no hidden chroma desaturation or local unsharp boost).
                 // - Negative shadow contrast applies the S-curve per RGB channel (identical to normal
-                //   Contrast, avoiding 2x-3.4x chroma explosion / oversaturation), suppresses deep-shadow
-                //   colored noise, and restores noise-gated local texture without amplifying flat grain.
+                //   Contrast, avoiding luma-ratio chroma blow-up / oversaturation).
                 // - Positive shadow contrast keeps luminance-preserving chroma scaling.
                 float toneLuma = clamp(videoEditLuma(c), 0.0, 1.0);
                 if (abs(uEditShadowContrast) > 0.0001) {
                     float shadowContrastMask = 1.0 - smoothstep(0.20, 0.50, toneLuma);
                     if (shadowContrastMask > 0.0001) {
                         if (uEditShadowContrast < 0.0) {
-                            float origToneLuma = toneLuma;
                             vec3 curvedRgb = applyCameraProContrastSCurve(c, uEditShadowContrast);
                             c = mix(c, curvedRgb, shadowContrastMask);
-
-                            float negAmt = clamp(-uEditShadowContrast, 0.0, 1.0);
-                            float afterLuma = clamp(videoEditLuma(c), 0.0, 1.0);
-                            float chromaNoiseMask = (1.0 - smoothstep(0.02, 0.22, origToneLuma)) *
-                                shadowContrastMask * negAmt * 0.58;
-                            c = mix(c, vec3(afterLuma), chromaNoiseMask);
-
-                            if (localLumaAvg >= 0.0) {
-                                float safeLocal = clamp(localLumaAvg, 0.0, 1.0);
-                                float rawDetail = clamp(inputSourceLuma - safeLocal, -0.15, 0.15);
-                                float floorGate = smoothstep(0.035, 0.14, origToneLuma);
-                                float coring = smoothstep(0.008, 0.035, abs(rawDetail));
-                                float texBoost = rawDetail * coring * floorGate * shadowContrastMask * negAmt * 0.95;
-                                c = clamp(c + vec3(texBoost), 0.0, 1.0);
-                            }
                         } else {
                             float contrastedShadow = applyCameraProContrastSCurve(
                                 vec3(toneLuma),
@@ -5010,9 +4996,9 @@ class CustomVideoPipeline(private val context: Context) {
                         float nr = clamp(uEditNoiseReduction, 0.0, 1.0);
                         vec2 nrStep = yTexel * (1.0 + nr * 1.25);
                         vec2 nrDiag = nrStep * 0.92;
-                        float sigL = (0.022 + nr * 0.135) * rangeScale;
+                        float sigL = (0.015 + nr * 0.115) * rangeScale;
                         float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
-                        float nrStrength = clamp(0.18 + nr * 0.82, 0.0, 1.0);
+                        float nrStrength = clamp(nr * 0.96, 0.0, 0.96);
 
                         float cY = rawYuv.x;
                         vec2 nUv0 = clamp(sampleCoord + vec2(nrStep.x, 0.0), uvMin, uvMax);
@@ -5051,11 +5037,11 @@ class CustomVideoPipeline(private val context: Context) {
                         vec2 cUv = rawYuv.yz;
                         vec2 chStep = yTexel * (2.2 + nr * 2.8);
                         vec2 chDiag = chStep * 0.85;
-                        float sigCL = (0.028 + nr * 0.11) * rangeScale;
-                        float sigCC = (0.032 + nr * 0.14) * rangeScale;
+                        float sigCL = (0.022 + nr * 0.095) * rangeScale;
+                        float sigCC = (0.024 + nr * 0.11) * rangeScale;
                         float negInv2CL = -0.5 / max(sigCL * sigCL, 0.00001);
                         float negInv2CC = -0.5 / max(sigCC * sigCC, 0.00001);
-                        float chStrength = clamp(0.28 + nr * 0.72, 0.0, 1.0);
+                        float chStrength = clamp(nr * 0.90, 0.0, 0.90);
 
                         vec3 s0 = sampleYuvRawF(clamp(sampleCoord + vec2(chStep.x, 0.0), uvMin, uvMax));
                         vec3 s1 = sampleYuvRawF(clamp(sampleCoord - vec2(chStep.x, 0.0), uvMin, uvMax));
@@ -5105,7 +5091,7 @@ class CustomVideoPipeline(private val context: Context) {
                 vec3 workRgb = yuvToRgbF(rawYuv);
                 float sharedLocalLuma = -1.0;
                 bool needAutoLocal = uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004;
-                bool needEditLocal = uEditEnabled > 0.5 && (uEditHighlights < -0.005 || uEditShadowContrast < -0.005);
+                bool needEditLocal = uEditEnabled > 0.5 && uEditHighlights < -0.005;
                 if (needAutoLocal || needEditLocal) {
                     vec2 locStep = vec2(12.0) / max(uFrameSize, vec2(1.0));
                     vec2 locMin = vec2(0.001);
@@ -5633,12 +5619,12 @@ class CustomVideoPipeline(private val context: Context) {
                         float nr = clamp(uEditNoiseReduction, 0.0, 1.0);
                         vec2 nrStep = uTexelSize * (1.0 + nr * 1.25);
                         vec2 nrDiag = nrStep * 0.92;
-                        float sigL = 0.022 + nr * 0.135;
-                        float sigC = 0.032 + nr * 0.14;
+                        float sigL = 0.015 + nr * 0.115;
+                        float sigC = 0.024 + nr * 0.11;
                         float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
                         float negInv2C = -0.5 / max(sigC * sigC, 0.00001);
-                        float lumaStrength = clamp(0.18 + nr * 0.82, 0.0, 1.0);
-                        float chromaStrength = clamp(0.28 + nr * 0.72, 0.0, 1.0);
+                        float lumaStrength = clamp(nr * 0.96, 0.0, 0.96);
+                        float chromaStrength = clamp(nr * 0.90, 0.0, 0.90);
 
                         float cL = dot(workRgb, lumaWB);
                         vec3 cCh = workRgb - vec3(cL);
@@ -5709,7 +5695,7 @@ class CustomVideoPipeline(private val context: Context) {
                         workRgb = clamp(workRgb + vec3(sharpL - cL), 0.0, 1.0);
                     }
                     float blitLocalLuma = -1.0;
-                    if (uEditHighlights < -0.005 || uEditShadowContrast < -0.005) {
+                    if (uEditHighlights < -0.005) {
                         vec2 eStepB = uTexelSize * 12.0;
                         vec2 eMinB = vec2(0.001);
                         vec2 eMaxB = vec2(0.999);

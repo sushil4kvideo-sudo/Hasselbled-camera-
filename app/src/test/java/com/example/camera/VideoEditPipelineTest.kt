@@ -175,12 +175,12 @@ class VideoEditPipelineTest {
     }
 
     @Test
-    fun shadowContrastNegative_preventsOversaturationDampsColorNoiseAndPreservesTexture() {
+    fun shadowContrastNegative_isPureToneCurveWithZeroHiddenNrOrTextureBoost() {
         val softSh = VideoEditParams(shadowContrast = -0.8f)
         val softNorm = VideoEditParams(contrast = -0.8f)
 
-        // Dark green pixel: old luma-scaling blew chroma spread up proportionally to luma (~2x-3x);
-        // per-channel S-curve + chroma-noise guard lowers relative saturation and stays cleaner than normal Contrast.
+        // Dark green pixel: per-channel S-curve naturally lowers relative saturation
+        // and avoids the old luma-ratio chroma blow-up, matching normal Contrast in deep shadows.
         val r = 0.05f; val g = 0.12f; val b = 0.04f
         val shOut = VideoEditParams.applyToRgb(r, g, b, softSh)
         val normOut = VideoEditParams.applyToRgb(r, g, b, softNorm)
@@ -200,33 +200,68 @@ class VideoEditPipelineTest {
             "Negative shadow contrast must avoid old luma-ratio chroma blow-up ($shSpread vs old $oldRatioSpread)",
             shSpread < oldRatioSpread * 0.85f
         )
-        assertTrue(
-            "Negative shadow contrast must stay cleaner than normal Contrast ($shSpread vs norm $normSpread)",
-            shSpread <= normSpread
+        assertEquals(
+            "Negative shadow contrast must match pure S-curve contrast in deep shadows with no hidden chroma NR",
+            normSpread,
+            shSpread,
+            1e-4f
         )
 
-        // Deep noisy color speckle gets damped below its raw input spread (0.060) instead of turning neon.
-        val speckle = VideoEditParams.applyToRgb(0.06f, 0.03f, 0.09f, VideoEditParams(shadowContrast = -1.0f))
+        // Deep shadow color pixel must NOT get wiped by hidden chroma-noise desaturation.
+        val speckleSh = VideoEditParams.applyToRgb(0.06f, 0.03f, 0.09f, VideoEditParams(shadowContrast = -1.0f))
         val speckleNorm = VideoEditParams.applyToRgb(0.06f, 0.03f, 0.09f, VideoEditParams(contrast = -1.0f))
-        val speckleSpread = speckle[2] - speckle[1]
+        for (ch in 0..2) {
+            assertEquals(
+                "Channel $ch at shadowContrast=-1.0 must match pure S-curve contrast=-1.0 (no hidden NR)",
+                speckleNorm[ch],
+                speckleSh[ch],
+                1e-4f
+            )
+        }
+
+        // Changing localLumaAvg must have ZERO effect for shadowContrast at min, default, and max
+        // across dark, mid, and bright luminance levels (proves zero hidden texture enhancement).
+        val scLevels = listOf(-1.0f, -0.5f, 0.0f, 0.5f, 1.0f)
+        val baseLumas = listOf(0.04f, 0.12f, 0.25f, 0.50f, 0.82f)
+        for (sc in scLevels) {
+            val params = VideoEditParams(shadowContrast = sc)
+            for (l in baseLumas) {
+                val flatLocal = VideoEditParams.applyToRgb(l, l, l, params, localLumaAvg = l)
+                val edgeLocal = VideoEditParams.applyToRgb(l, l, l, params, localLumaAvg = (l - 0.08f).coerceAtLeast(0f))
+                val darkLocal = VideoEditParams.applyToRgb(l, l, l, params, localLumaAvg = (l + 0.08f).coerceAtMost(1f))
+                for (ch in 0..2) {
+                    assertEquals("shadowContrast=$sc l=$l ch=$ch must ignore localLumaAvg (edge)", flatLocal[ch], edgeLocal[ch], 0f)
+                    assertEquals("shadowContrast=$sc l=$l ch=$ch must ignore localLumaAvg (dark)", flatLocal[ch], darkLocal[ch], 0f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sharpeningAndNoiseReduction_areStrictlyIndependentAndRampSmoothlyFromZero() {
+        // Sharpening output must be identical regardless of noiseReduction (0.0, 0.5, 1.0).
+        val center = 0.60f
+        val neighbors = floatArrayOf(0.45f, 0.45f, 0.55f, 0.55f, 0.46f, 0.54f, 0.47f, 0.53f)
+        val sharpNoNr = VideoEditParams.computeAntiHaloSharpenedLuma(center, neighbors, sharpness = 0.65f, noiseReduction = 0.0f)
+        val sharpMidNr = VideoEditParams.computeAntiHaloSharpenedLuma(center, neighbors, sharpness = 0.65f, noiseReduction = 0.5f)
+        val sharpMaxNr = VideoEditParams.computeAntiHaloSharpenedLuma(center, neighbors, sharpness = 0.65f, noiseReduction = 1.0f)
+        assertEquals("Sharpening must not vary with NR=0.5", sharpNoNr, sharpMidNr, 0f)
+        assertEquals("Sharpening must not vary with NR=1.0", sharpNoNr, sharpMaxNr, 0f)
+
+        // Low NR values must ramp smoothly from 0 with NO abrupt waxy floor jump.
+        val noisyCenter = 0.50f
+        val flatNeighbors = FloatArray(8) { 0.45f }
+        val lumaTinyNr = VideoEditParams.computeBilateralDenoisedLuma(noisyCenter, flatNeighbors, 0.02f)
         assertTrue(
-            "Deep shadow color noise spread should be damped below input ($speckleSpread vs 0.060)",
-            speckleSpread < 0.052f
-        )
-        assertTrue(
-            "Deep shadow color noise spread should be far lower than normal Contrast ($speckleSpread vs ${speckleNorm[2] - speckleNorm[1]})",
-            speckleSpread < (speckleNorm[2] - speckleNorm[1]) * 0.55f
+            "Tiny NR (0.02) must shift luma gently (< 0.002), got ${noisyCenter - lumaTinyNr}",
+            kotlin.math.abs(noisyCenter - lumaTinyNr) < 0.002f
         )
 
-        // Real texture edge in lifted shadows stays crisper than flat noise.
-        val edgeHi = VideoEditParams.applyToRgb(0.14f, 0.14f, 0.14f, softSh, localLumaAvg = 0.09f)[0]
-        val edgeLo = VideoEditParams.applyToRgb(0.14f, 0.14f, 0.14f, softSh, localLumaAvg = 0.14f)[0]
-        assertTrue("Real shadow edge should receive gated texture boost", edgeHi > edgeLo + 0.01f)
-
-        // Tiny sub-threshold grain (delta 0.004) must NOT be amplified.
-        val grainPx = VideoEditParams.applyToRgb(0.10f, 0.10f, 0.10f, softSh, localLumaAvg = 0.096f)[0]
-        val flatPx = VideoEditParams.applyToRgb(0.10f, 0.10f, 0.10f, softSh, localLumaAvg = 0.10f)[0]
-        assertEquals("Sub-threshold grain must be gated out", flatPx, grainPx, 0.0005f)
+        val flatLuma = FloatArray(8) { 0.50f }
+        val zeroC = FloatArray(8) { 0.0f }
+        val (uTiny, vTiny) = VideoEditParams.computeJointBilateralChroma(0.50f, 0.06f, -0.05f, flatLuma, zeroC, zeroC, 0.02f)
+        assertTrue("Tiny NR (0.02) must shift chroma gently (U delta=${kotlin.math.abs(0.06f - uTiny)})", kotlin.math.abs(0.06f - uTiny) < 0.003f)
+        assertTrue("Tiny NR (0.02) must shift chroma gently (V delta=${kotlin.math.abs(-0.05f - vTiny)})", kotlin.math.abs(-0.05f - vTiny) < 0.003f)
     }
 
     @Test
@@ -316,6 +351,22 @@ class VideoEditPipelineTest {
         assertEquals("Expected software sharpness in both fused and blit shaders", 2, sharpCalls)
         val uploadCalls = Regex("uploadVideoEditUniforms\\(").findAll(pipelineSrc).count()
         assertTrue("Expected uploadVideoEditUniforms called in both draw passes", uploadCalls >= 3)
+
+        // Ensure shadow contrast has zero hidden chroma NR, zero hidden texture boost, and zero extra local-luma fetches
+        assertFalse("chromaNoiseMask must be removed from shaders", pipelineSrc.contains("chromaNoiseMask"))
+        assertFalse("texBoost must be removed from shaders", pipelineSrc.contains("texBoost"))
+        assertFalse(
+            "uEditShadowContrast must not trigger localLumaAvg fetches",
+            pipelineSrc.contains("uEditShadowContrast < -0.005")
+        )
+        val sharpenHelperMatch = Regex("float resolveAntiHaloSharpen\\([\\s\\S]*?\\n\\s*\\}").find(pipelineSrc)
+        assertTrue("resolveAntiHaloSharpen helper must exist", sharpenHelperMatch != null)
+        assertFalse(
+            "resolveAntiHaloSharpen coring must not be coupled to noiseReduction",
+            sharpenHelperMatch!!.value.contains("clamp(noiseReduction")
+        )
+        assertFalse("NR luma strength must not jump from a 0.18 floor", pipelineSrc.contains("0.18 + nr"))
+        assertFalse("NR chroma strength must not jump from a 0.28 floor", pipelineSrc.contains("0.28 + nr"))
 
         val engineSrc = readProjectFile("app/src/main/java/com/example/camera/CameraEngine.kt")
         assertTrue(engineSrc.contains("fun updateVideoEdit(state: CameraUiState)"))

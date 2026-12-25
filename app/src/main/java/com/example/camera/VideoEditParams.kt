@@ -161,9 +161,8 @@ data class VideoEditParams(
             }
             val avg = sum / neighbors.size.toFloat()
             val rawDetail = centerLuma - avg
-            // Soft coring gate suppresses faint noise amplification in flat regions;
-            // eased down when upstream noise reduction has already cleaned the luma plane.
-            val coring = (0.008f * (1f - 0.55f * noiseReduction.coerceIn(0f, 1f)))
+            // Fixed clean coring gate keeps Sharpening strictly independent of Noise Reduction.
+            val coring = 0.008f
             val absD = abs(rawDetail)
             val gate = smoothstep(coring * 0.4f, coring * 2.2f, absD)
             val gain = s * 3.0f
@@ -187,9 +186,11 @@ data class VideoEditParams(
         ): Float {
             val nr = noiseReduction.coerceIn(0f, 1f)
             if (nr <= EPSILON || neighbors.isEmpty()) return centerLuma.coerceIn(0f, 1f)
-            val sigma = 0.022f + nr * 0.135f
+            // Proportional ramp from 0.0 with tighter sigma preserves fine shadow textures
+            // instead of jumping into waxy smoothing at low NR values.
+            val sigma = 0.015f + nr * 0.115f
             val negInvTwoSigma2 = -0.5f / (sigma * sigma)
-            val strength = (0.18f + nr * 0.82f).coerceIn(0f, 1f)
+            val strength = (nr * 0.96f).coerceIn(0f, 0.96f)
             var sum = centerLuma
             var wSum = 1f
             for (i in neighbors.indices) {
@@ -221,11 +222,11 @@ data class VideoEditParams(
         ): Pair<Float, Float> {
             val nr = noiseReduction.coerceIn(0f, 1f)
             if (nr <= EPSILON || neighborLuma.isEmpty()) return centerU to centerV
-            val sigmaL = 0.028f + nr * 0.11f
-            val sigmaC = 0.032f + nr * 0.14f
+            val sigmaL = 0.022f + nr * 0.095f
+            val sigmaC = 0.024f + nr * 0.11f
             val negInv2L = -0.5f / (sigmaL * sigmaL)
             val negInv2C = -0.5f / (sigmaC * sigmaC)
-            val strength = (0.28f + nr * 0.72f).coerceIn(0f, 1f)
+            val strength = (nr * 0.90f).coerceIn(0f, 0.90f)
             var sumU = centerU
             var sumV = centerV
             var wSum = 1f
@@ -343,44 +344,21 @@ data class VideoEditParams(
             cb = applyContrastSCurve(cb, slope)
 
             // 4. Shadow contrast strictly masked to shadows [0.0, 0.50].
-            // - Negative shadowContrast uses the EXACT SAME per-channel S-curve as normal Contrast
-            //   (prevents 2x-3.4x chroma-ratio explosion / neon oversaturation!), adds deep-shadow
-            //   chroma-noise damping, and restores noise-gated local texture when localLumaAvg is available.
-            // - Positive shadowContrast keeps luminance-preserving chroma scaling.
+            // Pure tonal S-curve only — strictly independent of Texture Enhancement, Sharpening,
+            // and Noise Reduction (no hidden chroma desaturation or local unsharp boost).
+            // Negative values apply the S-curve per RGB channel to avoid luma-ratio chroma blow-up.
             var toneLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
             if (abs(params.shadowContrast) > EPSILON) {
                 val shadowContrastMask = 1f - smoothstep(0.20f, 0.50f, toneLuma)
                 if (shadowContrastMask > 0.0001f) {
                     val shadowSlope = (1f + params.shadowContrast * 0.5f).coerceIn(0.5f, 1.5f)
                     if (params.shadowContrast < 0f) {
-                        val origToneLuma = toneLuma
                         val curvedR = applyContrastSCurve(cr, shadowSlope)
                         val curvedG = applyContrastSCurve(cg, shadowSlope)
                         val curvedB = applyContrastSCurve(cb, shadowSlope)
                         cr = mix(cr, curvedR, shadowContrastMask)
                         cg = mix(cg, curvedG, shadowContrastMask)
                         cb = mix(cb, curvedB, shadowContrastMask)
-
-                        // Deep-shadow chroma-noise guard (zero effect on neutral grey; eliminates colored grain).
-                        val negAmt = (-params.shadowContrast).coerceIn(0f, 1f)
-                        val afterLuma = luma(cr, cg, cb).coerceIn(0f, 1f)
-                        val chromaNoiseMask = (1f - smoothstep(0.02f, 0.22f, origToneLuma)) *
-                            shadowContrastMask * negAmt * 0.58f
-                        cr = mix(cr, afterLuma, chromaNoiseMask)
-                        cg = mix(cg, afterLuma, chromaNoiseMask)
-                        cb = mix(cb, afterLuma, chromaNoiseMask)
-
-                        // Noise-gated local texture preservation (keeps real shadow detail crisp without grain).
-                        if (hasLocal) {
-                            val safeLocal = localLumaAvg.coerceIn(0f, 1f)
-                            val rawDetail = (sourceLuma - safeLocal).coerceIn(-0.15f, 0.15f)
-                            val floorGate = smoothstep(0.035f, 0.14f, origToneLuma)
-                            val coring = smoothstep(0.008f, 0.035f, abs(rawDetail))
-                            val texBoost = rawDetail * coring * floorGate * shadowContrastMask * negAmt * 0.95f
-                            cr = (cr + texBoost).coerceIn(0f, 1f)
-                            cg = (cg + texBoost).coerceIn(0f, 1f)
-                            cb = (cb + texBoost).coerceIn(0f, 1f)
-                        }
                     } else {
                         val contrastedShadow = applyContrastSCurve(toneLuma, shadowSlope)
                         val adjustedLuma = mix(toneLuma, contrastedShadow, shadowContrastMask)
