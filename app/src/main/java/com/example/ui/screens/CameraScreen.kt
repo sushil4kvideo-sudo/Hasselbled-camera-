@@ -1465,7 +1465,9 @@ private fun CameraMainViewport(
             }
 
             // Final exact endpoint frame — guarantees zero rounding drift at 0.7x / 1.0x / 2.0x / 10.0x.
-            if (unifiedZoomController.generation == gen && photoSwitchInFlightGeneration != gen) {
+            if (unifiedZoomController.generation == gen &&
+                photoSwitchInFlightGeneration != gen && lensSwitchHoldGeneration != gen
+            ) {
                 val endState = viewModel.uiState.value
                 val endDescriptors = buildZoomDescriptors(endState.hardwareCaps.rearLensOptions)
                 val endActive = endDescriptors.firstOrNull { it.index == activeIdx }
