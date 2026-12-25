@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.Size
 import android.view.Surface
@@ -51,6 +52,14 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var ultraWideLastFrameTimestampNs: Long = 0L
     @Volatile
     private var activeUltraWide = false
+    @Volatile
+    private var handoffZoomRatio = 1.0f
+    @Volatile
+    private var handoffUltraWideEquivalent = 0.7f
+    private var mainPrewarmedFrameCount = 0
+    private var ultraWidePrewarmedFrameCount = 0
+    private var mainLastFrameUpdateAtMs = 0L
+    private var ultraWideLastFrameUpdateAtMs = 0L
 
     private var lensTransitionRunning = false
     private var awaitingTargetFrame = false
@@ -132,6 +141,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
         ultraWideFirstFrame = false
         mainLastFrameTimestampNs = 0L
         ultraWideLastFrameTimestampNs = 0L
+        mainPrewarmedFrameCount = 0
+        ultraWidePrewarmedFrameCount = 0
+        mainLastFrameUpdateAtMs = 0L
+        ultraWideLastFrameUpdateAtMs = 0L
         mainTextureView.visibility = VISIBLE
         ultraWideTextureView.visibility = VISIBLE
         mainTextureView.alpha = 0f
@@ -165,6 +178,13 @@ class InstantLensPreviewView @JvmOverloads constructor(
      * two-frame warm-up is retained before the 16-frame cosine blend begins; the outgoing
      * TextureView stays fully opaque underneath so the composite never dips to black.
      */
+    fun updateHandoffZoomRatio(globalZoom: Float, ultraWideEquivalent: Float) {
+        if (globalZoom.isFinite() && globalZoom > 0f) handoffZoomRatio = globalZoom
+        if (ultraWideEquivalent.isFinite() && ultraWideEquivalent in 0.1f..1.0f) {
+            handoffUltraWideEquivalent = ultraWideEquivalent
+        }
+    }
+
     private fun advanceFrameBasedHandoff(isUltraWide: Boolean, frameTimestampNs: Long) {
         if (!awaitingTargetFrame || isUltraWide != awaitingTargetIsUltraWide || frameTimestampNs <= 0L) return
         if (frameTimestampNs <= awaitingTargetTimestampNs) return
@@ -184,8 +204,18 @@ class InstantLensPreviewView @JvmOverloads constructor(
 
         frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
         val frameProgress = frameHandoffBlendCount.toFloat() / frameHandoffRequiredFrames.toFloat()
-        val desired = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * frameProgress).toFloat()))
+        val frameEased = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * frameProgress).toFloat()))
             .coerceIn(0f, 1f)
+        val zoomProgress = if (isUltraWide) {
+            ((1.0f - handoffZoomRatio) / (1.0f - handoffUltraWideEquivalent).coerceAtLeast(0.05f))
+                .coerceIn(0f, 1f)
+        } else {
+            ((handoffZoomRatio - 1.0f) / 0.20f).coerceIn(0f, 1f)
+        }
+        val acceleratedZoomProgress = 1f - (1f - zoomProgress) * (1f - zoomProgress) * (1f - zoomProgress)
+        val zoomEased = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * acceleratedZoomProgress).toFloat()))
+            .coerceIn(0f, 1f)
+        val desired = maxOf(frameEased, zoomEased)
         val progress = minOf(desired, frameHandoffPreviousProgress + maxHandoffAlphaStep)
             .coerceIn(frameHandoffPreviousProgress, 1f)
         frameHandoffPreviousProgress = progress
@@ -225,6 +255,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val source = if (previous) ultraWideTextureView else mainTextureView
         val target = if (enabled) ultraWideTextureView else mainTextureView
         val generation = ++lensTransitionGeneration
+        val preparedTargetFrameCount = if (enabled) ultraWidePrewarmedFrameCount else mainPrewarmedFrameCount
+        val preparedTargetLastFrameAtMs = if (enabled) ultraWideLastFrameUpdateAtMs else mainLastFrameUpdateAtMs
+        val hasFreshPreparedTargetFrames = preparedTargetFrameCount >= frameHandoffWarmupFrames &&
+            preparedTargetLastFrameAtMs > 0L &&
+            SystemClock.uptimeMillis() - preparedTargetLastFrameAtMs <= 120L
 
         cancelPendingHold()
         lensTransitionAnimator?.cancel()
@@ -255,9 +290,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
             target.translationZ = 0f
             target.scaleX = 1f
             target.scaleY = 1f
-            frameHandoffWarmupCount = 0
+            frameHandoffWarmupCount = if (hasFreshPreparedTargetFrames) frameHandoffWarmupFrames else 0
             frameHandoffBlendCount = 0
             frameHandoffPreviousProgress = 0f
+            if (enabled) ultraWidePrewarmedFrameCount = 0 else mainPrewarmedFrameCount = 0
             lensTransitionRunning = true
             val timeout = Runnable {
                 if (generation == lensTransitionGeneration && awaitingTargetFrame) {
@@ -393,12 +429,16 @@ class InstantLensPreviewView @JvmOverloads constructor(
                 ultraWideTexture = null
                 ultraWideFirstFrame = false
                 ultraWideLastFrameTimestampNs = 0L
+                ultraWidePrewarmedFrameCount = 0
+                ultraWideLastFrameUpdateAtMs = 0L
                 runCatching { ultraWideSurface?.release() }
                 ultraWideSurface = null
             } else {
                 mainTexture = null
                 mainFirstFrame = false
                 mainLastFrameTimestampNs = 0L
+                mainPrewarmedFrameCount = 0
+                mainLastFrameUpdateAtMs = 0L
                 runCatching { mainSurface?.release() }
                 mainSurface = null
             }
@@ -417,8 +457,22 @@ class InstantLensPreviewView @JvmOverloads constructor(
             val prevTs = if (isUltraWide) ultraWideLastFrameTimestampNs else mainLastFrameTimestampNs
             val isNewFrame = frameTs > 0L && frameTs > prevTs
             if (isNewFrame) {
-                if (isUltraWide) ultraWideLastFrameTimestampNs = frameTs
-                else mainLastFrameTimestampNs = frameTs
+                val updateAtMs = SystemClock.uptimeMillis()
+                if (isUltraWide) {
+                    ultraWideLastFrameTimestampNs = frameTs
+                    ultraWideLastFrameUpdateAtMs = updateAtMs
+                    if (!awaitingTargetFrame && !activeUltraWide) {
+                        ultraWidePrewarmedFrameCount = (ultraWidePrewarmedFrameCount + 1)
+                            .coerceAtMost(frameHandoffWarmupFrames)
+                    }
+                } else {
+                    mainLastFrameTimestampNs = frameTs
+                    mainLastFrameUpdateAtMs = updateAtMs
+                    if (!awaitingTargetFrame && activeUltraWide) {
+                        mainPrewarmedFrameCount = (mainPrewarmedFrameCount + 1)
+                            .coerceAtMost(frameHandoffWarmupFrames)
+                    }
+                }
             }
             val first = if (isUltraWide) {
                 if (ultraWideFirstFrame) false else {
@@ -518,5 +572,9 @@ class InstantLensPreviewView @JvmOverloads constructor(
         ultraWideFirstFrame = false
         mainLastFrameTimestampNs = 0L
         ultraWideLastFrameTimestampNs = 0L
+        mainPrewarmedFrameCount = 0
+        ultraWidePrewarmedFrameCount = 0
+        mainLastFrameUpdateAtMs = 0L
+        ultraWideLastFrameUpdateAtMs = 0L
     }
 }
