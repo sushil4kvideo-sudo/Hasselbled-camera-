@@ -1804,9 +1804,6 @@ private fun CameraMainViewport(
                                         (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
                                         instantLensPreviewView
                                     },
-                                    update = {
-                                        it.setActiveUltraWide(instantNativePreviewIsUltraWide)
-                                    },
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
