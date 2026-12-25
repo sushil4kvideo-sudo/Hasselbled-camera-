@@ -65,6 +65,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var awaitingTargetFrame = false
     private var awaitingTargetTimestampNs = 0L
     private var awaitingTargetIsUltraWide = false
+    private var awaitingFrameBasedHandoff = true
     private var frameHandoffWarmupCount = 0
     private var frameHandoffBlendCount = 0
     private var frameHandoffPreviousProgress = 0f
@@ -159,6 +160,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private fun cancelPendingHold() {
         awaitingTargetFrame = false
         awaitingTargetTimestampNs = 0L
+        awaitingFrameBasedHandoff = true
         frameHandoffWarmupCount = 0
         frameHandoffBlendCount = 0
         frameHandoffPreviousProgress = 0f
@@ -189,6 +191,12 @@ class InstantLensPreviewView @JvmOverloads constructor(
         if (!awaitingTargetFrame || isUltraWide != awaitingTargetIsUltraWide || frameTimestampNs <= 0L) return
         if (frameTimestampNs <= awaitingTargetTimestampNs) return
         awaitingTargetTimestampNs = frameTimestampNs
+        if (!awaitingFrameBasedHandoff) {
+            // Oppo's direct 0.7x -> 1x hold route has no overlapping frame blend. Once the
+            // accepted target sensor produces its first fresh buffer, reveal it directly.
+            finishFrameBasedHandoff(isUltraWide, lensTransitionGeneration)
+            return
+        }
 
         val source = if (isUltraWide) mainTextureView else ultraWideTextureView
         val target = if (isUltraWide) ultraWideTextureView else mainTextureView
@@ -239,7 +247,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
     fun setActiveUltraWide(
         enabled: Boolean,
         animate: Boolean = true,
-        awaitFreshFrame: Boolean = false
+        awaitFreshFrame: Boolean = false,
+        frameBasedHandoff: Boolean = true
     ) {
         val previous = activeUltraWide
         if (previous == enabled) {
@@ -279,6 +288,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
             awaitingTargetFrame = true
             awaitingTargetTimestampNs = prevTargetTs
             awaitingTargetIsUltraWide = enabled
+            awaitingFrameBasedHandoff = frameBasedHandoff
             // Hold outgoing sensor crisp and opaque until two fresh target frames arrive.
             // The next sixteen incoming frames drive the blend; no wall-clock crossfade runs
             // against stale buffers while Camera2 is applying the new crop/zoom request.
