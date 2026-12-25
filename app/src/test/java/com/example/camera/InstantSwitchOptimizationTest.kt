@@ -204,6 +204,27 @@ class InstantSwitchOptimizationTest {
     }
 
     @Test
+    fun photoPreviewHandoff_hasOneOwnerAndArmsFreshFrameBeforePublishingSelection() {
+        val engine = readCameraSource("CameraEngine.kt")
+        val screen = readScreenSource("CameraScreen.kt")
+        val start = engine.indexOf("private fun setInstantNativePreviewSource(")
+        val end = engine.indexOf("fun updateLatestCameraUiState", start)
+        assertTrue("CameraEngine preview selection method must exist", start >= 0 && end > start)
+        val handoff = engine.substring(start, end)
+        val armFrameWait = handoff.indexOf("view.setActiveUltraWide(")
+        val publishSelection = handoff.indexOf("_instantNativePreviewIsUltraWide.value = isUltraWide")
+        assertTrue("The TextureView fresh-frame handoff must be armed first", armFrameWait >= 0)
+        assertTrue("Compose selection state must be published after the handoff is armed",
+            publishSelection > armFrameWait)
+        assertTrue(handoff.contains("awaitFreshFrame = awaitFreshFrame"))
+        assertTrue(handoff.contains("frameBasedHandoff = frameBasedHandoff"))
+        assertFalse("AndroidView must not issue a competing default lens transition",
+            screen.contains("it.setActiveUltraWide(instantNativePreviewIsUltraWide)"))
+        assertTrue("The registered native preview view must not be reinitialized on every recomposition",
+            engine.contains("if (latestInstantLensPreviewView === view) return"))
+    }
+
+    @Test
     fun sourceWiring_confirmsInstantSwitchEisAndTimingFixes() {
         val capture = readCameraSource("Camera2SpecialCapture.kt")
         val pipeline = readCameraSource("CustomVideoPipeline.kt")
@@ -248,6 +269,8 @@ class InstantSwitchOptimizationTest {
         assertTrue(screen.contains("frameBasedPhotoHandoff = true"))
         assertTrue(screen.contains("frameBasedPhotoHandoff = false"))
         assertTrue(engine.contains("frameBasedHandoff = frameBasedPhotoHandoff"))
+        assertTrue(engine.contains("if (latestInstantLensPreviewView === view) return"))
+        assertFalse(screen.contains("it.setActiveUltraWide(instantNativePreviewIsUltraWide)"))
         assertTrue(preview.contains("frameHandoffWarmupFrames = 2"))
         assertTrue(preview.contains("frameHandoffRequiredFrames = 16"))
         assertTrue(preview.contains("awaitingFrameBasedHandoff"))

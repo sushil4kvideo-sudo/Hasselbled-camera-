@@ -667,7 +667,6 @@ fun CameraScreen(
                     instantPhotoPreviewActive = instantPhotoPreviewActive,
                     instantLensPreviewView = instantLensPreviewView,
                     instantNativePreviewVisible = instantNativePreviewVisible,
-                    instantNativePreviewIsUltraWide = instantNativePreviewIsUltraWide,
                     panoStripBitmap = panoStripBitmap,
                     backdropState = backdropState,
                     viewModel = viewModel,
@@ -750,7 +749,6 @@ private fun CameraMainViewport(
     instantPhotoPreviewActive: Boolean,
     instantLensPreviewView: InstantLensPreviewView,
     instantNativePreviewVisible: Boolean,
-    instantNativePreviewIsUltraWide: Boolean,
     panoStripBitmap: Bitmap?,
     backdropState: LiveBackdropState,
     viewModel: CameraViewModel,
@@ -1803,9 +1801,6 @@ private fun CameraMainViewport(
                                     factory = {
                                         (instantLensPreviewView.parent as? android.view.ViewGroup)?.removeView(instantLensPreviewView)
                                         instantLensPreviewView
-                                    },
-                                    update = {
-                                        it.setActiveUltraWide(instantNativePreviewIsUltraWide)
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )

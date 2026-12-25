@@ -294,6 +294,10 @@ class CameraEngine(private val context: Context) {
      * changes alpha/visibility and never changes the buffer geometry underneath a live view.
      */
     fun setInstantLensPreviewView(view: InstantLensPreviewView) {
+        // CameraScreen is recomposed for every zoom/frame-state update. Register the native
+        // preview view only when the actual View instance changes; re-applying its selected
+        // lens on every composition can race and cancel an in-flight awaitFreshFrame handoff.
+        if (latestInstantLensPreviewView === view) return
         latestInstantLensPreviewView = view
         view.onPreviewFrameAvailable = { isUltraWide ->
             if (isUltraWide == _instantNativePreviewIsUltraWide.value &&
@@ -307,7 +311,7 @@ class CameraEngine(private val context: Context) {
                 _instantNativePreviewVisible.value = false
             }
         }
-        view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value)
+        view.setActiveUltraWide(_instantNativePreviewIsUltraWide.value, animate = false)
     }
 
     private fun prepareInstantLensPreviewSurfaces(
@@ -390,37 +394,40 @@ class CameraEngine(private val context: Context) {
         frameBasedHandoff: Boolean = true
     ) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
-        _instantNativePreviewIsUltraWide.value = isUltraWide
         val view = latestInstantLensPreviewView
-        val liveState = latestCameraUiState
-        // Video mode ALWAYS renders through the GPU YuvPreviewView so live EIS+ stabilization,
-        // rolling-shutter mesh, crop, LUT/Log, and transition matching match the encoded MP4.
-        _instantNativePreviewVisible.value =
-            liveState?.isVideoActive != true &&
-                latestCameraUiState?.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
-                view?.isFrameReady(isUltraWide) == true
-        if (view != null && liveState?.isVideoActive != true) {
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+
+        // The TextureView transition is the source of truth. Start/arm its handoff BEFORE
+        // publishing the selected-lens StateFlow value, otherwise Compose can recompose in
+        // between and issue a second default setActiveUltraWide() call without awaitFreshFrame.
+        fun applyPreviewSelectionOnMain() {
+            val liveState = latestCameraUiState
+            if (view != null && latestInstantLensPreviewView === view && liveState?.isVideoActive != true) {
+                view.setActiveUltraWide(
+                    isUltraWide,
+                    animate = true,
+                    awaitFreshFrame = awaitFreshFrame,
+                    frameBasedHandoff = frameBasedHandoff
+                )
+            }
+            _instantNativePreviewIsUltraWide.value = isUltraWide
+            _instantNativePreviewVisible.value =
+                liveState?.isVideoActive != true &&
+                    liveState?.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
+                    view?.isFrameReady(isUltraWide) == true
+        }
+
+        if (view != null && android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            val posted = view.post {
                 if (latestInstantLensPreviewView === view) {
-                    view.setActiveUltraWide(
-                        isUltraWide,
-                        animate = true,
-                        awaitFreshFrame = awaitFreshFrame,
-                        frameBasedHandoff = frameBasedHandoff
-                    )
-                }
-            } else {
-                view.post {
-                    if (latestInstantLensPreviewView === view) {
-                        view.setActiveUltraWide(
-                            isUltraWide,
-                            animate = true,
-                            awaitFreshFrame = awaitFreshFrame,
-                            frameBasedHandoff = frameBasedHandoff
-                        )
-                    }
+                    applyPreviewSelectionOnMain()
                 }
             }
+            if (!posted) {
+                _instantNativePreviewIsUltraWide.value = isUltraWide
+                _instantNativePreviewVisible.value = false
+            }
+        } else {
+            applyPreviewSelectionOnMain()
         }
     }
 
