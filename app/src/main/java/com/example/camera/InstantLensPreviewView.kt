@@ -201,11 +201,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
      * OPPO-style frame-based crossfade across the two continuously streaming sensors.
      *
      * Stages:
-     * 1. When [awaitFreshFrame] is true and the target sensor already has an old warm frame,
-     *    hold the outgoing TextureView fully visible (alpha = 1f) until the target SurfaceTexture
-     *    delivers a brand-new post-switch frame timestamp (capped at 160 ms safety timeout).
-     * 2. Keep the outgoing layer opaque at z = 0 while fading the incoming layer 0f -> 1f at
-     *    z = 2 over 500 ms so the composite brightness stays 100% constant (zero dark dip!).
+     * 1. When [awaitFreshFrame] is true, hold the outgoing TextureView fully visible until two
+     *    fresh post-switch target buffers arrive (900 ms safety timeout).
+     * 2. Blend the next sixteen actual incoming buffers with a cosine curve. Keep the outgoing
+     *    layer opaque underneath to preserve brightness and avoid a black-frame dip.
      */
     fun setActiveUltraWide(
         enabled: Boolean,
@@ -405,7 +404,6 @@ class InstantLensPreviewView @JvmOverloads constructor(
             }
             if (awaitingTargetFrame && awaitingTargetIsUltraWide == isUltraWide) {
                 val outgoingIsUltraWide = !awaitingTargetIsUltraWide
-                val generation = lensTransitionGeneration
                 cancelPendingHold()
                 activeUltraWide = outgoingIsUltraWide
                 applyFinalLensLayer(outgoingIsUltraWide)
