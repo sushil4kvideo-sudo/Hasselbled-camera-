@@ -384,7 +384,11 @@ class CameraEngine(private val context: Context) {
         }
     }
 
-    private fun setInstantNativePreviewSource(lens: DetectedLensInfo, awaitFreshFrame: Boolean = false) {
+    private fun setInstantNativePreviewSource(
+        lens: DetectedLensInfo,
+        awaitFreshFrame: Boolean = false,
+        frameBasedHandoff: Boolean = true
+    ) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         _instantNativePreviewIsUltraWide.value = isUltraWide
         val view = latestInstantLensPreviewView
@@ -398,12 +402,22 @@ class CameraEngine(private val context: Context) {
         if (view != null && liveState?.isVideoActive != true) {
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 if (latestInstantLensPreviewView === view) {
-                    view.setActiveUltraWide(isUltraWide, animate = true, awaitFreshFrame = awaitFreshFrame)
+                    view.setActiveUltraWide(
+                        isUltraWide,
+                        animate = true,
+                        awaitFreshFrame = awaitFreshFrame,
+                        frameBasedHandoff = frameBasedHandoff
+                    )
                 }
             } else {
                 view.post {
                     if (latestInstantLensPreviewView === view) {
-                        view.setActiveUltraWide(isUltraWide, animate = true, awaitFreshFrame = awaitFreshFrame)
+                        view.setActiveUltraWide(
+                            isUltraWide,
+                            animate = true,
+                            awaitFreshFrame = awaitFreshFrame,
+                            frameBasedHandoff = frameBasedHandoff
+                        )
                     }
                 }
             }
@@ -1013,7 +1027,8 @@ class CameraEngine(private val context: Context) {
     fun switchRearLensInstantly(
         index: Int,
         targetZoomRatio: Float,
-        onComplete: ((Boolean) -> Unit)? = null
+        onComplete: ((Boolean) -> Unit)? = null,
+        frameBasedPhotoHandoff: Boolean = true
     ): Boolean {
         val state = latestCameraUiState ?: return false
         if (instantPhotoLensSwitchPending ||
@@ -1075,7 +1090,11 @@ class CameraEngine(private val context: Context) {
         fun commitTargetLens() {
             activeNativeRearLens = target
             latestYuvPreviewLens = target
-            setInstantNativePreviewSource(target, awaitFreshFrame = !state.isVideoActive)
+            setInstantNativePreviewSource(
+                target,
+                awaitFreshFrame = !state.isVideoActive,
+                frameBasedHandoff = frameBasedPhotoHandoff
+            )
             activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
             boundLensKey = "rear_${target.identityKey}"
             boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
