@@ -1118,12 +1118,17 @@ private fun CameraMainViewport(
                     }
                     lensSwitchHoldGeneration = null
                     // Both Photo and Video keep the existing Camera2 acceptance/rollback path.
-                    val started = cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->
-                        completeInstantSwitch(
-                            switched, targetStartZoom, animateTargetAfterSwitch,
-                            fallbackStartZoom, animateFallbackAfterReady
-                        )
-                    }
+                    val started = cameraEngine.switchRearLensInstantly(
+                        index = index,
+                        targetZoomRatio = switchZoom,
+                        onComplete = { switched ->
+                            completeInstantSwitch(
+                                switched, targetStartZoom, animateTargetAfterSwitch,
+                                fallbackStartZoom, animateFallbackAfterReady
+                            )
+                        },
+                        frameBasedPhotoHandoff = false
+                    )
                     if (!started) {
                         completeInstantSwitch(
                             false, targetStartZoom, animateTargetAfterSwitch,
@@ -1135,12 +1140,17 @@ private fun CameraMainViewport(
             }
             // Both Photo and Video dispatch Camera2 repeating-request updates off-main so the
             // UI thread and active 4K recording cadence never stall during lens handoff.
-            return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->
-                completeInstantSwitch(
-                    switched, targetStartZoom, animateTargetAfterSwitch,
-                    fallbackStartZoom, animateFallbackAfterReady
-                )
-            }
+            return cameraEngine.switchRearLensInstantly(
+                index = index,
+                targetZoomRatio = switchZoom,
+                onComplete = { switched ->
+                    completeInstantSwitch(
+                        switched, targetStartZoom, animateTargetAfterSwitch,
+                        fallbackStartZoom, animateFallbackAfterReady
+                    )
+                },
+                frameBasedPhotoHandoff = true
+            )
         }
 
         fun handleRecordingLensSwitch() {
