@@ -75,6 +75,176 @@ object OpticalClassifier {
 }
 
 /**
+ * Pure, JVM-testable optical framing calibration derived strictly from real Camera2 metadata:
+ * - `LENS_INFO_AVAILABLE_FOCAL_LENGTHS`
+ * - `SENSOR_INFO_PHYSICAL_SIZE`
+ * - `SENSOR_INFO_PIXEL_ARRAY_SIZE`
+ * - `SENSOR_INFO_ACTIVE_ARRAY_SIZE`
+ *
+ * Eliminates the ±4–7% FOV mismatch introduced by dividing rounded integer 35mm-equivalent
+ * focal lengths, and accounts for active-array crop margins (e.g. EIS/readout borders) plus
+ * aspect-ratio center cropping (e.g. 4:3 sensor cropped to 16:9 video).
+ */
+object OpticalCalibrationMath {
+    const val VIDEO_ASPECT_16_9 = 16f / 9f
+
+    data class EffectiveSensorMm(val widthMm: Float, val heightMm: Float)
+
+    /**
+     * Scales physical sensor dimensions by the active-array / pixel-array ratio when both are
+     * valid. Returns null if physical dimensions are missing or invalid.
+     */
+    fun computeEffectiveSensorSizeMm(
+        sensorWidthMm: Float?,
+        sensorHeightMm: Float?,
+        pixelArraySize: Size?,
+        activeArraySize: Rect?
+    ): EffectiveSensorMm? {
+        val sw = sensorWidthMm?.takeIf { it.isFinite() && it > 0f } ?: return null
+        val sh = sensorHeightMm?.takeIf { it.isFinite() && it > 0f } ?: return null
+        val pw = pixelArraySize?.width?.takeIf { it > 0 }
+        val ph = pixelArraySize?.height?.takeIf { it > 0 }
+        val aw = activeArraySize?.width()?.takeIf { it > 0 }
+        val ah = activeArraySize?.height()?.takeIf { it > 0 }
+        val scaleX = if (pw != null && aw != null) (aw.toFloat() / pw.toFloat()).coerceIn(0.25f, 1.0f) else 1.0f
+        val scaleY = if (ph != null && ah != null) (ah.toFloat() / ph.toFloat()).coerceIn(0.25f, 1.0f) else 1.0f
+        return EffectiveSensorMm(
+            widthMm = sw * scaleX,
+            heightMm = sh * scaleY
+        )
+    }
+
+    /**
+     * Computes the physical sensor width (mm) visible after center-cropping to [outputAspect]
+     * (landscape `long / short`, e.g., `16/9 = 1.7778` or `4/3 = 1.3333`).
+     */
+    fun computeAspectCroppedWidthMm(
+        effective: EffectiveSensorMm,
+        outputAspect: Float
+    ): Float {
+        val safeAspect = outputAspect.takeIf { it.isFinite() && it > 0.1f } ?: return effective.widthMm
+        val longMm = maxOf(effective.widthMm, effective.heightMm)
+        val shortMm = minOf(effective.widthMm, effective.heightMm)
+        val targetAspect = if (safeAspect >= 1f) safeAspect else (1f / safeAspect)
+        val sensorAspect = if (shortMm > 0f) longMm / shortMm else targetAspect
+        return if (sensorAspect >= targetAspect) {
+            // Sensor is wider than output -> horizontal sides cropped
+            shortMm * targetAspect
+        } else {
+            // Sensor is taller than output (e.g. 4:3 -> 16:9) -> full long width visible
+            longMm
+        }
+    }
+
+    /**
+     * Exact unrounded focal/FOV ratio `lens / main` in system-equivalent magnification space.
+     *
+     * When [outputAspect] is provided (e.g. `16f / 9f` for video), matches true horizontal FOV
+     * (`tan(hFov/2) = croppedWidth / (2 * focalLengthMm)`) so a lens zoomed to `1 / zoomEq`
+     * matches the main camera's exact framing. When [outputAspect] is null, uses effective
+     * sensor diagonal ratio.
+     *
+     * Falls back cleanly to rounded 35mm-equivalent ratio or `1.0f` if raw metadata is missing.
+     */
+    fun computeExactZoomEquivalent(
+        lensFocalMm: Float?,
+        lensSensorWidthMm: Float?,
+        lensSensorHeightMm: Float?,
+        lensPixelArray: Size?,
+        lensActiveArray: Rect?,
+        mainFocalMm: Float?,
+        mainSensorWidthMm: Float?,
+        mainSensorHeightMm: Float?,
+        mainPixelArray: Size?,
+        mainActiveArray: Rect?,
+        outputAspect: Float? = null,
+        fallbackEquiv35mm: Int? = null,
+        fallbackMainEquiv35mm: Int? = null
+    ): Float {
+        val lf = lensFocalMm?.takeIf { it.isFinite() && it > 0f }
+        val mf = mainFocalMm?.takeIf { it.isFinite() && it > 0f }
+        val lensEff = computeEffectiveSensorSizeMm(lensSensorWidthMm, lensSensorHeightMm, lensPixelArray, lensActiveArray)
+        val mainEff = computeEffectiveSensorSizeMm(mainSensorWidthMm, mainSensorHeightMm, mainPixelArray, mainActiveArray)
+        if (lf != null && mf != null && lensEff != null && mainEff != null) {
+            val ratio = if (outputAspect != null && outputAspect.isFinite() && outputAspect > 0.1f) {
+                val lensSpan = computeAspectCroppedWidthMm(lensEff, outputAspect)
+                val mainSpan = computeAspectCroppedWidthMm(mainEff, outputAspect)
+                if (lensSpan > 0f && mainSpan > 0f) {
+                    (lf / lensSpan) / (mf / mainSpan)
+                } else 0f
+            } else {
+                val lensDiag = sqrt(lensEff.widthMm * lensEff.widthMm + lensEff.heightMm * lensEff.heightMm)
+                val mainDiag = sqrt(mainEff.widthMm * mainEff.widthMm + mainEff.heightMm * mainEff.heightMm)
+                if (lensDiag > 0f && mainDiag > 0f) {
+                    (lf / lensDiag) / (mf / mainDiag)
+                } else 0f
+            }
+            if (ratio.isFinite() && ratio in 0.25f..15.0f) {
+                return ratio
+            }
+        }
+        return if (fallbackEquiv35mm != null && fallbackMainEquiv35mm != null && fallbackMainEquiv35mm > 0) {
+            (fallbackEquiv35mm.toFloat() / fallbackMainEquiv35mm.toFloat()).coerceIn(0.25f, 15.0f)
+        } else {
+            1.0f
+        }
+    }
+
+    /**
+     * Convenience helper deriving exact optical equivalence between two [DetectedLensInfo]
+     * entries using actual Camera2 metadata.
+     */
+    fun computeCalibratedRatio(
+        lens: DetectedLensInfo,
+        mainLens: DetectedLensInfo?,
+        outputAspect: Float? = null
+    ): Float {
+        if (mainLens == null) return lens.zoomEquivalent.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+        if (lens.identityKey == mainLens.identityKey) return 1.0f
+        return computeExactZoomEquivalent(
+            lensFocalMm = lens.focalLengthMm,
+            lensSensorWidthMm = lens.sensorWidthMm,
+            lensSensorHeightMm = lens.sensorHeightMm,
+            lensPixelArray = lens.pixelArraySize,
+            lensActiveArray = lens.activeArraySize,
+            mainFocalMm = mainLens.focalLengthMm,
+            mainSensorWidthMm = mainLens.sensorWidthMm,
+            mainSensorHeightMm = mainLens.sensorHeightMm,
+            mainPixelArray = mainLens.pixelArraySize,
+            mainActiveArray = mainLens.activeArraySize,
+            outputAspect = outputAspect,
+            fallbackEquiv35mm = lens.focalLength35mmEquiv,
+            fallbackMainEquiv35mm = mainLens.focalLength35mmEquiv
+        )
+    }
+
+    /**
+     * Computes an even-aligned, centered `SCALER_CROP_REGION` inside [activeArray] for a given
+     * local [zoomRatio] (API < 30 fallback or HALs without `CONTROL_ZOOM_RATIO_RANGE`).
+     * Enforcing even coordinates prevents 1-pixel chroma misalignment and framing jitter.
+     */
+    fun computeEvenScalerCropRect(
+        activeArray: Rect,
+        zoomRatio: Float,
+        maxDigitalZoom: Float = 10.0f
+    ): Rect {
+        val safeMax = maxDigitalZoom.takeIf { it.isFinite() && it >= 1.0f } ?: 10.0f
+        val z = zoomRatio.takeIf { it.isFinite() && it > 0f }?.coerceIn(1.0f, safeMax) ?: 1.0f
+        if (z <= 1.0005f) return Rect(activeArray)
+        val aw = activeArray.width()
+        val ah = activeArray.height()
+        if (aw < 4 || ah < 4) return Rect(activeArray)
+        val rawW = (aw / z).roundToInt().coerceIn(2, aw)
+        val rawH = (ah / z).roundToInt().coerceIn(2, ah)
+        val cropW = (rawW and -2).coerceIn(2, aw)
+        val cropH = (rawH and -2).coerceIn(2, ah)
+        val left = (activeArray.left + ((aw - cropW) / 2 and -2)).coerceIn(activeArray.left, activeArray.right - cropW)
+        val top = (activeArray.top + ((ah - cropH) / 2 and -2)).coerceIn(activeArray.top, activeArray.bottom - cropH)
+        return Rect(left, top, left + cropW, top + cropH)
+    }
+}
+
+/**
  * Represents a genuine physical, logical, or standalone lens discovered via Camera2 APIs.
  * Never fabricates camera IDs, focal lengths, or claims OEM-gated cameras are accessible.
  */
@@ -117,7 +287,9 @@ data class DetectedLensInfo(
     val isBackwardCompatible: Boolean = true,
     val sensorOrientation: Int = if (isFront) 270 else 90,
     val supportsOis: Boolean = false,
-    val isTimestampSourceRealtime: Boolean = false
+    val isTimestampSourceRealtime: Boolean = false,
+    /** Exact aspect-calibrated equivalent zoom for 16:9 video framing (falls back to [zoomEquivalent]). */
+    val videoZoomEquivalent: Float = zoomEquivalent
 ) {
     /** Unique identity key preserving logical parent + physical sub-camera distinction. */
     val identityKey: String
@@ -390,11 +562,16 @@ class CameraLensDetector(private val context: Context) {
                     !lens.isBackwardCompatible -> LensType.UNKNOWN
                     else -> OpticalClassifier.classifyRearLens(equiv, lens.discoveryConfidence)
                 }
-                val zoomEq = if (equiv != null && mainEquiv != null && mainEquiv > 0) {
-                    equiv.toFloat() / mainEquiv.toFloat()
-                } else {
-                    1.0f
-                }
+                val zoomEq = OpticalCalibrationMath.computeCalibratedRatio(
+                    lens = lens,
+                    mainLens = mainRear,
+                    outputAspect = null
+                )
+                val videoZoomEq = OpticalCalibrationMath.computeCalibratedRatio(
+                    lens = lens,
+                    mainLens = mainRear,
+                    outputAspect = OpticalCalibrationMath.VIDEO_ASPECT_16_9
+                )
                 val label = when (type) {
                     LensType.ULTRA_WIDE -> {
                         val rounded = (zoomEq * 10f).roundToInt() / 10f
@@ -453,6 +630,7 @@ class CameraLensDetector(private val context: Context) {
                 lens.copy(
                     lensType = type,
                     zoomEquivalent = zoomEq,
+                    videoZoomEquivalent = videoZoomEq,
                     label = label,
                     switchMethod = switchMethod,
                     accessNote = accessNote ?: lens.accessNote
@@ -498,7 +676,8 @@ class CameraLensDetector(private val context: Context) {
                 "Candidate [${l.identityKey}] type=${l.lensType} conf=${l.discoveryConfidence} compat=${l.isBackwardCompatible} " +
                     "standalone=${l.isStandalonePublic} logical=${l.isLogicalMultiCamera} " +
                     "focal=${l.focalLengthMm ?: "null"}mm sensor=${l.sensorWidthMm ?: "null"}x${l.sensorHeightMm ?: "null"}mm " +
-                    "equiv35=${l.focalLength35mmEquiv ?: "null"}mm zoomEq=${"%.2f".format(l.zoomEquivalent)} " +
+                    "equiv35=${l.focalLength35mmEquiv ?: "null"}mm zoomEq=${"%.4f".format(l.zoomEquivalent)} " +
+                    "videoZoomEq=${"%.4f".format(l.videoZoomEquivalent)} " +
                     "zoomRange=${l.zoomRatioRange} switch=${l.switchMethod} " +
                     "jpeg=${l.maxJpegSize?.let { "${it.width}x${it.height}" }} " +
                     "ultraHighRes=${l.supportsUltraHighResSensor} maxResJpeg=${l.maxResJpegSize?.let { "${it.width}x${it.height}" }} " +
