@@ -56,11 +56,17 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var awaitingTargetFrame = false
     private var awaitingTargetTimestampNs = 0L
     private var awaitingTargetIsUltraWide = false
+    private var frameHandoffWarmupCount = 0
+    private var frameHandoffBlendCount = 0
+    private var frameHandoffPreviousProgress = 0f
     private var holdTimeoutRunnable: Runnable? = null
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
     private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
-    private val maxFrameHoldMs = 160L
+    private val frameHandoffWarmupFrames = 2
+    private val frameHandoffRequiredFrames = 16
+    private val maxFrameHoldMs = 900L
+    private val maxHandoffAlphaStep = 0.30f
     private val lensTransitionInterpolator = PathInterpolator(
         ZoomBezierX1,
         ZoomBezierY1,
@@ -140,8 +146,55 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private fun cancelPendingHold() {
         awaitingTargetFrame = false
         awaitingTargetTimestampNs = 0L
+        frameHandoffWarmupCount = 0
+        frameHandoffBlendCount = 0
+        frameHandoffPreviousProgress = 0f
         holdTimeoutRunnable?.let { removeCallbacks(it) }
         holdTimeoutRunnable = null
+    }
+
+    private fun finishFrameBasedHandoff(enabled: Boolean, generation: Int) {
+        if (generation != lensTransitionGeneration) return
+        cancelPendingHold()
+        lensTransitionAnimator = null
+        applyFinalLensLayer(enabled)
+    }
+
+    /**
+     * Counts only genuinely new SurfaceTexture buffers from the incoming sensor. Oppo's
+     * two-frame warm-up is retained before the 16-frame cosine blend begins; the outgoing
+     * TextureView stays fully opaque underneath so the composite never dips to black.
+     */
+    private fun advanceFrameBasedHandoff(isUltraWide: Boolean, frameTimestampNs: Long) {
+        if (!awaitingTargetFrame || isUltraWide != awaitingTargetIsUltraWide || frameTimestampNs <= 0L) return
+        if (frameTimestampNs <= awaitingTargetTimestampNs) return
+        awaitingTargetTimestampNs = frameTimestampNs
+
+        val source = if (isUltraWide) mainTextureView else ultraWideTextureView
+        val target = if (isUltraWide) ultraWideTextureView else mainTextureView
+        source.alpha = 1f
+        source.translationZ = 0f
+        target.translationZ = 2f
+
+        if (frameHandoffWarmupCount < frameHandoffWarmupFrames) {
+            frameHandoffWarmupCount++
+            target.alpha = 0f
+            return
+        }
+
+        frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
+        val frameProgress = frameHandoffBlendCount.toFloat() / frameHandoffRequiredFrames.toFloat()
+        val desired = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * frameProgress).toFloat()))
+            .coerceIn(0f, 1f)
+        val progress = minOf(desired, frameHandoffPreviousProgress + maxHandoffAlphaStep)
+            .coerceIn(frameHandoffPreviousProgress, 1f)
+        frameHandoffPreviousProgress = progress
+        source.alpha = 1f
+        target.alpha = progress
+
+        if (frameHandoffBlendCount >= frameHandoffRequiredFrames) {
+            finishFrameBasedHandoff(isUltraWide, lensTransitionGeneration)
+        }
     }
 
     /**
@@ -192,7 +245,9 @@ class InstantLensPreviewView @JvmOverloads constructor(
             awaitingTargetFrame = true
             awaitingTargetTimestampNs = prevTargetTs
             awaitingTargetIsUltraWide = enabled
-            // Hold outgoing sensor crisp and opaque on top until fresh post-switch frame arrives.
+            // Hold outgoing sensor crisp and opaque until two fresh target frames arrive.
+            // The next sixteen incoming frames drive the blend; no wall-clock crossfade runs
+            // against stale buffers while Camera2 is applying the new crop/zoom request.
             source.alpha = 1f
             source.translationZ = 2f
             source.scaleX = 1f
@@ -201,10 +256,15 @@ class InstantLensPreviewView @JvmOverloads constructor(
             target.translationZ = 0f
             target.scaleX = 1f
             target.scaleY = 1f
+            frameHandoffWarmupCount = 0
+            frameHandoffBlendCount = 0
+            frameHandoffPreviousProgress = 0f
+            lensTransitionRunning = true
             val timeout = Runnable {
                 if (generation == lensTransitionGeneration && awaitingTargetFrame) {
-                    cancelPendingHold()
-                    startCrossfade(source, target, enabled, generation)
+                    // Same bounded fallback as Oppo: never pin the outgoing frame forever if
+                    // the incoming sensor stops producing valid preview buffers.
+                    finishFrameBasedHandoff(enabled, generation)
                 }
             }
             holdTimeoutRunnable = timeout
@@ -344,7 +404,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
                 mainSurface = null
             }
             if (awaitingTargetFrame && awaitingTargetIsUltraWide == isUltraWide) {
+                val outgoingIsUltraWide = !awaitingTargetIsUltraWide
+                val generation = lensTransitionGeneration
                 cancelPendingHold()
+                activeUltraWide = outgoingIsUltraWide
+                applyFinalLensLayer(outgoingIsUltraWide)
             }
             onPreviewSurfaceDestroyed?.invoke(isUltraWide)
             return true
@@ -353,7 +417,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
         override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
             val frameTs = runCatching { surface.timestamp }.getOrDefault(0L)
             val prevTs = if (isUltraWide) ultraWideLastFrameTimestampNs else mainLastFrameTimestampNs
-            if (frameTs > 0L) {
+            val isNewFrame = frameTs > 0L && frameTs > prevTs
+            if (isNewFrame) {
                 if (isUltraWide) ultraWideLastFrameTimestampNs = frameTs
                 else mainLastFrameTimestampNs = frameTs
             }
@@ -368,19 +433,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
                     true
                 }
             }
-            if (awaitingTargetFrame && isUltraWide == awaitingTargetIsUltraWide) {
-                val isFresh = frameTs > 0L && frameTs != awaitingTargetTimestampNs && frameTs >= prevTs
-                if (isFresh) {
-                    val gen = lensTransitionGeneration
-                    val source = if (isUltraWide) mainTextureView else ultraWideTextureView
-                    val target = if (isUltraWide) ultraWideTextureView else mainTextureView
-                    cancelPendingHold()
-                    startCrossfade(source, target, isUltraWide, gen)
-                }
-            }
+            if (isNewFrame) advanceFrameBasedHandoff(isUltraWide, frameTs)
             val activeView = if (activeUltraWide) ultraWideTextureView else mainTextureView
             if (isUltraWide == activeUltraWide && !awaitingTargetFrame &&
-                (first || (!lensTransitionRunning && activeView.alpha < 0.99f))
+                !lensTransitionRunning && (first || activeView.alpha < 0.99f)
             ) {
                 setActiveUltraWide(activeUltraWide)
             }
