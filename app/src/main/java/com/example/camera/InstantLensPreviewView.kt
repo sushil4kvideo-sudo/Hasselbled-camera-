@@ -46,12 +46,21 @@ class InstantLensPreviewView @JvmOverloads constructor(
     @Volatile
     private var ultraWideFirstFrame = false
     @Volatile
+    private var mainLastFrameTimestampNs: Long = 0L
+    @Volatile
+    private var ultraWideLastFrameTimestampNs: Long = 0L
+    @Volatile
     private var activeUltraWide = false
 
     private var lensTransitionRunning = false
+    private var awaitingTargetFrame = false
+    private var awaitingTargetTimestampNs = 0L
+    private var awaitingTargetIsUltraWide = false
+    private var holdTimeoutRunnable: Runnable? = null
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
-    private val lensTransitionDurationMs = 160L
+    private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
+    private val maxFrameHoldMs = 160L
     private val lensTransitionInterpolator = PathInterpolator(
         ZoomBezierX1,
         ZoomBezierY1,
@@ -109,11 +118,14 @@ class InstantLensPreviewView @JvmOverloads constructor(
         ultraWideConfig = StreamConfig(ultraWideSize, ultraWideSensorOrientation)
         displayRotationEnum = displayRotation
         lensTransitionGeneration++
+        cancelPendingHold()
         lensTransitionAnimator?.cancel()
         lensTransitionAnimator = null
         lensTransitionRunning = false
         mainFirstFrame = false
         ultraWideFirstFrame = false
+        mainLastFrameTimestampNs = 0L
+        ultraWideLastFrameTimestampNs = 0L
         mainTextureView.visibility = VISIBLE
         ultraWideTextureView.visibility = VISIBLE
         mainTextureView.alpha = 0f
@@ -125,18 +137,33 @@ class InstantLensPreviewView @JvmOverloads constructor(
         deliverSurfacesIfReady()
     }
 
+    private fun cancelPendingHold() {
+        awaitingTargetFrame = false
+        awaitingTargetTimestampNs = 0L
+        holdTimeoutRunnable?.let { removeCallbacks(it) }
+        holdTimeoutRunnable = null
+    }
+
     /**
-     * Crossfades the two continuously streaming sensors instead of swapping their visibility
-     * in one frame. The same 300 ms curve is used in both directions (0.5x <-> 1x).
+     * OPPO-style frame-based crossfade across the two continuously streaming sensors.
      *
-     * animate=false is reserved for initial session setup; live lens changes use the animation.
+     * Stages:
+     * 1. When [awaitFreshFrame] is true and the target sensor already has an old warm frame,
+     *    hold the outgoing TextureView fully visible (alpha = 1f) until the target SurfaceTexture
+     *    delivers a brand-new post-switch frame timestamp (capped at 160 ms safety timeout).
+     * 2. Keep the outgoing layer opaque at z = 0 while fading the incoming layer 0f -> 1f at
+     *    z = 2 over 500 ms so the composite brightness stays 100% constant (zero dark dip!).
      */
-    fun setActiveUltraWide(enabled: Boolean, animate: Boolean = true) {
+    fun setActiveUltraWide(
+        enabled: Boolean,
+        animate: Boolean = true,
+        awaitFreshFrame: Boolean = false
+    ) {
         val previous = activeUltraWide
         if (previous == enabled) {
-            // Compose can call this from both AndroidView.update and camera callbacks.
-            // Repeated updates must never cancel or restart an in-flight 300 ms handoff.
-            if (!lensTransitionRunning) applyFinalLensLayer(enabled)
+            // Repeated Compose updates or callbacks must never cancel an in-flight handoff or
+            // fresh-frame hold for the active sensor.
+            if (!lensTransitionRunning && !awaitingTargetFrame) applyFinalLensLayer(enabled)
             return
         }
         // Keep both views VISIBLE during the crossfade so frames render smoothly.
@@ -147,9 +174,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val target = if (enabled) ultraWideTextureView else mainTextureView
         val generation = ++lensTransitionGeneration
 
-        // Cancel a superseded transition without snapping either TextureView to its
-        // endpoint. The current alpha/scale values become the starting point if the
-        // user reverses direction while the previous transition is still running.
+        cancelPendingHold()
         lensTransitionAnimator?.cancel()
         lensTransitionAnimator = null
         lensTransitionRunning = false
@@ -158,44 +183,75 @@ class InstantLensPreviewView @JvmOverloads constructor(
         if (!animate || width <= 0 || height <= 0 ||
             !source.isAvailable || !target.isAvailable || !isFrameReady(enabled)
         ) {
-            // Only the destination must have delivered a real frame. Requiring the
-            // outgoing first-frame flag caused false negatives after TextureView
-            // recreation and skipped the animation even though its last frame remained
-            // on screen.
             applyFinalLensLayer(enabled)
             return
         }
 
-        val alphaTotal = (source.alpha + target.alpha).coerceAtLeast(0.001f)
-        val startSourceAlpha = (source.alpha / alphaTotal).coerceIn(0f, 1f)
-        val startTargetAlpha = (target.alpha / alphaTotal).coerceIn(0f, 1f)
-        val startSourceScaleX = source.scaleX
-        val startSourceScaleY = source.scaleY
-        // Zero artificial scale bounce: the unified continuous zoom timeline already matches
-        // framing across both sensors at the 1.0x equivalence handoff point.
-        val startTargetScaleX = 1f
-        val startTargetScaleY = 1f
+        if (awaitFreshFrame) {
+            val prevTargetTs = if (enabled) ultraWideLastFrameTimestampNs else mainLastFrameTimestampNs
+            awaitingTargetFrame = true
+            awaitingTargetTimestampNs = prevTargetTs
+            awaitingTargetIsUltraWide = enabled
+            // Hold outgoing sensor crisp and opaque on top until fresh post-switch frame arrives.
+            source.alpha = 1f
+            source.translationZ = 2f
+            source.scaleX = 1f
+            source.scaleY = 1f
+            target.alpha = 0f
+            target.translationZ = 0f
+            target.scaleX = 1f
+            target.scaleY = 1f
+            val timeout = Runnable {
+                if (generation == lensTransitionGeneration && awaitingTargetFrame) {
+                    cancelPendingHold()
+                    startCrossfade(source, target, enabled, generation)
+                }
+            }
+            holdTimeoutRunnable = timeout
+            postDelayed(timeout, maxFrameHoldMs)
+            return
+        }
+
+        startCrossfade(source, target, enabled, generation)
+    }
+
+    private fun startCrossfade(
+        source: TextureView,
+        target: TextureView,
+        enabled: Boolean,
+        generation: Int
+    ) {
+        if (generation != lensTransitionGeneration) return
+        if (!source.isAvailable || !target.isAvailable || !isFrameReady(enabled)) {
+            applyFinalLensLayer(enabled)
+            return
+        }
+        // Constant-brightness composite: keep outgoing layer fully opaque at z = 0 while the
+        // incoming layer fades cleanly from its current alpha -> 1.0 on top at z = 2.
+        // Eliminates the 25% black bleed dip caused by fading both opaque TextureViews together.
+        val startTargetAlpha = if (target.translationZ >= source.translationZ && source.alpha >= 0.99f) {
+            target.alpha.coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        source.alpha = 1f
+        source.translationZ = 0f
+        source.scaleX = 1f
+        source.scaleY = 1f
+        target.alpha = startTargetAlpha
+        target.translationZ = 2f
         target.scaleX = 1f
         target.scaleY = 1f
-
-        // One animator owns both layers. Separate ViewPropertyAnimators could finish
-        // or be cancelled independently during fast repeated taps/recomposition.
-        source.translationZ = 0f
-        target.translationZ = 2f
         lensTransitionRunning = true
 
-        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+        val animator = ValueAnimator.ofFloat(startTargetAlpha, 1f).apply {
             duration = lensTransitionDurationMs
             interpolator = lensTransitionInterpolator
             addUpdateListener { valueAnimator ->
+                if (generation != lensTransitionGeneration) return@addUpdateListener
                 val progress = (valueAnimator.animatedValue as Float).coerceIn(0f, 1f)
-                source.alpha = startSourceAlpha * (1f - progress)
-                target.alpha = startTargetAlpha + (1f - startTargetAlpha) * progress
-
-                source.scaleX = startSourceScaleX + (1f - startSourceScaleX) * progress
-                source.scaleY = startSourceScaleY + (1f - startSourceScaleY) * progress
-                target.scaleX = startTargetScaleX
-                target.scaleY = startTargetScaleY
+                source.alpha = 1f
+                target.alpha = progress
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -277,21 +333,30 @@ class InstantLensPreviewView @JvmOverloads constructor(
             if (isUltraWide) {
                 ultraWideTexture = null
                 ultraWideFirstFrame = false
+                ultraWideLastFrameTimestampNs = 0L
                 runCatching { ultraWideSurface?.release() }
                 ultraWideSurface = null
             } else {
                 mainTexture = null
                 mainFirstFrame = false
+                mainLastFrameTimestampNs = 0L
                 runCatching { mainSurface?.release() }
                 mainSurface = null
             }
-            // Keep a pending callback while a TextureView is being recreated; the next
-            // SurfaceTextureAvailable event will deliver the fresh pair of Surface objects.
+            if (awaitingTargetFrame && awaitingTargetIsUltraWide == isUltraWide) {
+                cancelPendingHold()
+            }
             onPreviewSurfaceDestroyed?.invoke(isUltraWide)
             return true
         }
 
         override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+            val frameTs = runCatching { surface.timestamp }.getOrDefault(0L)
+            val prevTs = if (isUltraWide) ultraWideLastFrameTimestampNs else mainLastFrameTimestampNs
+            if (frameTs > 0L) {
+                if (isUltraWide) ultraWideLastFrameTimestampNs = frameTs
+                else mainLastFrameTimestampNs = frameTs
+            }
             val first = if (isUltraWide) {
                 if (ultraWideFirstFrame) false else {
                     ultraWideFirstFrame = true
@@ -303,8 +368,20 @@ class InstantLensPreviewView @JvmOverloads constructor(
                     true
                 }
             }
+            if (awaitingTargetFrame && isUltraWide == awaitingTargetIsUltraWide) {
+                val isFresh = frameTs > 0L && frameTs != awaitingTargetTimestampNs && frameTs >= prevTs
+                if (isFresh) {
+                    val gen = lensTransitionGeneration
+                    val source = if (isUltraWide) mainTextureView else ultraWideTextureView
+                    val target = if (isUltraWide) ultraWideTextureView else mainTextureView
+                    cancelPendingHold()
+                    startCrossfade(source, target, isUltraWide, gen)
+                }
+            }
             val activeView = if (activeUltraWide) ultraWideTextureView else mainTextureView
-            if (isUltraWide == activeUltraWide && (first || (!lensTransitionRunning && activeView.alpha < 0.99f))) {
+            if (isUltraWide == activeUltraWide && !awaitingTargetFrame &&
+                (first || (!lensTransitionRunning && activeView.alpha < 0.99f))
+            ) {
                 setActiveUltraWide(activeUltraWide)
             }
             if (first) {
@@ -367,6 +444,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         mainTextureView.animate().cancel()
         ultraWideTextureView.animate().cancel()
         lensTransitionGeneration++
+        cancelPendingHold()
         lensTransitionAnimator?.cancel()
         lensTransitionAnimator = null
         lensTransitionRunning = false
@@ -384,5 +462,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         ultraWideSurface = null
         mainFirstFrame = false
         ultraWideFirstFrame = false
+        mainLastFrameTimestampNs = 0L
+        ultraWideLastFrameTimestampNs = 0L
     }
 }

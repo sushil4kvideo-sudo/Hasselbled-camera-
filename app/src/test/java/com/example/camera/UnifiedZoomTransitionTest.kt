@@ -284,5 +284,98 @@ class UnifiedZoomTransitionTest {
         assertTrue(screen.contains("animateUnifiedZoomTo("))
         assertTrue(portrait.contains("zoomRatio = displayZoomRatio"))
         assertTrue(master.contains("zoomRatio = displayZoomRatio"))
+
+        // OPPO-style 500 ms frame-based hand-off & constant-brightness crossfade checks
+        assertTrue(
+            "InstantLensPreviewView must use ZoomStopAnimationDurationMillis (500 ms)",
+            preview.contains("ZoomStopAnimationDurationMillis.toLong()")
+        )
+        assertTrue(
+            "InstantLensPreviewView must track real SurfaceTexture timestamps",
+            preview.contains("surface.timestamp") && preview.contains("awaitFreshFrame")
+        )
+        assertTrue(
+            "InstantLensPreviewView must keep outgoing layer opaque during crossfade (zero dark dip)",
+            preview.contains("source.alpha = 1f")
+        )
+        assertTrue(
+            "CustomVideoPipeline must anchor transitionEngine on incoming frame timestamp and reject duplicate timestamps",
+            pipeline.contains("awaitFirstFrame = true") &&
+                pipeline.contains("transitionEngine.onIncomingFramePresented(incoming.timestampNs)") &&
+                pipeline.contains("lastRenderedLensFrameTimestampNs") &&
+                pipeline.contains("frameTimestampNs = activeRenderFrameTimestampNs")
+        )
+    }
+
+    @Test
+    fun frameBasedHandoff_holdsUntilFirstIncomingFrame_thenAdvancesByFrameTimestampsOver500ms() {
+        val mainRing = PerLensTimingRing(4).apply {
+            record(100L, expNs = 10_000_000L, rollingShutterSkewNs = 16_000_000L, iso = 100, redGain = 1.7f, greenGain = 1.0f, blueGain = 1.4f)
+        }
+        val uwRing = PerLensTimingRing(4).apply {
+            record(100L, expNs = 14_000_000L, rollingShutterSkewNs = 20_000_000L, iso = 125, redGain = 1.5f, greenGain = 1.0f, blueGain = 1.6f)
+        }
+        val engine = SeamlessLensTransitionEngine()
+        val out = SeamlessTransitionState()
+
+        val triggerWallNs = 1_000_000_000L
+        engine.trigger(
+            fromEquivalentZoom = 0.7f,
+            toEquivalentZoom = 1.0f,
+            fromTiming = uwRing,
+            toTiming = mainRing,
+            nowNs = triggerWallNs,
+            animateScale = false,
+            awaitFirstFrame = true
+        )
+        assertEquals(SeamlessLensTransitionEngine.TransitionStage.AWAITING_FIRST_FRAME, engine.currentStage)
+
+        // During the 60 ms pipeline wait before first incoming frame, hold exact t = 0 state.
+        val held0 = engine.sample(out, nowNs = triggerWallNs + 30_000_000L, frameTimestampNs = 0L)
+        val initialGain = held0.exposureGain
+        assertTrue(held0.active)
+        assertTrue(engine.isAwaitingFirstFrame)
+
+        val held1 = engine.sample(out, nowNs = triggerWallNs + 60_000_000L, frameTimestampNs = 0L)
+        assertEquals("Held gain must not decay before incoming frame arrives", initialGain, held1.exposureGain, 0.0001f)
+
+        // First genuinely new sensor frame arrives!
+        val firstFrameTsNs = 50_000_000_000L
+        assertTrue(engine.onIncomingFramePresented(firstFrameTsNs, nowNs = triggerWallNs + 75_000_000L))
+        assertEquals(SeamlessLensTransitionEngine.TransitionStage.SETTLING, engine.currentStage)
+        assertFalse(engine.onIncomingFramePresented(firstFrameTsNs + 33_000_000L))
+
+        // Mid-transition sampled purely by frame timestamps (250 ms after first frame)
+        val mid = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 250_000_000L)
+        assertTrue(mid.active)
+        assertTrue("Gain must decay smoothly toward 1.0", abs(mid.exposureGain - 1.0f) < abs(initialGain - 1.0f))
+
+        // Still active at 480 ms after first frame
+        val nearEnd = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 480_000_000L)
+        assertTrue("500 ms curve must stay active at 480 ms", nearEnd.active)
+
+        // Completes cleanly at 500 ms after first frame
+        val done = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 500_000_000L)
+        assertFalse(done.active)
+        assertEquals(SeamlessLensTransitionEngine.TransitionStage.IDLE, engine.currentStage)
+        assertEquals(1.0f, done.exposureGain, 0.0001f)
+        assertEquals(1.0f, done.scale, 0.0001f)
+    }
+
+    @Test
+    fun frameBasedHandoff_releasesHoldAfterSafetyTimeoutIfSensorStalls() {
+        val engine = SeamlessLensTransitionEngine()
+        val out = SeamlessTransitionState()
+        val t0 = 2_000_000_000L
+        engine.trigger(1.0f, 0.7f, nowNs = t0, animateScale = true, awaitFirstFrame = true)
+        assertTrue(engine.isAwaitingFirstFrame)
+
+        // Before 160 ms timeout -> still awaiting
+        engine.sample(out, nowNs = t0 + 100_000_000L, frameTimestampNs = 0L)
+        assertTrue(engine.isAwaitingFirstFrame)
+
+        // At timeout -> releases into SETTLING so preview can never freeze
+        engine.sample(out, nowNs = t0 + SeamlessLensTransitionEngine.MAX_FRAME_HOLD_NS, frameTimestampNs = 0L)
+        assertEquals(SeamlessLensTransitionEngine.TransitionStage.SETTLING, engine.currentStage)
     }
 }

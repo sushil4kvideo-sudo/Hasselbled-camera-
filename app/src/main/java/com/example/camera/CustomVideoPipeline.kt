@@ -753,6 +753,9 @@ class CustomVideoPipeline(private val context: Context) {
     private var lastPeakGpuMsForDiag = 0f
     private var lastAvgTotalMsForDiag = 0f
     private var lastRenderedRollingShutterSkewNs = 0L
+    private var lastRenderedLensGeneration = -1L
+    private var lastRenderedLensFrameTimestampNs = 0L
+    private var activeRenderFrameTimestampNs = 0L
     @Volatile private var eisLastTransform: EisFrameTransform = EisFrameTransform()
 
     fun updateOisTelemetry(telemetry: OisRuntimeTelemetry) {
@@ -1557,7 +1560,8 @@ class CustomVideoPipeline(private val context: Context) {
             toEquivalentZoom = toEquivalentZoom,
             fromTiming = fromTiming,
             toTiming = toTiming,
-            animateScale = false
+            animateScale = false,
+            awaitFirstFrame = true
         )
         Log.i(
             "[EIS+]",
@@ -2439,11 +2443,24 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 // Drop stale frames packed right before an instant lens handoff completed.
-                if (incoming.lensGeneration != activeLensGeneration.get()) {
+                val currentLensGen = activeLensGeneration.get()
+                if (incoming.lensGeneration != currentLensGen) {
                     droppedFrames.incrementAndGet()
                     recycleSlot(incoming)
                     continue
                 }
+                // Reject duplicate frames sharing the exact same sensor timestamp on the same lens.
+                if (incoming.timestampNs > 0L &&
+                    incoming.lensGeneration == lastRenderedLensGeneration &&
+                    incoming.timestampNs == lastRenderedLensFrameTimestampNs
+                ) {
+                    droppedFrames.incrementAndGet()
+                    recycleSlot(incoming)
+                    continue
+                }
+                // Anchor the 500 ms frame-based hand-off curve to the exact first valid frame
+                // delivered by the incoming physical sensor.
+                transitionEngine.onIncomingFramePresented(incoming.timestampNs)
 
                 val tracker = gyroTrackerForEis
                 val useLookahead = gyroEisEnabled && tracker != null && tracker.isActive && eisFocalLengthPx > 1f
@@ -2917,7 +2934,10 @@ class CustomVideoPipeline(private val context: Context) {
         gainLoc: Int,
         rgbGainLoc: Int
     ) {
-        val ts = transitionEngine.sample(transitionScratch)
+        val ts = transitionEngine.sample(
+            outState = transitionScratch,
+            frameTimestampNs = activeRenderFrameTimestampNs
+        )
         if (scaleLoc >= 0) GLES20.glUniform1f(scaleLoc, ts.scale)
         if (gainLoc >= 0) GLES20.glUniform1f(gainLoc, ts.exposureGain)
         if (rgbGainLoc >= 0) {
@@ -2935,6 +2955,9 @@ class CustomVideoPipeline(private val context: Context) {
         precomputedEis: EisFrameTransform? = null
     ) {
         val frameStartNs = System.nanoTime()
+        activeRenderFrameTimestampNs = frame.timestampNs
+        lastRenderedLensGeneration = frame.lensGeneration
+        if (frame.timestampNs > 0L) lastRenderedLensFrameTimestampNs = frame.timestampNs
         val nextFrameIdx = processedFrames.get() + 1L
         val checkErr = shouldCheckGlError(nextFrameIdx)
         try {

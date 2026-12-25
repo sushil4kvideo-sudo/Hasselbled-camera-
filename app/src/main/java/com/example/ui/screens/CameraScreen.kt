@@ -1170,7 +1170,7 @@ private fun CameraMainViewport(
      * Single unified entry point for all animated zoom preset taps (0.7x <-> 1x, 1x <-> 2x,
      * 2x -> 0.7x, 0.7x -> 2x, 0.7x -> 10x, 10x -> 0.7x).
      *
-     * Drives ONE continuous 400 ms monotonic log-space ease-out curve and triggers the physical
+     * Drives ONE continuous 500 ms monotonic log-space ease-out curve and triggers the physical
      * Instant Switch right at the exact visual-equivalence crossing (1.0x for UW <-> Main).
      * Ultra-Wide is NEVER initialized above 1.0x equivalent crop.
      */
@@ -1301,7 +1301,7 @@ private fun CameraMainViewport(
             }
         }
 
-        // Single authoritative 400 ms continuous timeline!
+        // Single authoritative 500 ms continuous timeline!
         // Works seamlessly for Instant Switch in BOTH Photo and Video modes AND logical multi-cam!
         // During 2x -> 0.7x (or 10x -> 0.7x): Main smoothly zooms down to 1.0x FIRST; the exact
         // moment logicalGlobalZoom crosses <= 1.0x, Instant Switch swaps to Ultra-Wide at <= 1.0x
@@ -1334,12 +1334,15 @@ private fun CameraMainViewport(
                 )
                 if (!sampled) return@animateTo
 
+                // While Photo mode awaits async IO repeating-request acceptance, hold the outgoing
+                // logical zoom readout steady at the hand-off point instead of jumping forward.
+                if (photoSwitchInFlightGeneration == gen) {
+                    unifiedZoomController.syncLogicalZoom(gen, zoomInputValue)
+                    return@animateTo
+                }
+
                 // Keep UI readout moving smoothly along the single logical timeline every frame.
                 zoomInputValue = zoomFrameScratch.logicalGlobalZoom
-
-                // While Photo mode awaits async IO repeating-request acceptance, don't fight the
-                // in-flight handoff with stale zoom submissions to the outgoing sensor.
-                if (photoSwitchInFlightGeneration == gen) return@animateTo
 
                 if (zoomFrameScratch.requiresLensSwitch &&
                     activeSwitchRequestedForIdx != zoomFrameScratch.targetLensIndex
@@ -1470,7 +1473,7 @@ private fun CameraMainViewport(
             val animMax = if (targetDesc.isLogicalMultiCam) {
                 maxOf(latestState.hardwareCaps.maxZoom, targetDesc.hardwareMaxLocalZoom)
             } else targetDesc.maxLocalZoom(mainEq)
-            // Switch directly at exact matched FOV during drag — NEVER launch a 400 ms animation!
+            // Switch directly at exact matched FOV during drag — NEVER launch a 500 ms animation!
             performLensHandoff(
                 index = targetDesc.index,
                 switchLocalZoom = localOnTarget,
@@ -1705,7 +1708,7 @@ private fun CameraMainViewport(
                                 }
                             )
                             // Video mode ALWAYS shows the GPU EIS+-stabilized yuvPreviewView directly
-                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 400 ms
+                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 500 ms
                             // optical transition on both Main and Ultra-Wide lenses). Raw TextureViews
                             // are mounted only for instant Photo preview outside Portrait Video.
                             if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&

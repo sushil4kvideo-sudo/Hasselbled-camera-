@@ -169,10 +169,10 @@ class InstantSwitchOptimizationTest {
             abs(sMid.exposureGain - 1.0f) < abs(startGain - 1.0f)
         )
 
-        val sStillActive = engine.sample(out, startNs + 380_000_000L)
-        assertTrue("Transition must still be completing cleanly before 400ms", sStillActive.active)
+        val sStillActive = engine.sample(out, startNs + 480_000_000L)
+        assertTrue("Transition must still be completing cleanly before 500ms", sStillActive.active)
 
-        val sEnd = engine.sample(out, startNs + 410_000_000L)
+        val sEnd = engine.sample(out, startNs + 510_000_000L)
         assertFalse(sEnd.active)
         assertEquals(1.0f, sEnd.scale, 0.0001f)
         assertEquals(1.0f, sEnd.exposureGain, 0.0001f)

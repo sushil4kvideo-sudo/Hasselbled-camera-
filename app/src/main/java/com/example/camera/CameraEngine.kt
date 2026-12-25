@@ -384,7 +384,7 @@ class CameraEngine(private val context: Context) {
         }
     }
 
-    private fun setInstantNativePreviewSource(lens: DetectedLensInfo) {
+    private fun setInstantNativePreviewSource(lens: DetectedLensInfo, awaitFreshFrame: Boolean = false) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         _instantNativePreviewIsUltraWide.value = isUltraWide
         val view = latestInstantLensPreviewView
@@ -397,10 +397,14 @@ class CameraEngine(private val context: Context) {
                 view?.isFrameReady(isUltraWide) == true
         if (view != null && liveState?.isVideoActive != true) {
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                if (latestInstantLensPreviewView === view) view.setActiveUltraWide(isUltraWide)
+                if (latestInstantLensPreviewView === view) {
+                    view.setActiveUltraWide(isUltraWide, animate = true, awaitFreshFrame = awaitFreshFrame)
+                }
             } else {
                 view.post {
-                    if (latestInstantLensPreviewView === view) view.setActiveUltraWide(isUltraWide)
+                    if (latestInstantLensPreviewView === view) {
+                        view.setActiveUltraWide(isUltraWide, animate = true, awaitFreshFrame = awaitFreshFrame)
+                    }
                 }
             }
         }
@@ -1071,7 +1075,7 @@ class CameraEngine(private val context: Context) {
         fun commitTargetLens() {
             activeNativeRearLens = target
             latestYuvPreviewLens = target
-            setInstantNativePreviewSource(target)
+            setInstantNativePreviewSource(target, awaitFreshFrame = !state.isVideoActive)
             activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
             boundLensKey = "rear_${target.identityKey}"
             boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
@@ -1123,7 +1127,7 @@ class CameraEngine(private val context: Context) {
 
         // Video mode swaps Camera2 YUV ingest + GPU EIS+ coordinator atomically right now so
         // ZERO frames are dropped during the off-main repeating-request zoom/EV update, and the
-        // 400 ms zoom settle begins in lockstep with transitionEngine at t = 0 ms.
+        // 500 ms frame-based handoff anchors to the very first valid frame from the new sensor.
         if (onComplete != null && state.isVideoActive) {
             commitTargetLens()
             val submittedGen = ++instantSwitchZoomGeneration
@@ -1158,15 +1162,21 @@ class CameraEngine(private val context: Context) {
         // never stalls and swaps the visible TextureView only after request acceptance.
         if (onComplete != null) {
             instantPhotoLensSwitchPending = true
+            val submittedPhotoGen = ++instantSwitchZoomGeneration
             scope.launch {
                 var requestAccepted = false
                 try {
                     requestAccepted = withContext(Dispatchers.IO) {
+                        val effectiveZoom = if (instantSwitchZoomGeneration != submittedPhotoGen &&
+                            lastAppliedZoomLensKey == "rear_${target.identityKey}"
+                        ) {
+                            lastAppliedZoomRatio ?: zoom
+                        } else zoom
                         runCatching {
                             specialCapture.applyNativeControls(
                                 evIndex = evIndex,
                                 torchOn = torchOn,
-                                zoomRatio = zoom
+                                zoomRatio = effectiveZoom
                             )
                         }.getOrDefault(false)
                     }

@@ -4,8 +4,8 @@ import androidx.compose.animation.core.CubicBezierEasing
 import kotlin.math.exp
 import kotlin.math.ln
 
-/** Camera Pro-style zoom-stop motion: exact 400 ms monotonic ease-out with log-space zoom. */
-internal const val ZoomStopAnimationDurationMillis = 400
+/** Camera Pro / OPPO-style zoom-stop & lens-switch motion: exact 500 ms monotonic ease-out with log-space zoom. */
+internal const val ZoomStopAnimationDurationMillis = 500
 internal const val ZoomBezierX1 = 0.22f
 internal const val ZoomBezierY1 = 0.0f
 internal const val ZoomBezierX2 = 0.0f

@@ -521,23 +521,37 @@ internal class SeamlessTransitionState(
 )
 
 /**
- * Flagship-grade 400 ms optical handoff interpolator shared by both the live preview
+ * OPPO-style 500 ms frame-based optical handoff interpolator shared by both the live preview
  * and the encoded MP4 shader pipeline so 0.7x <-> 1x feels like a single continuous zoom lens.
+ *
+ * Stages:
+ * 1. [TransitionStage.AWAITING_FIRST_FRAME]: holds matched gain/WB/scale at t = 0 until the
+ *    first valid frame from the incoming physical sensor arrives (with a bounded safety timeout
+ *    so a stalled sensor never freezes the preview).
+ * 2. [TransitionStage.SETTLING]: advances strictly monotonically over [durationMs] (500 ms)
+ *    using actual sensor frame timestamps when available, falling back to monotonic `nowNs`.
+ * 3. [TransitionStage.IDLE]: restores exact unity uniforms (1.0f).
  *
  * Uses zero per-frame allocations and log-space zoom settling with exposure/WB matching.
  */
 internal class SeamlessLensTransitionEngine(
     private val durationMs: Long = ZoomStopAnimationDurationMillis.toLong()
 ) {
+    enum class TransitionStage { IDLE, AWAITING_FIRST_FRAME, SETTLING }
+
     private val matcher = LensExposureAndColorMatcher()
     private val rgbScratch = FloatArray(3)
 
     @Volatile private var startTimeNs: Long = 0L
+    @Volatile private var triggerTimeNs: Long = 0L
+    @Volatile private var startFrameTimestampNs: Long = 0L
     @Volatile private var startScale: Float = 1.0f
-    @Volatile private var running: Boolean = false
+    @Volatile private var stage: TransitionStage = TransitionStage.IDLE
     @Volatile private var lastDirectionZoomIn: Boolean = true
 
-    val isActive: Boolean get() = running
+    val isActive: Boolean get() = stage != TransitionStage.IDLE
+    val currentStage: TransitionStage get() = stage
+    val isAwaitingFirstFrame: Boolean get() = stage == TransitionStage.AWAITING_FIRST_FRAME
 
     fun trigger(
         fromEquivalentZoom: Float,
@@ -545,7 +559,8 @@ internal class SeamlessLensTransitionEngine(
         fromTiming: PerLensTimingRing? = null,
         toTiming: PerLensTimingRing? = null,
         nowNs: Long = System.nanoTime(),
-        animateScale: Boolean = true
+        animateScale: Boolean = true,
+        awaitFirstFrame: Boolean = false
     ) {
         val zoomingIn = toEquivalentZoom >= fromEquivalentZoom
         lastDirectionZoomIn = zoomingIn
@@ -554,36 +569,83 @@ internal class SeamlessLensTransitionEngine(
         // exposure/WB gain matching across sensors.
         startScale = if (!animateScale) 1.0f else if (zoomingIn) 1.032f else 0.972f
         matcher.captureTransitionTrim(fromTiming, toTiming)
+        triggerTimeNs = nowNs
         startTimeNs = nowNs
-        running = true
+        startFrameTimestampNs = 0L
+        stage = if (awaitFirstFrame) TransitionStage.AWAITING_FIRST_FRAME else TransitionStage.SETTLING
     }
 
-    /** Evaluates current transition uniforms into [outState] with zero heap allocations. */
-    fun sample(outState: SeamlessTransitionState, nowNs: Long = System.nanoTime()): SeamlessTransitionState {
-        if (!running) {
-            outState.active = false
-            outState.scale = 1.0f
-            outState.exposureGain = 1.0f
-            outState.rgbR = 1.0f
-            outState.rgbG = 1.0f
-            outState.rgbB = 1.0f
-            return outState
+    /**
+     * Anchors the transition timeline to the exact first valid frame delivered by the incoming
+     * physical sensor so pipeline latency never eats into the 500 ms curve.
+     */
+    fun onIncomingFramePresented(
+        frameTimestampNs: Long,
+        nowNs: Long = System.nanoTime()
+    ): Boolean {
+        if (stage != TransitionStage.AWAITING_FIRST_FRAME) return false
+        startTimeNs = nowNs
+        startFrameTimestampNs = if (frameTimestampNs > 0L) frameTimestampNs else 0L
+        stage = TransitionStage.SETTLING
+        return true
+    }
+
+    /**
+     * Evaluates current transition uniforms into [outState] with zero heap allocations.
+     * Pass [frameTimestampNs] from the rendered sensor frame to drive timing directly from
+     * hardware frame timestamps (30 fps / 60 fps lockstep) rather than arbitrary delays.
+     */
+    fun sample(
+        outState: SeamlessTransitionState,
+        nowNs: Long = System.nanoTime(),
+        frameTimestampNs: Long = 0L
+    ): SeamlessTransitionState {
+        val curStage = stage
+        if (curStage == TransitionStage.IDLE) {
+            return writeIdentity(outState)
         }
-        val elapsedMs = ((nowNs - startTimeNs).coerceAtLeast(0L)) / 1_000_000.0
-        val linearT = (elapsedMs / durationMs.coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
+
+        if (curStage == TransitionStage.AWAITING_FIRST_FRAME) {
+            if (frameTimestampNs > 0L) {
+                onIncomingFramePresented(frameTimestampNs, nowNs)
+            } else if ((nowNs - triggerTimeNs).coerceAtLeast(0L) >= MAX_FRAME_HOLD_NS) {
+                // Bounded safety release so preview never freezes if the incoming sensor stalls.
+                startTimeNs = nowNs
+                startFrameTimestampNs = 0L
+                stage = TransitionStage.SETTLING
+            } else {
+                // Hold matched t = 0 state cleanly until the first valid incoming frame arrives.
+                return writeAtEased(outState, 0f)
+            }
+        }
+
+        val elapsedNs = if (startFrameTimestampNs > 0L && frameTimestampNs >= startFrameTimestampNs) {
+            (frameTimestampNs - startFrameTimestampNs).coerceAtLeast(0L)
+        } else {
+            (nowNs - startTimeNs).coerceAtLeast(0L)
+        }
+        val durationNs = durationMs.coerceAtLeast(1L) * 1_000_000L
+        val linearT = (elapsedNs.toDouble() / durationNs.toDouble()).toFloat().coerceIn(0f, 1f)
         if (linearT >= 1f) {
-            running = false
-            outState.active = false
-            outState.scale = 1.0f
-            outState.exposureGain = 1.0f
-            outState.rgbR = 1.0f
-            outState.rgbG = 1.0f
-            outState.rgbB = 1.0f
-            return outState
+            stage = TransitionStage.IDLE
+            return writeIdentity(outState)
         }
         // Smooth flagship ease-out cubic curve matching PathInterpolator(0.22, 0, 0, 1).
         val eased = easeOutFlagship(linearT)
-        // Log-space scale settle back to 1.0 so FOV speed stays perceptually uniform.
+        return writeAtEased(outState, eased)
+    }
+
+    private fun writeIdentity(outState: SeamlessTransitionState): SeamlessTransitionState {
+        outState.active = false
+        outState.scale = 1.0f
+        outState.exposureGain = 1.0f
+        outState.rgbR = 1.0f
+        outState.rgbG = 1.0f
+        outState.rgbB = 1.0f
+        return outState
+    }
+
+    private fun writeAtEased(outState: SeamlessTransitionState, eased: Float): SeamlessTransitionState {
         outState.active = true
         outState.scale = exp(ln(startScale.toDouble()) * (1.0 - eased)).toFloat()
             .coerceIn(0.95f, 1.06f)
@@ -596,11 +658,15 @@ internal class SeamlessLensTransitionEngine(
     }
 
     fun cancel() {
-        running = false
+        stage = TransitionStage.IDLE
+        startFrameTimestampNs = 0L
         matcher.reset()
     }
 
     companion object {
+        /** Maximum time to hold the outgoing frame waiting for the incoming sensor's first valid frame. */
+        const val MAX_FRAME_HOLD_NS: Long = 160_000_000L
+
         /** Exact monotonic ease-out curve matching cubic-bezier(0.22, 0.0, 0.0, 1.0). */
         fun easeOutFlagship(t: Float): Float = evaluateZoomBezier(t)
     }

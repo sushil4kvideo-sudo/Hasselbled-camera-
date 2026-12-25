@@ -25,8 +25,8 @@ class ZoomStopAnimationTest {
     }
 
     @Test
-    fun durationIs400Millis() {
-        assertEquals(400, ZoomStopAnimationDurationMillis)
+    fun durationIs500Millis() {
+        assertEquals(500, ZoomStopAnimationDurationMillis)
     }
 
     @Test

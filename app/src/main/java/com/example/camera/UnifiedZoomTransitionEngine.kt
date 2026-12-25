@@ -98,7 +98,7 @@ internal class ZoomTransitionFrame(
  * - Physical lens selection and per-sensor local crop are derived strictly from `globalZoom`.
  * - Ultra-Wide crop is ALWAYS strictly capped at 1.0x system-equivalent (`1.0 / uwEq`).
  * - Cross-lens transitions (0.7x <-> 1x, 0.7x <-> 2x, 2x -> 0.7x, 10x -> 0.7x, 0.7x -> 10x)
- *   animate smoothly along ONE continuous 400 ms monotonic log-space ease-out curve and hand off
+ *   animate smoothly along ONE continuous 500 ms monotonic log-space ease-out curve and hand off
  *   physical lenses AT the exact visual-equivalence crossing (never before!).
  * - Zero double animation, zero stale callbacks (via monotonic [generation] tokens), and full
  *   mid-transition retargeting from the exact instantaneous logical zoom position.
