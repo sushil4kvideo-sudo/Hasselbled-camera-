@@ -1454,7 +1454,7 @@ private fun CameraMainViewport(
                         holdBeforeInstantSwitchMs = if (
                             instantReadyNow && currentDesc?.isUltraWide == true &&
                                 !currentDesc.isLogicalMultiCam &&
-                                kotlin.math.abs(startGlobal - currentDesc.minEquivalentZoom) <= 0.05f &&
+                                kotlin.math.abs(startGlobal - zoomEquivalent(currentOption)) <= 0.05f &&
                                 kotlin.math.abs(targetGlobal - mainEq) <= 0.05f
                         ) 200L else 0L
                     )
