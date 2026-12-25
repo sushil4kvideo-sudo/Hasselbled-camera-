@@ -1,0 +1,288 @@
+package com.example.camera
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import kotlin.math.abs
+
+class UnifiedZoomTransitionTest {
+
+    // Motorola moto g96 5G-style dual rear setup: physical 0.7x Ultra-Wide + 1.0x Main Wide
+    private val uwLens = ZoomLensDescriptor(
+        index = 0,
+        isUltraWide = true,
+        isTelephoto = false,
+        isLogicalMultiCam = false,
+        zoomEquivalent = 0.7f,
+        hardwareMaxLocalZoom = 10.0f
+    )
+    private val mainLens = ZoomLensDescriptor(
+        index = 1,
+        isUltraWide = false,
+        isTelephoto = false,
+        isLogicalMultiCam = false,
+        zoomEquivalent = 1.0f,
+        hardwareMaxLocalZoom = 10.0f
+    )
+    private val dualLenses = listOf(uwLens, mainLens)
+
+    private val expectedUwMaxLocal = 1.0f / 0.7f // 1.4285715x local == 1.0x equivalent!
+
+    private fun readSource(relativePath: String): String {
+        val candidates = listOf(
+            File("app/src/main/java/$relativePath"),
+            File("src/main/java/$relativePath")
+        )
+        return candidates.first { it.exists() }.readText()
+    }
+
+    private fun traceTransition(
+        startLens: ZoomLensDescriptor,
+        startGlobal: Float,
+        targetGlobal: Float,
+        steps: Int = 40
+    ): List<Triple<Float, Int, Float>> {
+        val controller = UnifiedZoomController()
+        val frame = ZoomTransitionFrame()
+        val gen = controller.startTransition(startGlobal, targetGlobal, nowNs = 0L)
+        var currentLens = startLens
+        val trace = mutableListOf<Triple<Float, Int, Float>>()
+
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps.toFloat()
+            val ok = controller.sampleProgress(
+                expectedGeneration = gen,
+                linearProgress = t,
+                currentLens = currentLens,
+                lenses = dualLenses,
+                globalMin = 0.7f,
+                outFrame = frame
+            )
+            assertTrue("Expected sample to succeed for gen=$gen at t=$t", ok)
+            if (frame.targetLensIndex == uwLens.index) {
+                val eqZoom = frame.targetLocalZoom * uwLens.zoomEquivalent
+                assertTrue(
+                    "ULTRA-WIDE EXCEEDED 1.0x EQUIVALENT CROP! local=${frame.targetLocalZoom} eq=$eqZoom (transition $startGlobal -> $targetGlobal at t=$t)",
+                    eqZoom <= 1.0005f
+                )
+                assertTrue(
+                    "Ultra-wide local zoom must stay >= 1.0f (got ${frame.targetLocalZoom})",
+                    frame.targetLocalZoom >= 1.0f
+                )
+                currentLens = uwLens
+            } else {
+                currentLens = mainLens
+            }
+            trace.add(Triple(frame.logicalGlobalZoom, frame.targetLensIndex, frame.targetLocalZoom))
+        }
+        return trace
+    }
+
+    @Test
+    fun ultraWideMaxLocalZoom_strictlyCapsAtOneXEquivalent() {
+        assertEquals(expectedUwMaxLocal, ultraWideMaxLocalZoom(0.7f, hardwareMaxZoom = 10.0f), 0.0005f)
+        assertEquals(1.6666667f, ultraWideMaxLocalZoom(0.6f, hardwareMaxZoom = 10.0f), 0.0005f)
+        // Respects hardware cap if lower than 1/uwEq
+        assertEquals(1.25f, ultraWideMaxLocalZoom(0.7f, hardwareMaxZoom = 1.25f), 0.0005f)
+        assertEquals(expectedUwMaxLocal, uwLens.maxLocalZoom(1.0f), 0.0005f)
+        // Even when passed 2x or 10x global zoom, localZoomFor(uw) NEVER exceeds 1.0x equivalent!
+        assertEquals(expectedUwMaxLocal, uwLens.localZoomFor(2.0f), 0.0005f)
+        assertEquals(expectedUwMaxLocal, uwLens.localZoomFor(10.0f), 0.0005f)
+        assertEquals(1.0f, uwLens.localZoomFor(0.7f), 0.0005f)
+    }
+
+    @Test
+    fun transition_0_7xTo1x_animatesUwUpTo1xThenSwitchesToMain() {
+        val trace = traceTransition(uwLens, 0.7f, 1.0f)
+        // First frames stay on UW and ramp strictly monotonically toward 1.0x
+        assertEquals(uwLens.index, trace.first().second)
+        assertEquals(0.7f, trace.first().first, 0.001f)
+        assertEquals(1.0f, trace.first().third, 0.001f)
+
+        val switchIdx = trace.indexOfFirst { it.second == mainLens.index }
+        assertTrue("Must hand off to Main before/at completion", switchIdx > 0)
+        // Frame immediately before switch must already be very close to 1.0x equiv
+        val beforeSwitch = trace[switchIdx - 1]
+        assertEquals(uwLens.index, beforeSwitch.second)
+        assertTrue("UW must zoom close to 1.0x before handoff (got ${beforeSwitch.first})", beforeSwitch.first >= 0.95f)
+        // Frame at switch must start Main at 1.0x (zero jump)
+        val atSwitch = trace[switchIdx]
+        assertEquals(1.0f, atSwitch.third, 0.002f)
+        // End exactly on Main 1.0x
+        assertEquals(mainLens.index, trace.last().second)
+        assertEquals(1.0f, trace.last().first, 0.001f)
+        assertEquals(1.0f, trace.last().third, 0.001f)
+        // Logical zoom must be strictly non-decreasing
+        for (i in 1 until trace.size) {
+            assertTrue(trace[i].first >= trace[i - 1].first - 0.0001f)
+        }
+    }
+
+    @Test
+    fun transition_1xTo0_7x_switchesAt1xEquivalenceAndZoomsSmoothlyTo0_7x() {
+        val trace = traceTransition(mainLens, 1.0f, 0.7f)
+        val firstUwIdx = trace.indexOfFirst { it.second == uwLens.index }
+        assertTrue("Must hand off to UW", firstUwIdx >= 0)
+        assertTrue(
+            "UW must start near 1.0x equiv (got ${trace[firstUwIdx].third * 0.7f})",
+            trace[firstUwIdx].third * 0.7f in 0.90f..1.001f
+        )
+        assertEquals(uwLens.index, trace.last().second)
+        assertEquals(0.7f, trace.last().first, 0.001f)
+        assertEquals(1.0f, trace.last().third, 0.001f)
+        // Logical zoom must be strictly non-increasing
+        for (i in 1 until trace.size) {
+            assertTrue(trace[i].first <= trace[i - 1].first + 0.0001f)
+        }
+    }
+
+    @Test
+    fun transition_2xTo0_7x_staysOnMainUntil1x_neverInitializesUwAt2x() {
+        val trace = traceTransition(mainLens, 2.0f, 0.7f, steps = 80)
+        assertEquals(mainLens.index, trace.first().second)
+        assertEquals(2.0f, trace.first().third, 0.001f)
+
+        val switchIdx = trace.indexOfFirst { it.second == uwLens.index }
+        assertTrue("Must switch from Main to UW at the 1.0x boundary", switchIdx > 0)
+
+        // Every frame BEFORE switch MUST be on Main descending smoothly toward 1.0x
+        for (i in 0 until switchIdx) {
+            assertEquals(mainLens.index, trace[i].second)
+            assertTrue("Main must handle all framing > 1.0x (got ${trace[i].first})", trace[i].first > 0.99f)
+        }
+        // At handoff, UW must be <= 1.0x equivalent (~1.4286x local), NEVER 2.0x equiv (~2.857x local)!
+        val uwEntry = trace[switchIdx]
+        val uwEntryEq = uwEntry.third * uwLens.zoomEquivalent
+        assertTrue("UW entry equiv zoom must be <= 1.0x (got $uwEntryEq)", uwEntryEq <= 1.001f)
+        assertTrue("UW entry equiv zoom must match Main 1.0x closely (got $uwEntryEq)", uwEntryEq >= 0.95f)
+        // Exactly ONE lens switch (no ping-ponging!)
+        val switches = trace.zipWithNext().count { (a, b) -> a.second != b.second }
+        assertEquals("Must perform exactly 1 physical lens switch during 2x -> 0.7x", 1, switches)
+        // Ends cleanly on UW 0.7x (local 1.0x)
+        assertEquals(uwLens.index, trace.last().second)
+        assertEquals(1.0f, trace.last().third, 0.001f)
+    }
+
+    @Test
+    fun transition_10xTo0_7x_staysOnMainUntil1x_singleSwitch_neverExceedsUw1x() {
+        val trace = traceTransition(mainLens, 10.0f, 0.7f, steps = 120)
+        assertEquals(mainLens.index, trace.first().second)
+        assertEquals(10.0f, trace.first().third, 0.001f)
+        val switches = trace.zipWithNext().count { (a, b) -> a.second != b.second }
+        assertEquals("Must perform exactly 1 physical lens switch during 10x -> 0.7x", 1, switches)
+        val uwEntry = trace.first { it.second == uwLens.index }
+        assertTrue("UW entry must never exceed 1.0x equiv", uwEntry.third * uwLens.zoomEquivalent <= 1.001f)
+        assertEquals(uwLens.index, trace.last().second)
+        assertEquals(1.0f, trace.last().third, 0.001f)
+    }
+
+    @Test
+    fun transition_0_7xTo2x_and_0_7xTo10x_singleSwitchThrough1xEquivalence() {
+        for (target in listOf(2.0f, 10.0f)) {
+            val trace = traceTransition(uwLens, 0.7f, target, steps = 100)
+            assertEquals(uwLens.index, trace.first().second)
+            assertEquals(0.7f, trace.first().first, 0.001f)
+            val switches = trace.zipWithNext().count { (a, b) -> a.second != b.second }
+            assertEquals("Must perform exactly 1 switch for 0.7x -> ${target}x", 1, switches)
+            val mainEntry = trace.first { it.second == mainLens.index }
+            assertTrue("Main must enter near 1.0x equiv (got ${mainEntry.third})", mainEntry.third in 1.0f..1.10f)
+            assertEquals(mainLens.index, trace.last().second)
+            assertEquals(target, trace.last().third, 0.001f)
+        }
+    }
+
+    @Test
+    fun transition_1xTo2x_and_2xTo1x_stayOnMainWithZeroSwitches() {
+        val up = traceTransition(mainLens, 1.0f, 2.0f)
+        assertTrue(up.all { it.second == mainLens.index })
+        assertEquals(2.0f, up.last().third, 0.001f)
+
+        val down = traceTransition(mainLens, 2.0f, 1.0f)
+        assertTrue(down.all { it.second == mainLens.index })
+        assertEquals(1.0f, down.last().third, 0.001f)
+    }
+
+    @Test
+    fun rapidRetargeting_continuesFromInstantaneousZoomAndRejectsStaleGeneration() {
+        val controller = UnifiedZoomController()
+        val frame = ZoomTransitionFrame()
+
+        val gen1 = controller.startTransition(0.7f, 10.0f, nowNs = 0L)
+        assertTrue(controller.sampleProgress(gen1, 0.25f, uwLens, dualLenses, 0.7f, frame))
+        val midZoom = frame.logicalGlobalZoom
+        assertTrue("Expected mid-transition zoom between 0.7x and 10x (got $midZoom)", midZoom > 0.75f && midZoom < 9.5f)
+
+        // Rapidly retarget back to 0.7x mid-transition!
+        val gen2 = controller.startTransition(0.7f, 0.7f, nowNs = 100_000_000L)
+        assertTrue(gen2 > gen1)
+        // Old generation MUST be rejected immediately
+        assertFalse(controller.sampleProgress(gen1, 0.5f, mainLens, dualLenses, 0.7f, frame))
+        // New generation MUST start from exact instantaneous midZoom (zero jump!)
+        assertEquals(midZoom, controller.startGlobalZoom, 0.0001f)
+        assertTrue(controller.sampleProgress(gen2, 0.0f, mainLens, dualLenses, 0.7f, frame))
+        assertEquals(midZoom, frame.logicalGlobalZoom, 0.0001f)
+        // And finish cleanly at 0.7x
+        assertTrue(controller.sampleProgress(gen2, 1.0f, uwLens, dualLenses, 0.7f, frame))
+        assertEquals(0.7f, frame.logicalGlobalZoom, 0.001f)
+        assertEquals(uwLens.index, frame.targetLensIndex)
+    }
+
+    @Test
+    fun interactiveDrag_neverRetainsUltraWideAbove1xAndMatchesHysteresis() {
+        // Dragging UP from UW: crosses to Main immediately at 1.0x
+        val stayUw = UnifiedZoomMath.resolveLensForTransition(0.95f, 0.95f, uwLens, dualLenses, isInteractiveDrag = true)
+        assertEquals(uwLens.index, stayUw?.index)
+        val switchMain = UnifiedZoomMath.resolveLensForTransition(1.00f, 1.00f, uwLens, dualLenses, isInteractiveDrag = true)
+        assertEquals(mainLens.index, switchMain?.index)
+
+        // Dragging DOWN from Main: holds Main in tiny dead-band, switches to UW below 0.992x
+        val holdMain = UnifiedZoomMath.resolveLensForTransition(0.995f, 0.995f, mainLens, dualLenses, isInteractiveDrag = true)
+        assertEquals(mainLens.index, holdMain?.index)
+        val switchUw = UnifiedZoomMath.resolveLensForTransition(0.985f, 0.985f, mainLens, dualLenses, isInteractiveDrag = true)
+        assertEquals(uwLens.index, switchUw?.index)
+    }
+
+    @Test
+    fun seamlessTransitionEngine_animateScaleFalse_keepsScaleLockedAt1WhileMatchingExposure() {
+        val mainRing = PerLensTimingRing(4).apply {
+            record(100L, expNs = 10_000_000L, rollingShutterSkewNs = 16_000_000L, iso = 100, redGain = 1.7f, greenGain = 1.0f, blueGain = 1.4f)
+        }
+        val uwRing = PerLensTimingRing(4).apply {
+            record(100L, expNs = 14_000_000L, rollingShutterSkewNs = 20_000_000L, iso = 125, redGain = 1.5f, greenGain = 1.0f, blueGain = 1.6f)
+        }
+        val engine = SeamlessLensTransitionEngine()
+        val out = SeamlessTransitionState()
+        engine.trigger(0.7f, 1.0f, uwRing, mainRing, nowNs = 1_000_000_000L, animateScale = false)
+
+        val s0 = engine.sample(out, 1_000_000_000L)
+        assertTrue(s0.active)
+        assertEquals("Shader scale must stay 1.0 when unified zoom handles framing", 1.0f, s0.scale, 0.0001f)
+        assertTrue("Exposure trim must still be applied smoothly", abs(s0.exposureGain - 1.0f) > 0.001f)
+    }
+
+    @Test
+    fun sourceWiring_confirmsNoDoubleScaleAndStrictUwCap() {
+        val capture = readSource("com/example/camera/Camera2SpecialCapture.kt")
+        val pipeline = readSource("com/example/camera/CustomVideoPipeline.kt")
+        val preview = readSource("com/example/camera/InstantLensPreviewView.kt")
+        val engine = readSource("com/example/camera/CameraEngine.kt")
+        val screen = readSource("com/example/ui/screens/CameraScreen.kt")
+        val vm = readSource("com/example/ui/CameraViewModel.kt")
+        val portrait = readSource("com/example/ui/components/PortraitModeComponents.kt")
+        val master = readSource("com/example/ui/components/MasterModeComponents.kt")
+
+        assertTrue(capture.contains("ultraWideMaxLocalZoom("))
+        assertTrue(capture.contains("characteristicsCache"))
+        assertTrue(pipeline.contains("animateScale = false"))
+        assertFalse("InstantLensPreviewView must not apply artificial 1.035x bounce", preview.contains("1.035f"))
+        assertTrue(engine.contains("ultraWideMaxLocalZoom("))
+        assertTrue(engine.contains("instantSwitchZoomGeneration"))
+        assertTrue(vm.contains("ultraWideMaxLocalZoom("))
+        assertTrue(screen.contains("UnifiedZoomController"))
+        assertTrue(screen.contains("animateUnifiedZoomTo("))
+        assertTrue(portrait.contains("zoomRatio = displayZoomRatio"))
+        assertTrue(master.contains("zoomRatio = displayZoomRatio"))
+    }
+}

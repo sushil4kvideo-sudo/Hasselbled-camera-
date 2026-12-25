@@ -269,7 +269,9 @@ fun MasterBottomPreviewRow(
     onSelectRearLens: (Int, Float) -> Unit,
     onOpenZoomDial: () -> Unit,
     onOpenStylePicker: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayZoomRatio: Float = state.zoomRatio,
+    onDragZoomChange: (Float) -> Unit = onSelectZoom
 ) {
     val styleCd = stringResource(R.string.cd_master_style)
     val controlMode = state.activeMasterControlMode
@@ -369,11 +371,12 @@ fun MasterBottomPreviewRow(
 
             // Center: Zoom preset selector
             ZoomSelectorRow(
-                zoomRatio = state.zoomRatio,
+                zoomRatio = displayZoomRatio,
                 minZoom = state.hardwareCaps.minZoom,
                 maxZoom = state.hardwareCaps.maxZoom,
                 onSelectZoom = onSelectZoom,
                 onOpenDial = onOpenZoomDial,
+                onDragZoomChange = onDragZoomChange,
                 rearLensOptions = state.hardwareCaps.rearLensOptions,
                 selectedRearLensIndex = state.selectedRearLensIndex,
                 onSelectRearLens = onSelectRearLens

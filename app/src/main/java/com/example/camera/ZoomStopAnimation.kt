@@ -85,3 +85,21 @@ internal fun lensHandoffStartZoom(
     val safeMax = maxLocalZoom.takeIf { it.isFinite() && it >= safeMin } ?: safeMin
     return (currentEquivalentZoom / targetLensEquivalent).coerceIn(safeMin, safeMax)
 }
+
+/**
+ * Computes the strict maximum local zoom ratio allowed on a standalone/physical Ultra-Wide sensor
+ * so its framing NEVER exceeds the main wide lens's 1.0x field of view (e.g. 1.0 / 0.7 = 1.4286x
+ * for a 0.7x ultra-wide, 1.0 / 0.6 = 1.6667x for a 0.6x ultra-wide).
+ */
+internal fun ultraWideMaxLocalZoom(
+    ultraWideEquivalent: Float,
+    hardwareMaxZoom: Float = 10.0f,
+    mainEquivalent: Float = 1.0f
+): Float {
+    val safeUwEq = ultraWideEquivalent.takeIf { it.isFinite() && it > 0.05f } ?: 0.7f
+    val safeMainEq = mainEquivalent.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+    val safeHwMax = hardwareMaxZoom.takeIf { it.isFinite() && it >= 1.0f } ?: 1.0f
+    val equivalenceCap = (safeMainEq / safeUwEq).coerceAtLeast(1.0f)
+    return minOf(equivalenceCap, safeHwMax).coerceAtLeast(1.0f)
+}
+

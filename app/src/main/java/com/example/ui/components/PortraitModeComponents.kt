@@ -278,7 +278,9 @@ fun PortraitBottomPreviewRow(
     onSelectZoom: (Float) -> Unit,
     onSelectRearLens: (Int, Float) -> Unit,
     onOpenZoomDial: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayZoomRatio: Float = state.zoomRatio,
+    onDragZoomChange: (Float) -> Unit = onSelectZoom
 ) {
     val beautyCd = stringResource(R.string.cd_face_beauty)
     val styleCd = stringResource(R.string.cd_portrait_style)
@@ -327,11 +329,12 @@ fun PortraitBottomPreviewRow(
 
         // Center: Zoom preset selector (1×, 2, 3)
         ZoomSelectorRow(
-            zoomRatio = state.zoomRatio,
+            zoomRatio = displayZoomRatio,
             minZoom = state.hardwareCaps.minZoom,
             maxZoom = state.hardwareCaps.maxZoom,
             onSelectZoom = onSelectZoom,
             onOpenDial = onOpenZoomDial,
+            onDragZoomChange = onDragZoomChange,
             rearLensOptions = state.hardwareCaps.rearLensOptions,
             selectedRearLensIndex = state.selectedRearLensIndex,
             onSelectRearLens = onSelectRearLens

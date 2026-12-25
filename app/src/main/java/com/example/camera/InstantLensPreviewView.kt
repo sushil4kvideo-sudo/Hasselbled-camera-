@@ -51,7 +51,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var lensTransitionRunning = false
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
-    private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
+    private val lensTransitionDurationMs = 160L
     private val lensTransitionInterpolator = PathInterpolator(
         ZoomBezierX1,
         ZoomBezierY1,
@@ -171,10 +171,12 @@ class InstantLensPreviewView @JvmOverloads constructor(
         val startTargetAlpha = (target.alpha / alphaTotal).coerceIn(0f, 1f)
         val startSourceScaleX = source.scaleX
         val startSourceScaleY = source.scaleY
-        val startTargetScaleX = if (target.alpha <= 0.001f) 1.035f else target.scaleX
-        val startTargetScaleY = if (target.alpha <= 0.001f) 1.035f else target.scaleY
-        target.scaleX = startTargetScaleX
-        target.scaleY = startTargetScaleY
+        // Zero artificial scale bounce: the unified continuous zoom timeline already matches
+        // framing across both sensors at the 1.0x equivalence handoff point.
+        val startTargetScaleX = 1f
+        val startTargetScaleY = 1f
+        target.scaleX = 1f
+        target.scaleY = 1f
 
         // One animator owns both layers. Separate ViewPropertyAnimators could finish
         // or be cancelled independently during fast repeated taps/recomposition.
@@ -190,16 +192,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
                 source.alpha = startSourceAlpha * (1f - progress)
                 target.alpha = startTargetAlpha + (1f - startTargetAlpha) * progress
 
-                // A subtle scale settle makes the sensor handoff read as one continuous
-                // optical transition rather than a hard source replacement.
-                val sourceScale = startSourceScaleX + (1f - startSourceScaleX) * progress
-                val sourceScaleY = startSourceScaleY + (1f - startSourceScaleY) * progress
-                val targetScale = startTargetScaleX + (1f - startTargetScaleX) * progress
-                val targetScaleY = startTargetScaleY + (1f - startTargetScaleY) * progress
-                source.scaleX = sourceScale
-                source.scaleY = sourceScaleY
-                target.scaleX = targetScale
-                target.scaleY = targetScaleY
+                source.scaleX = startSourceScaleX + (1f - startSourceScaleX) * progress
+                source.scaleY = startSourceScaleY + (1f - startSourceScaleY) * progress
+                target.scaleX = startTargetScaleX
+                target.scaleY = startTargetScaleY
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {

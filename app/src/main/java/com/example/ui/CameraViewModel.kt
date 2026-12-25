@@ -278,14 +278,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val caps = state.hardwareCaps
         val selectedOpt = caps.rearLensOptions.getOrNull(state.selectedRearLensIndex)
+        val isLogical = selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO"
+        val isPhysicalUw = !state.isFrontCamera && selectedOpt?.isUltraWide == true && !isLogical
         val minZ = when {
-            !state.isFrontCamera && selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO" ->
-                minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
+            !state.isFrontCamera && isLogical ->
+                minOf(caps.minZoom, selectedOpt!!.zoomEquivalent).coerceAtLeast(0.4f)
             !state.isFrontCamera && selectedOpt != null -> 1.0f
             else -> caps.minZoom.coerceAtLeast(0.4f)
         }
-        val maxZ = caps.maxZoom.coerceAtLeast(minZ)
-        val clamped = zoom.coerceIn(minZ, maxZ)
+        val maxZ = when {
+            isPhysicalUw -> com.example.camera.ultraWideMaxLocalZoom(
+                ultraWideEquivalent = selectedOpt!!.zoomEquivalent,
+                hardwareMaxZoom = selectedOpt.maxZoomRatio.coerceAtLeast(1.0f)
+            )
+            !state.isFrontCamera && selectedOpt != null && !isLogical ->
+                selectedOpt.maxZoomRatio.coerceAtLeast(minZ)
+            else -> caps.maxZoom.coerceAtLeast(minZ)
+        }
+        val clamped = zoom.coerceIn(minZ, maxZ.coerceAtLeast(minZ))
         _uiState.update { it.copy(zoomRatio = clamped) }
     }
 
@@ -302,14 +312,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val isStandaloneOrPhysical = targetOpt != null && !isLogicalSwitch
         _uiState.update { state ->
             val resolvedZoom = when {
-                // Dedicated sensors use their own local zoom space (minimum 1x). During a
-                // handoff, initialZoomRatio preserves the previous field of view, then animates to 1x.
-                isStandaloneOrPhysical -> (initialZoomRatio ?: 1.0f)
-                    .coerceIn(
-                        1.0f,
-                        targetOpt?.maxZoomRatio?.coerceAtLeast(1.0f)
-                            ?: caps.maxZoom.coerceAtLeast(1.0f)
-                    )
+                // Dedicated sensors use their own local zoom space (minimum 1x).
+                // Physical Ultra-Wide sensors are STRICTLY capped at 1.0x equivalent crop
+                // (never 2x or higher, regardless of the previous lens zoom!).
+                isStandaloneOrPhysical -> {
+                    val rawMax = targetOpt?.maxZoomRatio?.coerceAtLeast(1.0f)
+                        ?: caps.maxZoom.coerceAtLeast(1.0f)
+                    val safeMax = if (targetOpt?.isUltraWide == true) {
+                        com.example.camera.ultraWideMaxLocalZoom(
+                            ultraWideEquivalent = targetOpt.zoomEquivalent,
+                            hardwareMaxZoom = rawMax
+                        )
+                    } else rawMax
+                    (initialZoomRatio ?: 1.0f).coerceIn(1.0f, safeMax)
+                }
                 // Logical zoom-ratio switching must NOT clamp against stale minZoom from a different camera ID
                 isLogicalSwitch -> (initialZoomRatio ?: targetZoom).coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2.0f))
                 else -> targetZoom.coerceIn(
@@ -1070,17 +1086,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 else -> state.selectedRearLensIndex
             }
             val selectedOpt = caps.rearLensOptions.getOrNull(selectedLensIndex)
-            val effectiveMin = if (selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO") {
-                minOf(caps.minZoom, selectedOpt.zoomEquivalent).coerceAtLeast(0.4f)
-            } else {
-                caps.minZoom.coerceAtLeast(0.4f)
+            val isLogicalSelected = selectedOpt?.switchMethodLabel == "LOGICAL_ZOOM_RATIO"
+            val effectiveMin = when {
+                isLogicalSelected -> minOf(caps.minZoom, selectedOpt!!.zoomEquivalent).coerceAtLeast(0.4f)
+                !state.isFrontCamera && selectedOpt != null -> 1.0f
+                else -> caps.minZoom.coerceAtLeast(0.4f)
+            }
+            val effectiveMax = when {
+                !state.isFrontCamera && selectedOpt?.isUltraWide == true && !isLogicalSelected ->
+                    com.example.camera.ultraWideMaxLocalZoom(
+                        ultraWideEquivalent = selectedOpt.zoomEquivalent,
+                        hardwareMaxZoom = selectedOpt.maxZoomRatio.coerceAtLeast(1.0f)
+                    )
+                else -> caps.maxZoom.coerceAtLeast(maxOf(2f, effectiveMin))
             }
             state.copy(
                 hardwareCaps = caps,
                 selectedRearLensIndex = selectedLensIndex,
                 videoResolution = validRes,
                 videoFrameRate = validFps,
-                zoomRatio = state.zoomRatio.coerceIn(effectiveMin, caps.maxZoom.coerceAtLeast(2f))
+                zoomRatio = state.zoomRatio.coerceIn(effectiveMin, effectiveMax.coerceAtLeast(effectiveMin))
             )
         }
     }

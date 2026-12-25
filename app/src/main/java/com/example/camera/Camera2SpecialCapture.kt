@@ -227,12 +227,20 @@ class Camera2SpecialCapture(private val context: Context) {
     private val yuvTag = "[YUV_PIPELINE]"
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
+    private val characteristicsCache = java.util.concurrent.ConcurrentHashMap<String, CameraCharacteristics>()
+
     private fun getCharacteristicsForLens(lens: DetectedLensInfo): CameraCharacteristics? {
         val primaryId = lens.physicalId ?: lens.cameraId
-        return runCatching { cameraManager.getCameraCharacteristics(primaryId) }.getOrNull()
+        characteristicsCache[primaryId]?.let { return it }
+        val resolved = runCatching { cameraManager.getCameraCharacteristics(primaryId) }.getOrNull()
             ?: if (lens.physicalId != null) {
+                characteristicsCache[lens.cameraId]?.let { return it }
                 runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
             } else null
+        if (resolved != null) {
+            characteristicsCache[primaryId] = resolved
+        }
+        return resolved
     }
 
     /**
@@ -652,9 +660,17 @@ class Camera2SpecialCapture(private val context: Context) {
                 }
                 fun computeStandbyMatchedZoom(targetStandby: DetectedLensInfo): Float {
                     val primaryEq = (activeLensNow?.zoomEquivalent ?: 1.0f) * activeZoomNow
-                    val standbyMaxZoom = getCharacteristicsForLens(targetStandby)
+                    val hwMaxZoom = getCharacteristicsForLens(targetStandby)
                         ?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
                         ?.coerceAtLeast(1.0f) ?: 10.0f
+                    val standbyMaxZoom = if (targetStandby.lensType == LensType.ULTRA_WIDE &&
+                        targetStandby.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+                    ) {
+                        ultraWideMaxLocalZoom(
+                            ultraWideEquivalent = targetStandby.zoomEquivalent,
+                            hardwareMaxZoom = hwMaxZoom
+                        )
+                    } else hwMaxZoom
                     return lensHandoffStartZoom(
                         currentEquivalentZoom = primaryEq.coerceAtLeast(0.5f),
                         targetLensEquivalent = targetStandby.zoomEquivalent.coerceAtLeast(0.1f),
@@ -1955,23 +1971,41 @@ class Camera2SpecialCapture(private val context: Context) {
         lens: DetectedLensInfo,
         requestedZoom: Float
     ) {
-        val zoom = requestedZoom.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+        val rawZoom = requestedZoom.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+        val chars = getCharacteristicsForLens(lens)
+        val isPhysicalUltraWide = lens.lensType == LensType.ULTRA_WIDE &&
+            lens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+        val hwMax = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            ?.coerceAtLeast(1.0f) ?: 10.0f
+        // Hard HAL safety guard: a physical/standalone Ultra-Wide sensor must NEVER exceed
+        // 1.0x system-equivalent crop regardless of any upstream state or previous lens zoom.
+        val zoom = if (isPhysicalUltraWide) {
+            rawZoom.coerceIn(1.0f, ultraWideMaxLocalZoom(lens.zoomEquivalent, hwMax))
+        } else {
+            rawZoom
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val range = lens.zoomRatioRange ?: runCatching {
-                cameraManager.getCameraCharacteristics(lens.cameraId)
-                    .get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            }.getOrNull()
+            val range = if (isPhysicalUltraWide) {
+                chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else {
+                lens.zoomRatioRange ?: chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            }
             if (range != null) {
-                request.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.coerceIn(range.lower, range.upper))
+                val safeUpper = if (isPhysicalUltraWide) {
+                    minOf(range.upper, ultraWideMaxLocalZoom(lens.zoomEquivalent, range.upper))
+                } else {
+                    range.upper
+                }.coerceAtLeast(range.lower)
+                request.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.coerceIn(range.lower, safeUpper))
                 return
             }
         }
 
-        if (zoom <= 1.001f) return
-        val activeArray = runCatching {
-            cameraManager.getCameraCharacteristics(lens.cameraId)
-                .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-        }.getOrNull() ?: return
+        val activeArray = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        if (zoom <= 1.001f) {
+            request.set(CaptureRequest.SCALER_CROP_REGION, activeArray)
+            return
+        }
 
         val cropWidth = (activeArray.width() / zoom).toInt().coerceAtLeast(1)
         val cropHeight = (activeArray.height() / zoom).toInt().coerceAtLeast(1)
@@ -2082,9 +2116,17 @@ class Camera2SpecialCapture(private val context: Context) {
                                             val primaryEquivZoom = synchronized(sessionLock) {
                                                 (yuvLens?.zoomEquivalent ?: 1.0f) * initialZoomRatio
                                             }
-                                            val standbyMaxZoom = standbyChars
+                                            val hwStandbyMaxZoom = standbyChars
                                                 ?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
                                                 ?.coerceAtLeast(1.0f) ?: 1.0f
+                                            val standbyMaxZoom = if (lens.lensType == LensType.ULTRA_WIDE &&
+                                                lens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+                                            ) {
+                                                ultraWideMaxLocalZoom(
+                                                    ultraWideEquivalent = lens.zoomEquivalent,
+                                                    hardwareMaxZoom = hwStandbyMaxZoom
+                                                )
+                                            } else hwStandbyMaxZoom
                                             val standbyMatchedZoom = lensHandoffStartZoom(
                                                 currentEquivalentZoom = primaryEquivZoom.coerceAtLeast(0.5f),
                                                 targetLensEquivalent = lens.zoomEquivalent.coerceAtLeast(0.1f),

@@ -109,6 +109,8 @@ class CameraEngine(private val context: Context) {
     private var zoomDispatchScheduled = false
     private var lastZoomDispatchUptimeMs = 0L
     private var lastAppliedZoomRatio: Float? = null
+    @Volatile private var instantSwitchZoomGeneration: Long = 0L
+    @Volatile private var lastAppliedZoomLensKey: String = ""
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
@@ -413,9 +415,20 @@ class CameraEngine(private val context: Context) {
     /**
      * Coalesces high-frequency touch events to one Camera2/CameraX zoom command per display
      * frame. The latest value wins, so a slow camera-control future cannot build a backlog.
+     * Pass [immediate] = true when handing off physical lenses so frame 0 starts at the exact
+     * visually equivalent zoom without waiting up to 16 ms.
      */
-    fun applyLiveZoom(requestedZoom: Float) {
+    fun applyLiveZoom(requestedZoom: Float, immediate: Boolean = false) {
         if (!requestedZoom.isFinite() || requestedZoom <= 0f) return
+        if (immediate) {
+            synchronized(zoomDispatchLock) {
+                pendingZoomRatio = null
+                zoomDispatchScheduled = false
+                lastZoomDispatchUptimeMs = SystemClock.uptimeMillis()
+            }
+            dispatchLiveZoom(requestedZoom, forceSubmit = true)
+            return
+        }
         synchronized(zoomDispatchLock) {
             pendingZoomRatio = requestedZoom
             if (zoomDispatchScheduled) return
@@ -431,13 +444,13 @@ class CameraEngine(private val context: Context) {
                     pendingZoomRatio = null
                     value
                 }
-                if (latest != null) dispatchLiveZoom(latest)
+                if (latest != null) dispatchLiveZoom(latest, forceSubmit = false)
             }
             zoomDispatchHandler.postDelayed(dispatch, delayMs)
         }
     }
 
-    private fun dispatchLiveZoom(requestedZoom: Float) {
+    private fun dispatchLiveZoom(requestedZoom: Float, forceSubmit: Boolean = false) {
         if (!requestedZoom.isFinite() || requestedZoom <= 0f) return
         // During a sensor handoff the Compose state changes before the old camera is released.
         // Never send the new sensor's local zoom ratio to the previously bound physical camera.
@@ -451,6 +464,18 @@ class CameraEngine(private val context: Context) {
             }
             if (expectedLensKey != boundLensKey) return
         }
+        val currentLensKey = boundLensKey
+        val activeRearLens = activeNativeRearLens
+        val safeZoom = if (!usingNativeCam2Session || activeRearLens == null) {
+            requestedZoom
+        } else if (activeRearLens.lensType == LensType.ULTRA_WIDE &&
+            activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+        ) {
+            val hwMax = activeRearLens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+            requestedZoom.coerceIn(1.0f, ultraWideMaxLocalZoom(activeRearLens.zoomEquivalent, hwMax))
+        } else {
+            requestedZoom
+        }
         if (nativeVideoRecorder.isActive) {
             val st = latestCameraUiState
             val evStep = st?.hardwareCaps?.evStep?.takeIf { it > 0f } ?: 0.33f
@@ -458,14 +483,26 @@ class CameraEngine(private val context: Context) {
                 (st.evValue / evStep).roundToInt().coerceIn(st.hardwareCaps.evMinIndex, st.hardwareCaps.evMaxIndex)
             } else 0
             val torchOn = st != null && (st.flashMode == FlashMode.ALWAYS_ON || (st.isVideoActive && st.flashMode == FlashMode.ON))
-            nativeVideoRecorder.applyControls(evIdx, torchOn, requestedZoom)
-            lastAppliedZoomRatio = requestedZoom
+            val prev = lastAppliedZoomRatio
+            if (!forceSubmit && prev != null && lastAppliedZoomLensKey == currentLensKey &&
+                kotlin.math.abs(ln(prev / safeZoom)) < 0.0008f
+            ) return
+            instantSwitchZoomGeneration++
+            nativeVideoRecorder.applyControls(evIdx, torchOn, safeZoom)
+            lastAppliedZoomRatio = safeZoom
+            lastAppliedZoomLensKey = currentLensKey
             return
         }
         if (usingNativeCam2Session) {
-            if (specialCapture.applyNativeZoom(requestedZoom)) {
-                lastAppliedZoomRatio = requestedZoom
-                yuvVideoPipeline.updateEisZoomRatio(requestedZoom)
+            val prev = lastAppliedZoomRatio
+            if (!forceSubmit && prev != null && lastAppliedZoomLensKey == currentLensKey &&
+                kotlin.math.abs(ln(prev / safeZoom)) < 0.0008f
+            ) return
+            instantSwitchZoomGeneration++
+            if (specialCapture.applyNativeZoom(safeZoom)) {
+                lastAppliedZoomRatio = safeZoom
+                lastAppliedZoomLensKey = currentLensKey
+                yuvVideoPipeline.updateEisZoomRatio(safeZoom)
             }
             return
         }
@@ -991,7 +1028,15 @@ class CameraEngine(private val context: Context) {
             .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
         val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
             (state.isVideoActive && state.flashMode == FlashMode.ON)
-        val zoom = targetZoomRatio.coerceAtLeast(1.0f)
+        val rawZoom = targetZoomRatio.coerceAtLeast(1.0f)
+        val zoom = if (target.lensType == LensType.ULTRA_WIDE &&
+            target.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+        ) {
+            val hwMax = target.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+            rawZoom.coerceIn(1.0f, ultraWideMaxLocalZoom(target.zoomEquivalent, hwMax))
+        } else {
+            rawZoom
+        }
 
         val prevVideoZoom = lastAppliedZoomRatio ?: state.zoomRatio
 
@@ -1002,6 +1047,7 @@ class CameraEngine(private val context: Context) {
             setInstantNativePreviewSource(previousLens)
             boundLensKey = "rear_${previousLens.identityKey}"
             lastAppliedZoomRatio = prevVideoZoom
+            lastAppliedZoomLensKey = boundLensKey
             if (state.isVideoActive) {
                 val prevCfg = resolveVerifiedVideoConfig(previousLens, state.videoResolution)
                 val prevFocalPx = (prevCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
@@ -1034,6 +1080,7 @@ class CameraEngine(private val context: Context) {
             val previousZoomRatio = lastAppliedZoomRatio ?: state.zoomRatio
             lastLensSwitchError = null
             lastAppliedZoomRatio = zoom
+            lastAppliedZoomLensKey = boundLensKey
             if (state.isVideoActive) {
                 val cfg = resolveVerifiedVideoConfig(target, state.videoResolution)
                 val targetFocalPx = (cfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
@@ -1079,15 +1126,23 @@ class CameraEngine(private val context: Context) {
         // 400 ms zoom settle begins in lockstep with transitionEngine at t = 0 ms.
         if (onComplete != null && state.isVideoActive) {
             commitTargetLens()
+            val submittedGen = ++instantSwitchZoomGeneration
             dispatchCachedOrQueriedCaps()
             runCatching { onComplete(true) }
             scope.launch {
                 val requestAccepted = withContext(Dispatchers.IO) {
+                    // Use the latest zoom if the continuous animation already advanced past t = 0 ms
+                    // so this async request can NEVER snap the sensor backwards.
+                    val effectiveZoom = if (instantSwitchZoomGeneration != submittedGen &&
+                        lastAppliedZoomLensKey == "rear_${target.identityKey}"
+                    ) {
+                        lastAppliedZoomRatio ?: zoom
+                    } else zoom
                     runCatching {
                         specialCapture.applyNativeControls(
                             evIndex = evIndex,
                             torchOn = torchOn,
-                            zoomRatio = zoom
+                            zoomRatio = effectiveZoom
                         )
                     }.getOrDefault(false)
                 }
@@ -3167,7 +3222,16 @@ class CameraEngine(private val context: Context) {
                 isTelephoto = lens.lensType == LensType.TELEPHOTO,
                 switchMethodLabel = lens.switchMethod.name,
                 accessNote = lens.accessNote,
-                maxZoomRatio = lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+                maxZoomRatio = if (lens.lensType == LensType.ULTRA_WIDE &&
+                    lens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+                ) {
+                    ultraWideMaxLocalZoom(
+                        ultraWideEquivalent = lens.zoomEquivalent,
+                        hardwareMaxZoom = lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+                    )
+                } else {
+                    lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+                }
             )
         }
 
@@ -3264,7 +3328,16 @@ class CameraEngine(private val context: Context) {
                 isTelephoto = lens.lensType == LensType.TELEPHOTO,
                 switchMethodLabel = lens.switchMethod.name,
                 accessNote = lens.accessNote,
-                maxZoomRatio = lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+                maxZoomRatio = if (lens.lensType == LensType.ULTRA_WIDE &&
+                    lens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
+                ) {
+                    ultraWideMaxLocalZoom(
+                        ultraWideEquivalent = lens.zoomEquivalent,
+                        hardwareMaxZoom = lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+                    )
+                } else {
+                    lens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
+                }
             )
         }
         val bestMaxJpeg = activeRear.maxResJpegSize ?: activeRear.maxJpegSize

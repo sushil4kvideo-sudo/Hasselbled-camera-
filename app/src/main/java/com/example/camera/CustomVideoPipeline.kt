@@ -1556,7 +1556,8 @@ class CustomVideoPipeline(private val context: Context) {
             fromEquivalentZoom = fromEquivalentZoom,
             toEquivalentZoom = toEquivalentZoom,
             fromTiming = fromTiming,
-            toTiming = toTiming
+            toTiming = toTiming,
+            animateScale = false
         )
         Log.i(
             "[EIS+]",
