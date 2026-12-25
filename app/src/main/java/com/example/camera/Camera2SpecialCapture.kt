@@ -1043,6 +1043,8 @@ class Camera2SpecialCapture(private val context: Context) {
         // support a pair omitted from that list. A rejected standby open never tears down primary.
         val distinctPublicPair = standbyLens != null && standbyOpenId != null &&
             standbyOpenId != openCameraId && !sameLogicalPhysicalPair
+        val hasStandbyOutputTarget = (includeYuvOutput && includeStandbyYuvOutput) ||
+            standbyPreviewSurface?.isValid == true
         val requestedStandby = standbyLens?.takeIf { candidate ->
             (sameLogicalPhysicalPair ||
                 (distinctPublicPair && (candidate.physicalId == null || candidate.isStandalonePublic))) &&
@@ -1050,7 +1052,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 !candidate.isFront &&
                 (standbyYuvWidth ?: 0) >= 2 &&
                 (standbyYuvHeight ?: 0) >= 2 &&
-                standbyPreviewSurface?.isValid == true
+                hasStandbyOutputTarget
         }
         val standbyUsesSeparateDevice = requestedStandby != null && !sameLogicalPhysicalPair
         if (standbyLens != null && requestedStandby == null) {
@@ -1249,8 +1251,10 @@ class Camera2SpecialCapture(private val context: Context) {
                         initialZoomRatio = initialZoomRatio,
                         useRecordTemplate = useRecordTemplate,
                         onReady = {
-                            synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
-                            onStandbyReady?.invoke()
+                            if (standbyYuv == null) {
+                                synchronized(sessionLock) { yuvStandbyFirstFrameReceived = true }
+                                onStandbyReady?.invoke()
+                            }
                             Log.i(yuvTag, "Concurrent standby preview session is continuously streaming")
                         },
                         onError = { detail ->
@@ -1268,11 +1272,49 @@ class Camera2SpecialCapture(private val context: Context) {
             }
         }
 
+        val retryWithoutLogicalStandby: ((String) -> Unit)? =
+            if (effectiveStandby != null && !standbyUsesSeparateDevice) {
+                { reason ->
+                    Log.w(yuvTag, "Retrying primary-only Camera2 session after dual logical standby rejected: $reason")
+                    onStandbyError?.invoke(reason)
+                    startNativeYuvVideoSession(
+                        lens = lens,
+                        previewSurface = previewSurface,
+                        standbyPreviewSurface = null,
+                        yuvWidth = yuvWidth,
+                        yuvHeight = yuvHeight,
+                        targetFps = targetFps,
+                        displayRotationDegrees = displayRotationDegrees,
+                        pipeline = pipeline,
+                        includeYuvOutput = includeYuvOutput,
+                        includeStandbyYuvOutput = false,
+                        includeJpegOutput = includeJpegOutput,
+                        includeYuvInRepeatingRequest = includeYuvInRepeatingRequest,
+                        useRecordTemplate = useRecordTemplate,
+                        videoStabilizationEnabled = videoStabilizationEnabled,
+                        eisPlusActive = eisPlusActive,
+                        initialZoomRatio = initialZoomRatio,
+                        standbyLens = null,
+                        standbyYuvWidth = null,
+                        standbyYuvHeight = null,
+                        onStandbyReady = null,
+                        onStandbyError = null,
+                        onActivePhysicalId = onActivePhysicalId,
+                        onFirstFrame = onFirstFrame,
+                        onYuvImage = onYuvImage,
+                        onStarted = onStarted,
+                        onError = onError
+                    )
+                }
+            } else null
+
         Log.i(
             yuvTag,
             "Opening native Camera2 session: openId=$openCameraId physicalId=${lens.physicalId} " +
                 "physicalRouting=$usePhysicalRouting preview=${previewSurface != null && previewSurface.isValid} " +
+                "standby=${effectiveStandby?.identityKey ?: "none"} standbySeparate=$standbyUsesSeparateDevice " +
                 "yuvEnabled=$includeYuvOutput yuv=${yuvWidth}x${yuvHeight} @ ${targetFps}fps " +
+                "standbyYuv=${standbyReader?.let { "${it.width}x${it.height}" } ?: "off"} " +
                 "yuvRepeating=$includeYuvInRepeatingRequest recordTemplate=$useRecordTemplate " +
                 "initialZoom=$initialZoomRatio jpeg=${jpegReader != null} rotHint=$rotHint"
         )
@@ -1352,7 +1394,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                         requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
                                         onActivePhysicalId = onActivePhysicalId,
                                         onStarted = primarySessionStarted,
-                                        onError = onError
+                                        onError = onError,
+                                        onDualLogicalConfigureFailed = retryWithoutLogicalStandby
                                     )
                                 )
                                 device.createCaptureSession(sessCfg)
@@ -1385,7 +1428,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                         requestedPhysicalId = null,
                                         onActivePhysicalId = onActivePhysicalId,
                                         onStarted = primarySessionStarted,
-                                        onError = onError
+                                        onError = onError,
+                                        onDualLogicalConfigureFailed = retryWithoutLogicalStandby
                                     ),
                                     handler
                                 )
@@ -2241,7 +2285,8 @@ class Camera2SpecialCapture(private val context: Context) {
         requestedPhysicalId: String?,
         onActivePhysicalId: (String) -> Unit,
         onStarted: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onDualLogicalConfigureFailed: ((String) -> Unit)? = null
     ) = object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
             synchronized(sessionLock) {
@@ -2384,11 +2429,15 @@ class Camera2SpecialCapture(private val context: Context) {
                 "Camera2 HAL configureFailed: logical=$logicalId physical=${requestedPhysicalId ?: "none"} " +
                     "preview=$previewState yuv=$yuvState jpeg=$jpegState"
             )
+            val detail = "Camera2 HAL rejected physical stream configuration " +
+                "(logical=$logicalId physical=${requestedPhysicalId ?: "default"} preview=$previewState yuv=$yuvState jpeg=$jpegState)"
+            if (onDualLogicalConfigureFailed != null) {
+                stopNativeYuvVideoSession()
+                onDualLogicalConfigureFailed.invoke(detail)
+                return
+            }
             stopNativeYuvVideoSession()
-            onError(
-                "Camera2 HAL rejected physical stream configuration " +
-                    "(logical=$logicalId physical=${requestedPhysicalId ?: "default"} preview=$previewState yuv=$yuvState jpeg=$jpegState)"
-            )
+            onError(detail)
         }
     }
 

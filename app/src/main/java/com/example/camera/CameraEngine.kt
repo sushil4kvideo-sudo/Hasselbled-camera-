@@ -242,6 +242,7 @@ class CameraEngine(private val context: Context) {
     @Volatile private var instantPhotoLensSwitchPending = false
     @Volatile private var skipNextPhotoNativeLiveControls = false
     private var boundInstantVideoSwitchEnabled: Boolean? = null
+    private val instantPhotoUnavailableKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var recordingLensSwitchPending = false
     @Volatile private var recordingLensSwitchGeneration = 0L
     private var activeYuvRecordingFps: Int = 30
@@ -992,11 +993,33 @@ class CameraEngine(private val context: Context) {
             (state.isVideoActive && state.flashMode == FlashMode.ON)
         val zoom = targetZoomRatio.coerceAtLeast(1.0f)
 
+        val prevVideoZoom = lastAppliedZoomRatio ?: state.zoomRatio
+
         fun restorePreviousLens() {
             specialCapture.switchActiveYuvInput(previousLens)
             activeNativeRearLens = previousLens
             latestYuvPreviewLens = previousLens
             setInstantNativePreviewSource(previousLens)
+            boundLensKey = "rear_${previousLens.identityKey}"
+            lastAppliedZoomRatio = prevVideoZoom
+            if (state.isVideoActive) {
+                val prevCfg = resolveVerifiedVideoConfig(previousLens, state.videoResolution)
+                val prevFocalPx = (prevCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
+                    (previousLens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+                yuvVideoPipeline.switchToPrewarmedLens(
+                    cameraId = previousLens.cameraId,
+                    physicalId = previousLens.physicalId,
+                    isFrontCamera = false,
+                    focalLengthPx = prevFocalPx,
+                    sensorOrientationDegrees = previousLens.sensorOrientation,
+                    isTimestampSourceRealtime = previousLens.isTimestampSourceRealtime,
+                    zoomRatio = prevVideoZoom,
+                    fromEquivalentZoom = (target.zoomEquivalent * zoom).coerceAtLeast(0.5f),
+                    toEquivalentZoom = (previousLens.zoomEquivalent * prevVideoZoom).coerceAtLeast(0.5f),
+                    fromTiming = specialCapture.timingRingForLens(target.identityKey),
+                    toTiming = specialCapture.timingRingForLens(previousLens.identityKey)
+                )
+            }
         }
 
         fun commitTargetLens() {
@@ -1033,11 +1056,53 @@ class CameraEngine(private val context: Context) {
             }
         }
 
-        // Photo preview was freezing briefly because Camera2 replaced its repeating request
-        // synchronously from the UI thread. Dispatch both Photo AND Video control updates
-        // off-main when a completion callback is supplied so the UI/recording thread never stalls.
+        fun dispatchCachedOrQueriedCaps() {
+            val cachedCaps = nativeHardwareCapsCache[target.identityKey]
+            if (cachedCaps != null) {
+                runCatching { onCapsCallback?.invoke(cachedCaps) }
+            } else {
+                scope.launch {
+                    val caps = runCatching {
+                        withContext(Dispatchers.Default) {
+                            queryHardwareCapsNative(target).also {
+                                nativeHardwareCapsCache[target.identityKey] = it
+                            }
+                        }
+                    }.getOrNull()
+                    if (caps != null) runCatching { onCapsCallback?.invoke(caps) }
+                }
+            }
+        }
+
+        // Video mode swaps Camera2 YUV ingest + GPU EIS+ coordinator atomically right now so
+        // ZERO frames are dropped during the off-main repeating-request zoom/EV update, and the
+        // 400 ms zoom settle begins in lockstep with transitionEngine at t = 0 ms.
+        if (onComplete != null && state.isVideoActive) {
+            commitTargetLens()
+            dispatchCachedOrQueriedCaps()
+            runCatching { onComplete(true) }
+            scope.launch {
+                val requestAccepted = withContext(Dispatchers.IO) {
+                    runCatching {
+                        specialCapture.applyNativeControls(
+                            evIndex = evIndex,
+                            torchOn = torchOn,
+                            zoomRatio = zoom
+                        )
+                    }.getOrDefault(false)
+                }
+                if (!requestAccepted && activeNativeRearLens?.identityKey == target.identityKey) {
+                    restorePreviousLens()
+                    Log.w(lensTag, "Instant Video repeating request rejected; rolled back to ${previousLens.identityKey}")
+                }
+            }
+            return true
+        }
+
+        // Photo preview dispatches Camera2 repeating-request updates off-main so the UI thread
+        // never stalls and swaps the visible TextureView only after request acceptance.
         if (onComplete != null) {
-            instantPhotoLensSwitchPending = !state.isVideoActive
+            instantPhotoLensSwitchPending = true
             scope.launch {
                 var requestAccepted = false
                 try {
@@ -1057,19 +1122,7 @@ class CameraEngine(private val context: Context) {
                     }
 
                     commitTargetLens()
-                    val cachedCaps = nativeHardwareCapsCache[target.identityKey]
-                    if (cachedCaps != null) {
-                        runCatching { onCapsCallback?.invoke(cachedCaps) }
-                    } else {
-                        val caps = runCatching {
-                            withContext(Dispatchers.Default) {
-                                queryHardwareCapsNative(target).also {
-                                    nativeHardwareCapsCache[target.identityKey] = it
-                                }
-                            }
-                        }.getOrNull()
-                        if (caps != null) runCatching { onCapsCallback?.invoke(caps) }
-                    }
+                    dispatchCachedOrQueriedCaps()
                     runCatching { onComplete(true) }
                 } catch (error: Throwable) {
                     if (requestAccepted) {
@@ -1081,7 +1134,7 @@ class CameraEngine(private val context: Context) {
                         runCatching { onComplete(false) }
                     }
                 } finally {
-                    if (!state.isVideoActive) instantPhotoLensSwitchPending = false
+                    instantPhotoLensSwitchPending = false
                 }
             }
             return true
@@ -1564,8 +1617,17 @@ class CameraEngine(private val context: Context) {
             return
         }
 
-        // Photo mode renders through the GPU GlLutPreviewView shader pipeline just like Video mode.
-        val useInstantPhotoPreview = false
+        // Standard Rear Photo uses persistent dual native previews when Instant Switch is ON,
+        // falling back cleanly to CameraX once if the OEM HAL rejects concurrent dual previews.
+        val instantPhotoPairKey = activeRearLens?.let { "${it.identityKey}_${state.effectiveAspectRatio}" }
+        val useInstantPhotoPreview = state.settings.instantLensSwitchEnabled &&
+            state.primaryMode == PrimaryMode.PHOTO &&
+            !state.isFrontCamera &&
+            !useGlLut &&
+            !isPortraitActive &&
+            !isHiRes &&
+            instantPhotoPairKey != null &&
+            instantPhotoPairKey !in instantPhotoUnavailableKeys
         if (useInstantPhotoPreview && activeRearLens != null && yuvPreviewView != null) {
             val photoState = state.copy(
                 videoResolution = VideoResolution.RES_1080P,
@@ -2133,6 +2195,7 @@ class CameraEngine(private val context: Context) {
 
         fun fallbackToCameraX(detail: String) {
             Log.w(lensTag, "Instant Photo dual-preview unavailable; falling back to CameraX Photo: $detail")
+            instantPhotoUnavailableKeys.add("${lens.identityKey}_${state.effectiveAspectRatio}")
             _instantPhotoPreviewActive.value = false
             _instantNativePreviewVisible.value = false
             scope.launch {

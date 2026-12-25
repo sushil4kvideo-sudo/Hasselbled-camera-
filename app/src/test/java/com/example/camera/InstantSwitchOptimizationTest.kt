@@ -253,6 +253,10 @@ class InstantSwitchOptimizationTest {
         // Same-logical-device standby EIS+ metadata + stale-frame generation rejection + layout cache
         assertTrue(capture.contains("result.physicalCameraResults[standbyPhysId]"))
         assertTrue(capture.contains("sourceLensKey ="))
+        assertTrue(capture.contains("val hasStandbyOutputTarget = (includeYuvOutput && includeStandbyYuvOutput) ||"))
+        assertTrue(capture.contains("retryWithoutLogicalStandby"))
+        assertTrue(engine.contains("instantPhotoUnavailableKeys"))
+        assertTrue(engine.contains("if (onComplete != null && state.isVideoActive) {\n            commitTargetLens()"))
         assertTrue(pipeline.contains("activeLensGeneration.incrementAndGet()"))
         assertTrue(pipeline.contains("cachedUvLayoutKey"))
     }
