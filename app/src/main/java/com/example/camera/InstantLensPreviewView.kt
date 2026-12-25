@@ -239,10 +239,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
      * OPPO-style frame-based crossfade across the two continuously streaming sensors.
      *
      * Stages:
-     * 1. When [awaitFreshFrame] is true, hold the outgoing TextureView fully visible until two
-     *    fresh post-switch target buffers arrive (900 ms safety timeout).
-     * 2. Blend the next sixteen actual incoming buffers with a cosine curve. Keep the outgoing
-     *    layer opaque underneath to preserve brightness and avoid a black-frame dip.
+     * 1. With [awaitFreshFrame], keep the outgoing view visible until a fresh target buffer
+     *    arrives (900 ms safety timeout). Set [frameBasedHandoff] to false for Oppo's direct
+     *    0.7x -> 1x hold route, which reveals the first fresh target frame without overlap.
+     * 2. Otherwise, wait for two warm-up buffers and blend up to sixteen incoming frames with
+     *    a cosine curve while the outgoing layer remains opaque underneath.
      */
     fun setActiveUltraWide(
         enabled: Boolean,
