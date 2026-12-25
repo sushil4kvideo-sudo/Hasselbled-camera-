@@ -245,7 +245,12 @@ class InstantSwitchOptimizationTest {
 
         // CameraScreen uses async callback for video instant switch too, never covers live EIS+ video
         // preview with raw TextureViews, and removes dimming/pre-zoom delay overlaps.
-        assertTrue(screen.contains("return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->"))
+        assertTrue(screen.contains("frameBasedPhotoHandoff = true"))
+        assertTrue(screen.contains("frameBasedPhotoHandoff = false"))
+        assertTrue(engine.contains("frameBasedHandoff = frameBasedPhotoHandoff"))
+        assertTrue(preview.contains("frameHandoffWarmupFrames = 2"))
+        assertTrue(preview.contains("frameHandoffRequiredFrames = 16"))
+        assertTrue(preview.contains("awaitingFrameBasedHandoff"))
         assertTrue(screen.contains("!state.isVideoActive &&"))
         assertTrue(screen.contains("if (canPreZoomOnSource && !instantSessionReady)"))
         assertTrue(screen.contains("val previewHandoffAlpha = 1f"))
