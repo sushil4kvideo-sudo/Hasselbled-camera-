@@ -287,5 +287,176 @@ class InstantSwitchOptimizationTest {
         assertTrue(engine.contains("if (onComplete != null && state.isVideoActive) {\n            commitTargetLens()"))
         assertTrue(pipeline.contains("activeLensGeneration.incrementAndGet()"))
         assertTrue(pipeline.contains("cachedUvLayoutKey"))
+        assertTrue(pipeline.contains("uvLayoutCache"))
+        assertTrue(pipeline.contains("dualLensEisCoordinator.emitForActiveLens("))
+        assertFalse(
+            "Live preview surface must not receive encoder-anchored eglPresentationTimeANDROID",
+            pipeline.contains("EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface")
+        )
+        assertTrue(
+            "Camera2SpecialCapture must propagate stabilization updates to inactive concurrent device",
+            capture.contains("lastStandbyAppliedEisPlusActive") && capture.contains("syncInactiveForStab")
+        )
+    }
+
+    @Test
+    fun dualLensEisCoordinator_isolatesDifferingClockEpochsAndReportsHonestStatus() {
+        val coordinator = DualLensEisCoordinator(defaultLookaheadDepth = 7)
+        val mainCal = PerLensEisCalibration(
+            lensKey = "cam0_phys2",
+            focalLengthPx = 2560f,
+            sensorOrientationDeg = 90,
+            isFrontCamera = false,
+            isTimestampSourceRealtime = true,
+            width = 1920,
+            height = 1080,
+            zoomRatio = 1.0f
+        )
+        val uwCal = PerLensEisCalibration(
+            lensKey = "cam0_phys3",
+            focalLengthPx = 1536f,
+            sensorOrientationDeg = 90,
+            isFrontCamera = false,
+            isTimestampSourceRealtime = false, // bridged UNKNOWN epoch!
+            width = 1920,
+            height = 1080,
+            zoomRatio = 1.0f
+        )
+        val fakeGyro: (Long, Long, DoubleArray) -> Boolean = { fromNs, toNs, out ->
+            val dtSec = (toNs - fromNs) / 1_000_000_000.0
+            out[0] = 0.06 * dtSec
+            out[1] = -0.04 * dtSec
+            out[2] = 0.015 * dtSec
+            true
+        }
+
+        // Honest failure reporting before gyro/focal ready
+        val (noGyroStatus, noGyroReason) = coordinator.statusForLens(null, eisEnabled = true, gyroActive = false, focalLengthPx = 2560f)
+        assertEquals("FAILED", noGyroStatus)
+        assertEquals("NO_GYRO", noGyroReason)
+
+        val (lowFocalStatus, lowFocalReason) = coordinator.statusForLens(null, eisEnabled = true, gyroActive = true, focalLengthPx = 0.5f)
+        assertEquals("FAILED", lowFocalStatus)
+        assertEquals("LOW_FOCAL_LENGTH", lowFocalReason)
+
+        val (offStatus, offReason) = coordinator.statusForLens(null, eisEnabled = false, gyroActive = true, focalLengthPx = 2560f)
+        assertEquals("DISABLED", offStatus)
+        assertEquals(null, offReason)
+
+        // Run Main with realtime timestamps ~50s epoch
+        var mainTs = 50_000_000_000L
+        var lastMainState: PerLensEisState? = null
+        for (i in 0 until 6) {
+            mainTs += 33_333_333L
+            val (st, tx) = coordinator.emitForActiveLens(
+                calibration = mainCal,
+                frameTimestampNs = mainTs,
+                realtimeAtIngestNs = mainTs,
+                exposureTimeNs = 10_000_000L,
+                rollingShutterSkewNs = 16_000_000L,
+                integrateSignedFn = fakeGyro
+            )
+            lastMainState = st
+            assertEquals(mainTs, tx.matchedFrameTimestampNs)
+        }
+        assertEquals("ACTIVE", coordinator.statusForLens(lastMainState, true, true, mainCal.focalLengthPx).first)
+
+        // Run Ultra-Wide with completely different UNKNOWN clock epoch (~900s raw sensor ts mapped to ~50.2s realtime)
+        var uwRawTs = 900_000_000_000L
+        var uwRt = mainTs
+        var lastUwState: PerLensEisState? = null
+        for (i in 0 until 6) {
+            uwRawTs += 33_333_333L
+            uwRt += 33_333_333L
+            val (st, tx) = coordinator.emitForActiveLens(
+                calibration = uwCal,
+                frameTimestampNs = uwRawTs,
+                realtimeAtIngestNs = uwRt,
+                exposureTimeNs = 12_000_000L,
+                rollingShutterSkewNs = 20_000_000L,
+                integrateSignedFn = fakeGyro
+            )
+            lastUwState = st
+            assertEquals(uwRawTs, tx.matchedFrameTimestampNs)
+        }
+        assertEquals("ACTIVE", coordinator.statusForLens(lastUwState, true, true, uwCal.focalLengthPx).first)
+        assertEquals(0L, lastUwState!!.rejectedFrames)
+
+        // Switch BACK to Main: Main's isolated state MUST still be intact and accept next frame with zero rejection!
+        mainTs = uwRt + 33_333_333L
+        val (backMainState, backMainTx) = coordinator.emitForActiveLens(
+            calibration = mainCal,
+            frameTimestampNs = mainTs,
+            realtimeAtIngestNs = mainTs,
+            exposureTimeNs = 10_000_000L,
+            rollingShutterSkewNs = 16_000_000L,
+            integrateSignedFn = fakeGyro
+        )
+        assertTrue(backMainTx.lookaheadActive)
+        assertEquals(mainTs, backMainTx.matchedFrameTimestampNs)
+        assertEquals(0L, backMainState.rejectedFrames)
+        assertEquals("ACTIVE", coordinator.statusForLens(backMainState, true, true, mainCal.focalLengthPx).first)
+    }
+
+    @Test
+    fun yuvPlanePacker_directToDirectPaddedStride_preservesExactBytes() {
+        val w = 8
+        val h = 4
+        val rowStride = 16 // padded stride > width
+        val srcY = java.nio.ByteBuffer.allocateDirect(rowStride * h)
+        for (r in 0 until h) {
+            for (c in 0 until rowStride) {
+                srcY.put(r * rowStride + c, if (c < w) ((r * 10 + c) and 0xFF).toByte() else 0x7F.toByte())
+            }
+        }
+        srcY.position(0)
+        srcY.limit(rowStride * h)
+        val dstY = java.nio.ByteBuffer.allocateDirect(w * h)
+        YuvPlanePacker.packPlane(
+            src = srcY,
+            planeWidth = w,
+            planeHeight = h,
+            rowStride = rowStride,
+            pixelStride = 1,
+            cropLeft = 0,
+            cropTop = 0,
+            dst = dstY,
+            rowScratch = ByteArray(rowStride)
+        )
+        assertEquals(w * h, dstY.remaining())
+        for (r in 0 until h) {
+            for (c in 0 until w) {
+                assertEquals(((r * 10 + c) and 0xFF).toByte(), dstY.get(r * w + c))
+            }
+        }
+
+        val uvW = 4
+        val uvH = 2
+        val uvStride = 16 // padded > uvW * 2 (8)
+        val srcUv = java.nio.ByteBuffer.allocateDirect(uvStride * uvH)
+        for (r in 0 until uvH) {
+            for (c in 0 until uvStride) {
+                srcUv.put(r * uvStride + c, if (c < uvW * 2) ((100 + r * 10 + c) and 0xFF).toByte() else 0x00.toByte())
+            }
+        }
+        srcUv.position(0)
+        srcUv.limit(uvStride * uvH)
+        val dstUv = java.nio.ByteBuffer.allocateDirect(uvW * uvH * 2)
+        YuvPlanePacker.packSemiPlanarUv(
+            src = srcUv,
+            uvWidth = uvW,
+            uvHeight = uvH,
+            rowStride = uvStride,
+            cropLeftUv = 0,
+            cropTopUv = 0,
+            dst = dstUv,
+            rowScratch = ByteArray(uvStride)
+        )
+        assertEquals(uvW * uvH * 2, dstUv.remaining())
+        for (r in 0 until uvH) {
+            for (c in 0 until uvW * 2) {
+                assertEquals(((100 + r * 10 + c) and 0xFF).toByte(), dstUv.get(r * uvW * 2 + c))
+            }
+        }
     }
 }

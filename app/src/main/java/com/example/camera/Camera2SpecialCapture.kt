@@ -532,6 +532,10 @@ class Camera2SpecialCapture(private val context: Context) {
     @Volatile private var lastStandbyAppliedEvIndex: Int = 0
     @Volatile private var lastPrimaryAppliedTorch: Boolean = false
     @Volatile private var lastStandbyAppliedTorch: Boolean = false
+    @Volatile private var lastPrimaryAppliedStabEnabled: Boolean = false
+    @Volatile private var lastStandbyAppliedStabEnabled: Boolean = false
+    @Volatile private var lastPrimaryAppliedEisPlusActive: Boolean = false
+    @Volatile private var lastStandbyAppliedEisPlusActive: Boolean = false
     @Volatile private var inactiveSyncScheduled: Boolean = false
     @Volatile private var pendingInactiveTargetGlobalZoom: Float? = null
     @Volatile private var primaryRepeatingCallback: CameraCaptureSession.CaptureCallback? = null
@@ -698,10 +702,14 @@ class Camera2SpecialCapture(private val context: Context) {
             val prevZoom = if (isStandbyTarget) lastStandbyAppliedZoomRatio else lastPrimaryAppliedZoomRatio
             val prevEv = if (isStandbyTarget) lastStandbyAppliedEvIndex else lastPrimaryAppliedEvIndex
             val prevTorch = if (isStandbyTarget) lastStandbyAppliedTorch else lastPrimaryAppliedTorch
+            val prevStab = if (isStandbyTarget) lastStandbyAppliedStabEnabled else lastPrimaryAppliedStabEnabled
+            val prevEisPlus = if (isStandbyTarget) lastStandbyAppliedEisPlusActive else lastPrimaryAppliedEisPlusActive
             val alreadyMatched = prevZoom > 0f &&
                 abs(ln(prevZoom.toDouble() / matchedZoom.toDouble())) <= 0.004 &&
                 prevEv == evIdx &&
-                prevTorch == torchOn
+                prevTorch == torchOn &&
+                prevStab == stabEnabled &&
+                prevEisPlus == eisPlusActive
             if (alreadyMatched) return
             pendingInactiveTargetGlobalZoom = targetGlobalZoom
             if (inactiveSyncScheduled) return
@@ -765,10 +773,14 @@ class Camera2SpecialCapture(private val context: Context) {
                         lastStandbyAppliedZoomRatio = submittedZoom
                         lastStandbyAppliedEvIndex = evIdx
                         lastStandbyAppliedTorch = torchOn
+                        lastStandbyAppliedStabEnabled = stabEnabled
+                        lastStandbyAppliedEisPlusActive = eisPlusActive
                     } else {
                         lastPrimaryAppliedZoomRatio = submittedZoom
                         lastPrimaryAppliedEvIndex = evIdx
                         lastPrimaryAppliedTorch = torchOn
+                        lastPrimaryAppliedStabEnabled = stabEnabled
+                        lastPrimaryAppliedEisPlusActive = eisPlusActive
                     }
                 }
                 Log.d(
@@ -2136,16 +2148,38 @@ class Camera2SpecialCapture(private val context: Context) {
                 if (selectedStandbyNow) standbyRepeatingCallback = it else primaryRepeatingCallback = it
             }
             session.setRepeatingRequest(req.build(), callback, handler)
+            var syncInactiveForStab = false
+            var inactiveSyncGlobalZoom = 1.0f
+            var inactiveSyncMainEq = 1.0f
             synchronized(sessionLock) {
                 if (selectedStandbyNow) {
                     lastStandbyAppliedZoomRatio = zoomRatio
                     lastStandbyAppliedEvIndex = evIndex
                     lastStandbyAppliedTorch = torchOn
+                    lastStandbyAppliedStabEnabled = effectiveStabEnabled
+                    lastStandbyAppliedEisPlusActive = effectiveEisPlusActive
                 } else {
                     lastPrimaryAppliedZoomRatio = zoomRatio
                     lastPrimaryAppliedEvIndex = evIndex
                     lastPrimaryAppliedTorch = torchOn
+                    lastPrimaryAppliedStabEnabled = effectiveStabEnabled
+                    lastPrimaryAppliedEisPlusActive = effectiveEisPlusActive
                 }
+                if (yuvStandbyUsesSeparateDevice && (videoStabilizationEnabled != null || eisPlusActive != null)) {
+                    val inactiveStab = if (selectedStandbyNow) lastPrimaryAppliedStabEnabled else lastStandbyAppliedStabEnabled
+                    val inactiveEis = if (selectedStandbyNow) lastPrimaryAppliedEisPlusActive else lastStandbyAppliedEisPlusActive
+                    if (inactiveStab != effectiveStabEnabled || inactiveEis != effectiveEisPlusActive) {
+                        syncInactiveForStab = true
+                        inactiveSyncMainEq = findMainLensEquivalentLocked(useRecordTemplate)
+                        inactiveSyncGlobalZoom = inactiveSyncMainEq
+                    }
+                }
+            }
+            if (syncInactiveForStab) {
+                syncInactiveLensForHandoff(
+                    targetGlobalZoom = inactiveSyncGlobalZoom,
+                    mainEquivalent = inactiveSyncMainEq
+                )
             }
             true
         }.onFailure {

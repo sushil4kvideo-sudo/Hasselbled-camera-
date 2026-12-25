@@ -206,10 +206,15 @@ internal class PerLensEisState(
     @Volatile var lastExposureTimeNs: Long = 0L
     @Volatile var lastMatchedFrameOk: Boolean = true
     @Volatile var transformMismatchCount: Long = 0L
+    @Volatile var activeFrames: Long = 0L
+    @Volatile var rejectedFrames: Long = 0L
+    @Volatile var lastFailureReason: String? = null
+    @Volatile var lastClockRealtime: Boolean = false
 
     fun updateCalibration(next: PerLensEisCalibration) {
         val prev = calibration
         calibration = next
+        lastClockRealtime = next.isTimestampSourceRealtime
         if (prev == null || prev.isTimestampSourceRealtime != next.isTimestampSourceRealtime) {
             clockSync.setTimestampSourceRealtime(next.isTimestampSourceRealtime)
         }
@@ -237,6 +242,9 @@ internal class PerLensEisState(
         lastExposureTimeNs = 0L
         lastMatchedFrameOk = true
         transformMismatchCount = 0L
+        activeFrames = 0L
+        rejectedFrames = 0L
+        lastFailureReason = null
     }
 }
 
@@ -250,7 +258,11 @@ internal class PerLensEisState(
  *   (SENSOR_TIMESTAMP, exposureTimeNs, rollingShutterSkewNs) continuously feeds
  *   [ingestBackgroundFrameMetadata].
  * - That integrates REAL gyro motion quaternions, rolling-shutter 12-row deltas, smoothed
- *   poses, and crop envelope inside the standby lens's independent [EisLookaheadStabilizer].
+ *   poses, and crop envelope inside the standby lens's independent [EisLookaheadStabilizer]
+ *   and its own isolated [EisClockSynchronizer].
+ * - Active rendered frames ALWAYS map timestamps through the active lens's OWN [PerLensEisState.clockSync]
+ *   and evaluate through [emitForActiveLens] / [emitImmediateForPrewarmedFrame], eliminating
+ *   cross-lens timestamp epoch corruption and split-brain EIS+ state.
  * - When [switchActiveLens] is called, the coordinator performs an O(1) active-pointer swap
  *   with ZERO reset and ZERO lookahead flush on the incoming lens — so frame 0 after switch
  *   is already stabilized with full motion history!
@@ -294,9 +306,22 @@ internal class DualLensEisCoordinator(
         }
     }
 
+    fun setActiveLens(calibration: PerLensEisCalibration): PerLensEisState {
+        val state = getOrCreateState(calibration.lensKey)
+        state.updateCalibration(calibration)
+        activeLensKey = calibration.lensKey
+        return state
+    }
+
     fun activeState(): PerLensEisState? {
         val key = activeLensKey
         return if (key.isNotEmpty()) getOrCreateState(key) else null
+    }
+
+    fun standbyState(): Pair<String, PerLensEisState>? = synchronized(statesLock) {
+        val active = activeLensKey
+        val entry = states.entries.firstOrNull { it.key != active }
+        if (entry != null) entry.key to entry.value else null
     }
 
     fun stateFor(lensKey: String): PerLensEisState? = synchronized(statesLock) { states[lensKey] }
@@ -336,7 +361,11 @@ internal class DualLensEisCoordinator(
                 exposureTimeNs = exposureTimeNs,
                 rollingShutterSkewNs = rollingShutterSkewNs
             )
-            if (!accepted) return false
+            if (!accepted) {
+                state.rejectedFrames++
+                state.lastFailureReason = "OUT_OF_ORDER_OR_DUPLICATE_BG_FRAME"
+                return false
+            }
 
             state.lastMotionTimestampNs = motionTsNs
             state.lastExposureTimeNs = exposureTimeNs
@@ -354,6 +383,9 @@ internal class DualLensEisCoordinator(
                 )
                 state.lastTransform = tx
                 state.isPrewarmed = true
+                if (tx.active && !tx.holding) {
+                    state.lastFailureReason = null
+                }
             }
             if (!state.isPrewarmed && state.lookahead.pendingEmitCount >= (keepWarm - 1).coerceAtLeast(1)) {
                 state.isPrewarmed = true
@@ -377,10 +409,49 @@ internal class DualLensEisCoordinator(
             targetState.lookahead.pendingEmitCount >= (defaultLookaheadDepth - 2).coerceAtLeast(2)
         activeLensKey = targetCalibration.lensKey
         if (prevKey != targetCalibration.lensKey) {
-            if (warm) seamlessSwitchCount++ else coldSwitchCount++
+            if (warm) {
+                seamlessSwitchCount++
+                targetState.lastFailureReason = null
+            } else {
+                coldSwitchCount++
+                targetState.lastFailureReason = "COLD_WARMING"
+            }
         }
         lastSwitchElapsedNs = (System.nanoTime() - startNs).coerceAtLeast(0L)
         return warm
+    }
+
+    /**
+     * Unified per-lens EIS+ evaluation for a real rendered frame on the active lens.
+     * ALWAYS maps [frameTimestampNs] through the target lens's OWN isolated [PerLensEisState.clockSync]
+     * so switching between sensors with different timestamp epochs or clock sources can NEVER
+     * corrupt or freeze either lens's stabilization state.
+     */
+    fun emitForActiveLens(
+        calibration: PerLensEisCalibration,
+        frameTimestampNs: Long,
+        realtimeAtIngestNs: Long,
+        exposureTimeNs: Long,
+        rollingShutterSkewNs: Long,
+        integrateSignedFn: (fromNs: Long, toNs: Long, outDeltaRad: DoubleArray) -> Boolean
+    ): Pair<PerLensEisState, EisFrameTransform> {
+        val state = setActiveLens(calibration)
+        val motionTsNs = state.clockSync.mapToMotionTimestampNs(
+            imageTimestampNs = frameTimestampNs,
+            realtimeAtIngestNs = realtimeAtIngestNs,
+            exposureTimeNs = exposureTimeNs,
+            rollingShutterSkewNs = rollingShutterSkewNs
+        )
+        val tx = emitImmediateForPrewarmedFrame(
+            state = state,
+            config = calibration.toEisConfig(),
+            frameTimestampNs = frameTimestampNs,
+            motionTimestampNs = motionTsNs,
+            exposureTimeNs = exposureTimeNs,
+            rollingShutterSkewNs = rollingShutterSkewNs,
+            integrateSignedFn = integrateSignedFn
+        )
+        return state to tx
     }
 
     /**
@@ -407,24 +478,61 @@ internal class DualLensEisCoordinator(
                 rollingShutterSkewNs = rollingShutterSkewNs
             )
             if (!accepted) {
+                state.rejectedFrames++
+                state.lastFailureReason = "OUT_OF_ORDER_OR_DUPLICATE_FRAME"
                 return state.lastTransform
             }
             state.lastMotionTimestampNs = motionTimestampNs
             state.lastExposureTimeNs = exposureTimeNs
             state.lastRollingShutterSkewNs = rollingShutterSkewNs
 
-            // Emit the exact newly enqueued frame using the pre-warmed gyro pose history so there
-            // is NO 7-frame stall AND NO stale 200 ms timestamp lag between gyro and pixels!
+            // Emit the exact newly enqueued frame using the lens's isolated gyro pose history so
+            // there is NO 7-frame stall, NO 87 MB 4K backlog, and NO latency jump across lens switches!
             val tx = state.lookahead.emitLatestExact(
                 config = config,
                 integrateSignedFn = integrateSignedFn
             )
             val exactMatch = tx.matchedFrameTimestampNs == frameTimestampNs
             state.lastMatchedFrameOk = exactMatch
-            if (!exactMatch) state.transformMismatchCount++
+            if (!exactMatch) {
+                state.transformMismatchCount++
+                state.lastFailureReason = "FRAME_TIMESTAMP_MISMATCH"
+            } else if (tx.holding) {
+                state.lastFailureReason = "GYRO_GAP_HOLD"
+            } else if (!tx.active) {
+                state.lastFailureReason = "WARMING_POSE_HISTORY"
+            } else {
+                state.activeFrames++
+                state.lastFailureReason = null
+            }
             state.lastTransform = tx
             state.isPrewarmed = true
             return tx
+        }
+    }
+
+    /**
+     * Honest runtime status string + optional failure reason for a lens.
+     * Never reports ACTIVE unless transforms were genuinely computed and applied.
+     */
+    fun statusForLens(
+        state: PerLensEisState?,
+        eisEnabled: Boolean,
+        gyroActive: Boolean,
+        focalLengthPx: Float
+    ): Pair<String, String?> {
+        if (!eisEnabled) return "DISABLED" to null
+        if (!gyroActive) return "FAILED" to "NO_GYRO"
+        if (focalLengthPx <= 1f) return "FAILED" to "LOW_FOCAL_LENGTH"
+        if (state == null) return "FAILED" to "LENS_UNREGISTERED"
+        val tx = state.lastTransform
+        return when {
+            tx.active && !tx.holding -> "ACTIVE" to null
+            tx.holding -> "HOLDING" to (state.lastFailureReason ?: "GYRO_GAP_HOLD")
+            state.activeFrames > 0L -> "HOLDING" to (state.lastFailureReason ?: "STALE_TRANSFORM")
+            state.isPrewarmed || state.prewarmedFrames > 0L -> "WARMING" to (state.lastFailureReason ?: "AWAITING_FRAME")
+            state.rejectedFrames > 0L -> "FAILED" to (state.lastFailureReason ?: "FRAMES_REJECTED")
+            else -> "WARMING" to "COLD_WARMING"
         }
     }
 

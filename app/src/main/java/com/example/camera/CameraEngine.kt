@@ -624,7 +624,7 @@ class CameraEngine(private val context: Context) {
                 val globalZoom = if (activeRearLens != null &&
                     activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
                 ) safeZoom * activeEq else safeZoom
-                if (globalZoom in 0.80f..1.35f) {
+                if (globalZoom <= mainEq + 1.5f || activeRearLens?.lensType == LensType.ULTRA_WIDE) {
                     specialCapture.syncInactiveLensForHandoff(targetGlobalZoom = mainEq, mainEquivalent = mainEq)
                 }
             }

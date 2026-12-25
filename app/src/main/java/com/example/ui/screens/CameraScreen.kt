@@ -20,6 +20,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -1303,7 +1304,7 @@ private fun CameraMainViewport(
 
         val gen = unifiedZoomController.startTransition(startGlobal, targetGlobal)
         if (latestState.settings.instantLensSwitchEnabled &&
-            (startGlobal < mainEq + 0.15f || targetGlobal < mainEq + 0.15f)
+            (startGlobal < mainEq + 0.6f || targetGlobal < mainEq + 0.6f)
         ) {
             // Start matching the inactive destination sensor to 1.0x equivalence at t = 0 ms
             // so its Camera2 buffers are already framed before the physical handoff point.
@@ -1406,11 +1407,14 @@ private fun CameraMainViewport(
             var activeIdx = currentIdx
             var activeSwitchRequestedForIdx: Int? = null
             zoomStopProgress.snapTo(0f)
+            // LinearEasing here is CRITICAL: UnifiedZoomController.sampleProgress already applies
+            // evaluateZoomBezier(cubic-bezier(0.22, 0, 0, 1)) once. Applying ZoomStopAnimationEasing
+            // again here caused double-easing that compressed ~92% of the zoom into ~25 ms!
             zoomStopProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = tween(
                     durationMillis = ZoomStopAnimationDurationMillis,
-                    easing = ZoomStopAnimationEasing
+                    easing = LinearEasing
                 )
             ) {
                 val curState = viewModel.uiState.value
@@ -1491,7 +1495,13 @@ private fun CameraMainViewport(
                     )
                     if (handoffAccepted) {
                         activeIdx = destIdx
+                    } else if (activeDesc != null) {
+                        // Do not push the destination lens's local zoom to the outgoing sensor if
+                        // handoff was declined; keep the active lens smoothly at its own FOV match.
+                        applyZoomFrame(activeDesc.localZoomFor(zoomFrameScratch.logicalGlobalZoom, effectiveZoomMin, mainEq))
                     }
+                } else if (zoomFrameScratch.requiresLensSwitch && activeDesc != null) {
+                    applyZoomFrame(activeDesc.localZoomFor(zoomFrameScratch.logicalGlobalZoom, effectiveZoomMin, mainEq))
                 } else {
                     applyZoomFrame(zoomFrameScratch.targetLocalZoom)
                 }
@@ -1514,6 +1524,7 @@ private fun CameraMainViewport(
                         outFrame = zoomFrameScratch
                     )
                 ) {
+                    zoomInputValue = zoomFrameScratch.logicalGlobalZoom
                     if (zoomFrameScratch.requiresLensSwitch) {
                         val destIdx = zoomFrameScratch.targetLensIndex
                         val destDesc = endDescriptors.firstOrNull { it.index == destIdx }
@@ -1567,7 +1578,9 @@ private fun CameraMainViewport(
         val descriptors = buildZoomDescriptors(options)
         val currentDesc = descriptors.firstOrNull { it.index == latestState.selectedRearLensIndex }
         val mainEq = descriptors.firstOrNull { !it.isUltraWide && !it.isTelephoto }?.minEquivalentZoom ?: 1.0f
-        if (latestState.settings.instantLensSwitchEnabled && targetGlobal in 0.80f..1.35f) {
+        if (latestState.settings.instantLensSwitchEnabled &&
+            (targetGlobal <= mainEq + 0.6f || currentDesc?.isUltraWide == true)
+        ) {
             cameraEngine.preSyncStandbyLensForTransition(mainEq, latestState.isVideoActive)
         }
         val targetDesc = UnifiedZoomMath.resolveLensForTransition(

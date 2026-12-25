@@ -190,6 +190,9 @@ internal object UnifiedZoomMath {
                 } else {
                     ultraWide
                 }
+            } else if (zoomingInPastUw && globalZoom >= mainEq - UW_TO_MAIN_HANDOFF_EPSILON) {
+                // Already handed off to Main inside the settle band: NEVER bounce back to UW!
+                return if (tele != null && globalZoom >= tele.minEquivalentZoom) tele else main
             } else if (globalZoom < mainEq - 0.001f) {
                 return ultraWide
             }

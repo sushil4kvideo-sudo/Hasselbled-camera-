@@ -462,6 +462,30 @@ object YuvPlanePacker {
             return
         }
 
+        if (srcBuf.isDirect && dst.isDirect) {
+            for (row in 0 until uvHeight) {
+                val offset = basePos + (cropTopUv + row) * rowStride + cropLeftUv * 2
+                if (offset < 0 || offset >= limit) {
+                    val padScratch = if (rowScratch.size >= rowBytes) rowScratch else ByteArray(rowBytes)
+                    java.util.Arrays.fill(padScratch, 0, rowBytes, padByte)
+                    dst.put(padScratch, 0, rowBytes)
+                    continue
+                }
+                val copyLen = rowBytes.coerceAtMost(limit - offset)
+                srcBuf.limit(offset + copyLen)
+                srcBuf.position(offset)
+                dst.put(srcBuf)
+                if (copyLen < rowBytes) {
+                    val missing = rowBytes - copyLen
+                    val padScratch = if (rowScratch.size >= missing) rowScratch else ByteArray(missing)
+                    java.util.Arrays.fill(padScratch, 0, missing, padByte)
+                    dst.put(padScratch, 0, missing)
+                }
+            }
+            dst.flip()
+            return
+        }
+
         val scratch = if (rowScratch.size >= rowBytes) rowScratch else ByteArray(rowBytes)
         for (row in 0 until uvHeight) {
             val offset = basePos + (cropTopUv + row) * rowStride + cropLeftUv * 2
@@ -539,6 +563,27 @@ object YuvPlanePacker {
         }
 
         if (pixelStride == 1) {
+            if (srcBuf.isDirect && dst.isDirect) {
+                for (row in 0 until planeHeight) {
+                    val offset = basePosition + (cropTop + row) * rowStride + cropLeft
+                    if (offset < 0 || offset >= limit) {
+                        java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
+                        dst.put(scratch, 0, planeWidth)
+                        continue
+                    }
+                    val copyLen = planeWidth.coerceAtMost(limit - offset)
+                    srcBuf.limit(offset + copyLen)
+                    srcBuf.position(offset)
+                    dst.put(srcBuf)
+                    if (copyLen < planeWidth) {
+                        val missing = planeWidth - copyLen
+                        java.util.Arrays.fill(scratch, 0, missing, padByte)
+                        dst.put(scratch, 0, missing)
+                    }
+                }
+                dst.flip()
+                return
+            }
             for (row in 0 until planeHeight) {
                 val offset = basePosition + (cropTop + row) * rowStride + cropLeft
                 if (offset < 0 || offset >= limit) {
@@ -630,10 +675,11 @@ class CustomVideoPipeline(private val context: Context) {
         var colorRangeLimited: Int = 0 // 0 = FULL, 1 = LIMITED
         var width: Int = 0
         var height: Int = 0
-        // Camera timestamp is retained for MP4 PTS; motionTimestampNs is mapped into the
-        // SensorManager elapsed-realtime clock domain and is used only for gyro integration.
+        // Camera timestamp is retained for MP4 PTS; realtimeAtIngestNs anchors each lens's
+        // isolated EisClockSynchronizer without cross-lens epoch corruption.
         var timestampNs: Long = 0L
         var motionTimestampNs: Long = 0L
+        var realtimeAtIngestNs: Long = 0L
         var rotationDegrees: Int = 0
         var rawWidth: Int = 0
         var rawHeight: Int = 0
@@ -742,6 +788,7 @@ class CustomVideoPipeline(private val context: Context) {
     private val activeLensGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var cachedUvLayoutKey: String = ""
     @Volatile private var cachedUvLayout: YuvPlanePacker.SemiPlanarLayout = YuvPlanePacker.SemiPlanarLayout.NONE
+    private val uvLayoutCache = java.util.concurrent.ConcurrentHashMap<String, YuvPlanePacker.SemiPlanarLayout>(4)
     val eisDiagnostics = EisDiagnosticsHolder()
     private val pendingEisReset = AtomicBoolean(false)
     private val lookaheadSlots = ArrayDeque<YuvFrameSlot>()
@@ -1180,8 +1227,10 @@ class CustomVideoPipeline(private val context: Context) {
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
+        activeClockSourceRealtime = isTimestampSourceRealtime
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
-        resetEisState()
+        resetEisState(preserveCoordinator = false)
+        registerActiveLensInCoordinator(encoderWidth, encoderHeight, isTimestampSourceRealtime)
         previewOnly = true
         previewOutputWidth = previewWidth.coerceAtLeast(16)
         previewOutputHeight = previewHeight.coerceAtLeast(16)
@@ -1418,21 +1467,10 @@ class CustomVideoPipeline(private val context: Context) {
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         activeIsFrontCamera = isFrontCamera
+        activeClockSourceRealtime = isTimestampSourceRealtime
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
-        val lk = currentLensKey()
-        dualLensEisCoordinator.registerLens(
-            PerLensEisCalibration(
-                lensKey = lk,
-                focalLengthPx = eisFocalLengthPx,
-                sensorOrientationDeg = eisSensorOrientationDeg,
-                isFrontCamera = isFrontCamera,
-                isTimestampSourceRealtime = isTimestampSourceRealtime,
-                width = encoderWidth,
-                height = encoderHeight,
-                zoomRatio = eisZoomRatio
-            )
-        )
-        resetEisState()
+        resetEisState(preserveCoordinator = false)
+        registerActiveLensInCoordinator(encoderWidth, encoderHeight, isTimestampSourceRealtime)
     }
 
     /**
@@ -1540,6 +1578,7 @@ class CustomVideoPipeline(private val context: Context) {
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         activeIsFrontCamera = isFrontCamera
+        activeClockSourceRealtime = isTimestampSourceRealtime
         eisZoomRatio = if (zoomRatio.isFinite() && zoomRatio > 0f) zoomRatio.coerceAtLeast(1.0f) else eisZoomRatio
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
 
@@ -1639,12 +1678,58 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    @Volatile private var activeClockSourceRealtime: Boolean = false
+
+    private fun registerActiveLensInCoordinator(
+        width: Int,
+        height: Int,
+        isTimestampSourceRealtime: Boolean = activeClockSourceRealtime
+    ): PerLensEisCalibration {
+        val cal = PerLensEisCalibration(
+            lensKey = currentLensKey(),
+            focalLengthPx = eisFocalLengthPx.coerceAtLeast(1f),
+            sensorOrientationDeg = eisSensorOrientationDeg,
+            isFrontCamera = activeIsFrontCamera,
+            isTimestampSourceRealtime = isTimestampSourceRealtime,
+            width = width.coerceAtLeast(16),
+            height = height.coerceAtLeast(16),
+            zoomRatio = eisZoomRatio.coerceAtLeast(1.0f)
+        )
+        dualLensEisCoordinator.setActiveLens(cal)
+        return cal
+    }
+
     private fun publishEisDiagnosticsSnapshot(
         frame: YuvFrameSlot,
         eis: EisFrameTransform,
         processedCount: Long
     ) {
         val tracker = gyroTrackerForEis
+        val gyroActive = tracker != null && tracker.isActive
+        val activeState = dualLensEisCoordinator.activeState()
+        val standbyPair = dualLensEisCoordinator.standbyState()
+        val activeClock = activeState?.clockSync ?: eisClockSync
+        val activeLookahead = activeState?.lookahead ?: eisLookahead
+        val isUhd = frame.width.toLong() * frame.height.toLong() >= 3840L * 2000L
+        val (activeStatus, activeFailure) = dualLensEisCoordinator.statusForLens(
+            state = activeState,
+            eisEnabled = gyroEisEnabled,
+            gyroActive = gyroActive,
+            focalLengthPx = eisFocalLengthPx
+        )
+        val standbyLabel = standbyPair?.first ?: "—"
+        val standbyStatus = if (standbyPair == null) {
+            "UNAVAILABLE"
+        } else {
+            val sbState = standbyPair.second
+            val sbFocal = sbState.calibration?.focalLengthPx ?: 0f
+            dualLensEisCoordinator.statusForLens(
+                state = sbState,
+                eisEnabled = gyroEisEnabled,
+                gyroActive = gyroActive,
+                focalLengthPx = sbFocal
+            ).first.let { if (sbState.isPrewarmed && it == "WARMING") "WARM" else it }
+        }
         val lensLabel = if (!activePhysicalId.isNullOrBlank()) {
             "cam${activeCameraId}/phys${activePhysicalId}"
         } else if (activeCameraId.isNotBlank()) {
@@ -1654,9 +1739,9 @@ class CustomVideoPipeline(private val context: Context) {
         }
         val syncStatus = when {
             !gyroEisEnabled -> "OFF"
-            tracker == null || !tracker.isActive -> "NO_GYRO"
+            !gyroActive -> "NO_GYRO"
             eis.holding -> "HOLDING"
-            eisClockSync.isRealtimeSource -> "SYNCED_RT"
+            activeClock.isRealtimeSource -> "SYNCED_RT"
             else -> "SYNCED_BRIDGE"
         }
         val rollDeg = Math.toDegrees(eis.rollRadians.toDouble()).toFloat()
@@ -1675,20 +1760,20 @@ class CustomVideoPipeline(private val context: Context) {
                 gyroSampleCount = tracker?.sampleCount ?: 0,
                 gyroGapCount = tracker?.gyroGapCount ?: 0L,
                 maxGyroGapMs = tracker?.maxGyroGapMs ?: 0f,
-                missingGyroIntervalCount = eisLookahead.missingGyroIntervals,
+                missingGyroIntervalCount = activeLookahead.missingGyroIntervals,
                 gyroDuplicateCount = tracker?.duplicateSampleCount ?: 0L,
                 gyroOutOfOrderCount = tracker?.outOfOrderSampleCount ?: 0L,
                 syncStatus = syncStatus,
-                cameraTimestampGapLastMs = eisClockSync.lastCameraGapMs,
-                cameraTimestampGapMaxMs = eisClockSync.maxCameraGapMs,
-                cameraDuplicateCount = eisClockSync.duplicateFrameCount + eisLookahead.duplicateFrames,
-                cameraOutOfOrderCount = eisClockSync.outOfOrderFrameCount + eisLookahead.outOfOrderFrames,
-                frameToTransformMatchOk = lastMatchedFrameOk,
-                lastTransformMismatchCount = lastTransformMismatchCount,
+                cameraTimestampGapLastMs = activeClock.lastCameraGapMs,
+                cameraTimestampGapMaxMs = activeClock.maxCameraGapMs,
+                cameraDuplicateCount = activeClock.duplicateFrameCount + activeLookahead.duplicateFrames,
+                cameraOutOfOrderCount = activeClock.outOfOrderFrameCount + activeLookahead.outOfOrderFrames,
+                frameToTransformMatchOk = activeState?.lastMatchedFrameOk ?: lastMatchedFrameOk,
+                lastTransformMismatchCount = activeState?.transformMismatchCount ?: lastTransformMismatchCount,
                 lookaheadDepth = lastActiveLookaheadDepth,
-                lookaheadQueueSize = eisLookahead.pendingEmitCount,
-                lookaheadCapacity = eisLookahead.lookaheadFrames,
-                lookaheadFlushedFrames = eisLookahead.flushedFrames,
+                lookaheadQueueSize = activeLookahead.pendingEmitCount,
+                lookaheadCapacity = activeLookahead.lookaheadFrames,
+                lookaheadFlushedFrames = activeLookahead.flushedFrames,
                 transformActive = eis.active,
                 transformHolding = eis.holding,
                 transformMagnitudePx = magPx,
@@ -1702,11 +1787,19 @@ class CustomVideoPipeline(private val context: Context) {
                 rollingShutterMaxRowDeltaPx = eis.mesh.maxRowDeltaPx,
                 framesProcessed = processedCount,
                 framesDropped = droppedFrames.get(),
-                framesHeld = eisLookahead.heldFrames + eisEngine.heldFrames,
-                framesRecovered = eisLookahead.recoveredFrames,
+                framesHeld = activeLookahead.heldFrames + eisEngine.heldFrames,
+                framesRecovered = activeLookahead.recoveredFrames,
                 avgGpuProcessMs = lastAvgGpuMsForDiag,
                 peakGpuProcessMs = lastPeakGpuMsForDiag,
-                avgTotalFrameMs = lastAvgTotalMsForDiag
+                avgTotalFrameMs = lastAvgTotalMsForDiag,
+                activeLensEisStatus = activeStatus,
+                activeLensFailureReason = activeFailure,
+                standbyLensLabel = standbyLabel,
+                standbyLensEisStatus = standbyStatus,
+                standbyLensWarmFrames = standbyPair?.second?.prewarmedFrames ?: 0L,
+                dualLensSwitchCount = dualLensEisCoordinator.seamlessSwitchCount,
+                dualLensColdSwitchCount = dualLensEisCoordinator.coldSwitchCount,
+                zeroDelay4kMode = isUhd
             )
         )
     }
@@ -1821,12 +1914,14 @@ class CustomVideoPipeline(private val context: Context) {
         eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
         eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
         eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
+        activeClockSourceRealtime = isTimestampSourceRealtime
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
         cachedUvLayoutKey = ""
         val keepWarmEis = enableGyroEis &&
             dualLensEisCoordinator.activeLensKey == recordLensKey &&
             dualLensEisCoordinator.activeState()?.isPrewarmed == true
         resetEisState(preserveCoordinator = keepWarmEis)
+        registerActiveLensInCoordinator(encoderWidth, encoderHeight, isTimestampSourceRealtime)
         previewOnly = false
         previewOutputWidth = previewWidth.coerceAtLeast(0)
         previewOutputHeight = previewHeight.coerceAtLeast(0)
@@ -2157,12 +2252,20 @@ class CustomVideoPipeline(private val context: Context) {
         sourceLensGeneration: Long = activeLensGeneration.get()
     ) {
         val packStartNs = System.nanoTime()
-        val mappedMotionTimestampNs = eisClockSync.mapToMotionTimestampNs(
-            imageTimestampNs = timestampNs,
-            realtimeAtIngestNs = realtimeAtIngestNs,
-            exposureTimeNs = exposureTimeNs,
-            rollingShutterSkewNs = rollingShutterSkewNs
-        )
+        val mappedMotionTimestampNs = if (!gyroEisEnabled) {
+            timestampNs
+        } else if (dualLensEisCoordinator.activeState() == null) {
+            eisClockSync.mapToMotionTimestampNs(
+                imageTimestampNs = timestampNs,
+                realtimeAtIngestNs = realtimeAtIngestNs,
+                exposureTimeNs = exposureTimeNs,
+                rollingShutterSkewNs = rollingShutterSkewNs
+            )
+        } else {
+            // Mapped on the GL thread through the active lens's own isolated EisClockSynchronizer
+            // so switching lenses with differing timestamp epochs can never corrupt either lens.
+            timestampNs
+        }
         val uvW = cropW / 2
         val uvH = cropH / 2
         val maxSpan = maxOf(
@@ -2172,17 +2275,22 @@ class CustomVideoPipeline(private val context: Context) {
             uvW * 2
         ).coerceAtLeast(cropW)
 
-        // Cache semi-planar NV12/NV21 detection keyed by buffer geometry/strides so 4K ingest
-        // avoids 32 random ByteBuffer.get() probes on every frame.
+        // Per-lens cache of semi-planar NV12/NV21 detection keyed by lens + buffer geometry/strides
+        // so switching between Main and Ultra-Wide avoids 32 random ByteBuffer.get() probes.
         val layoutKey = "$sourceLensKey|$uvW|$uvH|$uRowStride|$uPixStride|$vRowStride|$vPixStride|$cropL|$cropT"
         val uvLayout = if (layoutKey == cachedUvLayoutKey) {
             cachedUvLayout
         } else {
-            YuvPlanePacker.detectSemiPlanarLayout(
+            uvLayoutCache[layoutKey]?.also {
+                cachedUvLayout = it
+                cachedUvLayoutKey = layoutKey
+            } ?: YuvPlanePacker.detectSemiPlanarLayout(
                 uBufSrc, uRowStride, uPixStride,
                 vBufSrc, vRowStride, vPixStride,
                 uvW, uvH, cropL / 2, cropT / 2
             ).also {
+                if (uvLayoutCache.size >= 8) uvLayoutCache.clear()
+                uvLayoutCache[layoutKey] = it
                 cachedUvLayout = it
                 cachedUvLayoutKey = layoutKey
             }
@@ -2252,6 +2360,7 @@ class CustomVideoPipeline(private val context: Context) {
         slot.colorRangeLimited = colorRangeLimited
         slot.timestampNs = timestampNs
         slot.motionTimestampNs = mappedMotionTimestampNs
+        slot.realtimeAtIngestNs = realtimeAtIngestNs
         slot.exposureTimeNs = exposureTimeNs
         slot.rollingShutterSkewNs = rollingShutterSkewNs
         slot.rotationDegrees = rotationDegrees
@@ -2465,70 +2574,58 @@ class CustomVideoPipeline(private val context: Context) {
                 val tracker = gyroTrackerForEis
                 val useLookahead = gyroEisEnabled && tracker != null && tracker.isActive && eisFocalLengthPx > 1f
                 if (useLookahead) {
-                    val targetDepth = effectiveLookaheadDepth(incoming.width, incoming.height)
-                    lastActiveLookaheadDepth = targetDepth
-                    val activeEisState = dualLensEisCoordinator.activeState()
-                    if (prewarmedSwitchActive && activeEisState != null && activeEisState.isPrewarmed) {
-                        // Zero-delay handoff: render frame 0 immediately using the pre-warmed
-                        // background lens EIS+ pose history with exact frame timestamp alignment.
-                        val config = buildEisConfig(incoming.width, incoming.height)
-                        val eis = dualLensEisCoordinator.emitImmediateForPrewarmedFrame(
-                            state = activeEisState,
-                            config = config,
-                            frameTimestampNs = incoming.timestampNs,
-                            motionTimestampNs = incoming.motionTimestampNs,
-                            exposureTimeNs = incoming.exposureTimeNs,
-                            rollingShutterSkewNs = incoming.rollingShutterSkewNs
-                        ) { fromNs, toNs, outDeltaRad ->
-                            tracker.integrateSignedInterval(fromNs, toNs, outDeltaRad)
+                    val isUhd = incoming.width.toLong() * incoming.height.toLong() >= 3840L * 2000L
+                    lastActiveLookaheadDepth = if (isUhd) 1 else effectiveLookaheadDepth(incoming.width, incoming.height)
+                    // Drop any lingering legacy 7-frame lookahead buffers back to pool immediately
+                    // so 4K recording never retains ~87 MB of stale native frame slots.
+                    if (lookaheadSlots.isNotEmpty()) {
+                        synchronized(slotLock) {
+                            while (lookaheadSlots.isNotEmpty()) {
+                                recycledSlotQueue.addLast(lookaheadSlots.removeFirst())
+                            }
                         }
-                        val exactMatch = eis.matchedFrameTimestampNs == incoming.timestampNs
-                        lastMatchedFrameOk = exactMatch
-                        if (!exactMatch) {
-                            lastTransformMismatchCount++
-                        }
-                        lastRenderedRollingShutterSkewNs = incoming.rollingShutterSkewNs
-                        renderAndEncodeFrame(incoming, precomputedEis = eis)
-                        recycleSlot(incoming)
-                        continue
                     }
-                    val seq = ++frameSequenceCounter
-                    incoming.sequenceId = seq
-                    val accepted = eisLookahead.enqueueFrame(
-                        sequenceId = seq,
+                    // Route BOTH lenses unconditionally through the unified DualLensEisCoordinator
+                    // with per-lens isolated EisClockSynchronizer and pose history. This removes:
+                    // - split-brain fallback to the other lens's stale clockSync / lookahead queue
+                    // - 233 ms latency mismatch between lens A and lens B on switch
+                    // - ~87 MB 4K lookahead buffer backlog and direct ByteBuffer thrashing
+                    val cal = PerLensEisCalibration(
+                        lensKey = if (incoming.lensKey.isNotBlank()) incoming.lensKey else currentLensKey(),
+                        focalLengthPx = eisFocalLengthPx.coerceAtLeast(1f),
+                        sensorOrientationDeg = eisSensorOrientationDeg,
+                        isFrontCamera = activeIsFrontCamera,
+                        isTimestampSourceRealtime = activeClockSourceRealtime,
+                        width = incoming.width,
+                        height = incoming.height,
+                        zoomRatio = eisZoomRatio.coerceAtLeast(1.0f)
+                    )
+                    val (activeEisState, eis) = dualLensEisCoordinator.emitForActiveLens(
+                        calibration = cal,
                         frameTimestampNs = incoming.timestampNs,
-                        motionTimestampNs = incoming.motionTimestampNs,
+                        realtimeAtIngestNs = if (incoming.realtimeAtIngestNs > 0L) {
+                            incoming.realtimeAtIngestNs
+                        } else {
+                            SystemClock.elapsedRealtimeNanos()
+                        },
                         exposureTimeNs = incoming.exposureTimeNs,
                         rollingShutterSkewNs = incoming.rollingShutterSkewNs
-                    )
-                    if (!accepted) {
-                        // Reject duplicate/out-of-order frame cleanly without poisoning lookahead window
-                        droppedFrames.incrementAndGet()
-                        recycleSlot(incoming)
-                        continue
+                    ) { fromNs, toNs, outDeltaRad ->
+                        tracker.integrateSignedInterval(fromNs, toNs, outDeltaRad)
                     }
-                    lookaheadSlots.addLast(incoming)
-                    // Keep queue strictly bounded and emit once `targetDepth` future frames arrived
-                    while (lookaheadSlots.size >= targetDepth && eisLookahead.pendingEmitCount >= targetDepth) {
-                        val frameToEmit = lookaheadSlots.removeFirst()
-                        val config = buildEisConfig(frameToEmit.width, frameToEmit.height)
-                        val eis = eisLookahead.emitNext(config, flushing = false) { fromNs, toNs, outDeltaRad ->
-                            tracker.integrateSignedInterval(fromNs, toNs, outDeltaRad)
-                        }
-                        val exactMatch = eis.matchedFrameTimestampNs == frameToEmit.timestampNs
-                        lastMatchedFrameOk = exactMatch
-                        if (!exactMatch) {
-                            lastTransformMismatchCount++
-                            Log.e(
-                                "[EIS+]",
-                                "Lookahead timestamp mismatch: frameTs=${frameToEmit.timestampNs} " +
-                                    "matchedTs=${eis.matchedFrameTimestampNs}"
-                            )
-                        }
-                        lastRenderedRollingShutterSkewNs = frameToEmit.rollingShutterSkewNs
-                        renderAndEncodeFrame(frameToEmit, precomputedEis = eis)
-                        recycleSlot(frameToEmit)
+                    val exactMatch = activeEisState.lastMatchedFrameOk
+                    lastMatchedFrameOk = exactMatch
+                    lastTransformMismatchCount = activeEisState.transformMismatchCount
+                    if (!exactMatch) {
+                        Log.e(
+                            "[EIS+]",
+                            "Per-lens timestamp mismatch lens=${cal.lensKey}: frameTs=${incoming.timestampNs} " +
+                                "matchedTs=${eis.matchedFrameTimestampNs}"
+                        )
                     }
+                    lastRenderedRollingShutterSkewNs = incoming.rollingShutterSkewNs
+                    renderAndEncodeFrame(incoming, precomputedEis = eis)
+                    recycleSlot(incoming)
                 } else {
                     // EIS+ OFF or gyro unavailable: flush any lingering lookahead frames first (no lost frames)
                     if (lookaheadSlots.isNotEmpty()) {
@@ -3240,7 +3337,6 @@ class CustomVideoPipeline(private val context: Context) {
                             "eglMakeCurrent(preview) failed"
                         }
                         drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = false)
-                        EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                             "eglMakeCurrent(encoder) restore failed"
@@ -3248,7 +3344,6 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                 } else {
                     drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = checkErr)
-                    EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
             } else {
@@ -3325,7 +3420,6 @@ class CustomVideoPipeline(private val context: Context) {
                             "eglMakeCurrent(preview) failed"
                         }
                         drawBlitPass(transforms.preview, eis = eis, checkErr = false)
-                        EGLExt.eglPresentationTimeANDROID(eglDisplay, previewEglSurface, relativePtsNs)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                             "eglMakeCurrent(encoder) restore failed"
@@ -3333,7 +3427,6 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                 } else {
                     drawBlitPass(transforms.preview, eis = eis, checkErr = checkErr)
-                    EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "preview eglSwapBuffers failed" }
                 }
             }
@@ -3345,20 +3438,30 @@ class CustomVideoPipeline(private val context: Context) {
             val totalOk = processedFrames.incrementAndGet()
             if (gyroEisEnabled && (totalOk == 1L || totalOk % 120L == 0L)) {
                 val tracker = gyroTrackerForEis
+                val activeSt = dualLensEisCoordinator.activeState()
+                val activeClk = activeSt?.clockSync ?: eisClockSync
+                val activeLa = activeSt?.lookahead ?: eisLookahead
+                val (statusStr, failReason) = dualLensEisCoordinator.statusForLens(
+                    state = activeSt,
+                    eisEnabled = gyroEisEnabled,
+                    gyroActive = tracker != null && tracker.isActive,
+                    focalLengthPx = eisFocalLengthPx
+                )
                 val rollDeg = Math.toDegrees(eis.rollRadians.toDouble())
                 Log.i(
                     "[EIS+]",
-                    "gpuFrame=$totalOk state=${if (!eis.active) "idle" else if (eis.holding) "hold" else "active"} " +
-                        "tsSrc=${if (eisClockSync.isRealtimeSource) "REALTIME" else "BRIDGED"} " +
+                    "gpuFrame=$totalOk lens=${currentLensKey()} status=$statusStr" +
+                        (if (failReason != null) " reason=$failReason" else "") +
+                        " tsSrc=${if (activeClk.isRealtimeSource) "REALTIME" else "BRIDGED"} " +
                         "sensorOrient=${eisSensorOrientationDeg} front=$activeIsFrontCamera " +
                         "gyroHz=${"%.0f".format(Locale.US, tracker?.estimatedHz ?: 0f)} " +
                         "samples=${tracker?.sampleCount ?: 0} zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x " +
                         "crop=${"%.3f".format(Locale.US, eis.cropZoom)}x " +
                         "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)}, ${"%.2f".format(Locale.US, eis.rawCorrectionPxY)}) " +
                         "roll=${"%.2f".format(Locale.US, rollDeg)}deg " +
-                        "la=${eisLookahead.pendingEmitCount}/${lastActiveLookaheadDepth} " +
+                        "la=${activeLa.pendingEmitCount}/${lastActiveLookaheadDepth} " +
                         "rs=${if (eis.mesh.rollingShutterActive) "${EisRowMeshTransform.ROW_BANDS}r/${"%.1f".format(Locale.US, eis.mesh.maxRowDeltaPx)}px" else "off"} " +
-                        "integrated=${eisLookahead.integratedFrames + eisEngine.integratedFrames} held=${eisLookahead.heldFrames + eisEngine.heldFrames}"
+                        "integrated=${activeLa.integratedFrames + eisEngine.integratedFrames} held=${activeLa.heldFrames + eisEngine.heldFrames}"
                 )
             }
             if (!loggedFirstGpuProcessed) {

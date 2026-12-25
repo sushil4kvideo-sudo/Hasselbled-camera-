@@ -73,13 +73,28 @@ data class EisDiagnosticsSnapshot(
     val framesRecovered: Long = 0L,
     val avgGpuProcessMs: Float = 0f,
     val peakGpuProcessMs: Float = 0f,
-    val avgTotalFrameMs: Float = 0f
+    val avgTotalFrameMs: Float = 0f,
+    // Dual-lens EIS+ status & honest failure reporting
+    val activeLensEisStatus: String = "DISABLED",
+    val activeLensFailureReason: String? = null,
+    val standbyLensLabel: String = "—",
+    val standbyLensEisStatus: String = "UNAVAILABLE",
+    val standbyLensWarmFrames: Long = 0L,
+    val dualLensSwitchCount: Long = 0L,
+    val dualLensColdSwitchCount: Long = 0L,
+    val zeroDelay4kMode: Boolean = false
 ) {
     fun toCompactStatus(): String {
         if (!eisEnabled) return "Off"
+        val statusTag = when (activeLensEisStatus) {
+            "FAILED" -> if (!activeLensFailureReason.isNullOrBlank()) "FAIL($activeLensFailureReason)" else "FAILED"
+            "ACTIVE", "HOLDING", "WARMING" -> activeLensEisStatus
+            else -> syncStatus
+        }
         val conflictTag = if (oisConflictDetected) " · OIS conflict" else ""
         val rsTag = if (rollingShutterEnabled) " · RS ${rollingShutterRows}r" else ""
-        return "$syncStatus · ${"%.0f".format(Locale.US, actualGyroHz)}Hz · LA $lookaheadQueueSize/$lookaheadDepth$rsTag$conflictTag"
+        val sbTag = if (standbyLensLabel != "—") " · SB:$standbyLensEisStatus" else ""
+        return "$statusTag · ${"%.0f".format(Locale.US, actualGyroHz)}Hz · LA $lookaheadQueueSize/$lookaheadDepth$sbTag$rsTag$conflictTag"
     }
 
     fun toDetailedReport(): String {
@@ -88,11 +103,21 @@ data class EisDiagnosticsSnapshot(
         } else {
             "Not captured yet"
         }
+        val headlineState = if (!eisEnabled) {
+            "DISABLED"
+        } else {
+            activeLensEisStatus
+        }
         return buildString {
             appendLine("EIS+ STABILIZATION DIAGNOSTICS")
             appendLine("Captured: $capturedAt")
-            appendLine("State: ${if (eisEnabled) if (transformActive) (if (transformHolding) "HOLDING" else "ACTIVE") else "STANDBY" else "DISABLED"}")
+            appendLine("State: $headlineState (mode=${if (zeroDelay4kMode) "ZERO_DELAY_4K" else "DUAL_LENS_CONTINUOUS"})")
+            if (!activeLensFailureReason.isNullOrBlank()) {
+                appendLine("FailureReason: $activeLensFailureReason")
+            }
             appendLine("Lens: $activeLensLabel (front=$isFrontCamera, sensorOrient=${sensorOrientationDeg}deg)")
+            appendLine("StandbyLens: $standbyLensLabel (status=$standbyLensEisStatus, warmFrames=$standbyLensWarmFrames)")
+            appendLine("DualLensSwitches: seamless=$dualLensSwitchCount, cold=$dualLensColdSwitchCount")
             appendLine("Stream: $resolutionLabel @ ${targetFps}fps")
             appendLine("--------------------------------------------------")
             appendLine("GYROSCOPE")

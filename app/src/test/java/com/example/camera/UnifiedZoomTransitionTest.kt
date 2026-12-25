@@ -378,4 +378,68 @@ class UnifiedZoomTransitionTest {
         engine.sample(out, nowNs = t0 + SeamlessLensTransitionEngine.MAX_FRAME_HOLD_NS, frameTimestampNs = 0L)
         assertEquals(SeamlessLensTransitionEngine.TransitionStage.SETTLING, engine.currentStage)
     }
+
+    @Test
+    fun animateUnifiedZoomTo_usesLinearEasingOuterTween_preventingDoubleEasingJump() {
+        val screen = readSource("com/example/ui/screens/CameraScreen.kt")
+        val fnStart = screen.indexOf("fun animateUnifiedZoomTo(")
+        assertTrue("animateUnifiedZoomTo must exist", fnStart >= 0)
+        val timelineStart = screen.indexOf("expectedGeneration = gen,", fnStart)
+        assertTrue("Unified timeline sampleProgress call must exist", timelineStart > fnStart)
+        val tweenBlock = screen.substring(maxOf(fnStart, timelineStart - 900), timelineStart)
+        assertTrue(
+            "Outer Animatable tween feeding UnifiedZoomController.sampleProgress MUST use LinearEasing (avoid double cubic-bezier jump!)",
+            tweenBlock.contains("easing = LinearEasing")
+        )
+        assertFalse(
+            "Outer Animatable tween must NOT double-apply ZoomStopAnimationEasing with sampleProgress",
+            tweenBlock.contains("easing = ZoomStopAnimationEasing")
+        )
+    }
+
+    @Test
+    fun fullZoomMatrix_forwardReverseAndRandomJumps_areMonotonicWithExactSingleSwitch() {
+        val chains = listOf(
+            // Forward progression 0.7 -> 1 -> 2 -> 5 -> 10
+            Triple(uwLens, 0.7f, 1.0f) to 1,
+            Triple(mainLens, 1.0f, 2.0f) to 0,
+            Triple(mainLens, 2.0f, 5.0f) to 0,
+            Triple(mainLens, 5.0f, 10.0f) to 0,
+            // Reverse progression 10 -> 5 -> 2 -> 1 -> 0.7
+            Triple(mainLens, 10.0f, 5.0f) to 0,
+            Triple(mainLens, 5.0f, 2.0f) to 0,
+            Triple(mainLens, 2.0f, 1.0f) to 0,
+            Triple(mainLens, 1.0f, 0.7f) to 1,
+            // Random jumps
+            Triple(uwLens, 0.7f, 5.0f) to 1,
+            Triple(mainLens, 10.0f, 0.7f) to 1,
+            Triple(mainLens, 2.0f, 0.7f) to 1
+        )
+        for ((spec, expectedSwitches) in chains) {
+            val (startLens, fromZ, toZ) = spec
+            val trace = traceTransition(startLens, fromZ, toZ, steps = 80)
+            val lensSequence = listOf(startLens.index) + trace.map { it.second }
+            val switches = lensSequence.zipWithNext().count { (a, b) -> a != b }
+            assertEquals("Wrong switch count for $fromZ -> $toZ", expectedSwitches, switches)
+            assertEquals(fromZ, trace.first().first, 0.002f)
+            assertEquals(toZ, trace.last().first, 0.002f)
+            val zoomingIn = toZ >= fromZ
+            for (i in 1 until trace.size) {
+                if (zoomingIn) {
+                    assertTrue("Non-monotonic zoom-in $fromZ->$toZ at $i", trace[i].first >= trace[i - 1].first - 0.0002f)
+                } else {
+                    assertTrue("Non-monotonic zoom-out $fromZ->$toZ at $i", trace[i].first <= trace[i - 1].first + 0.0002f)
+                }
+            }
+        }
+
+        // Verify exact forward/reverse log-space curve parity at mid-transition
+        val fwd = traceTransition(uwLens, 0.7f, 10.0f, steps = 50)
+        val rev = traceTransition(mainLens, 10.0f, 0.7f, steps = 50)
+        for (i in 0..50) {
+            val logFwd = kotlin.math.ln(fwd[i].first / 0.7f) / kotlin.math.ln(10.0f / 0.7f)
+            val logRev = kotlin.math.ln(10.0f / rev[i].first) / kotlin.math.ln(10.0f / 0.7f)
+            assertEquals("Forward/reverse curve asymmetry at step $i", logFwd, logRev, 0.002f)
+        }
+    }
 }
