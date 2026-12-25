@@ -459,6 +459,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
             if (isNewFrame) {
                 val updateAtMs = SystemClock.uptimeMillis()
                 if (isUltraWide) {
+                    if (updateAtMs - ultraWideLastFrameUpdateAtMs > 120L) ultraWidePrewarmedFrameCount = 0
                     ultraWideLastFrameTimestampNs = frameTs
                     ultraWideLastFrameUpdateAtMs = updateAtMs
                     if (!awaitingTargetFrame && !activeUltraWide) {
@@ -466,6 +467,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
                             .coerceAtMost(frameHandoffWarmupFrames)
                     }
                 } else {
+                    if (updateAtMs - mainLastFrameUpdateAtMs > 120L) mainPrewarmedFrameCount = 0
                     mainLastFrameTimestampNs = frameTs
                     mainLastFrameUpdateAtMs = updateAtMs
                     if (!awaitingTargetFrame && activeUltraWide) {
