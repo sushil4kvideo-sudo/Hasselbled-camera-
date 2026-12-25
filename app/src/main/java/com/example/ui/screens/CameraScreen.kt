@@ -814,6 +814,12 @@ private fun CameraMainViewport(
     LaunchedEffect(displayZoomRatio, state.selectedRearLensIndex, state.isFrontCamera) {
         zoomInputValue = displayZoomRatio
     }
+    LaunchedEffect(zoomInputValue, ultraWideZoomLens?.zoomEquivalent) {
+        instantLensPreviewView.updateHandoffZoomRatio(
+            globalZoom = zoomInputValue,
+            ultraWideEquivalent = ultraWideZoomLens?.zoomEquivalent ?: 0.7f
+        )
+    }
     val latestZoomBounds = rememberUpdatedState(effectiveZoomMin to effectiveZoomMax)
     val isQuickOpen = state.activePanel == ActivePanel.QUICK_SETTINGS
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
@@ -907,6 +913,8 @@ private fun CameraMainViewport(
 
     var pendingLensZoomTransition by remember { mutableStateOf<PendingLensZoomTransition?>(null) }
     var photoSwitchInFlightGeneration by remember { mutableStateOf<Long?>(null) }
+    var lensSwitchHoldGeneration by remember { mutableStateOf<Long?>(null) }
+    var lensSwitchHoldJob by remember { mutableStateOf<Job?>(null) }
 
     fun runZoomStopAnimation(startZoom: Float, targetZoom: Float, minZoom: Float, maxZoom: Float) {
         val safeMin = minZoom.coerceAtLeast(0.4f)
@@ -975,7 +983,8 @@ private fun CameraMainViewport(
         timelineGen: Long,
         animateAfterNonInstantReady: Boolean,
         continueTimelineOnInstant: Boolean,
-        isInteractiveDrag: Boolean
+        isInteractiveDrag: Boolean,
+        holdBeforeInstantSwitchMs: Long = 0L
     ): Boolean {
         val latestState = viewModel.uiState.value
         val options = latestState.hardwareCaps.rearLensOptions
@@ -1020,6 +1029,9 @@ private fun CameraMainViewport(
         ) {
             if (photoSwitchInFlightGeneration == timelineGen) {
                 photoSwitchInFlightGeneration = null
+            }
+            if (lensSwitchHoldGeneration == timelineGen) {
+                lensSwitchHoldGeneration = null
             }
             if (switched) {
                 pendingLensZoomTransition = null
@@ -1070,14 +1082,75 @@ private fun CameraMainViewport(
             if (!latestState.isVideoActive) {
                 photoSwitchInFlightGeneration = timelineGen
             }
+            if (holdBeforeInstantSwitchMs > 0L) {
+                // Oppo-style direct UW minimum (0.7x) -> Main 1.0x route: park the outgoing
+                // sensor just below the equality FOV, keep the readout at 1.0x, then switch
+                // after the reference 200 ms hold. The shared 500 ms zoom curve is unchanged.
+                lensSwitchHoldGeneration = timelineGen
+                val sourceOption = latestState.hardwareCaps.rearLensOptions
+                    .getOrNull(latestState.selectedRearLensIndex)
+                if (sourceOption?.isUltraWide == true &&
+                    sourceOption.switchMethodLabel != "LOGICAL_ZOOM_RATIO"
+                ) {
+                    val sourceEq = zoomEquivalent(sourceOption)
+                    val sourceMax = ultraWideMaxLocalZoom(
+                        sourceEq,
+                        sourceOption.maxZoomRatio.coerceAtLeast(1.0f),
+                        mainEq
+                    )
+                    val sourceHoldZoom = ((mainEq - 0.001f) / sourceEq.coerceAtLeast(0.01f))
+                        .coerceIn(1.0f, sourceMax)
+                    applyZoomFrame(sourceHoldZoom, immediate = true)
+                    zoomInputValue = mainEq
+                    unifiedZoomController.syncLogicalZoom(timelineGen, mainEq)
+                }
+                lensSwitchHoldJob?.cancel()
+                lensSwitchHoldJob = lensTransitionScope.launch {
+                    delay(holdBeforeInstantSwitchMs.coerceIn(0L, 300L))
+                    if (unifiedZoomController.generation != timelineGen) {
+                        if (photoSwitchInFlightGeneration == timelineGen) {
+                            photoSwitchInFlightGeneration = null
+                        }
+                        if (lensSwitchHoldGeneration == timelineGen) {
+                            lensSwitchHoldGeneration = null
+                        }
+                        return@launch
+                    }
+                    lensSwitchHoldGeneration = null
+                    // Both Photo and Video keep the existing Camera2 acceptance/rollback path.
+                    val started = cameraEngine.switchRearLensInstantly(
+                        index = index,
+                        targetZoomRatio = switchZoom,
+                        onComplete = { switched ->
+                            completeInstantSwitch(
+                                switched, targetStartZoom, animateTargetAfterSwitch,
+                                fallbackStartZoom, animateFallbackAfterReady
+                            )
+                        },
+                        frameBasedPhotoHandoff = false
+                    )
+                    if (!started) {
+                        completeInstantSwitch(
+                            false, targetStartZoom, animateTargetAfterSwitch,
+                            fallbackStartZoom, animateFallbackAfterReady
+                        )
+                    }
+                }
+                return true
+            }
             // Both Photo and Video dispatch Camera2 repeating-request updates off-main so the
             // UI thread and active 4K recording cadence never stall during lens handoff.
-            return cameraEngine.switchRearLensInstantly(index, switchZoom) { switched ->
-                completeInstantSwitch(
-                    switched, targetStartZoom, animateTargetAfterSwitch,
-                    fallbackStartZoom, animateFallbackAfterReady
-                )
-            }
+            return cameraEngine.switchRearLensInstantly(
+                index = index,
+                targetZoomRatio = switchZoom,
+                onComplete = { switched ->
+                    completeInstantSwitch(
+                        switched, targetStartZoom, animateTargetAfterSwitch,
+                        fallbackStartZoom, animateFallbackAfterReady
+                    )
+                },
+                frameBasedPhotoHandoff = true
+            )
         }
 
         fun handleRecordingLensSwitch() {
@@ -1211,6 +1284,9 @@ private fun CameraMainViewport(
 
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
+        lensSwitchHoldJob?.cancel()
+        lensSwitchHoldJob = null
+        lensSwitchHoldGeneration = null
         pendingLensZoomTransition = null
         photoSwitchInFlightGeneration = null
 
@@ -1336,7 +1412,7 @@ private fun CameraMainViewport(
 
                 // While Photo mode awaits async IO repeating-request acceptance, hold the outgoing
                 // logical zoom readout steady at the hand-off point instead of jumping forward.
-                if (photoSwitchInFlightGeneration == gen) {
+                if (photoSwitchInFlightGeneration == gen || lensSwitchHoldGeneration == gen) {
                     unifiedZoomController.syncLogicalZoom(gen, zoomInputValue)
                     return@animateTo
                 }
@@ -1384,7 +1460,13 @@ private fun CameraMainViewport(
                         timelineGen = gen,
                         animateAfterNonInstantReady = false,
                         continueTimelineOnInstant = true,
-                        isInteractiveDrag = false
+                        isInteractiveDrag = false,
+                        holdBeforeInstantSwitchMs = if (
+                            instantReadyNow && currentDesc?.isUltraWide == true &&
+                                !currentDesc.isLogicalMultiCam &&
+                                kotlin.math.abs(startGlobal - zoomEquivalent(currentOption)) <= 0.05f &&
+                                kotlin.math.abs(targetGlobal - mainEq) <= 0.05f
+                        ) 200L else 0L
                     )
                     activeIdx = destIdx
                 } else {
@@ -1393,7 +1475,9 @@ private fun CameraMainViewport(
             }
 
             // Final exact endpoint frame — guarantees zero rounding drift at 0.7x / 1.0x / 2.0x / 10.0x.
-            if (unifiedZoomController.generation == gen && photoSwitchInFlightGeneration != gen) {
+            if (unifiedZoomController.generation == gen &&
+                photoSwitchInFlightGeneration != gen && lensSwitchHoldGeneration != gen
+            ) {
                 val endState = viewModel.uiState.value
                 val endDescriptors = buildZoomDescriptors(endState.hardwareCaps.rearLensOptions)
                 val endActive = endDescriptors.firstOrNull { it.index == activeIdx }

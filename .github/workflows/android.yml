@@ -42,6 +42,9 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --no-daemon testDebugUnitTest \
             --tests com.example.camera.YuvPlanePackerTest \
+            --tests com.example.camera.InstantSwitchOptimizationTest \
+            --tests com.example.camera.UnifiedZoomTransitionTest \
+            --tests com.example.camera.ZoomStopAnimationTest \
             --tests com.example.camera.CameraProUhdSourceTest \
             --tests com.example.camera.YuvAspectCropCalculatorTest \
             --tests com.example.camera.PreviewTransformMathTest \
