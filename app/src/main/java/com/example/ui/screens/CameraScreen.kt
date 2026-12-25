@@ -814,6 +814,12 @@ private fun CameraMainViewport(
     LaunchedEffect(displayZoomRatio, state.selectedRearLensIndex, state.isFrontCamera) {
         zoomInputValue = displayZoomRatio
     }
+    LaunchedEffect(zoomInputValue, ultraWideZoomLens?.zoomEquivalent) {
+        instantLensPreviewView.updateHandoffZoomRatio(
+            globalZoom = zoomInputValue,
+            ultraWideEquivalent = ultraWideZoomLens?.zoomEquivalent ?: 0.7f
+        )
+    }
     val latestZoomBounds = rememberUpdatedState(effectiveZoomMin to effectiveZoomMax)
     val isQuickOpen = state.activePanel == ActivePanel.QUICK_SETTINGS
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
