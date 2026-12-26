@@ -175,10 +175,10 @@ class LensCalibrationAndHandoffTest {
         val engineSrc = readSource("com/example/camera/CameraEngine.kt")
         val captureSrc = readSource("com/example/camera/Camera2SpecialCapture.kt")
 
-        // Video mode must NOT apply the 200ms hold freeze before UW -> Main 1x handoff.
+        // Neither Video nor Photo mode may apply the old 200ms hold freeze before UW -> Main 1x handoff.
         assertTrue(
-            "holdBeforeInstantSwitchMs must be gated to Photo mode (!curState.isVideoActive)",
-            screenSrc.contains("!curState.isVideoActive &&")
+            "animateUnifiedZoomTo must pass holdBeforeInstantSwitchMs = 0L for symmetric continuous handoff",
+            screenSrc.contains("holdBeforeInstantSwitchMs = 0L")
         )
         // CameraEngine must dispatch native Camera2 zoom off the main thread.
         assertTrue(

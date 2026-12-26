@@ -718,10 +718,24 @@ class Camera2SpecialCapture(private val context: Context) {
 
         val posted = handler.post {
             val submittedZoom: Float
+            val latestTargetGlobalZoom: Float
             synchronized(sessionLock) {
                 inactiveSyncScheduled = false
+                latestTargetGlobalZoom = pendingInactiveTargetGlobalZoom ?: targetGlobalZoom
                 pendingInactiveTargetGlobalZoom = null
-                submittedZoom = matchedZoom
+                val chars = getCharacteristicsForLens(lens)
+                val hwMax = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                    ?.coerceAtLeast(1.0f) ?: 10.0f
+                val lensEq = effectiveZoomEquivalent(lens, useRecordTemplate)
+                val effMainEq = mainEquivalent.takeIf { it.isFinite() && it > 0f }
+                    ?: findMainLensEquivalentLocked(useRecordTemplate)
+                val maxLocal = computeMaxLocalZoomForLens(lens, hwMax, useRecordTemplate, effMainEq)
+                submittedZoom = lensHandoffStartZoom(
+                    currentEquivalentZoom = latestTargetGlobalZoom.coerceAtLeast(0.4f),
+                    targetLensEquivalent = lensEq,
+                    minLocalZoom = 1.0f,
+                    maxLocalZoom = maxLocal
+                )
             }
             runCatching {
                 val req = createCaptureRequestForLens(
@@ -786,7 +800,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 Log.d(
                     yuvTag,
                     "[LENS_HANDOFF] Pre-synced inactive ${lens.identityKey} to zoom=${"%.4f".format(submittedZoom)} " +
-                        "(targetGlobal=${"%.4f".format(targetGlobalZoom)}, ev=$evIdx)"
+                        "(targetGlobal=${"%.4f".format(latestTargetGlobalZoom)}, ev=$evIdx)"
                 )
             }.onFailure { err ->
                 Log.d(yuvTag, "[LENS_HANDOFF] Inactive pre-sync skipped for ${lens.identityKey}: ${err.message}")

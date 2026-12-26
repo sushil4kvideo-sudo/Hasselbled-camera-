@@ -380,21 +380,140 @@ class UnifiedZoomTransitionTest {
     }
 
     @Test
-    fun animateUnifiedZoomTo_usesLinearEasingOuterTween_preventingDoubleEasingJump() {
+    fun animateUnifiedZoomTo_usesFrameSyncedChoreographerLoop_withoutDoubleEasingOrHold() {
         val screen = readSource("com/example/ui/screens/CameraScreen.kt")
         val fnStart = screen.indexOf("fun animateUnifiedZoomTo(")
         assertTrue("animateUnifiedZoomTo must exist", fnStart >= 0)
-        val timelineStart = screen.indexOf("expectedGeneration = gen,", fnStart)
-        assertTrue("Unified timeline sampleProgress call must exist", timelineStart > fnStart)
-        val tweenBlock = screen.substring(maxOf(fnStart, timelineStart - 900), timelineStart)
+        val timelineStart = screen.indexOf("unifiedZoomController.sample(", fnStart)
+        assertTrue("Unified timeline sample(...) call must exist", timelineStart > fnStart)
+        val driverBlock = screen.substring(fnStart, minOf(screen.length, timelineStart + 600))
         assertTrue(
-            "Outer Animatable tween feeding UnifiedZoomController.sampleProgress MUST use LinearEasing (avoid double cubic-bezier jump!)",
-            tweenBlock.contains("easing = LinearEasing")
+            "animateUnifiedZoomTo must drive transitions via Choreographer withFrameNanos",
+            driverBlock.contains("withFrameNanos")
+        )
+        assertTrue(
+            "animateUnifiedZoomTo must guard live control zoom updates via isUnifiedZoomAnimating",
+            driverBlock.contains("cameraEngine.isUnifiedZoomAnimating = true")
+        )
+        assertTrue(
+            "animateUnifiedZoomTo must hold timeline clock during async Photo IO rather than skipping forward",
+            driverBlock.contains("unifiedZoomController.holdTimeline(")
+        )
+        val fnEnd = screen.indexOf("fun selectRearLensWithTransition(", timelineStart)
+            .takeIf { it > timelineStart } ?: minOf(screen.length, timelineStart + 5000)
+        val callBlock = screen.substring(timelineStart, fnEnd)
+        assertTrue(
+            "animateUnifiedZoomTo must pass holdBeforeInstantSwitchMs = 0L in BOTH Photo and Video",
+            callBlock.contains("holdBeforeInstantSwitchMs = 0L")
         )
         assertFalse(
-            "Outer Animatable tween must NOT double-apply ZoomStopAnimationEasing with sampleProgress",
-            tweenBlock.contains("easing = ZoomStopAnimationEasing")
+            "animateUnifiedZoomTo Choreographer loop must NOT double-apply ZoomStopAnimationEasing",
+            callBlock.contains("easing = ZoomStopAnimationEasing")
         )
+    }
+
+    @Test
+    fun transition_1xTo0_7x_staysOnMainAtT0_noPrematureCroppedUwFrame() {
+        val controller = UnifiedZoomController()
+        val frame = ZoomTransitionFrame()
+        val gen = controller.startTransition(1.0f, 0.7f, nowNs = 0L)
+        assertTrue(controller.sampleProgress(gen, 0.0f, mainLens, dualLenses, 0.7f, frame))
+        assertEquals(
+            "Frame 0 of 1x -> 0.7x MUST stay on Main (never swap to paused cropped-1x UW frame before motion starts)",
+            mainLens.index,
+            frame.targetLensIndex
+        )
+        assertFalse(frame.requiresLensSwitch)
+        assertEquals(1.0f, frame.targetLocalZoom, 0.001f)
+    }
+
+    @Test
+    fun holdAndResumeTimeline_preservesZoomAndReleasesAtTimeout() {
+        val controller = UnifiedZoomController()
+        val frame = ZoomTransitionFrame()
+        val gen = controller.startTransition(0.7f, 2.0f, nowNs = 0L)
+
+        // Advance 120 ms smoothly
+        assertTrue(controller.sample(gen, 120_000_000L, uwLens, dualLenses, 0.7f, frame))
+        val heldZoom = frame.logicalGlobalZoom
+        assertTrue(heldZoom > 0.75f && heldZoom < 1.95f)
+
+        // Hold for 60 ms while awaiting cold Photo Camera2 IO -> logical zoom must NOT teleport
+        controller.holdTimeline(gen, 120_000_000L)
+        assertTrue(controller.sample(gen, 180_000_000L, uwLens, dualLenses, 0.7f, frame))
+        assertEquals(heldZoom, frame.logicalGlobalZoom, 0.0005f)
+
+        // Resume at 180 ms -> continues seamlessly from heldZoom without jump
+        controller.resumeTimeline(gen, 180_000_000L)
+        assertEquals(60_000_000L, controller.lastPausedTotalNs)
+        assertTrue(controller.sample(gen, 196_000_000L, uwLens, dualLenses, 0.7f, frame))
+        assertTrue("Expected slight forward motion after resume", frame.logicalGlobalZoom >= heldZoom)
+        assertTrue("Must not teleport past 1.5x after 16 ms resume step", frame.logicalGlobalZoom < heldZoom * 1.15f)
+
+        // Safety timeout: holding >= MAX_TIMELINE_HOLD_NS auto-releases so preview cannot freeze
+        controller.holdTimeline(gen, 200_000_000L)
+        val afterTimeout = 200_000_000L + UnifiedZoomController.MAX_TIMELINE_HOLD_NS + 50_000_000L
+        assertTrue(controller.sample(gen, afterTimeout, mainLens, dualLenses, 0.7f, frame))
+        assertTrue("Timeline must release after MAX_TIMELINE_HOLD_NS", frame.logicalGlobalZoom > heldZoom)
+    }
+
+    @Test
+    fun fullMatrix_60fpsFrameSynced_telemetryAndSmoothnessAllDirections() {
+        val frameNs = 16_666_667L // 60 FPS Choreographer tick
+        val matrix = listOf(
+            Triple(uwLens, 0.7f, 1.0f) to 1,
+            Triple(mainLens, 1.0f, 0.7f) to 1,
+            Triple(uwLens, 0.7f, 2.0f) to 1,
+            Triple(mainLens, 2.0f, 0.7f) to 1,
+            Triple(mainLens, 1.0f, 2.0f) to 0,
+            Triple(mainLens, 2.0f, 1.0f) to 0,
+            Triple(uwLens, 0.7f, 10.0f) to 1,
+            Triple(mainLens, 10.0f, 0.7f) to 1
+        )
+        for ((spec, expectedHandoffs) in matrix) {
+            val (startLens, fromZ, toZ) = spec
+            val controller = UnifiedZoomController()
+            val frame = ZoomTransitionFrame()
+            val gen = controller.startTransition(fromZ, toZ, nowNs = 0L, anchorOnFirstFrame = true)
+            var currentLens = startLens
+            var tNs = 0L
+            val zoomSamples = mutableListOf<Float>()
+            var handoffs = 0
+
+            while (tNs <= 700_000_000L) {
+                val ok = controller.sample(gen, tNs, currentLens, dualLenses, 0.7f, frame)
+                assertTrue(ok)
+                if (frame.requiresLensSwitch) {
+                    handoffs++
+                    currentLens = if (frame.targetLensIndex == uwLens.index) uwLens else mainLens
+                }
+                zoomSamples.add(frame.logicalGlobalZoom)
+                if (frame.finished) break
+                tNs += frameNs
+            }
+
+            assertTrue("Transition $fromZ -> $toZ must finish", frame.finished)
+            assertEquals("Wrong handoff count for $fromZ -> $toZ", expectedHandoffs, handoffs)
+            assertEquals(toZ, zoomSamples.last(), 0.002f)
+
+            // Verify no mid-transition pause/stall around 1.0x on direct 0.7x <-> 2x / 10x transitions
+            if (abs(fromZ - toZ) >= 1.2f) {
+                val interior = zoomSamples.subList(2, zoomSamples.size - 2)
+                for (i in 1 until interior.size) {
+                    val step = abs(kotlin.math.ln((interior[i] / interior[i - 1]).toDouble())).toFloat()
+                    assertTrue(
+                        "Mid-transition pause detected in $fromZ -> $toZ at frame $i (step=$step, z=${interior[i]})",
+                        step > 0.0005f
+                    )
+                }
+            }
+            // Verify smooth acceleration/deceleration (no giant single-frame jump)
+            assertTrue(
+                "Excessive single-frame jump in $fromZ -> $toZ (maxLogStep=${controller.lastMaxLogStep})",
+                controller.lastMaxLogStep < 0.25f
+            )
+            assertTrue("Expected ~30-32 frames at 60 FPS, got ${controller.lastFrameCount}", controller.lastFrameCount in 28..35)
+        }
     }
 
     @Test

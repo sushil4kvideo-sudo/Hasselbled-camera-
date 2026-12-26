@@ -120,6 +120,8 @@ class CameraEngine(private val context: Context) {
     private var lastAppliedZoomRatio: Float? = null
     @Volatile private var instantSwitchZoomGeneration: Long = 0L
     @Volatile private var lastAppliedZoomLensKey: String = ""
+    /** True while UnifiedZoomController is driving a live transition so applyLiveControls never snaps back to stale state.zoomRatio. */
+    @Volatile var isUnifiedZoomAnimating: Boolean = false
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
@@ -1269,35 +1271,35 @@ class CameraEngine(private val context: Context) {
         if (onComplete != null && state.isVideoActive) {
             commitTargetLens()
             val submittedGen = ++instantSwitchZoomGeneration
+            val targetKey = "rear_${target.identityKey}"
             dispatchCachedOrQueriedCaps()
             runCatching { onComplete(true) }
-            scope.launch {
-                val requestAccepted = withContext(Dispatchers.IO) {
-                    // Use the latest zoom if the continuous animation already advanced past t = 0 ms
-                    // so this async request can NEVER snap the sensor backwards.
-                    val effectiveZoom = if (instantSwitchZoomGeneration != submittedGen &&
-                        lastAppliedZoomLensKey == "rear_${target.identityKey}"
-                    ) {
-                        lastAppliedZoomRatio ?: zoom
-                    } else zoom
-                    val alreadyMatched = specialCapture.isLensZoomMatchedForHandoff(
-                        lens = target,
-                        expectedLocalZoom = effectiveZoom,
-                        evIndex = evIndex,
-                        torchOn = torchOn,
-                        toleranceLog = 0.008f
-                    )
-                    if (alreadyMatched) {
-                        true
-                    } else {
-                        runCatching {
-                            specialCapture.applyNativeControls(
-                                evIndex = evIndex,
-                                torchOn = torchOn,
-                                zoomRatio = effectiveZoom
-                            )
-                        }.getOrDefault(false)
-                    }
+            // Serialize the initial repeating-request sync through the SAME nativeZoomHandler
+            // as continuous animation frames so two threads can NEVER submit out-of-order
+            // Camera2 setRepeatingRequest calls during a lens handoff.
+            nativeZoomHandler.post {
+                val effectiveZoom = if (instantSwitchZoomGeneration != submittedGen &&
+                    lastAppliedZoomLensKey == targetKey
+                ) {
+                    lastAppliedZoomRatio ?: zoom
+                } else zoom
+                val alreadyMatched = specialCapture.isLensZoomMatchedForHandoff(
+                    lens = target,
+                    expectedLocalZoom = effectiveZoom,
+                    evIndex = evIndex,
+                    torchOn = torchOn,
+                    toleranceLog = 0.008f
+                )
+                val requestAccepted = if (alreadyMatched) {
+                    true
+                } else {
+                    runCatching {
+                        specialCapture.applyNativeControls(
+                            evIndex = evIndex,
+                            torchOn = torchOn,
+                            zoomRatio = effectiveZoom
+                        )
+                    }.getOrDefault(false)
                 }
                 if (!requestAccepted && activeNativeRearLens?.identityKey == target.identityKey) {
                     restorePreviousLens()
@@ -1313,8 +1315,38 @@ class CameraEngine(private val context: Context) {
             return true
         }
 
-        // Photo preview dispatches Camera2 repeating-request updates off-main so the UI thread
-        // never stalls and swaps the visible TextureView only after request acceptance.
+        // Photo preview fast-path: if the standby sensor is ALREADY matched to the exact handoff
+        // FOV/EV/torch from preSyncStandbyLensForTransition, commit synchronously on Frame 0 with
+        // zero IO stall and zero mid-transition pause!
+        if (onComplete != null &&
+            specialCapture.isLensZoomMatchedForHandoff(
+                lens = target,
+                expectedLocalZoom = zoom,
+                evIndex = evIndex,
+                torchOn = torchOn,
+                toleranceLog = 0.015f
+            )
+        ) {
+            commitTargetLens()
+            val submittedPhotoGen = ++instantSwitchZoomGeneration
+            dispatchCachedOrQueriedCaps()
+            runCatching { onComplete(true) }
+            // Keep the now-inactive sensor pre-aimed at 1.0x equivalence for rapid reverse switching.
+            nativeZoomHandler.post {
+                if (activeNativeRearLens?.identityKey == target.identityKey &&
+                    instantSwitchZoomGeneration == submittedPhotoGen
+                ) {
+                    specialCapture.syncInactiveLensForHandoff(
+                        targetGlobalZoom = mainEq,
+                        mainEquivalent = mainEq
+                    )
+                }
+            }
+            return true
+        }
+
+        // Photo preview cold-handoff fallback: dispatch Camera2 repeating-request updates off-main
+        // so the UI thread never stalls and swap the visible TextureView only after acceptance.
         if (onComplete != null) {
             instantPhotoLensSwitchPending = true
             val submittedPhotoGen = ++instantSwitchZoomGeneration
@@ -3642,15 +3674,24 @@ class CameraEngine(private val context: Context) {
             } else {
                 false
             }
+            // Never let a stale state.zoomRatio (e.g. 1.0f) overwrite an active unified zoom transition.
+            val effectiveZoomRatio = if (isUnifiedZoomAnimating &&
+                lastAppliedZoomLensKey == requestedLensKey &&
+                lastAppliedZoomRatio != null
+            ) {
+                lastAppliedZoomRatio!!
+            } else {
+                state.zoomRatio
+            }
             if (specialCapture.applyNativeControls(
                     evIndex = evIdx,
                     torchOn = torchOn,
-                    zoomRatio = state.zoomRatio,
+                    zoomRatio = effectiveZoomRatio,
                     videoStabilizationEnabled = state.isVideoActive && state.settings.videoStabilization,
                     eisPlusActive = eisPlusActive
                 )
             ) {
-                lastAppliedZoomRatio = state.zoomRatio
+                lastAppliedZoomRatio = effectiveZoomRatio
             } else {
                 lastAppliedZoomRatio = null
             }

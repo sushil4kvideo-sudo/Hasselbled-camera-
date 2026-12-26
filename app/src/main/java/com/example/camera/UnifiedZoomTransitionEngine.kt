@@ -112,6 +112,18 @@ internal object UnifiedZoomMath {
     const val UW_TO_MAIN_HANDOFF_EPSILON = 0.008f
 
     /**
+     * Smooth physical-camera S-curve: `cubic-bezier(0.30, 0.0, 0.20, 1.0)`.
+     * Produces gentle start acceleration, steady fluid movement through the middle
+     * (including across the 1.0x lens boundary), and velvety deceleration without overshoot.
+     * Much smoother than `cubic-bezier(0.22, 0.0, 0.0, 1.0)` which compressed ~80% of the
+     * zoom into the first ~120 ms (only 3-4 frames on a 30 fps camera).
+     */
+    const val UNIFIED_CURVE_X1 = 0.30
+    const val UNIFIED_CURVE_Y1 = 0.0
+    const val UNIFIED_CURVE_X2 = 0.20
+    const val UNIFIED_CURVE_Y2 = 1.0
+
+    /**
      * Small drag dead-band for interactive pinch/dial scrubbing to prevent ping-ponging
      * right on the 1.0x lens boundary.
      */
@@ -119,6 +131,37 @@ internal object UnifiedZoomMath {
     const val DRAG_HYSTERESIS_DOWN = 0.992f
 
     const val LOG_EQUALITY_EPSILON = 0.0008f
+
+    /** Zero-allocation solver for [UNIFIED_CURVE_X1]/[UNIFIED_CURVE_Y1]/[UNIFIED_CURVE_X2]/[UNIFIED_CURVE_Y2]. */
+    fun evaluateSmoothCurve(t: Float): Float {
+        val x = t.coerceIn(0f, 1f).toDouble()
+        if (x <= 0.0) return 0f
+        if (x >= 1.0) return 1f
+        val cx = 3.0 * UNIFIED_CURVE_X1
+        val bx = 3.0 * (UNIFIED_CURVE_X2 - UNIFIED_CURVE_X1) - cx
+        val ax = 1.0 - cx - bx
+        val cy = 3.0 * UNIFIED_CURVE_Y1
+        val by = 3.0 * (UNIFIED_CURVE_Y2 - UNIFIED_CURVE_Y1) - cy
+        val ay = 1.0 - cy - by
+
+        var u = x
+        var lo = 0.0
+        var hi = 1.0
+        for (i in 0 until 8) {
+            val xVal = ((ax * u + bx) * u + cx) * u
+            val err = xVal - x
+            if (abs(err) < 1e-6) break
+            if (err < 0.0) lo = u else hi = u
+            val dx = (3.0 * ax * u + 2.0 * bx) * u + cx
+            u = if (abs(dx) > 1e-6) {
+                val next = u - err / dx
+                if (next > lo && next < hi) next else 0.5 * (lo + hi)
+            } else {
+                0.5 * (lo + hi)
+            }
+        }
+        return (((ay * u + by) * u + cy) * u).toFloat().coerceIn(0f, 1f)
+    }
 
     /**
      * Resolves the correct physical lens descriptor for a given [globalZoom] along an animated
@@ -128,11 +171,14 @@ internal object UnifiedZoomMath {
      * - Logical multi-camera keeps ownership of its variable optical range.
      * - Above `mainEq` (e.g. > 1.0x), Ultra-Wide is NEVER selected — even when transitioning
      *   from 2x -> 0.7x or 10x -> 0.7x! Main handles 2x -> 1.0x (or 10x -> 1.0x) first, and
-     *   Ultra-Wide only takes over at/below 1.0x equiv!
+     *   Ultra-Wide only takes over once globalZoom drops below `mainEq` (strictly capped at
+     *   1.0x equiv!).
+     * - For 1.0x -> 0.7x, t = 0 stays on Main so we NEVER prematurely swap to a paused
+     *   cropped-1x Ultra-Wide view before motion begins; handoff triggers on the first moving
+     *   frame below `mainEq - LOG_EQUALITY_EPSILON` with matching FOV!
      * - When zooming IN from Ultra-Wide to Main (`targetGlobal >= mainEq`), Ultra-Wide runs
-     *   smoothly from 0.7x up to `mainEq` (1.0x equiv), then switches to Main at `mainEq - eps`.
-     * - When zooming OUT toward Ultra-Wide (`targetGlobal < mainEq`), Main runs smoothly down
-     *   to `mainEq`, then switches to Ultra-Wide at `<= mainEq` (strictly capped at 1.0x equiv!).
+     *   smoothly from 0.7x up to `mainEq - UW_TO_MAIN_HANDOFF_EPSILON`, then hands off cleanly
+     *   to Main with zero hold freeze.
      */
     fun resolveLensForTransition(
         globalZoom: Float,
@@ -177,9 +223,10 @@ internal object UnifiedZoomMath {
 
             if (zoomingOutTowardUw) {
                 // 2x -> 0.7x, 10x -> 0.7x, 1x -> 0.7x:
-                // Stay on Main/Tele strictly while globalZoom > mainEq (1.0x).
-                // Switch to Ultra-Wide ONLY when globalZoom <= mainEq (exact 1.0x equivalence!).
-                if (globalZoom <= mainEq + 0.001f) {
+                // Stay on Main/Tele strictly while globalZoom >= mainEq - LOG_EQUALITY_EPSILON.
+                // This prevents swapping to a static cropped-1x UW frame at t = 0 before motion
+                // starts, AND guarantees UW never receives > 1.0x equiv crop!
+                if (currentLens?.isUltraWide == true || globalZoom < mainEq - LOG_EQUALITY_EPSILON) {
                     return ultraWide
                 }
             } else if (zoomingInPastUw && currentLens?.isUltraWide == true) {
@@ -193,7 +240,7 @@ internal object UnifiedZoomMath {
             } else if (zoomingInPastUw && globalZoom >= mainEq - UW_TO_MAIN_HANDOFF_EPSILON) {
                 // Already handed off to Main inside the settle band: NEVER bounce back to UW!
                 return if (tele != null && globalZoom >= tele.minEquivalentZoom) tele else main
-            } else if (globalZoom < mainEq - 0.001f) {
+            } else if (globalZoom < mainEq - LOG_EQUALITY_EPSILON) {
                 return ultraWide
             }
         }
@@ -272,17 +319,38 @@ internal class UnifiedZoomController(
     @Volatile var targetGlobalZoom: Float = 1.0f
         private set
 
+    @Volatile var lastFrameCount: Int = 0
+        private set
+
+    @Volatile var lastMaxLogStep: Float = 0f
+        private set
+
+    @Volatile var lastHandoffCount: Int = 0
+        private set
+
+    @Volatile var lastPausedTotalNs: Long = 0L
+        private set
+
     @Volatile private var startTimeNs: Long = 0L
+    @Volatile private var clockAnchored: Boolean = false
     @Volatile private var effectiveDurationNs: Long = durationMs * 1_000_000L
+    @Volatile private var holdStartNs: Long = 0L
+    @Volatile private var accumulatedHoldNs: Long = 0L
+    @Volatile private var lastSampledGlobalZoom: Float = 1.0f
+    @Volatile private var lastSampledLensIndex: Int = -1
 
     /** Synchronizes the controller's logical zoom with an immediate user gesture (pinch/drag). */
     fun snapTo(globalZoom: Float): Long = synchronized(lock) {
         val safe = globalZoom.takeIf { it.isFinite() && it > 0f } ?: 1.0f
         val nextGen = ++generation
         isAnimating = false
+        clockAnchored = false
+        holdStartNs = 0L
+        accumulatedHoldNs = 0L
         startGlobalZoom = safe
         targetGlobalZoom = safe
         currentLogicalZoom = safe
+        lastSampledGlobalZoom = safe
         return nextGen
     }
 
@@ -293,10 +361,34 @@ internal class UnifiedZoomController(
         currentLogicalZoom = safe
     }
 
+    /**
+     * Pauses the curve clock while awaiting async hardware acceptance (e.g. cold Photo Camera2 IO)
+     * so the transition never skips ahead or teleports when the destination sensor reports ready.
+     * Automatically releases after [MAX_TIMELINE_HOLD_NS] so the animation can never freeze.
+     */
+    fun holdTimeline(expectedGeneration: Long, nowNs: Long) = synchronized(lock) {
+        if (expectedGeneration != generation || !isAnimating) return@synchronized
+        if (holdStartNs == 0L) {
+            holdStartNs = nowNs
+        }
+    }
+
+    /** Resumes the curve clock seamlessly from the exact held zoom position. */
+    fun resumeTimeline(expectedGeneration: Long, nowNs: Long) = synchronized(lock) {
+        if (expectedGeneration != generation || holdStartNs == 0L) return@synchronized
+        val paused = (nowNs - holdStartNs).coerceIn(0L, MAX_TIMELINE_HOLD_NS)
+        accumulatedHoldNs += paused
+        lastPausedTotalNs = accumulatedHoldNs
+        holdStartNs = 0L
+    }
+
     /** Cancels any active transition cleanly while holding the exact current logical zoom. */
     fun cancel(): Long = synchronized(lock) {
         val nextGen = ++generation
         isAnimating = false
+        clockAnchored = false
+        holdStartNs = 0L
+        accumulatedHoldNs = 0L
         startGlobalZoom = currentLogicalZoom
         targetGlobalZoom = currentLogicalZoom
         return nextGen
@@ -310,7 +402,8 @@ internal class UnifiedZoomController(
     fun startTransition(
         fromGlobalZoom: Float,
         toGlobalZoom: Float,
-        nowNs: Long = System.nanoTime()
+        nowNs: Long = System.nanoTime(),
+        anchorOnFirstFrame: Boolean = false
     ): Long = synchronized(lock) {
         val safeStart = if (isAnimating && currentLogicalZoom.isFinite() && currentLogicalZoom > 0f) {
             // Safe retargeting: continue from the exact instantaneous zoom position.
@@ -323,7 +416,16 @@ internal class UnifiedZoomController(
         startGlobalZoom = safeStart
         targetGlobalZoom = safeTarget
         currentLogicalZoom = safeStart
+        lastSampledGlobalZoom = safeStart
+        lastSampledLensIndex = -1
         startTimeNs = nowNs
+        clockAnchored = !anchorOnFirstFrame
+        holdStartNs = 0L
+        accumulatedHoldNs = 0L
+        lastFrameCount = 0
+        lastMaxLogStep = 0f
+        lastHandoffCount = 0
+        lastPausedTotalNs = 0L
 
         if (UnifiedZoomMath.isApproximatelyEqual(safeStart, safeTarget)) {
             isAnimating = false
@@ -337,7 +439,8 @@ internal class UnifiedZoomController(
     }
 
     /**
-     * Samples the active transition at [nowNs] into [outFrame] with zero heap allocations.
+     * Samples the active transition at [nowNs] (Choreographer `withFrameNanos`) into [outFrame]
+     * with zero heap allocations.
      * Returns `false` if [expectedGeneration] has been superseded or no transition is active.
      */
     fun sample(
@@ -351,24 +454,100 @@ internal class UnifiedZoomController(
         if (expectedGeneration != generation) return false
         val mainEq = lenses.firstOrNull { !it.isUltraWide && !it.isTelephoto }?.minEquivalentZoom ?: 1.0f
 
+        if (!clockAnchored) {
+            startTimeNs = nowNs
+            clockAnchored = true
+        }
+
+        // Enforce bounded hold safety timeout so a slow sensor can never freeze the transition.
+        if (holdStartNs != 0L) {
+            val heldFor = (nowNs - holdStartNs).coerceAtLeast(0L)
+            if (heldFor >= MAX_TIMELINE_HOLD_NS) {
+                accumulatedHoldNs += MAX_TIMELINE_HOLD_NS
+                lastPausedTotalNs = accumulatedHoldNs
+                holdStartNs = 0L
+            }
+        }
+
         val nextGlobal: Float
         val done: Boolean
         if (!isAnimating || effectiveDurationNs <= 0L) {
             nextGlobal = targetGlobalZoom
             done = true
         } else {
-            val elapsedNs = (nowNs - startTimeNs).coerceAtLeast(0L)
+            val effectiveNow = if (holdStartNs != 0L) holdStartNs else nowNs
+            val elapsedNs = (effectiveNow - startTimeNs - accumulatedHoldNs).coerceAtLeast(0L)
             val linearT = (elapsedNs.toDouble() / effectiveDurationNs.toDouble()).toFloat().coerceIn(0f, 1f)
             if (linearT >= 1f) {
                 nextGlobal = targetGlobalZoom
                 done = true
                 isAnimating = false
             } else {
-                val eased = evaluateZoomBezier(linearT)
+                val eased = UnifiedZoomMath.evaluateSmoothCurve(linearT)
                 nextGlobal = interpolateZoomRatio(startGlobalZoom, targetGlobalZoom, eased)
                 done = false
             }
         }
+        return fillOutputFrame(
+            nextGlobal = nextGlobal,
+            done = done,
+            currentLens = currentLens,
+            lenses = lenses,
+            globalMin = globalMin,
+            mainEq = mainEq,
+            outFrame = outFrame
+        )
+    }
+
+    /**
+     * Convenience helper for sampling by normalized progress [0f..1f] (matches deterministic
+     * unit tests and progress-driven callers without needing wall-clock timestamps).
+     */
+    fun sampleProgress(
+        expectedGeneration: Long,
+        linearProgress: Float,
+        currentLens: ZoomLensDescriptor?,
+        lenses: List<ZoomLensDescriptor>,
+        globalMin: Float,
+        outFrame: ZoomTransitionFrame
+    ): Boolean = synchronized(lock) {
+        if (expectedGeneration != generation) return false
+        val mainEq = lenses.firstOrNull { !it.isUltraWide && !it.isTelephoto }?.minEquivalentZoom ?: 1.0f
+        val clamped = linearProgress.coerceIn(0f, 1f)
+        val eased = UnifiedZoomMath.evaluateSmoothCurve(clamped)
+        val nextGlobal = if (clamped >= 1f) {
+            targetGlobalZoom
+        } else {
+            interpolateZoomRatio(startGlobalZoom, targetGlobalZoom, eased)
+        }
+        val done = clamped >= 1f
+        if (done) isAnimating = false
+        return fillOutputFrame(
+            nextGlobal = nextGlobal,
+            done = done,
+            currentLens = currentLens,
+            lenses = lenses,
+            globalMin = globalMin,
+            mainEq = mainEq,
+            outFrame = outFrame
+        )
+    }
+
+    private fun fillOutputFrame(
+        nextGlobal: Float,
+        done: Boolean,
+        currentLens: ZoomLensDescriptor?,
+        lenses: List<ZoomLensDescriptor>,
+        globalMin: Float,
+        mainEq: Float,
+        outFrame: ZoomTransitionFrame
+    ): Boolean {
+        if (lastSampledGlobalZoom > 0f && nextGlobal > 0f) {
+            val stepLog = abs(ln(nextGlobal.toDouble() / lastSampledGlobalZoom.toDouble())).toFloat()
+            if (stepLog > lastMaxLogStep) lastMaxLogStep = stepLog
+        }
+        lastSampledGlobalZoom = nextGlobal
+        lastFrameCount++
         currentLogicalZoom = nextGlobal
 
         val resolvedLens = UnifiedZoomMath.resolveLensForTransition(
@@ -379,8 +558,14 @@ internal class UnifiedZoomController(
             isInteractiveDrag = false
         ) ?: currentLens
 
+        val resolvedIdx = resolvedLens?.index ?: (currentLens?.index ?: 0)
+        if (lastSampledLensIndex >= 0 && resolvedIdx != lastSampledLensIndex) {
+            lastHandoffCount++
+        }
+        lastSampledLensIndex = resolvedIdx
+
         outFrame.logicalGlobalZoom = nextGlobal
-        outFrame.targetLensIndex = resolvedLens?.index ?: (currentLens?.index ?: 0)
+        outFrame.targetLensIndex = resolvedIdx
         outFrame.targetLocalZoom = if (resolvedLens != null) {
             resolvedLens.localZoomFor(
                 globalZoom = nextGlobal,
@@ -397,54 +582,8 @@ internal class UnifiedZoomController(
         return true
     }
 
-    /**
-     * Convenience helper for sampling by normalized progress [0f..1f] (matches Compose Animatable
-     * or deterministic tests without needing wall-clock timestamps).
-     */
-    fun sampleProgress(
-        expectedGeneration: Long,
-        linearProgress: Float,
-        currentLens: ZoomLensDescriptor?,
-        lenses: List<ZoomLensDescriptor>,
-        globalMin: Float,
-        outFrame: ZoomTransitionFrame
-    ): Boolean = synchronized(lock) {
-        if (expectedGeneration != generation) return false
-        val mainEq = lenses.firstOrNull { !it.isUltraWide && !it.isTelephoto }?.minEquivalentZoom ?: 1.0f
-        val clamped = linearProgress.coerceIn(0f, 1f)
-        val eased = evaluateZoomBezier(clamped)
-        val nextGlobal = if (clamped >= 1f) {
-            targetGlobalZoom
-        } else {
-            interpolateZoomRatio(startGlobalZoom, targetGlobalZoom, eased)
-        }
-        val done = clamped >= 1f
-        if (done) isAnimating = false
-        currentLogicalZoom = nextGlobal
-
-        val resolvedLens = UnifiedZoomMath.resolveLensForTransition(
-            globalZoom = nextGlobal,
-            targetGlobalZoom = targetGlobalZoom,
-            currentLens = currentLens,
-            lenses = lenses,
-            isInteractiveDrag = false
-        ) ?: currentLens
-
-        outFrame.logicalGlobalZoom = nextGlobal
-        outFrame.targetLensIndex = resolvedLens?.index ?: (currentLens?.index ?: 0)
-        outFrame.targetLocalZoom = if (resolvedLens != null) {
-            resolvedLens.localZoomFor(
-                globalZoom = nextGlobal,
-                globalMinZoom = globalMin,
-                mainEquivalent = mainEq
-            )
-        } else {
-            nextGlobal.coerceAtLeast(0.4f)
-        }
-        outFrame.requiresLensSwitch = resolvedLens != null &&
-            currentLens != null &&
-            resolvedLens.index != currentLens.index
-        outFrame.finished = done
-        return true
+    companion object {
+        /** Safety bound so holding for cold camera IO can never stall the transition indefinitely. */
+        const val MAX_TIMELINE_HOLD_NS: Long = 120_000_000L
     }
 }

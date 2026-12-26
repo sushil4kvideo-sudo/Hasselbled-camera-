@@ -68,6 +68,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var awaitingFrameBasedHandoff = true
     private var frameHandoffWarmupCount = 0
     private var frameHandoffBlendCount = 0
+    private var frameHandoffStartSensorTsNs = 0L
     private var frameHandoffPreviousProgress = 0f
     private var holdTimeoutRunnable: Runnable? = null
     private var lensTransitionGeneration = 0
@@ -75,8 +76,9 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
     private val frameHandoffWarmupFrames = 2
     private val frameHandoffRequiredFrames = 16
-    private val maxFrameHoldMs = 900L
-    private val maxHandoffAlphaStep = 0.30f
+    private val frameHandoffBlendDurationNs = 220_000_000L
+    private val maxFrameHoldMs = 450L
+    private val maxHandoffAlphaStep = 0.22f
     private val lensTransitionInterpolator = PathInterpolator(
         ZoomBezierX1,
         ZoomBezierY1,
@@ -163,6 +165,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         awaitingFrameBasedHandoff = true
         frameHandoffWarmupCount = 0
         frameHandoffBlendCount = 0
+        frameHandoffStartSensorTsNs = 0L
         frameHandoffPreviousProgress = 0f
         holdTimeoutRunnable?.let { removeCallbacks(it) }
         holdTimeoutRunnable = null
@@ -192,8 +195,6 @@ class InstantLensPreviewView @JvmOverloads constructor(
         if (frameTimestampNs <= awaitingTargetTimestampNs) return
         awaitingTargetTimestampNs = frameTimestampNs
         if (!awaitingFrameBasedHandoff) {
-            // Oppo's direct 0.7x -> 1x hold route has no overlapping frame blend. Once the
-            // accepted target sensor produces its first fresh buffer, reveal it directly.
             finishFrameBasedHandoff(isUltraWide, lensTransitionGeneration)
             return
         }
@@ -210,27 +211,29 @@ class InstantLensPreviewView @JvmOverloads constructor(
             return
         }
 
-        frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
-        val frameProgress = frameHandoffBlendCount.toFloat() / frameHandoffRequiredFrames.toFloat()
-        val frameEased = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * frameProgress).toFloat()))
-            .coerceIn(0f, 1f)
-        val zoomProgress = if (isUltraWide) {
-            ((1.0f - handoffZoomRatio) / (1.0f - handoffUltraWideEquivalent).coerceAtLeast(0.05f))
-                .coerceIn(0f, 1f)
-        } else {
-            ((handoffZoomRatio - 1.0f) / 0.20f).coerceIn(0f, 1f)
+        if (frameHandoffStartSensorTsNs == 0L) {
+            frameHandoffStartSensorTsNs = frameTimestampNs
         }
-        val acceleratedZoomProgress = 1f - (1f - zoomProgress) * (1f - zoomProgress) * (1f - zoomProgress)
-        val zoomEased = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * acceleratedZoomProgress).toFloat()))
+        frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
+        // Drive the blend symmetrically from REAL elapsed sensor frame timestamps so BOTH
+        // 1x -> UW and UW -> 1x (and 0.7x <-> 2x) complete smoothly with identical pacing at
+        // 30 fps, 60 fps, or variable frame rates — no coarse staircase or direction bias.
+        val sensorElapsedNs = (frameTimestampNs - frameHandoffStartSensorTsNs).coerceAtLeast(0L)
+        val timeProgress = (sensorElapsedNs.toDouble() / frameHandoffBlendDurationNs.toDouble())
+            .toFloat()
             .coerceIn(0f, 1f)
-        val desired = maxOf(frameEased, zoomEased)
-        val progress = minOf(desired, frameHandoffPreviousProgress + maxHandoffAlphaStep)
+        val frameProgress = frameHandoffBlendCount.toFloat() / frameHandoffRequiredFrames.toFloat()
+        val combinedLinear = maxOf(timeProgress, frameProgress).coerceIn(0f, 1f)
+        // Smooth raised-cosine curve (zero start/end jerk, monotonic, identical in both directions)
+        val cosineEased = (0.5f * (1f - kotlin.math.cos(Math.PI.toDouble() * combinedLinear).toFloat()))
+            .coerceIn(0f, 1f)
+        val progress = minOf(cosineEased, frameHandoffPreviousProgress + maxHandoffAlphaStep)
             .coerceIn(frameHandoffPreviousProgress, 1f)
         frameHandoffPreviousProgress = progress
         source.alpha = 1f
         target.alpha = progress
 
-        if (frameHandoffBlendCount >= frameHandoffRequiredFrames) {
+        if (progress >= 0.995f || combinedLinear >= 1f) {
             finishFrameBasedHandoff(isUltraWide, lensTransitionGeneration)
         }
     }
@@ -303,6 +306,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
             target.scaleY = 1f
             frameHandoffWarmupCount = if (hasFreshPreparedTargetFrames) frameHandoffWarmupFrames else 0
             frameHandoffBlendCount = 0
+            frameHandoffStartSensorTsNs = 0L
             frameHandoffPreviousProgress = 0f
             if (enabled) ultraWidePrewarmedFrameCount = 0 else mainPrewarmedFrameCount = 0
             lensTransitionRunning = true
