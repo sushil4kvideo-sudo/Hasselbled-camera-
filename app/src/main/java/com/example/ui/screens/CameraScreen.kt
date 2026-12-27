@@ -1231,13 +1231,14 @@ private fun CameraMainViewport(
             handleRecordingLensSwitch()
             return true
         }
+        val animateFallback = animateAfterNonInstantReady || (continueTimelineOnInstant && !isInteractiveDrag)
         if (instantSessionReady) {
             val started = attemptInstantSwitch(
                 switchZoom = safeSwitchZoom,
                 targetStartZoom = safeSwitchZoom,
                 animateTargetAfterSwitch = !continueTimelineOnInstant && !isInteractiveDrag,
                 fallbackStartZoom = safeSwitchZoom,
-                animateFallbackAfterReady = animateAfterNonInstantReady
+                animateFallbackAfterReady = animateFallback
             )
             if (started) return true
             if (photoSwitchInFlightGeneration == timelineGen) {
@@ -1248,7 +1249,7 @@ private fun CameraMainViewport(
             handleRecordingLensSwitch()
             return true
         }
-        bindLensWithHandoff(safeSwitchZoom, animateAfterReady = animateAfterNonInstantReady)
+        bindLensWithHandoff(safeSwitchZoom, animateAfterReady = animateFallback)
         return true
     }
 
@@ -1303,7 +1304,7 @@ private fun CameraMainViewport(
         pendingLensZoomTransition = null
         photoSwitchInFlightGeneration = null
 
-        val gen = unifiedZoomController.startTransition(startGlobal, targetGlobal)
+        val gen = unifiedZoomController.startTransition(startGlobal, targetGlobal, anchorOnFirstFrame = true)
         if (latestState.settings.instantLensSwitchEnabled &&
             (startGlobal < mainEq + 0.6f || targetGlobal < mainEq + 0.6f)
         ) {
@@ -1415,6 +1416,9 @@ private fun CameraMainViewport(
         zoomStopJob = lensTransitionScope.launch {
             var activeIdx = currentIdx
             var activeSwitchRequestedForIdx: Int? = null
+            var awaitingMainSettleForUw = false
+            var mainSettleHoldStartNs = 0L
+            var mainSettleDone = false
             try {
                 while (unifiedZoomController.generation == gen) {
                     val frameTimeNs = withFrameNanos { it }
@@ -1425,6 +1429,15 @@ private fun CameraMainViewport(
                         // forward or teleport past 1x!
                         unifiedZoomController.holdTimeline(gen, frameTimeNs)
                         continue
+                    } else if (awaitingMainSettleForUw) {
+                        val timedOut = frameTimeNs - mainSettleHoldStartNs >= UnifiedZoomController.MAX_TIMELINE_HOLD_NS
+                        if (!cameraEngine.isMainReadyForUltraWideHandoff(mainEq) && !timedOut) {
+                            unifiedZoomController.holdTimeline(gen, frameTimeNs)
+                            continue
+                        }
+                        awaitingMainSettleForUw = false
+                        mainSettleDone = true
+                        unifiedZoomController.resumeTimeline(gen, frameTimeNs)
                     } else {
                         unifiedZoomController.resumeTimeline(gen, frameTimeNs)
                     }
@@ -1463,9 +1476,40 @@ private fun CameraMainViewport(
                         val destMin = if (destDesc.isLogicalMultiCam) effectiveZoomMin else 1.0f
                         val destFinal = destDesc.localZoomFor(targetGlobal, effectiveZoomMin, mainEq)
 
-                        activeSwitchRequestedForIdx = destIdx
                         val instantReadyNow = curState.settings.instantLensSwitchEnabled &&
                             cameraEngine.isInstantLensSessionReady()
+                        if (!mainSettleDone &&
+                            instantReadyNow &&
+                            !curState.isRecording &&
+                            destDesc.isUltraWide &&
+                            !destDesc.isLogicalMultiCam &&
+                            activeDesc != null &&
+                            !activeDesc.isUltraWide &&
+                            !cameraEngine.isMainReadyForUltraWideHandoff(mainEq)
+                        ) {
+                            // Hold briefly at 1.0x until Camera2's rendered Main frame settles near
+                            // 1.0x equivalence while pre-aiming standby UW at the exact crossing FOV.
+                            awaitingMainSettleForUw = true
+                            mainSettleHoldStartNs = frameTimeNs
+                            unifiedZoomController.holdTimeline(gen, frameTimeNs)
+                            zoomInputValue = mainEq
+                            instantLensPreviewView.updateHandoffZoomRatio(mainEq, uwEqSnapshot)
+                            applyZoomFrame(
+                                localZoom = 1.0f,
+                                immediate = true,
+                                syncViewModel = false,
+                                cachedLens = activeDesc,
+                                cachedMainEq = mainEq,
+                                cachedUwEq = uwEqSnapshot
+                            )
+                            cameraEngine.preSyncStandbyLensForTransition(
+                                targetGlobalZoom = nextGlobal.coerceAtMost(mainEq),
+                                isVideo = videoModeSnapshot
+                            )
+                            continue
+                        }
+
+                        activeSwitchRequestedForIdx = destIdx
                         Log.i(
                             "ZoomTransition",
                             "[ZOOM_TX] HANDOFF gen=$gen fromLens=$activeIdx toLens=$destIdx " +
@@ -1502,6 +1546,9 @@ private fun CameraMainViewport(
                             // 200 ms hold freeze on UW -> 1x!
                             holdBeforeInstantSwitchMs = 0L
                         )
+                        if (pendingLensZoomTransition != null) {
+                            return@launch
+                        }
                         if (handoffAccepted && photoSwitchInFlightGeneration != gen) {
                             // Committed synchronously (Video mode or pre-matched Photo fast-path).
                             activeIdx = destIdx

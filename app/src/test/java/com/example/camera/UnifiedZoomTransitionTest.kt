@@ -561,4 +561,96 @@ class UnifiedZoomTransitionTest {
             assertEquals("Forward/reverse curve asymmetry at step $i", logFwd, logRev, 0.002f)
         }
     }
+
+    @Test
+    fun directToUltraWide_2x_3x_10x_1x_anchorFrame0AndNeverJumpToCropped1x() {
+        val startZooms = listOf(1.0f, 2.0f, 3.0f, 10.0f)
+        val frameNs = 16_666_667L
+        for (startZ in startZooms) {
+            val controller = UnifiedZoomController()
+            val frame = ZoomTransitionFrame()
+            // Simulate a 40 ms gap before the first vsync frame arrives.
+            val gen = controller.startTransition(startZ, 0.7f, nowNs = 0L, anchorOnFirstFrame = true)
+            var currentLens = mainLens
+            var tNs = 40_000_000L
+            val firstOk = controller.sample(gen, tNs, currentLens, dualLenses, 0.7f, frame)
+            assertTrue("First sample must succeed for $startZ -> 0.7x", firstOk)
+            assertEquals(
+                "Frame 0 of $startZ -> 0.7x must start from exact current FOV",
+                startZ,
+                frame.logicalGlobalZoom,
+                0.001f
+            )
+            assertEquals(
+                "Frame 0 of $startZ -> 0.7x must stay on Main",
+                mainLens.index,
+                frame.targetLensIndex
+            )
+            assertFalse("Frame 0 of $startZ -> 0.7x must not switch prematurely", frame.requiresLensSwitch)
+
+            var prevGlobal = frame.logicalGlobalZoom
+            var switches = 0
+            var uwEntryEq = 0f
+            tNs += frameNs
+            while (tNs <= 700_000_000L) {
+                assertTrue(controller.sample(gen, tNs, currentLens, dualLenses, 0.7f, frame))
+                assertTrue(
+                    "Zoom must stay monotonically non-increasing for $startZ -> 0.7x (prev=$prevGlobal, cur=${frame.logicalGlobalZoom})",
+                    frame.logicalGlobalZoom <= prevGlobal + 0.0005f
+                )
+                if (frame.requiresLensSwitch) {
+                    switches++
+                    assertEquals(uwLens.index, frame.targetLensIndex)
+                    uwEntryEq = frame.targetLocalZoom * uwLens.zoomEquivalent
+                    assertTrue(
+                        "UW entry eq zoom for $startZ -> 0.7x must be <= 1.0x (got $uwEntryEq)",
+                        uwEntryEq <= 1.001f
+                    )
+                    currentLens = uwLens
+                }
+                prevGlobal = frame.logicalGlobalZoom
+                if (frame.finished) break
+                tNs += frameNs
+            }
+            assertTrue("Transition $startZ -> 0.7x must finish", frame.finished)
+            assertEquals("Expected exactly 1 switch for $startZ -> 0.7x", 1, switches)
+            assertEquals(uwLens.index, frame.targetLensIndex)
+            assertEquals(0.7f, frame.logicalGlobalZoom, 0.001f)
+            assertEquals(1.0f, frame.targetLocalZoom, 0.001f)
+        }
+    }
+
+    @Test
+    fun directToUltraWide_sourceWiring_guardsStaleStandbyAndPipelineLag() {
+        val preview = readSource("com/example/camera/InstantLensPreviewView.kt")
+        val capture = readSource("com/example/camera/Camera2SpecialCapture.kt")
+        val engine = readSource("com/example/camera/CameraEngine.kt")
+        val screen = readSource("com/example/ui/screens/CameraScreen.kt")
+
+        assertTrue(
+            "InstantLensPreviewView must gate warmup skip on skipWarmupIfPrewarmed",
+            preview.contains("skipWarmupIfPrewarmed && hasFreshPreparedTargetFrames")
+        )
+        assertTrue(
+            "Camera2SpecialCapture must track rendered CaptureResult zoom",
+            capture.contains("fun renderedGlobalZoomForActiveLens(") &&
+                capture.contains("fun isLensRenderedZoomMatchedForHandoff(") &&
+                capture.contains("private fun extractRenderedZoomRatio(")
+        )
+        assertTrue(
+            "CameraEngine must expose Main rendered-zoom readiness, bypass stale UI key during animation, and disable warmup skip on cold Photo handoff",
+            engine.contains("fun isMainReadyForUltraWideHandoff(") &&
+                engine.contains("bypassStaleUiCheck") &&
+                engine.contains("!isUnifiedZoomAnimating &&") &&
+                engine.contains("commitTargetLens(skipWarmupIfPrewarmed = false)") &&
+                engine.contains("commitTargetLens(skipWarmupIfPrewarmed = renderedMatched)")
+        )
+        assertTrue(
+            "CameraScreen must anchor frame 0, await Main rendered zoom settle before UW handoff, and stop loop on reopen fallback",
+            screen.contains("startTransition(startGlobal, targetGlobal, anchorOnFirstFrame = true)") &&
+                screen.contains("cameraEngine.isMainReadyForUltraWideHandoff(mainEq)") &&
+                screen.contains("awaitingMainSettleForUw") &&
+                screen.contains("if (pendingLensZoomTransition != null)")
+        )
+    }
 }

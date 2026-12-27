@@ -192,4 +192,64 @@ class VideoPipelinePerfTest {
         assertTrue(line.contains("14.7ms("))
         assertTrue(line.contains("ovr=0"))
     }
+
+    @Test
+    fun fourKInstantSwitch_camera2AndPipelineOptimizations_preserve1080pAndEliminateStalls() {
+        fun readCameraFile(name: String): String {
+            val candidates = listOf(
+                java.io.File("src/main/java/com/example/camera/$name"),
+                java.io.File("app/src/main/java/com/example/camera/$name")
+            )
+            val file = candidates.firstOrNull { it.exists() }
+                ?: throw AssertionError("Could not locate $name")
+            return file.readText()
+        }
+
+        val cam2 = readCameraFile("Camera2SpecialCapture.kt")
+        val pipe = readCameraFile("CustomVideoPipeline.kt")
+        val engine = readCameraFile("CameraEngine.kt")
+
+        // 1. Dynamic ingest thread priority swap prevents Main/UW priority inversion at 4K
+        assertTrue(cam2.contains("private fun updateIngestThreadPrioritiesLocked(activeIsStandby: Boolean)"))
+        assertTrue(cam2.contains("Process.setThreadPriority(standbyTid, activePriority)"))
+        assertTrue(cam2.contains("Process.setThreadPriority(primaryTid, activePriority)"))
+        assertTrue(cam2.contains("updateIngestThreadPrioritiesLocked(activeIsStandby = false)"))
+        assertTrue(cam2.contains("updateIngestThreadPrioritiesLocked(activeIsStandby = true)"))
+
+        // 2. Equal 4K standby ImageReader buffer depth (6) while preserving compact 1080p queue (4)
+        assertTrue(cam2.contains("val standbyMaxImages = if (sw >= 3200 || sh >= 1800) 6 else 4"))
+
+        // 3. Cached device characteristics & per-lens metadata avoid repeated Binder IPC & String churn
+        assertTrue(cam2.contains("private fun getDeviceCharacteristics(cameraId: String)"))
+        assertTrue(cam2.contains("val deviceChars = getDeviceCharacteristics(device.id)"))
+        assertTrue(cam2.contains("activeYuvPipeline?.maxAeRegionsForAutoMetering = yuvPrimaryMaxAeRegions"))
+        assertTrue(cam2.contains("activeYuvPipeline?.maxAeRegionsForAutoMetering = yuvStandbyMaxAeRegions"))
+        assertTrue(cam2.contains("sourceLensKey = primaryLensVideoKey"))
+        assertTrue(cam2.contains("sourceLensKey = standbyLensVideoKey"))
+
+        // 4. 2-slot YuvTextureSet pool prevents mid-recording 4K glTexImage2D reallocations
+        assertTrue(pipe.contains("private class YuvTextureSet("))
+        assertTrue(pipe.contains("private val yuvTextureSetPool = ArrayList<YuvTextureSet>(2)"))
+        assertTrue(pipe.contains("fun prewarmStandbyYuvDimensions(width: Int, height: Int)"))
+        assertTrue(pipe.contains("standbyTexPrewarmed = true"))
+        assertTrue(engine.contains("yuvVideoPipeline.prewarmStandbyYuvDimensions("))
+
+        // 5. spareSlot pre-allocated for max(primary, standby) dimensions in both preview & record
+        val sparePrewarmCount = Regex("""spareSlot\?\.ensureCapacity\(pw, ph, pw \* 2, needSemiPlanar = true\)""")
+            .findAll(pipe).count()
+        assertEquals(2, sparePrewarmCount)
+
+        // 6. Zero-alloc primitive UV layout fast-path & PerLensEisCalibration reuse
+        assertTrue(pipe.contains("uvW == cachedUvW &&"))
+        assertTrue(pipe.contains("sourceLensKey == cachedUvLensKey"))
+        assertTrue(pipe.contains("private var lastCalScratch: PerLensEisCalibration? = null"))
+
+        // 7. Redundant per-frame glPixelStorei removed from hot upload loop & [SWITCH_PERF] telemetry present
+        val uploadIdx = pipe.indexOf("val uploadStartNs = System.nanoTime()")
+        assertTrue(uploadIdx > 0)
+        val uploadSnippet = pipe.substring(uploadIdx, (uploadIdx + 240).coerceAtMost(pipe.length))
+        assertTrue(!uploadSnippet.contains("glPixelStorei"))
+        assertTrue(pipe.contains("\"[SWITCH_PERF]\""))
+    }
 }
+

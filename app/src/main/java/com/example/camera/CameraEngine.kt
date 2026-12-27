@@ -403,7 +403,8 @@ class CameraEngine(private val context: Context) {
     private fun setInstantNativePreviewSource(
         lens: DetectedLensInfo,
         awaitFreshFrame: Boolean = false,
-        frameBasedHandoff: Boolean = true
+        frameBasedHandoff: Boolean = true,
+        skipWarmupIfPrewarmed: Boolean = true
     ) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         val view = latestInstantLensPreviewView
@@ -418,7 +419,8 @@ class CameraEngine(private val context: Context) {
                     isUltraWide,
                     animate = true,
                     awaitFreshFrame = awaitFreshFrame,
-                    frameBasedHandoff = frameBasedHandoff
+                    frameBasedHandoff = frameBasedHandoff,
+                    skipWarmupIfPrewarmed = skipWarmupIfPrewarmed
                 )
             }
             _instantNativePreviewIsUltraWide.value = isUltraWide
@@ -532,6 +534,20 @@ class CameraEngine(private val context: Context) {
         specialCapture.syncInactiveLensForHandoff(targetGlobalZoom, mainEq)
     }
 
+    /**
+     * Returns `true` when the active Main lens's latest Camera2-rendered frame is close enough
+     * to [mainEq] for a seamless handoff to Ultra-Wide without exposing a jump from a higher zoom
+     * (e.g. 2x / 3x / 10x pipeline lag). Returns `true` when hardware does not report zoom ratios.
+     */
+    fun isMainReadyForUltraWideHandoff(mainEq: Float, toleranceRatio: Float = 1.06f): Boolean {
+        if (!usingNativeCam2Session || !specialCapture.isInstantYuvInputReady()) return true
+        if (activeNativeRearLens?.lensType == LensType.ULTRA_WIDE) return true
+        val isVideo = latestCameraUiState?.isVideoActive == true
+        val renderedGlobal = specialCapture.renderedGlobalZoomForActiveLens(isVideo)
+        if (renderedGlobal <= 0f) return true
+        return renderedGlobal <= mainEq * toleranceRatio
+    }
+
     private fun scheduleNativeZoomDispatch(
         safeZoom: Float,
         lensKey: String,
@@ -576,7 +592,12 @@ class CameraEngine(private val context: Context) {
             } else {
                 "rear_${requestedLens?.identityKey ?: "0"}"
             }
-            if (expectedLensKey != boundLensKey) return
+            val bypassStaleUiCheck = isUnifiedZoomAnimating &&
+                usingNativeCam2Session &&
+                !requestedState.isFrontCamera &&
+                activeNativeRearLens != null &&
+                boundLensKey == "rear_${activeNativeRearLens?.identityKey}"
+            if (!bypassStaleUiCheck && expectedLensKey != boundLensKey) return
         }
         val currentLensKey = boundLensKey
         val activeRearLens = activeNativeRearLens
@@ -626,7 +647,9 @@ class CameraEngine(private val context: Context) {
                 val globalZoom = if (activeRearLens != null &&
                     activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
                 ) safeZoom * activeEq else safeZoom
-                if (globalZoom <= mainEq + 1.5f || activeRearLens?.lensType == LensType.ULTRA_WIDE) {
+                if (!isUnifiedZoomAnimating &&
+                    (globalZoom <= mainEq + 1.5f || activeRearLens?.lensType == LensType.ULTRA_WIDE)
+                ) {
                     specialCapture.syncInactiveLensForHandoff(targetGlobalZoom = mainEq, mainEquivalent = mainEq)
                 }
             }
@@ -1204,13 +1227,14 @@ class CameraEngine(private val context: Context) {
             }
         }
 
-        fun commitTargetLens() {
+        fun commitTargetLens(skipWarmupIfPrewarmed: Boolean = true) {
             activeNativeRearLens = target
             latestYuvPreviewLens = target
             setInstantNativePreviewSource(
                 target,
                 awaitFreshFrame = !state.isVideoActive,
-                frameBasedHandoff = frameBasedPhotoHandoff
+                frameBasedHandoff = frameBasedPhotoHandoff,
+                skipWarmupIfPrewarmed = skipWarmupIfPrewarmed
             )
             activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
             boundLensKey = "rear_${target.identityKey}"
@@ -1327,7 +1351,12 @@ class CameraEngine(private val context: Context) {
                 toleranceLog = 0.015f
             )
         ) {
-            commitTargetLens()
+            val renderedMatched = specialCapture.isLensRenderedZoomMatchedForHandoff(
+                lens = target,
+                expectedLocalZoom = zoom,
+                toleranceLog = 0.025f
+            )
+            commitTargetLens(skipWarmupIfPrewarmed = renderedMatched)
             val submittedPhotoGen = ++instantSwitchZoomGeneration
             dispatchCachedOrQueriedCaps()
             runCatching { onComplete(true) }
@@ -1373,12 +1402,12 @@ class CameraEngine(private val context: Context) {
                         return@launch
                     }
 
-                    commitTargetLens()
+                    commitTargetLens(skipWarmupIfPrewarmed = false)
                     dispatchCachedOrQueriedCaps()
                     runCatching { onComplete(true) }
                 } catch (error: Throwable) {
                     if (requestAccepted) {
-                        commitTargetLens()
+                        commitTargetLens(skipWarmupIfPrewarmed = false)
                         runCatching { onComplete(true) }
                     } else {
                         restorePreviousLens()
@@ -1758,7 +1787,7 @@ class CameraEngine(private val context: Context) {
             val previousInstantLens = activeNativeRearLens
             activeNativeRearLens = activeRearLens
             latestYuvPreviewLens = activeRearLens
-            setInstantNativePreviewSource(activeRearLens)
+            setInstantNativePreviewSource(activeRearLens, awaitFreshFrame = !state.isVideoActive)
             activeLensRouteLabel = "Camera2-Instant (${activeRearLens.physicalId ?: activeRearLens.cameraId})"
             boundLensKey = targetLensKey
             boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
@@ -2678,6 +2707,10 @@ class CameraEngine(private val context: Context) {
                 latestYuvPreviewOrientationHint = orientationHint
                 latestYuvPreviewDisplayRotation = displayRot
 
+                yuvVideoPipeline.prewarmStandbyYuvDimensions(
+                    width = instantStandbyPair?.second?.width ?: 0,
+                    height = instantStandbyPair?.second?.height ?: 0
+                )
                 startYuvPreviewPipeline(
                     state = state,
                     lens = lens,

@@ -270,14 +270,18 @@ class Camera2SpecialCapture(private val context: Context) {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
             lens.physicalId != null && device.id == lens.cameraId
 
+    private fun getDeviceCharacteristics(cameraId: String): CameraCharacteristics? {
+        characteristicsCache[cameraId]?.let { return it }
+        return runCatching { cameraManager.getCameraCharacteristics(cameraId) }
+            .getOrNull()
+            ?.also { characteristicsCache[cameraId] = it }
+    }
+
     private fun hasPhysicalRequestKey(device: CameraDevice, keyName: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
-        return runCatching {
-            cameraManager.getCameraCharacteristics(device.id)
-                .availablePhysicalCameraRequestKeys
-                .orEmpty()
-                .any { it.name == keyName }
-        }.getOrDefault(false)
+        return getDeviceCharacteristics(device.id)
+            ?.availablePhysicalCameraRequestKeys
+            ?.any { it.name == keyName } == true
     }
 
     /**
@@ -303,7 +307,7 @@ class Camera2SpecialCapture(private val context: Context) {
         )
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, decision.halVideoStabMode)
 
-        val deviceChars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull()
+        val deviceChars = getDeviceCharacteristics(device.id)
         val oisKeyName = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE.name
         val logicalOisKeyAvailable = deviceChars?.availableCaptureRequestKeys
             ?.any { it.name == oisKeyName } == true
@@ -485,6 +489,14 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvImageHandler: Handler? = null
     private var yuvStandbyImageThread: HandlerThread? = null
     private var yuvStandbyImageHandler: Handler? = null
+    @Volatile private var yuvImageThreadTid: Int = -1
+    @Volatile private var yuvStandbyImageThreadTid: Int = -1
+    @Volatile private var yuvPrimaryMaxAeRegions: Int = 0
+    @Volatile private var yuvStandbyMaxAeRegions: Int = 0
+    @Volatile private var yuvPrimaryVideoLensKey: String = ""
+    @Volatile private var yuvStandbyVideoLensKey: String = ""
+    @Volatile private var yuvPrimaryHwMaxZoom: Float = 10.0f
+    @Volatile private var yuvStandbyHwMaxZoom: Float = 10.0f
     private var yuvDevice: CameraDevice? = null
     private var yuvActiveDevice: CameraDevice? = null
     private var yuvSession: CameraCaptureSession? = null
@@ -528,6 +540,10 @@ class Camera2SpecialCapture(private val context: Context) {
     // stale pre-switch zoom ratios or redundant setRepeatingRequest calls.
     @Volatile private var lastPrimaryAppliedZoomRatio: Float = 1.0f
     @Volatile private var lastStandbyAppliedZoomRatio: Float = 1.0f
+    // Actual zoom ratios reported back by Camera2 CaptureResult for the latest delivered frame.
+    // 0f means hardware did not report a zoom ratio for this session yet.
+    @Volatile private var lastPrimaryRenderedZoomRatio: Float = 0f
+    @Volatile private var lastStandbyRenderedZoomRatio: Float = 0f
     @Volatile private var lastPrimaryAppliedEvIndex: Int = 0
     @Volatile private var lastStandbyAppliedEvIndex: Int = 0
     @Volatile private var lastPrimaryAppliedTorch: Boolean = false
@@ -599,6 +615,22 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
+    /**
+     * Returns the latest system-equivalent zoom ratio actually delivered by Camera2
+     * [CaptureResult] for the currently active lens, or `0f` if unreported.
+     */
+    fun renderedGlobalZoomForActiveLens(useVideoAspect: Boolean): Float = synchronized(sessionLock) {
+        val isStandby = yuvStandbyLens != null && activeYuvInputIdentity == yuvStandbyLens?.identityKey
+        val activeLens = if (isStandby) yuvStandbyLens else yuvLens
+        val renderedLocal = if (isStandby) lastStandbyRenderedZoomRatio else lastPrimaryRenderedZoomRatio
+        if (activeLens == null || !renderedLocal.isFinite() || renderedLocal <= 0f) return@synchronized 0f
+        if (activeLens.switchMethod == LensSwitchMethod.LOGICAL_ZOOM_RATIO) {
+            renderedLocal
+        } else {
+            renderedLocal * effectiveZoomEquivalent(activeLens, useVideoAspect)
+        }
+    }
+
     /** True if [lens] is already streaming near [expectedLocalZoom] (within log tolerance). */
     fun isLensZoomMatchedForHandoff(
         lens: DetectedLensInfo,
@@ -617,6 +649,23 @@ class Camera2SpecialCapture(private val context: Context) {
         val evOk = evIndex == null || appliedEv == evIndex
         val torchOk = torchOn == null || appliedTorch == torchOn
         zoomOk && evOk && torchOk
+    }
+
+    /**
+     * Checks whether the latest actual [CaptureResult]-delivered frame for [lens] is already
+     * framed near [expectedLocalZoom]. Returns `true` when hardware does not report rendered zoom
+     * (so callers fall back to applied-zoom tracking without stalling).
+     */
+    fun isLensRenderedZoomMatchedForHandoff(
+        lens: DetectedLensInfo,
+        expectedLocalZoom: Float,
+        toleranceLog: Float = 0.025f
+    ): Boolean = synchronized(sessionLock) {
+        val safeExpected = expectedLocalZoom.takeIf { it.isFinite() && it > 0f } ?: return@synchronized true
+        val isStandby = yuvStandbyLens?.identityKey == lens.identityKey
+        val renderedZoom = if (isStandby) lastStandbyRenderedZoomRatio else lastPrimaryRenderedZoomRatio
+        if (!renderedZoom.isFinite() || renderedZoom <= 0f) return@synchronized true
+        abs(ln(renderedZoom.toDouble() / safeExpected.toDouble())) <= toleranceLog.toDouble()
     }
 
     /**
@@ -902,6 +951,14 @@ class Camera2SpecialCapture(private val context: Context) {
             val isStandbyLens = synchronized(sessionLock) {
                 yuvStandbyLens?.identityKey == lens.identityKey
             }
+            val renderedZoom = extractRenderedZoomRatio(lens, result)
+            if (renderedZoom > 0f) {
+                if (isStandbyLens) {
+                    lastStandbyRenderedZoomRatio = renderedZoom
+                } else {
+                    lastPrimaryRenderedZoomRatio = renderedZoom
+                }
+            }
             val isActiveLens = activeYuvInputIdentity == lens.identityKey
             if (isActiveLens) {
                 if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
@@ -935,9 +992,15 @@ class Camera2SpecialCapture(private val context: Context) {
                 fun computeStandbyMatchedZoom(targetStandby: DetectedLensInfo): Float {
                     val activeEqFactor = activeLensNow?.let { effectiveZoomEquivalent(it, useRecordTemplate) } ?: 1.0f
                     val primaryEq = activeEqFactor * activeZoomNow
-                    val hwMaxZoom = getCharacteristicsForLens(targetStandby)
-                        ?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
-                        ?.coerceAtLeast(1.0f) ?: 10.0f
+                    val hwMaxZoom = if (yuvStandbyLens?.identityKey == targetStandby.identityKey) {
+                        yuvStandbyHwMaxZoom
+                    } else if (yuvLens?.identityKey == targetStandby.identityKey) {
+                        yuvPrimaryHwMaxZoom
+                    } else {
+                        getCharacteristicsForLens(targetStandby)
+                            ?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                            ?.coerceAtLeast(1.0f) ?: 10.0f
+                    }
                     val effMainEq = synchronized(sessionLock) { findMainLensEquivalentLocked(useRecordTemplate) }
                     val standbyMaxZoom = computeMaxLocalZoomForLens(
                         lens = targetStandby,
@@ -990,11 +1053,13 @@ class Camera2SpecialCapture(private val context: Context) {
                             val stride = pipe.standbyEisMetadataStride()
                             val count = ++standbyMetadataFrameCounter
                             if (pTs > 0L && (stride <= 1 || (count % stride == 0L))) {
-                                val bgLensKey = PortraitMaskMath.videoLensKey(
-                                    logicalStandby.cameraId,
-                                    logicalStandby.physicalId,
-                                    logicalStandby.isFront
-                                )
+                                val bgLensKey = yuvStandbyVideoLensKey.ifEmpty {
+                                    PortraitMaskMath.videoLensKey(
+                                        logicalStandby.cameraId,
+                                        logicalStandby.physicalId,
+                                        logicalStandby.isFront
+                                    )
+                                }
                                 pipe.ingestBackgroundLensMetadata(
                                     lensKey = bgLensKey,
                                     frameTimestampNs = pTs,
@@ -1015,11 +1080,14 @@ class Camera2SpecialCapture(private val context: Context) {
                     val stride = pipe.standbyEisMetadataStride()
                     val count = ++standbyMetadataFrameCounter
                     if (stride <= 1 || (count % stride == 0L)) {
-                        val bgLensKey = PortraitMaskMath.videoLensKey(
-                            lens.cameraId,
-                            lens.physicalId,
-                            lens.isFront
-                        )
+                        val cachedKey = if (isStandbyLens) yuvStandbyVideoLensKey else yuvPrimaryVideoLensKey
+                        val bgLensKey = cachedKey.ifEmpty {
+                            PortraitMaskMath.videoLensKey(
+                                lens.cameraId,
+                                lens.physicalId,
+                                lens.isFront
+                            )
+                        }
                         pipe.ingestBackgroundLensMetadata(
                             lensKey = bgLensKey,
                             frameTimestampNs = resultTs,
@@ -1203,6 +1271,22 @@ class Camera2SpecialCapture(private val context: Context) {
      * physical output on the same logical Camera2 device or a concurrently opened public camera.
      * No close/open or capture-session reconfiguration occurs during the handoff.
      */
+    private fun updateIngestThreadPrioritiesLocked(activeIsStandby: Boolean) {
+        val primaryTid = yuvImageThreadTid
+        val standbyTid = yuvStandbyImageThreadTid
+        val activePriority = Process.THREAD_PRIORITY_URGENT_DISPLAY
+        val idlePriority = Process.THREAD_PRIORITY_DEFAULT
+        if (activeIsStandby) {
+            // Promote the newly active sensor BEFORE demoting the old one so 4K frame packing
+            // never stalls behind background threads during a Main -> Ultra-Wide handoff.
+            if (standbyTid > 0) runCatching { Process.setThreadPriority(standbyTid, activePriority) }
+            if (primaryTid > 0) runCatching { Process.setThreadPriority(primaryTid, idlePriority) }
+        } else {
+            if (primaryTid > 0) runCatching { Process.setThreadPriority(primaryTid, activePriority) }
+            if (standbyTid > 0) runCatching { Process.setThreadPriority(standbyTid, idlePriority) }
+        }
+    }
+
     fun switchActiveYuvInput(lens: DetectedLensInfo): Boolean = synchronized(sessionLock) {
         if (yuvDevice == null || yuvPrimarySession == null) return@synchronized false
         val primary = yuvLens ?: return@synchronized false
@@ -1216,8 +1300,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 lastNativeAfRegion = null
                 lastNativeAeRegion = null
                 lastAutoAeRegions = null
-                activeYuvPipeline?.maxAeRegionsForAutoMetering =
-                    getCharacteristicsForLens(primary)?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                activeYuvPipeline?.maxAeRegionsForAutoMetering = yuvPrimaryMaxAeRegions
+                updateIngestThreadPrioritiesLocked(activeIsStandby = false)
                 true
             }
             standby != null && lens.identityKey == standby.identityKey &&
@@ -1234,8 +1318,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 lastNativeAfRegion = null
                 lastNativeAeRegion = null
                 lastAutoAeRegions = null
-                activeYuvPipeline?.maxAeRegionsForAutoMetering =
-                    getCharacteristicsForLens(standby)?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                activeYuvPipeline?.maxAeRegionsForAutoMetering = yuvStandbyMaxAeRegions
+                updateIngestThreadPrioritiesLocked(activeIsStandby = true)
                 true
             }
             else -> false
@@ -1375,8 +1459,9 @@ class Camera2SpecialCapture(private val context: Context) {
         val standbyReader = if (includeYuvOutput && includeStandbyYuvOutput && effectiveStandby != null) {
             val sw = requireNotNull(standbyYuvWidth)
             val sh = requireNotNull(standbyYuvHeight)
-            // Keep standby 4K queue compact (4 vs 6) to save ~24 MB of DMA buffers while staying stall-free.
-            val standbyMaxImages = if (sw >= 3200 || sh >= 1800) 4 else 4
+            // Match primary 4K buffer depth (6) so switching onto the standby 4K sensor never
+            // starves HAL/plane-packing/GPU under load; keep 1080p compact at 4.
+            val standbyMaxImages = if (sw >= 3200 || sh >= 1800) 6 else 4
             ImageReader.newInstance(sw, sh, ImageFormat.YUV_420_888, standbyMaxImages)
         } else null
         val jpegReader = if (includeJpegOutput) {
@@ -1391,17 +1476,30 @@ class Camera2SpecialCapture(private val context: Context) {
             ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
         } else null
         // Plane packing copies several megabytes per frame. Keep it off the Camera2
-        // session Handler and at URGENT_DISPLAY priority so 4K frames stay on cadence.
+        // session Handler and dynamically swap URGENT_DISPLAY priority onto whichever
+        // sensor is actively feeding the 4K pipeline.
         val imageThread = if (reader != null) {
             HandlerThread("ProCamCam2YuvIngest", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         } else null
         val imageHandler = imageThread?.let { Handler(it.looper) }
-        // Isolate standby ImageReader & JPEG wakeups onto a default-priority thread so
-        // discarded background frames never stall active 4K plane-packing.
+        // Isolate standby ImageReader & JPEG wakeups onto a default-priority thread while idle;
+        // switchActiveYuvInput promotes it to URGENT_DISPLAY the instant it becomes active.
         val standbyImageThread = if (standbyReader != null || standbyJpegReader != null) {
             HandlerThread("ProCamCam2StandbyIngest", Process.THREAD_PRIORITY_DEFAULT).apply { start() }
         } else null
         val standbyImageHandler = standbyImageThread?.let { Handler(it.looper) }
+
+        val primaryLensVideoKey = PortraitMaskMath.videoLensKey(lens.cameraId, lens.physicalId, lens.isFront)
+        val standbyLensVideoKey = effectiveStandby?.let {
+            PortraitMaskMath.videoLensKey(it.cameraId, it.physicalId, it.isFront)
+        } ?: ""
+        val standbyChars = effectiveStandby?.let(::getCharacteristicsForLens)
+        val primaryMaxAe = chars?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val standbyMaxAe = standbyChars?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val primaryMaxZoom = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            ?.coerceAtLeast(1.0f) ?: 10.0f
+        val standbyMaxZoom = standbyChars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            ?.coerceAtLeast(1.0f) ?: 10.0f
 
         synchronized(sessionLock) {
             yuvThread = thread
@@ -1410,6 +1508,14 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvImageHandler = imageHandler
             yuvStandbyImageThread = standbyImageThread
             yuvStandbyImageHandler = standbyImageHandler
+            yuvImageThreadTid = -1
+            yuvStandbyImageThreadTid = -1
+            yuvPrimaryMaxAeRegions = primaryMaxAe
+            yuvStandbyMaxAeRegions = standbyMaxAe
+            yuvPrimaryVideoLensKey = primaryLensVideoKey
+            yuvStandbyVideoLensKey = standbyLensVideoKey
+            yuvPrimaryHwMaxZoom = primaryMaxZoom
+            yuvStandbyHwMaxZoom = standbyMaxZoom
             yuvReader = reader
             yuvStandbyReader = standbyReader
             yuvJpegReader = jpegReader
@@ -1452,6 +1558,31 @@ class Camera2SpecialCapture(private val context: Context) {
             activeYuvFrameConsumer = onYuvImage
         }
 
+        // Record exact Linux TIDs once each Looper is live so switchActiveYuvInput can swap
+        // URGENT_DISPLAY priority between Main and Ultra-Wide ingest threads in microseconds.
+        imageHandler?.post {
+            val tid = Process.myTid()
+            synchronized(sessionLock) {
+                if (yuvImageThread === imageThread) {
+                    yuvImageThreadTid = tid
+                    val isStandbyActive = yuvStandbyLens != null &&
+                        activeYuvInputIdentity == yuvStandbyLens?.identityKey
+                    updateIngestThreadPrioritiesLocked(isStandbyActive)
+                }
+            }
+        }
+        standbyImageHandler?.post {
+            val tid = Process.myTid()
+            synchronized(sessionLock) {
+                if (yuvStandbyImageThread === standbyImageThread) {
+                    yuvStandbyImageThreadTid = tid
+                    val isStandbyActive = yuvStandbyLens != null &&
+                        activeYuvInputIdentity == yuvStandbyLens?.identityKey
+                    updateIngestThreadPrioritiesLocked(isStandbyActive)
+                }
+            }
+        }
+
         reader?.setOnImageAvailableListener({ rdr ->
             val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
             val selected = activeYuvInputIdentity == lens.identityKey
@@ -1468,13 +1599,12 @@ class Camera2SpecialCapture(private val context: Context) {
             val yuvConsumer = activeYuvFrameConsumer
             if (selected && pipe != null) {
                 val imgTs = img.timestamp
-                val lensKey = PortraitMaskMath.videoLensKey(lens.cameraId, lens.physicalId, lens.isFront)
                 pipe.submitYuvImage(
                     img,
                     rotHint,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
-                    sourceLensKey = lensKey
+                    sourceLensKey = primaryLensVideoKey
                 )
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
@@ -1499,16 +1629,12 @@ class Camera2SpecialCapture(private val context: Context) {
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
                 val imgTs = img.timestamp
-                val sb = effectiveStandby
-                val sbKey = if (sb != null) {
-                    PortraitMaskMath.videoLensKey(sb.cameraId, sb.physicalId, sb.isFront)
-                } else ""
                 pipe.submitYuvImage(
                     img,
                     standbyRotation,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = true),
                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true),
-                    sourceLensKey = sbKey
+                    sourceLensKey = standbyLensVideoKey
                 )
             } else {
                 // Close immediately with zero 4K CPU copy; standby EIS+ stays warm via CaptureResult metadata!
@@ -2289,6 +2415,25 @@ class Camera2SpecialCapture(private val context: Context) {
         return applyNativeControls(evIdx, torchOn, zoomRatio)
     }
 
+    private fun extractRenderedZoomRatio(lens: DetectedLensInfo, result: TotalCaptureResult): Float {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val reported = result.get(CaptureResult.CONTROL_ZOOM_RATIO)
+            if (reported != null && reported.isFinite() && reported > 0f) {
+                return reported
+            }
+        }
+        val cropRect = result.get(CaptureResult.SCALER_CROP_REGION) ?: return 0f
+        if (cropRect.width() <= 0 || cropRect.height() <= 0) return 0f
+        val activeArray = getCharacteristicsForLens(lens)
+            ?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            ?: return 0f
+        if (activeArray.width() <= 0 || activeArray.height() <= 0) return 0f
+        val wRatio = activeArray.width().toFloat() / cropRect.width().toFloat()
+        val hRatio = activeArray.height().toFloat() / cropRect.height().toFloat()
+        val ratio = minOf(wRatio, hRatio)
+        return if (ratio.isFinite() && ratio > 0f) ratio else 0f
+    }
+
     /**
      * Applies the same zoom control to native Camera2 preview, YUV recording and still requests.
      * API 30+ uses CONTROL_ZOOM_RATIO; older devices use a centered SCALER_CROP_REGION.
@@ -2848,6 +2993,14 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvImageHandler = null
             oldStandbyImageThread = yuvStandbyImageThread; yuvStandbyImageThread = null
             yuvStandbyImageHandler = null
+            yuvImageThreadTid = -1
+            yuvStandbyImageThreadTid = -1
+            yuvPrimaryMaxAeRegions = 0
+            yuvStandbyMaxAeRegions = 0
+            yuvPrimaryVideoLensKey = ""
+            yuvStandbyVideoLensKey = ""
+            yuvPrimaryHwMaxZoom = 10.0f
+            yuvStandbyHwMaxZoom = 10.0f
             yuvPreviewSurface = null
             yuvStandbyPreviewSurface = null
             yuvLens = null
@@ -2881,6 +3034,8 @@ class Camera2SpecialCapture(private val context: Context) {
             lastNativeTorchOn = false
             lastNativeAwbLock = false
             lastNativeZoomRatio = 1.0f
+            lastPrimaryRenderedZoomRatio = 0f
+            lastStandbyRenderedZoomRatio = 0f
         }
         clearFrameTiming()
         sessions.forEach { session ->

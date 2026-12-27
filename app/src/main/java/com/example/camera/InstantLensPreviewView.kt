@@ -252,7 +252,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
         enabled: Boolean,
         animate: Boolean = true,
         awaitFreshFrame: Boolean = false,
-        frameBasedHandoff: Boolean = true
+        frameBasedHandoff: Boolean = true,
+        skipWarmupIfPrewarmed: Boolean = true
     ) {
         val previous = activeUltraWide
         if (previous == enabled) {
@@ -304,7 +305,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
             target.translationZ = 0f
             target.scaleX = 1f
             target.scaleY = 1f
-            frameHandoffWarmupCount = if (hasFreshPreparedTargetFrames) frameHandoffWarmupFrames else 0
+            frameHandoffWarmupCount = if (skipWarmupIfPrewarmed && hasFreshPreparedTargetFrames) frameHandoffWarmupFrames else 0
             frameHandoffBlendCount = 0
             frameHandoffStartSensorTsNs = 0L
             frameHandoffPreviousProgress = 0f
