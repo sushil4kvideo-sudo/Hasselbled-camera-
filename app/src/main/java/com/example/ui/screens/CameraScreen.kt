@@ -1686,7 +1686,7 @@ private fun CameraMainViewport(
             val animMax = if (targetDesc.isLogicalMultiCam) {
                 maxOf(latestState.hardwareCaps.maxZoom, targetDesc.hardwareMaxLocalZoom)
             } else targetDesc.maxLocalZoom(mainEq)
-            // Switch directly at exact matched FOV during drag — NEVER launch a 500 ms animation!
+            // Switch directly at exact matched FOV during drag — NEVER launch a 400 ms animation!
             performLensHandoff(
                 index = targetDesc.index,
                 switchLocalZoom = localOnTarget,
@@ -1921,7 +1921,7 @@ private fun CameraMainViewport(
                                 }
                             )
                             // Video mode ALWAYS shows the GPU EIS+-stabilized yuvPreviewView directly
-                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 500 ms
+                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 400 ms
                             // optical transition on both Main and Ultra-Wide lenses). Raw TextureViews
                             // are mounted only for instant Photo preview outside Portrait Video.
                             if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
