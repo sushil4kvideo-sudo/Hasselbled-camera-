@@ -254,6 +254,8 @@ class InstantSwitchOptimizationTest {
         assertTrue("Video preview release must be driven by a newer rendered-frame serial", screen.contains("instantLensSwitchFirstFrameSerial > videoLensSwitchFrameBaseline"))
         assertTrue("Only Oppo's eligible frame-based presets should use the Video snapshot blend", screen.contains("frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled"))
         assertTrue("Video's in-flight Camera2 request must hold the same zoom generation", screen.contains("cameraRequestSafetyHoldMs = if (videoModeSnapshot)"))
+        assertTrue("Video zoom requests must follow the selected recording frame cadence", screen.contains("videoZoomDispatchIntervalNs = if (videoModeSnapshot)"))
+        assertTrue("Lens boundary and final zoom frames must bypass cadence throttling", screen.contains("val forceCameraZoomDispatch = zoomFrameScratch.requiresLensSwitch || zoomFrameScratch.finished"))
     }
 
     @Test
