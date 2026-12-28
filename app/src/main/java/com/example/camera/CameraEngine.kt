@@ -403,8 +403,9 @@ class CameraEngine(private val context: Context) {
     private fun setInstantNativePreviewSource(
         lens: DetectedLensInfo,
         awaitFreshFrame: Boolean = false,
-        frameBasedHandoff: Boolean = true,
-        skipWarmupIfPrewarmed: Boolean = true
+        frameBasedHandoff: Boolean = latestCameraUiState?.settings?.frameBasedLensHandoffEnabled ?: true,
+        skipWarmupIfPrewarmed: Boolean = true,
+        overlapDurationMs: Long = latestCameraUiState?.settings?.lensSwitchOverlapDurationMs?.toLong() ?: 300L
     ) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         val view = latestInstantLensPreviewView
@@ -420,7 +421,8 @@ class CameraEngine(private val context: Context) {
                     animate = true,
                     awaitFreshFrame = awaitFreshFrame,
                     frameBasedHandoff = frameBasedHandoff,
-                    skipWarmupIfPrewarmed = skipWarmupIfPrewarmed
+                    skipWarmupIfPrewarmed = skipWarmupIfPrewarmed,
+                    overlapDurationMs = overlapDurationMs
                 )
             }
             _instantNativePreviewIsUltraWide.value = isUltraWide
@@ -1233,8 +1235,9 @@ class CameraEngine(private val context: Context) {
             setInstantNativePreviewSource(
                 target,
                 awaitFreshFrame = !state.isVideoActive,
-                frameBasedHandoff = frameBasedPhotoHandoff,
-                skipWarmupIfPrewarmed = skipWarmupIfPrewarmed
+                frameBasedHandoff = frameBasedPhotoHandoff && state.settings.frameBasedLensHandoffEnabled,
+                skipWarmupIfPrewarmed = skipWarmupIfPrewarmed,
+                overlapDurationMs = state.settings.lensSwitchOverlapDurationMs.toLong()
             )
             activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
             boundLensKey = "rear_${target.identityKey}"
