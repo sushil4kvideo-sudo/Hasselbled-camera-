@@ -81,6 +81,18 @@ class UnifiedZoomTransitionTest {
     }
 
     @Test
+    fun timelineCurveUsesTheSameOppoEasingAsThePhotoZoomStop() {
+        for (i in 0..100) {
+            val progress = i / 100f
+            assertEquals(
+                evaluateOppoZoomTransitionProgress(progress),
+                UnifiedZoomMath.evaluateSmoothCurve(progress),
+                0.0001f
+            )
+        }
+    }
+
+    @Test
     fun ultraWideMaxLocalZoom_strictlyCapsAtOneXEquivalent() {
         assertEquals(expectedUwMaxLocal, ultraWideMaxLocalZoom(0.7f, hardwareMaxZoom = 10.0f), 0.0005f)
         assertEquals(1.6666667f, ultraWideMaxLocalZoom(0.6f, hardwareMaxZoom = 10.0f), 0.0005f)
@@ -285,10 +297,14 @@ class UnifiedZoomTransitionTest {
         assertTrue(portrait.contains("zoomRatio = displayZoomRatio"))
         assertTrue(master.contains("zoomRatio = displayZoomRatio"))
 
-        // OPPO-style 500 ms frame-based hand-off & constant-brightness crossfade checks
+        // OPPO-style 400 ms frame-based hand-off & constant-brightness crossfade checks
         assertTrue(
-            "InstantLensPreviewView must use ZoomStopAnimationDurationMillis (500 ms)",
-            preview.contains("ZoomStopAnimationDurationMillis.toLong()")
+            "CameraScreen must drive the shared Oppo 400ms zoom timeline",
+            screen.contains("durationMillis = ZoomStopAnimationDurationMillis")
+        )
+        assertTrue(
+            "InstantLensPreviewView must use the configured overlap duration",
+            preview.contains("duration = lensOverlapDurationMs")
         )
         assertTrue(
             "InstantLensPreviewView must track real SurfaceTexture timestamps",
@@ -308,7 +324,7 @@ class UnifiedZoomTransitionTest {
     }
 
     @Test
-    fun frameBasedHandoff_holdsUntilFirstIncomingFrame_thenAdvancesByFrameTimestampsOver500ms() {
+    fun frameBasedHandoff_holdsUntilFirstIncomingFrame_thenAdvancesByFrameTimestampsOver400ms() {
         val mainRing = PerLensTimingRing(4).apply {
             record(100L, expNs = 10_000_000L, rollingShutterSkewNs = 16_000_000L, iso = 100, redGain = 1.7f, greenGain = 1.0f, blueGain = 1.4f)
         }
@@ -350,12 +366,12 @@ class UnifiedZoomTransitionTest {
         assertTrue(mid.active)
         assertTrue("Gain must decay smoothly toward 1.0", abs(mid.exposureGain - 1.0f) < abs(initialGain - 1.0f))
 
-        // Still active at 480 ms after first frame
-        val nearEnd = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 480_000_000L)
-        assertTrue("500 ms curve must stay active at 480 ms", nearEnd.active)
+        // Still active at 380 ms after first frame
+        val nearEnd = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 380_000_000L)
+        assertTrue("400 ms curve must stay active at 380 ms", nearEnd.active)
 
-        // Completes cleanly at 500 ms after first frame
-        val done = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 500_000_000L)
+        // Completes cleanly at 400 ms after first frame
+        val done = engine.sample(out, nowNs = triggerWallNs + 75_000_000L, frameTimestampNs = firstFrameTsNs + 400_000_000L)
         assertFalse(done.active)
         assertEquals(SeamlessLensTransitionEngine.TransitionStage.IDLE, engine.currentStage)
         assertEquals(1.0f, done.exposureGain, 0.0001f)
@@ -404,7 +420,7 @@ class UnifiedZoomTransitionTest {
         val callBlock = screen.substring(timelineStart, fnEnd)
         assertTrue(
             "animateUnifiedZoomTo must pass holdBeforeInstantSwitchMs = 0L in BOTH Photo and Video",
-            callBlock.contains("holdBeforeInstantSwitchMs = 0L")
+            callBlock.contains("holdBeforeInstantSwitchMs = handoffHoldDurationMs")
         )
         assertFalse(
             "animateUnifiedZoomTo Choreographer loop must NOT double-apply ZoomStopAnimationEasing",
@@ -512,7 +528,7 @@ class UnifiedZoomTransitionTest {
                 "Excessive single-frame jump in $fromZ -> $toZ (maxLogStep=${controller.lastMaxLogStep})",
                 controller.lastMaxLogStep < 0.25f
             )
-            assertTrue("Expected ~30-32 frames at 60 FPS, got ${controller.lastFrameCount}", controller.lastFrameCount in 28..35)
+            assertTrue("Expected ~24-26 frames for the shared 400ms transition at 60 FPS, got ${controller.lastFrameCount}", controller.lastFrameCount in 23..27)
         }
     }
 

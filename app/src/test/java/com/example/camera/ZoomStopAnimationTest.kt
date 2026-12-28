@@ -25,40 +25,28 @@ class ZoomStopAnimationTest {
     }
 
     @Test
-    fun durationIs500Millis() {
-        assertEquals(500, ZoomStopAnimationDurationMillis)
+    fun durationIs400MillisForEveryMode() {
+        assertEquals(400, ZoomStopAnimationDurationMillis)
     }
 
     @Test
-    fun easingCurveMatchesMonotonicEaseOutWithoutOvershoot() {
-        assertEquals(0.22f, ZoomBezierX1, 0.0001f)
-        assertEquals(0.0f, ZoomBezierY1, 0.0001f)
-        assertEquals(0.0f, ZoomBezierX2, 0.0001f)
-        assertEquals(1.0f, ZoomBezierY2, 0.0001f)
+    fun easingCurveMatchesOppoCurveAndIsMonotonicWithoutOvershoot() {
+        assertEquals(0f, evaluateOppoZoomTransitionProgress(0f), 0.0001f)
+        assertEquals(1f, evaluateOppoZoomTransitionProgress(1f), 0.0001f)
 
-        assertEquals(0.0f, evaluateZoomBezier(0.0f), 0.0001f)
-        assertEquals(1.0f, evaluateZoomBezier(1.0f), 0.0001f)
-
-        var prev = 0.0f
+        var previous = 0f
         for (i in 1..100) {
             val t = i / 100f
-            val v = evaluateZoomBezier(t)
-            assertTrue("Curve must stay within [0, 1] at t=$t (got $v)", v in 0f..1f)
-            assertTrue("Curve must be strictly monotonic at t=$t ($prev -> $v)", v >= prev)
-            assertEquals(
-                "evaluateZoomBezier must match Compose CubicBezierEasing at t=$t",
-                ZoomStopAnimationEasing.transform(t),
-                v,
-                0.002f
-            )
-            prev = v
+            val value = evaluateOppoZoomTransitionProgress(t)
+            assertTrue("Oppo curve must remain in [0, 1] at t=$t", value in 0f..1f)
+            assertTrue("Oppo curve must be monotonic at t=$t", value >= previous)
+            assertEquals(value, ZoomStopAnimationEasing.transform(t), 0.0001f)
+            previous = value
         }
-
-        // Fast/normal start, steady mid, very slow smooth settle at the end.
-        val startSlope = (evaluateZoomBezier(0.1f) - evaluateZoomBezier(0.0f)) / 0.1f
-        val endSlope = (evaluateZoomBezier(1.0f) - evaluateZoomBezier(0.9f)) / 0.1f
-        assertTrue("Start speed ($startSlope) must be much faster than ending settle ($endSlope)", startSlope > endSlope * 10f)
-        assertTrue("Midpoint should already be well past 50% for smooth ease-out", evaluateZoomBezier(0.5f) > 0.8f)
+        assertTrue(
+            "Curve must approach its endpoint smoothly",
+            evaluateOppoZoomTransitionProgress(0.9f) < 1f
+        )
     }
 
     @Test

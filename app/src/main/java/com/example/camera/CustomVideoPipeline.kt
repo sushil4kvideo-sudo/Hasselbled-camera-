@@ -805,6 +805,8 @@ class CustomVideoPipeline(private val context: Context) {
     // Lightweight switch-window frame-pacing diagnostics (no quality/FPS side effects)
     @Volatile private var switchCommitWallNs: Long = 0L
     @Volatile private var awaitingFirstPostSwitchFrame: Boolean = false
+    /** Optional UI acknowledgement; fired after two fresh destination frames have reached the preview/encoder EGL output. */
+    @Volatile var onFirstFrameAfterLensSwitch: (() -> Unit)? = null
     @Volatile private var lastSwitchFirstFrameGapMs: Float = 0f
     @Volatile private var lastSwitchPeakGpuMs: Float = 0f
     @Volatile private var switchWindowFramesRemaining: Int = 0
@@ -1602,7 +1604,7 @@ class CustomVideoPipeline(private val context: Context) {
      * Eliminates the ~7-frame stabilization delay by keeping the incoming lens's independent
      * gyro pose history, rolling-shutter deltas, and crop state alive across the handoff.
      *
-     * Also triggers the shared 300 ms optical settle + exposure/WB gain matching curve used
+     * Also triggers the shared 400 ms optical settle + exposure/WB gain matching curve used
      * by the encoded MP4 shader pipeline so the recorded file matches the seamless preview.
      */
     internal fun switchToPrewarmedLens(
@@ -2677,7 +2679,7 @@ class CustomVideoPipeline(private val context: Context) {
                     recycleSlot(incoming)
                     continue
                 }
-                // Anchor the 500 ms frame-based hand-off curve to the exact first valid frame
+                // Anchor the 400 ms frame-based hand-off curve to the exact first valid frame
                 // delivered by the incoming physical sensor.
                 transitionEngine.onIncomingFramePresented(incoming.timestampNs)
 
@@ -3567,7 +3569,16 @@ class CustomVideoPipeline(private val context: Context) {
                 val gapNs = (System.nanoTime() - switchCommitWallNs).coerceAtLeast(0L)
                 lastSwitchFirstFrameGapMs = gapNs / 1_000_000f
                 lastSwitchPeakGpuMs = gpuNs / 1_000_000f
+
             } else if (switchWindowFramesRemaining > 0) {
+                // The first post-switch frame is the anchor; keep the outgoing Video snapshot
+                // until one additional fresh frame has also rendered (Oppo's 2-frame warm-up).
+                if (switchWindowFramesRemaining == 15) {
+                    val frameHandoffReady = onFirstFrameAfterLensSwitch
+                    onFirstFrameAfterLensSwitch = null
+                    runCatching { frameHandoffReady?.invoke() }
+                        .onFailure { Log.w(tag, "Lens frame-handoff callback failed: ${it.message}") }
+                }
                 val gpuMs = gpuNs / 1_000_000f
                 if (gpuMs > lastSwitchPeakGpuMs) lastSwitchPeakGpuMs = gpuMs
                 switchWindowFramesRemaining--

@@ -46,6 +46,9 @@ class SettingsRepository(private val context: Context) {
         val RECORD_AUDIO = booleanPreferencesKey("record_audio")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val VIDEO_INSTANT_LENS_SWITCH = booleanPreferencesKey("video_instant_lens_switch")
+        val LENS_SWITCH_HOLD_DURATION_MS = intPreferencesKey("lens_switch_hold_duration_ms")
+        val LENS_SWITCH_OVERLAP_DURATION_MS = intPreferencesKey("lens_switch_overlap_duration_ms")
+        val FRAME_BASED_LENS_HANDOFF_ENABLED = booleanPreferencesKey("frame_based_lens_handoff_enabled")
         val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
         val PRO_VIDEO_LOG_PROFILE = stringPreferencesKey("pro_video_log_profile")
         val PRO_VIDEO_10BIT_HEVC = booleanPreferencesKey("pro_video_10bit_hevc")
@@ -117,6 +120,13 @@ class SettingsRepository(private val context: Context) {
             recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             instantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: false,
+            lensSwitchHoldDurationMs = LensSwitchSettings.clampHoldDurationMs(
+                prefs[Keys.LENS_SWITCH_HOLD_DURATION_MS] ?: LensSwitchSettings.DEFAULT_HOLD_DURATION_MS
+            ),
+            lensSwitchOverlapDurationMs = LensSwitchSettings.clampOverlapDurationMs(
+                prefs[Keys.LENS_SWITCH_OVERLAP_DURATION_MS] ?: LensSwitchSettings.DEFAULT_OVERLAP_DURATION_MS
+            ),
+            frameBasedLensHandoffEnabled = prefs[Keys.FRAME_BASED_LENS_HANDOFF_ENABLED] ?: true,
             uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
             proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
             proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
@@ -237,6 +247,13 @@ class SettingsRepository(private val context: Context) {
                 recordAudio = prefs[Keys.RECORD_AUDIO] ?: true,
                 hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
                 instantLensSwitchEnabled = prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] ?: false,
+            lensSwitchHoldDurationMs = LensSwitchSettings.clampHoldDurationMs(
+                prefs[Keys.LENS_SWITCH_HOLD_DURATION_MS] ?: LensSwitchSettings.DEFAULT_HOLD_DURATION_MS
+            ),
+            lensSwitchOverlapDurationMs = LensSwitchSettings.clampOverlapDurationMs(
+                prefs[Keys.LENS_SWITCH_OVERLAP_DURATION_MS] ?: LensSwitchSettings.DEFAULT_OVERLAP_DURATION_MS
+            ),
+            frameBasedLensHandoffEnabled = prefs[Keys.FRAME_BASED_LENS_HANDOFF_ENABLED] ?: true,
                 uiScalePercent = (prefs[Keys.UI_SCALE_PERCENT] ?: 100).coerceIn(50, 150),
                 proVideoLogProfile = prefs[Keys.PRO_VIDEO_LOG_PROFILE] ?: LogProfile.OFF.name,
                 proVideo10BitHevc = prefs[Keys.PRO_VIDEO_10BIT_HEVC] ?: true,
@@ -276,6 +293,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.RECORD_AUDIO] = next.recordAudio
             prefs[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
             prefs[Keys.VIDEO_INSTANT_LENS_SWITCH] = next.instantLensSwitchEnabled
+            prefs[Keys.LENS_SWITCH_HOLD_DURATION_MS] = LensSwitchSettings.clampHoldDurationMs(next.lensSwitchHoldDurationMs)
+            prefs[Keys.LENS_SWITCH_OVERLAP_DURATION_MS] = LensSwitchSettings.clampOverlapDurationMs(next.lensSwitchOverlapDurationMs)
+            prefs[Keys.FRAME_BASED_LENS_HANDOFF_ENABLED] = next.frameBasedLensHandoffEnabled
             prefs[Keys.UI_SCALE_PERCENT] = next.uiScalePercent.coerceIn(50, 150)
             prefs[Keys.PRO_VIDEO_LOG_PROFILE] = next.proVideoLogProfile
             prefs[Keys.PRO_VIDEO_10BIT_HEVC] = next.proVideo10BitHevc

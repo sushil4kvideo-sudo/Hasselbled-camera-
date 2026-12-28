@@ -73,6 +73,7 @@ import com.example.camera.EisDiagnosticsSnapshot
 import com.example.camera.VideoEditParam
 import com.example.camera.VideoEditParams
 import com.example.data.CameraSettings
+import com.example.data.LensSwitchSettings
 import com.example.data.CompositionGrid
 import com.example.data.PhotoFormat
 import com.example.data.PhotoOrientation
@@ -361,6 +362,48 @@ fun SettingsScreen(
                                 onUpdateSettings { it.copy(instantLensSwitchEnabled = v) }
                             },
                             testTag = "setting_instant_lens_switch"
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Frame-based lens handoff",
+                            subtitle = "Blend fresh target frames on direct Ultra-wide to 2×/3× preset switches; other switches wait for a fresh target frame.",
+                            checked = settings.frameBasedLensHandoffEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings { it.copy(frameBasedLensHandoffEnabled = enabled) }
+                            },
+                            testTag = "setting_frame_based_lens_handoff"
+                        )
+                        SettingsDivider()
+                        SettingsDurationSliderRow(
+                            title = "Lens switch hold duration",
+                            subtitle = "Hold the matched 1× field of view before a direct Ultra-wide to Main switch.",
+                            valueMs = settings.lensSwitchHoldDurationMs,
+                            minMs = LensSwitchSettings.MIN_HOLD_DURATION_MS,
+                            maxMs = LensSwitchSettings.MAX_HOLD_DURATION_MS,
+                            stepMs = 10,
+                            rowTestTag = "setting_lens_switch_hold_duration",
+                            sliderTestTag = "setting_lens_switch_hold_duration_slider",
+                            onCommit = { value ->
+                                onUpdateSettings {
+                                    it.copy(lensSwitchHoldDurationMs = LensSwitchSettings.clampHoldDurationMs(value))
+                                }
+                            }
+                        )
+                        SettingsDivider()
+                        SettingsDurationSliderRow(
+                            title = "Lens switch overlap duration",
+                            subtitle = "Control how long the frame-based preview blend takes (100–1000 ms).",
+                            valueMs = settings.lensSwitchOverlapDurationMs,
+                            minMs = LensSwitchSettings.MIN_OVERLAP_DURATION_MS,
+                            maxMs = LensSwitchSettings.MAX_OVERLAP_DURATION_MS,
+                            stepMs = 100,
+                            rowTestTag = "setting_lens_switch_overlap_duration",
+                            sliderTestTag = "setting_lens_switch_overlap_duration_slider",
+                            onCommit = { value ->
+                                onUpdateSettings {
+                                    it.copy(lensSwitchOverlapDurationMs = LensSwitchSettings.clampOverlapDurationMs(value))
+                                }
+                            }
                         )
                         SettingsDivider()
                         SettingsVideoLevelRow(
@@ -823,6 +866,78 @@ private fun SettingsRowToggle(
             }
         }
         ReferenceOrangeSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingsDurationSliderRow(
+    title: String,
+    subtitle: String,
+    valueMs: Int,
+    minMs: Int,
+    maxMs: Int,
+    stepMs: Int,
+    rowTestTag: String,
+    sliderTestTag: String,
+    onCommit: (Int) -> Unit
+) {
+    var draftValue by remember { mutableFloatStateOf(valueMs.toFloat()) }
+    LaunchedEffect(valueMs) {
+        draftValue = valueMs.toFloat()
+    }
+    val safeStep = stepMs.coerceAtLeast(1)
+    val snappedValue = (
+        minMs + (((draftValue - minMs).coerceAtLeast(0f) / safeStep).roundToInt() * safeStep)
+    ).coerceIn(minMs, maxMs)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+            .testTag(rowTestTag)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = title,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 16.sp,
+                    color = PrimaryWhite
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.sp,
+                    color = MutedGrey
+                )
+            }
+            Text(
+                text = "$snappedValue ms",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                color = AccentOrange
+            )
+        }
+        Slider(
+            value = draftValue.coerceIn(minMs.toFloat(), maxMs.toFloat()),
+            onValueChange = { draftValue = it },
+            valueRange = minMs.toFloat()..maxMs.toFloat(),
+            steps = (((maxMs - minMs) / safeStep) - 1).coerceAtLeast(0),
+            onValueChangeFinished = { onCommit(snappedValue) },
+            modifier = Modifier.fillMaxWidth().testTag(sliderTestTag),
+            colors = SliderDefaults.colors(
+                thumbColor = AccentOrange,
+                activeTrackColor = AccentOrange
+            )
+        )
     }
 }
 

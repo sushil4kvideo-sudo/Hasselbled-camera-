@@ -767,6 +767,7 @@ private fun CameraMainViewport(
     quickInlinePickerResetToken: Int = 0,
     onQuickInlinePickerExpandedChanged: (Boolean) -> Unit = {}
 ) {
+    val instantLensSwitchFirstFrameSerial by cameraEngine.instantLensSwitchFirstFrameSerial.collectAsStateWithLifecycle()
     val isVideo = state.isVideoActive
     val isPano = state.activeMoreSubMode == MoreSubMode.PANO
     val isProVideo = state.activeMoreSubMode == MoreSubMode.PRO_VIDEO
@@ -826,7 +827,7 @@ private fun CameraMainViewport(
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
 
-    // Camera Pro-style 300 ms log-space zoom-stop animation. Dedicated sensor changes also
+    // Oppo-matched 400 ms log-space zoom-stop animation. Dedicated sensor changes also
     // receive a short viewfinder handoff pulse while Camera2 rebinds the selected lens.
     val lensTransitionScope = rememberCoroutineScope()
     val zoomStopProgress = remember { Animatable(0f) }
@@ -839,10 +840,34 @@ private fun CameraMainViewport(
     var lensHandoffSnapshot by remember { mutableStateOf<ImageBitmap?>(null) }
     var lensHandoffSnapshotVisible by remember { mutableStateOf(false) }
     var lensHandoffSnapshotRequestedEpoch by remember { mutableStateOf<Int?>(null) }
+    var videoLensSwitchAwaitingFirstFrame by remember { mutableStateOf(false) }
+    var videoLensSwitchFrameBaseline by remember { mutableStateOf(0L) }
+    var videoLensSwitchFadeDurationMs by remember { mutableStateOf(300) }
+
+    // Video keeps its processed YUV/EIS+ preview mounted instead of the Photo dual-TextureView
+    // compositor. Hold the outgoing processed frame until the GPU reports the first new-lens frame.
+    LaunchedEffect(instantLensSwitchFirstFrameSerial, videoLensSwitchAwaitingFirstFrame) {
+        if (videoLensSwitchAwaitingFirstFrame &&
+            instantLensSwitchFirstFrameSerial > videoLensSwitchFrameBaseline
+        ) {
+            videoLensSwitchAwaitingFirstFrame = false
+            val requestedEpoch = lensHandoffSnapshotRequestedEpoch
+            if (requestedEpoch != null && lensHandoffSnapshot != null) {
+                lensHandoffSnapshotVisible = false
+                delay(videoLensSwitchFadeDurationMs.toLong())
+                if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+                    lensHandoffSnapshot = null
+                    lensHandoffSnapshotRequestedEpoch = null
+                }
+            }
+        }
+    }
 
     LaunchedEffect(cameraReadyEpoch, lensHandoffSnapshot, lensHandoffSnapshotRequestedEpoch) {
         val requestedEpoch = lensHandoffSnapshotRequestedEpoch ?: return@LaunchedEffect
-        if (lensHandoffSnapshot != null && cameraReadyEpoch > requestedEpoch) {
+        if (!videoLensSwitchAwaitingFirstFrame &&
+            lensHandoffSnapshot != null && cameraReadyEpoch > requestedEpoch
+        ) {
             delay(90L)
             if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
                 lensHandoffSnapshotVisible = false
@@ -859,6 +884,7 @@ private fun CameraMainViewport(
         // Release the overlay even if the new sensor fails before reporting CameraReady.
         delay(2200L)
         if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+            videoLensSwitchAwaitingFirstFrame = false
             lensHandoffSnapshotVisible = false
             delay(180L)
             if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
@@ -1010,7 +1036,8 @@ private fun CameraMainViewport(
         animateAfterNonInstantReady: Boolean,
         continueTimelineOnInstant: Boolean,
         isInteractiveDrag: Boolean,
-        holdBeforeInstantSwitchMs: Long = 0L
+        holdBeforeInstantSwitchMs: Long = 0L,
+        frameBasedHandoff: Boolean = false
     ): Boolean {
         val latestState = viewModel.uiState.value
         val options = latestState.hardwareCaps.rearLensOptions
@@ -1112,14 +1139,41 @@ private fun CameraMainViewport(
             fallbackStartZoom: Float,
             animateFallbackAfterReady: Boolean
         ): Boolean {
-            if (!latestState.isVideoActive) {
+            if (latestState.isVideoActive) {
+                // Oppo frame blending is used for direct Ultra-wide <-> 2x/3x presets.
+                // Direct Ultra-wide <-> 1x keeps the separate short hold-time handoff.
+                if (frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled) {
+                    val overlapMs = latestState.settings.lensSwitchOverlapDurationMs.coerceIn(100, 1_000).toLong()
+                    val targetFps = latestState.videoFrameRate.value.coerceIn(24, 60)
+                    val frameIntervalMs = (1_000L / targetFps.toLong()).coerceIn(16L, 42L)
+                    val requestedBlendFrames = when {
+                        overlapMs == 300L -> 16
+                        overlapMs < 300L ->
+                            ((16.0 * overlapMs.toDouble() / 300.0) + 0.5).toInt().coerceIn(5, 16)
+                        else ->
+                            kotlin.math.ceil(overlapMs.toDouble() / frameIntervalMs.toDouble()).toInt().coerceAtLeast(16)
+                    }
+                    val timeoutFrameLimit = (900L / frameIntervalMs).toInt().coerceIn(5, 54)
+                    videoLensSwitchFadeDurationMs = (
+                        requestedBlendFrames.coerceAtMost(timeoutFrameLimit) * frameIntervalMs
+                    ).toInt().coerceIn(100, 900)
+                    retainCurrentPreviewFrame()
+                    videoLensSwitchFrameBaseline = cameraEngine.instantLensSwitchFirstFrameSerial.value
+                    videoLensSwitchAwaitingFirstFrame = lensHandoffSnapshot != null
+                }
+            } else {
                 photoSwitchInFlightGeneration = timelineGen
+            }
+            if (latestState.isVideoActive) {
+                // Hold the one zoom timeline until the Camera2 repeating request accepts the
+                // destination lens; completeInstantSwitch releases this generation on Main.
+                lensSwitchHoldGeneration = timelineGen
             }
             if (holdBeforeInstantSwitchMs > 0L) {
                 lensSwitchHoldGeneration = timelineGen
                 lensSwitchHoldJob?.cancel()
                 lensSwitchHoldJob = lensTransitionScope.launch {
-                    delay(holdBeforeInstantSwitchMs.coerceIn(0L, 120L))
+                    delay(holdBeforeInstantSwitchMs.coerceIn(0L, 300L))
                     if (unifiedZoomController.generation != timelineGen) {
                         if (photoSwitchInFlightGeneration == timelineGen) {
                             photoSwitchInFlightGeneration = null
@@ -1129,7 +1183,6 @@ private fun CameraMainViewport(
                         }
                         return@launch
                     }
-                    lensSwitchHoldGeneration = null
                     val started = cameraEngine.switchRearLensInstantly(
                         index = index,
                         targetZoomRatio = switchZoom,
@@ -1139,7 +1192,7 @@ private fun CameraMainViewport(
                                 fallbackStartZoom, animateFallbackAfterReady
                             )
                         },
-                        frameBasedPhotoHandoff = true
+                        frameBasedPhotoHandoff = frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled
                     )
                     if (!started) {
                         completeInstantSwitch(
@@ -1150,7 +1203,7 @@ private fun CameraMainViewport(
                 }
                 return true
             }
-            // Symmetric, continuous, frame-based handoff in EVERY direction (1x <-> UW, UW <-> 2x, etc.).
+            // Oppo-style fresh-frame blending is reserved for direct UW <-> 2x/3x presets; UW <-> 1x uses the configured hold.
             // Both Photo and Video dispatch Camera2 repeating-request updates off-main (or commit
             // synchronously on frame 0 when pre-synced) so the UI thread never stalls.
             return cameraEngine.switchRearLensInstantly(
@@ -1162,7 +1215,7 @@ private fun CameraMainViewport(
                         fallbackStartZoom, animateFallbackAfterReady
                     )
                 },
-                frameBasedPhotoHandoff = true
+                frameBasedPhotoHandoff = frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled
             )
         }
 
@@ -1181,6 +1234,7 @@ private fun CameraMainViewport(
             }
 
             // Reopen only the sensor input; the current YUV encoder and MP4 muxer stay active.
+            videoLensSwitchAwaitingFirstFrame = false
             retainCurrentPreviewFrame()
             val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
                 index = index,
@@ -1257,7 +1311,7 @@ private fun CameraMainViewport(
      * Single unified entry point for all animated zoom preset taps (0.7x <-> 1x, 1x <-> 2x,
      * 2x -> 0.7x, 0.7x -> 2x, 0.7x -> 10x, 10x -> 0.7x).
      *
-     * Drives ONE continuous 500 ms monotonic log-space ease-out curve and triggers the physical
+     * Drives ONE continuous 400 ms monotonic log-space ease-out curve and triggers the physical
      * Instant Switch right at the exact visual-equivalence crossing (1.0x for UW <-> Main).
      * Ultra-Wide is NEVER initialized above 1.0x equivalent crop.
      */
@@ -1295,6 +1349,27 @@ private fun CameraMainViewport(
             UnifiedZoomMath.toGlobalZoom(latestState.zoomRatio, currentDesc, isFrontCamera = false)
                 .coerceIn(effectiveZoomMin, effectiveZoomMax)
         }
+        val ultraWideEq = descriptors.firstOrNull { it.isUltraWide }?.minEquivalentZoom ?: 0.7f
+        val directTelePresetTarget = kotlin.math.abs(targetGlobal - 2.0f) < 0.08f ||
+            kotlin.math.abs(targetGlobal - 3.0f) < 0.08f
+        val directTelePresetStart = kotlin.math.abs(startGlobal - 2.0f) < 0.08f ||
+            kotlin.math.abs(startGlobal - 3.0f) < 0.08f
+        // Oppo reserves the 2-frame + 16-frame composite handoff for direct UW <-> 2x/3x
+        // preset transitions. A direct UW <-> 1x switch instead uses the user's hold duration.
+        val useOppoFrameBasedHandoff = latestState.settings.frameBasedLensHandoffEnabled && (
+            (currentDesc?.isUltraWide == true && directTelePresetTarget) ||
+                (currentDesc?.isUltraWide != true && directTelePresetStart &&
+                    targetGlobal <= ultraWideEq + 0.05f)
+            )
+        // Oppo's hold-time route is directional: direct Ultra-wide -> Main 1x only.
+        // Main 1x -> Ultra-wide remains on the normal zoom timeline with no extra hold.
+        val isDirectUltraWideMainOneX =
+            currentDesc?.isUltraWide == true &&
+                kotlin.math.abs(startGlobal - ultraWideEq) < 0.05f &&
+                kotlin.math.abs(targetGlobal - mainEq) < 0.05f
+        val handoffHoldDurationMs = if (isDirectUltraWideMainOneX) {
+            latestState.settings.lensSwitchHoldDurationMs.coerceIn(0, 300).toLong()
+        } else 0L
 
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
@@ -1339,7 +1414,9 @@ private fun CameraMainViewport(
                         timelineGen = gen,
                         animateAfterNonInstantReady = false,
                         continueTimelineOnInstant = true,
-                        isInteractiveDrag = false
+                        isInteractiveDrag = false,
+                        frameBasedHandoff = useOppoFrameBasedHandoff,
+                        holdBeforeInstantSwitchMs = handoffHoldDurationMs
                     )
                 }
             } else if (currentDesc != null) {
@@ -1391,16 +1468,18 @@ private fun CameraMainViewport(
                         timelineGen = gen,
                         animateAfterNonInstantReady = targetLocalFinal > targetStartLocal + 0.01f,
                         continueTimelineOnInstant = false,
-                        isInteractiveDrag = false
+                        isInteractiveDrag = false,
+                        frameBasedHandoff = useOppoFrameBasedHandoff,
+                        holdBeforeInstantSwitchMs = handoffHoldDurationMs
                     )
                 }
                 return
             }
         }
 
-        // Single authoritative 500 ms frame-synchronized timeline driven by Choreographer withFrameNanos!
+        // Single authoritative 400 ms frame-synchronized timeline driven by Choreographer withFrameNanos!
         // Pre-compute lens descriptors once before the loop so ZERO heap allocations happen per frame.
-        // - Zero 200 ms hold freeze and zero hard cut on UW -> 1x.
+        // - A configurable matched-FOV hold for direct UW <-> 1x; frame-blend presets use fresh frames.
         // - Zero premature switch to a paused cropped-1x UW frame on 1x -> UW.
         // - Zero intermediate pause at 1x on direct UW <-> 2x / 10x transitions.
         // - Zero wall-clock teleport if a cold Photo Camera2 IO request temporarily pauses the handoff.
@@ -1419,15 +1498,33 @@ private fun CameraMainViewport(
             var awaitingMainSettleForUw = false
             var mainSettleHoldStartNs = 0L
             var mainSettleDone = false
+            // Oppo sends Camera2 zoom requests at the active recording cadence (bounded to
+            // 24–60fps), while the logical curve itself remains frame-sampled and exactly 400ms.
+            val videoZoomDispatchIntervalNs = if (videoModeSnapshot) {
+                (1_000_000_000L / latestState.videoFrameRate.value.coerceAtLeast(1).toLong())
+                    .coerceIn(16_000_000L, 42_000_000L)
+            } else 0L
+            var lastCameraZoomDispatchFrameNs = 0L
             try {
                 while (unifiedZoomController.generation == gen) {
                     val frameTimeNs = withFrameNanos { it }
                     val inFlight = photoSwitchInFlightGeneration == gen || lensSwitchHoldGeneration == gen
                     if (inFlight) {
-                        // Pause curve progression cleanly while awaiting cold Photo Camera2 IO
-                        // (bounded by UnifiedZoomController.MAX_TIMELINE_HOLD_NS) so we never skip
-                        // forward or teleport past 1x!
-                        unifiedZoomController.holdTimeline(gen, frameTimeNs)
+                        // Hold the single zoom timeline during the user-configured Oppo delay
+                        // plus the bounded Camera2 request acceptance window.
+                        val cameraRequestSafetyHoldMs = if (videoModeSnapshot) {
+                            900L
+                        } else {
+                            UnifiedZoomController.MAX_TIMELINE_HOLD_NS / 1_000_000L
+                        }
+                        val holdLimitNs = (
+                            handoffHoldDurationMs + cameraRequestSafetyHoldMs
+                        ) * 1_000_000L
+                        unifiedZoomController.holdTimeline(
+                            gen,
+                            frameTimeNs,
+                            maxHoldDurationNs = holdLimitNs
+                        )
                         continue
                     } else if (awaitingMainSettleForUw) {
                         val timedOut = frameTimeNs - mainSettleHoldStartNs >= UnifiedZoomController.MAX_TIMELINE_HOLD_NS
@@ -1461,8 +1558,16 @@ private fun CameraMainViewport(
                     if (!sampled) break
 
                     val nextGlobal = zoomFrameScratch.logicalGlobalZoom
-                    zoomInputValue = nextGlobal
-                    instantLensPreviewView.updateHandoffZoomRatio(nextGlobal, uwEqSnapshot)
+                    val forceCameraZoomDispatch = zoomFrameScratch.requiresLensSwitch || zoomFrameScratch.finished
+                    val shouldDispatchCameraZoomFrame = !videoModeSnapshot ||
+                        lastCameraZoomDispatchFrameNs == 0L ||
+                        frameTimeNs - lastCameraZoomDispatchFrameNs >= videoZoomDispatchIntervalNs ||
+                        forceCameraZoomDispatch
+                    if (shouldDispatchCameraZoomFrame) {
+                        lastCameraZoomDispatchFrameNs = frameTimeNs
+                        zoomInputValue = nextGlobal
+                        instantLensPreviewView.updateHandoffZoomRatio(nextGlobal, uwEqSnapshot)
+                    }
 
                     if (zoomFrameScratch.requiresLensSwitch &&
                         activeSwitchRequestedForIdx != zoomFrameScratch.targetLensIndex
@@ -1528,7 +1633,9 @@ private fun CameraMainViewport(
                                 timelineGen = gen,
                                 animateAfterNonInstantReady = true,
                                 continueTimelineOnInstant = false,
-                                isInteractiveDrag = false
+                                isInteractiveDrag = false,
+                                frameBasedHandoff = useOppoFrameBasedHandoff,
+                                holdBeforeInstantSwitchMs = handoffHoldDurationMs
                             )
                             return@launch
                         }
@@ -1542,9 +1649,10 @@ private fun CameraMainViewport(
                             animateAfterNonInstantReady = false,
                             continueTimelineOnInstant = true,
                             isInteractiveDrag = false,
-                            // Symmetric continuous handoff in BOTH Photo and Video modes — zero
-                            // 200 ms hold freeze on UW -> 1x!
-                            holdBeforeInstantSwitchMs = 0L
+                            // Direct UW <-> Main 1x uses the configurable short hold;
+                            // eligible UW <-> 2x/3x preset moves use fresh-frame compositing.
+                            frameBasedHandoff = useOppoFrameBasedHandoff,
+                            holdBeforeInstantSwitchMs = handoffHoldDurationMs
                         )
                         if (pendingLensZoomTransition != null) {
                             return@launch
@@ -1571,7 +1679,7 @@ private fun CameraMainViewport(
                             cachedMainEq = mainEq,
                             cachedUwEq = uwEqSnapshot
                         )
-                    } else {
+                    } else if (shouldDispatchCameraZoomFrame) {
                         val targetLensDesc = descriptors.firstOrNull { it.index == zoomFrameScratch.targetLensIndex } ?: activeDesc
                         applyZoomFrame(
                             localZoom = zoomFrameScratch.targetLocalZoom,
@@ -1648,7 +1756,7 @@ private fun CameraMainViewport(
             val animMax = if (targetDesc.isLogicalMultiCam) {
                 maxOf(latestState.hardwareCaps.maxZoom, targetDesc.hardwareMaxLocalZoom)
             } else targetDesc.maxLocalZoom(mainEq)
-            // Switch directly at exact matched FOV during drag — NEVER launch a 500 ms animation!
+            // Switch directly at exact matched FOV during drag — NEVER launch a 400 ms animation!
             performLensHandoff(
                 index = targetDesc.index,
                 switchLocalZoom = localOnTarget,
@@ -1883,7 +1991,7 @@ private fun CameraMainViewport(
                                 }
                             )
                             // Video mode ALWAYS shows the GPU EIS+-stabilized yuvPreviewView directly
-                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 500 ms
+                            // (matching the recorded MP4 framing, crop, gyro stabilization, and 400 ms
                             // optical transition on both Main and Ultra-Wide lenses). Raw TextureViews
                             // are mounted only for instant Photo preview outside Portrait Video.
                             if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
@@ -1935,7 +2043,7 @@ private fun CameraMainViewport(
                     visible = lensHandoffSnapshotVisible,
                     modifier = Modifier.fillMaxSize(),
                     enter = EnterTransition.None,
-                    exit = fadeOut(tween(160))
+                    exit = fadeOut(tween(videoLensSwitchFadeDurationMs))
                 ) {
                     lensHandoffSnapshot?.let { frame ->
                         Image(

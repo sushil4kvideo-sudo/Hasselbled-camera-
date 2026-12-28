@@ -174,6 +174,22 @@ enum class QuickMenuSource {
     MODE_SELECTOR
 }
 
+object LensSwitchSettings {
+    const val DEFAULT_HOLD_DURATION_MS = 20
+    const val MIN_HOLD_DURATION_MS = 0
+    const val MAX_HOLD_DURATION_MS = 300
+    const val DEFAULT_OVERLAP_DURATION_MS = 300
+    const val MIN_OVERLAP_DURATION_MS = 100
+    const val MAX_OVERLAP_DURATION_MS = 1000
+
+    fun clampHoldDurationMs(value: Int): Int =
+        value.coerceIn(MIN_HOLD_DURATION_MS, MAX_HOLD_DURATION_MS)
+
+    fun clampOverlapDurationMs(value: Int): Int =
+        (((value.coerceIn(MIN_OVERLAP_DURATION_MS, MAX_OVERLAP_DURATION_MS) + 50) / 100) * 100)
+            .coerceIn(MIN_OVERLAP_DURATION_MS, MAX_OVERLAP_DURATION_MS)
+}
+
 data class CameraSettings(
     val watermarkEnabled: Boolean = false,
     val watermarkText: String = "Shot on Pro Camera",
@@ -195,6 +211,9 @@ data class CameraSettings(
     val hapticFeedback: Boolean = true,
     // Keep the alternate rear ultra-wide/main sensor streaming for instant Photo and Video handoff when hardware permits.
     val instantLensSwitchEnabled: Boolean = false,
+    val lensSwitchHoldDurationMs: Int = LensSwitchSettings.DEFAULT_HOLD_DURATION_MS,
+    val lensSwitchOverlapDurationMs: Int = LensSwitchSettings.DEFAULT_OVERLAP_DURATION_MS,
+    val frameBasedLensHandoffEnabled: Boolean = true,
     val uiScalePercent: Int = 100,
     // Pro Video LOG / 10-bit HEVC / BT.2020 settings
     val proVideoLogProfile: String = LogProfile.OFF.name,

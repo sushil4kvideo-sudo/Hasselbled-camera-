@@ -122,6 +122,8 @@ class CameraEngine(private val context: Context) {
     @Volatile private var lastAppliedZoomLensKey: String = ""
     /** True while UnifiedZoomController is driving a live transition so applyLiveControls never snaps back to stale state.zoomRatio. */
     @Volatile var isUnifiedZoomAnimating: Boolean = false
+    private val _instantLensSwitchFirstFrameSerial = MutableStateFlow(0L)
+    val instantLensSwitchFirstFrameSerial: StateFlow<Long> = _instantLensSwitchFirstFrameSerial.asStateFlow()
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
@@ -403,8 +405,9 @@ class CameraEngine(private val context: Context) {
     private fun setInstantNativePreviewSource(
         lens: DetectedLensInfo,
         awaitFreshFrame: Boolean = false,
-        frameBasedHandoff: Boolean = true,
-        skipWarmupIfPrewarmed: Boolean = true
+        frameBasedHandoff: Boolean = latestCameraUiState?.settings?.frameBasedLensHandoffEnabled ?: true,
+        skipWarmupIfPrewarmed: Boolean = true,
+        overlapDurationMs: Long = latestCameraUiState?.settings?.lensSwitchOverlapDurationMs?.toLong() ?: 300L
     ) {
         val isUltraWide = lens.lensType == LensType.ULTRA_WIDE
         val view = latestInstantLensPreviewView
@@ -420,7 +423,8 @@ class CameraEngine(private val context: Context) {
                     animate = true,
                     awaitFreshFrame = awaitFreshFrame,
                     frameBasedHandoff = frameBasedHandoff,
-                    skipWarmupIfPrewarmed = skipWarmupIfPrewarmed
+                    skipWarmupIfPrewarmed = skipWarmupIfPrewarmed,
+                    overlapDurationMs = overlapDurationMs
                 )
             }
             _instantNativePreviewIsUltraWide.value = isUltraWide
@@ -1233,8 +1237,9 @@ class CameraEngine(private val context: Context) {
             setInstantNativePreviewSource(
                 target,
                 awaitFreshFrame = !state.isVideoActive,
-                frameBasedHandoff = frameBasedPhotoHandoff,
-                skipWarmupIfPrewarmed = skipWarmupIfPrewarmed
+                frameBasedHandoff = frameBasedPhotoHandoff && state.settings.frameBasedLensHandoffEnabled,
+                skipWarmupIfPrewarmed = skipWarmupIfPrewarmed,
+                overlapDurationMs = state.settings.lensSwitchOverlapDurationMs.toLong()
             )
             activeLensRouteLabel = "Camera2-Instant (${target.physicalId ?: target.cameraId})"
             boundLensKey = "rear_${target.identityKey}"
@@ -1255,6 +1260,12 @@ class CameraEngine(private val context: Context) {
                     (target.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
                 val fromEq = previousEq * previousZoomRatio
                 val toEq = targetEq * zoom
+                // The UI can keep the outgoing processed preview above the new stream until
+                // this destination frame has completed the EIS+/GPU preview render.
+                yuvVideoPipeline.onFirstFrameAfterLensSwitch = {
+                    _instantLensSwitchFirstFrameSerial.value =
+                        _instantLensSwitchFirstFrameSerial.value + 1L
+                }
                 yuvVideoPipeline.switchToPrewarmedLens(
                     cameraId = target.cameraId,
                     physicalId = target.physicalId,
@@ -1291,13 +1302,13 @@ class CameraEngine(private val context: Context) {
 
         // Video mode swaps Camera2 YUV ingest + GPU EIS+ coordinator atomically right now so
         // ZERO frames are dropped during the off-main repeating-request zoom/EV update, and the
-        // 500 ms frame-based handoff anchors to the very first valid frame from the new sensor.
-        if (onComplete != null && state.isVideoActive) {
+        // 400 ms frame-based handoff anchors to the very first valid frame from the new sensor.
+        val videoSwitchCompletion = onComplete
+        if (videoSwitchCompletion != null && state.isVideoActive) {
             commitTargetLens()
             val submittedGen = ++instantSwitchZoomGeneration
             val targetKey = "rear_${target.identityKey}"
             dispatchCachedOrQueriedCaps()
-            runCatching { onComplete(true) }
             // Serialize the initial repeating-request sync through the SAME nativeZoomHandler
             // as continuous animation frames so two threads can NEVER submit out-of-order
             // Camera2 setRepeatingRequest calls during a lens handoff.
@@ -1325,15 +1336,22 @@ class CameraEngine(private val context: Context) {
                         )
                     }.getOrDefault(false)
                 }
-                if (!requestAccepted && activeNativeRearLens?.identityKey == target.identityKey) {
+                val stillTargetIsActive = activeNativeRearLens?.identityKey == target.identityKey
+                if (!requestAccepted && stillTargetIsActive) {
                     restorePreviousLens()
                     Log.w(lensTag, "Instant Video repeating request rejected; rolled back to ${previousLens.identityKey}")
-                } else if (activeNativeRearLens?.identityKey == target.identityKey) {
+                } else if (requestAccepted && stillTargetIsActive) {
                     // Keep the now-inactive sensor pre-aimed at 1.0x equivalence for rapid switching.
                     specialCapture.syncInactiveLensForHandoff(
                         targetGlobalZoom = mainEq,
                         mainEquivalent = mainEq
                     )
+                }
+                val handoffAccepted = requestAccepted && stillTargetIsActive
+                // completeInstantSwitch mutates Compose-backed state, so return to Main after
+                // Camera2 has accepted (or rejected) the destination repeating request.
+                scope.launch(Dispatchers.Main.immediate) {
+                    runCatching { videoSwitchCompletion(handoffAccepted) }
                 }
             }
             return true

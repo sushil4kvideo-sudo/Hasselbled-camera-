@@ -629,14 +629,14 @@ internal class SeamlessTransitionState(
 )
 
 /**
- * OPPO-style 500 ms frame-based optical handoff interpolator shared by both the live preview
+ * OPPO-style 400 ms frame-based optical handoff interpolator shared by both the live preview
  * and the encoded MP4 shader pipeline so 0.7x <-> 1x feels like a single continuous zoom lens.
  *
  * Stages:
  * 1. [TransitionStage.AWAITING_FIRST_FRAME]: holds matched gain/WB/scale at t = 0 until the
  *    first valid frame from the incoming physical sensor arrives (with a bounded safety timeout
  *    so a stalled sensor never freezes the preview).
- * 2. [TransitionStage.SETTLING]: advances strictly monotonically over [durationMs] (500 ms)
+ * 2. [TransitionStage.SETTLING]: advances strictly monotonically over [durationMs] (400 ms)
  *    using actual sensor frame timestamps when available, falling back to monotonic `nowNs`.
  * 3. [TransitionStage.IDLE]: restores exact unity uniforms (1.0f).
  *
@@ -685,7 +685,7 @@ internal class SeamlessLensTransitionEngine(
 
     /**
      * Anchors the transition timeline to the exact first valid frame delivered by the incoming
-     * physical sensor so pipeline latency never eats into the 500 ms curve.
+     * physical sensor so pipeline latency never eats into the shared 400 ms curve.
      */
     fun onIncomingFramePresented(
         frameTimestampNs: Long,
@@ -738,7 +738,7 @@ internal class SeamlessLensTransitionEngine(
             stage = TransitionStage.IDLE
             return writeIdentity(outState)
         }
-        // Smooth flagship ease-out cubic curve matching PathInterpolator(0.22, 0, 0, 1).
+        // Same Oppo cubic zoom curve used by the preview and unified zoom timeline.
         val eased = easeOutFlagship(linearT)
         return writeAtEased(outState, eased)
     }
@@ -775,8 +775,8 @@ internal class SeamlessLensTransitionEngine(
         /** Maximum time to hold the outgoing frame waiting for the incoming sensor's first valid frame. */
         const val MAX_FRAME_HOLD_NS: Long = 160_000_000L
 
-        /** Exact monotonic ease-out curve matching cubic-bezier(0.22, 0.0, 0.0, 1.0). */
-        fun easeOutFlagship(t: Float): Float = evaluateZoomBezier(t)
+        /** Exact monotonic Oppo cubic zoom easing shared by all camera modes. */
+        fun easeOutFlagship(t: Float): Float = evaluateOppoZoomTransitionProgress(t)
     }
 }
 
