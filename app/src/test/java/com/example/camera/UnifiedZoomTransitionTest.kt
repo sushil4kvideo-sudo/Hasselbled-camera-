@@ -528,7 +528,7 @@ class UnifiedZoomTransitionTest {
                 "Excessive single-frame jump in $fromZ -> $toZ (maxLogStep=${controller.lastMaxLogStep})",
                 controller.lastMaxLogStep < 0.25f
             )
-            assertTrue("Expected ~30-32 frames at 60 FPS, got ${controller.lastFrameCount}", controller.lastFrameCount in 28..35)
+            assertTrue("Expected ~24-26 frames for the shared 400ms transition at 60 FPS, got ${controller.lastFrameCount}", controller.lastFrameCount in 23..27)
         }
     }
 
