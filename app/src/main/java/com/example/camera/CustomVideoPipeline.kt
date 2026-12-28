@@ -805,7 +805,7 @@ class CustomVideoPipeline(private val context: Context) {
     // Lightweight switch-window frame-pacing diagnostics (no quality/FPS side effects)
     @Volatile private var switchCommitWallNs: Long = 0L
     @Volatile private var awaitingFirstPostSwitchFrame: Boolean = false
-    /** Optional UI acknowledgement; fired only after the destination YUV frame reached the preview/encoder EGL output. */
+    /** Optional UI acknowledgement; fired after two fresh destination frames have reached the preview/encoder EGL output. */
     @Volatile var onFirstFrameAfterLensSwitch: (() -> Unit)? = null
     @Volatile private var lastSwitchFirstFrameGapMs: Float = 0f
     @Volatile private var lastSwitchPeakGpuMs: Float = 0f
@@ -3570,13 +3570,15 @@ class CustomVideoPipeline(private val context: Context) {
                 lastSwitchFirstFrameGapMs = gapNs / 1_000_000f
                 lastSwitchPeakGpuMs = gpuNs / 1_000_000f
 
-                // Notify the viewfinder only after a fresh destination-lens frame has completed
-                // the same EIS+/GPU rendering path used by the live preview and recording.
-                val firstFrameCallback = onFirstFrameAfterLensSwitch
-                onFirstFrameAfterLensSwitch = null
-                runCatching { firstFrameCallback?.invoke() }
-                    .onFailure { Log.w(tag, "First lens-switch frame callback failed: ${it.message}") }
             } else if (switchWindowFramesRemaining > 0) {
+                // The first post-switch frame is the anchor; keep the outgoing Video snapshot
+                // until one additional fresh frame has also rendered (Oppo's 2-frame warm-up).
+                if (switchWindowFramesRemaining == 15) {
+                    val frameHandoffReady = onFirstFrameAfterLensSwitch
+                    onFirstFrameAfterLensSwitch = null
+                    runCatching { frameHandoffReady?.invoke() }
+                        .onFailure { Log.w(tag, "Lens frame-handoff callback failed: ${it.message}") }
+                }
                 val gpuMs = gpuNs / 1_000_000f
                 if (gpuMs > lastSwitchPeakGpuMs) lastSwitchPeakGpuMs = gpuMs
                 switchWindowFramesRemaining--
