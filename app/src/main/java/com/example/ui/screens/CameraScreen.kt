@@ -1427,9 +1427,9 @@ private fun CameraMainViewport(
             }
         }
 
-        // Single authoritative 500 ms frame-synchronized timeline driven by Choreographer withFrameNanos!
+        // Single authoritative 400 ms frame-synchronized timeline driven by Choreographer withFrameNanos!
         // Pre-compute lens descriptors once before the loop so ZERO heap allocations happen per frame.
-        // - Zero 200 ms hold freeze and zero hard cut on UW -> 1x.
+        // - A configurable matched-FOV hold for direct UW <-> 1x; frame-blend presets use fresh frames.
         // - Zero premature switch to a paused cropped-1x UW frame on 1x -> UW.
         // - Zero intermediate pause at 1x on direct UW <-> 2x / 10x transitions.
         // - Zero wall-clock teleport if a cold Photo Camera2 IO request temporarily pauses the handoff.
