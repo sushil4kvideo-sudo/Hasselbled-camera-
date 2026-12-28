@@ -225,6 +225,37 @@ class InstantSwitchOptimizationTest {
     }
 
     @Test
+    fun videoInstantHandoff_waitsForCamera2AcceptanceAndFirstProcessedTargetFrame() {
+        val engine = readCameraSource("CameraEngine.kt")
+        val pipeline = readCameraSource("CustomVideoPipeline.kt")
+        val screen = readScreenSource("CameraScreen.kt")
+
+        val videoBranchStart = engine.indexOf("if (onComplete != null && state.isVideoActive)")
+        val photoBranchStart = engine.indexOf("// Photo preview fast-path", videoBranchStart)
+        assertTrue("Native Video instant-switch branch must exist", videoBranchStart >= 0)
+        assertTrue("Video branch must end before the Photo fast-path", photoBranchStart > videoBranchStart)
+        val videoBranch = engine.substring(videoBranchStart, photoBranchStart)
+        val requestAccepted = videoBranch.indexOf("val requestAccepted =")
+        val completion = videoBranch.indexOf("onComplete(handoffAccepted)")
+        assertTrue("Camera2 repeating request must be evaluated before completing the switch", requestAccepted >= 0 && completion > requestAccepted)
+        assertFalse("Do not tell Compose the Video switch succeeded before Camera2 accepts it", videoBranch.contains("onComplete(true)"))
+        assertTrue("Compose completion must be dispatched back to Main", videoBranch.contains("scope.launch(Dispatchers.Main.immediate)"))
+
+        val renderStart = pipeline.indexOf("private fun renderAndEncodeFrame(")
+        val firstFrameSignal = pipeline.indexOf("val firstFrameCallback = onFirstFrameAfterLensSwitch", renderStart)
+        val previewSwap = pipeline.lastIndexOf("eglSwapBuffers(previewEglSurface)", firstFrameSignal)
+        assertTrue("YUV pipeline must publish a first-frame callback", firstFrameSignal > renderStart)
+        assertTrue("The callback must run only after the destination frame was rendered to preview", previewSwap > renderStart && firstFrameSignal > previewSwap)
+
+        assertTrue("CameraEngine must expose the rendered frame serial to the UI", engine.contains("instantLensSwitchFirstFrameSerial: StateFlow<Long>"))
+        assertTrue("CameraEngine must bind the serial to the processed YUV first-frame callback", engine.contains("yuvVideoPipeline.onFirstFrameAfterLensSwitch ="))
+        assertTrue("Video preview must retain the outgoing image until the new processed frame arrives", screen.contains("videoLensSwitchAwaitingFirstFrame"))
+        assertTrue("Video preview release must be driven by a newer rendered-frame serial", screen.contains("instantLensSwitchFirstFrameSerial > videoLensSwitchFrameBaseline"))
+        assertTrue("Only Oppo's eligible frame-based presets should use the Video snapshot blend", screen.contains("frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled"))
+        assertTrue("Video's in-flight Camera2 request must hold the same zoom generation", screen.contains("cameraRequestSafetyHoldMs = if (videoModeSnapshot)"))
+    }
+
+    @Test
     fun sourceWiring_confirmsInstantSwitchEisAndTimingFixes() {
         val capture = readCameraSource("Camera2SpecialCapture.kt")
         val pipeline = readCameraSource("CustomVideoPipeline.kt")
