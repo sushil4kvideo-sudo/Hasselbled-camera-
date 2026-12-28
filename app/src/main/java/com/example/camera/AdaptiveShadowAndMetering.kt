@@ -706,11 +706,13 @@ data class AdaptiveShadowToneParams(
                 targetLuma = (targetLuma - compressed * 0.16f).coerceIn(0f, 1f)
             }
 
-            // Preserve chroma ratios strictly (exact same color science & saturation).
+            // Preserve chroma ratios strictly (exact same color science & saturation) and avoid
+            // destructive per-channel clipping when lifted bright reds/oranges approach 1.0.
             val ratio = (targetLuma / luma).coerceIn(0.4f, 3.2f)
-            var outR = (cr * ratio).coerceIn(0f, 1f)
-            var outG = (cg * ratio).coerceIn(0f, 1f)
-            var outB = (cb * ratio).coerceIn(0f, 1f)
+            val compressed = ColorScience.softGamutCompressRgb(cr * ratio, cg * ratio, cb * ratio)
+            var outR = compressed[0]
+            var outG = compressed[1]
+            var outB = compressed[2]
 
             // Subtle desaturation ONLY in deeply lifted high-ISO noise floor to kill color speckles.
             if (params.noiseGuard > 0.15f && params.shadowRecovery > 0.05f && luma < 0.14f) {

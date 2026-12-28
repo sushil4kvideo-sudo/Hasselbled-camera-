@@ -13,6 +13,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.AudioManager
 import android.media.MediaActionSound
@@ -28,6 +29,7 @@ import android.provider.MediaStore
 import java.util.concurrent.ConcurrentHashMap
 import android.util.Log
 import android.util.Range
+import android.util.Rational
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
@@ -3864,6 +3866,10 @@ class CameraEngine(private val context: Context) {
                         CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
                     )
                     builder.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+                        resolveManualColorTransform()
+                    )
+                    builder.setCaptureRequestOption(
                         CaptureRequest.COLOR_CORRECTION_GAINS,
                         kelvinToRggbGains(state.wbKelvin)
                     )
@@ -3907,6 +3913,10 @@ class CameraEngine(private val context: Context) {
                     builder.setCaptureRequestOption(
                         CaptureRequest.COLOR_CORRECTION_MODE,
                         CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
+                    )
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+                        resolveManualColorTransform()
                     )
                     builder.setCaptureRequestOption(
                         CaptureRequest.COLOR_CORRECTION_GAINS,
@@ -6327,25 +6337,18 @@ class CameraEngine(private val context: Context) {
         )
     }
 
-    private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
-        val temp = kelvin.coerceIn(1800, 10000) / 100.0
-        val red = if (temp <= 66.0) 255.0 else 329.698727446 * (temp - 60.0).pow(-0.1332047592)
-        val green = if (temp <= 66.0) 99.4708025861 * ln(temp) - 161.1195681661
-        else 288.1221695283 * (temp - 60.0).pow(-0.0755148492)
-        val blue = when {
-            temp >= 66.0 -> 255.0
-            temp <= 19.0 -> 0.0
-            else -> 138.5177312231 * ln(temp - 10.0) - 305.0447927307
-        }
-        val rNorm = (red.coerceIn(1.0, 255.0) / 255.0).toFloat()
-        val gNorm = (green.coerceIn(1.0, 255.0) / 255.0).toFloat()
-        val bNorm = (blue.coerceIn(1.0, 255.0) / 255.0).toFloat()
-        return RggbChannelVector(
-            (gNorm / rNorm).coerceIn(0.6f, 3.2f),
-            1.0f,
-            1.0f,
-            (gNorm / bNorm).coerceIn(0.6f, 3.2f)
+    private fun resolveManualColorTransform(): ColorSpaceTransform {
+        specialCapture.activeLensColorTransform()?.let { return it }
+        val one = Rational(1, 1)
+        val zero = Rational(0, 1)
+        return ColorSpaceTransform(
+            arrayOf(one, zero, zero, zero, one, zero, zero, zero, one)
         )
+    }
+
+    private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
+        val g = ColorScience.kelvinToLinearRggbGains(kelvin)
+        return RggbChannelVector(g[0], g[1], g[2], g[3])
     }
 
     private suspend fun getCameraProvider(context: Context): ProcessCameraProvider =

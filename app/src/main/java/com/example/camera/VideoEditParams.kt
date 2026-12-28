@@ -222,11 +222,11 @@ data class VideoEditParams(
         ): Pair<Float, Float> {
             val nr = noiseReduction.coerceIn(0f, 1f)
             if (nr <= EPSILON || neighborLuma.isEmpty()) return centerU to centerV
-            val sigmaL = 0.022f + nr * 0.095f
-            val sigmaC = 0.024f + nr * 0.11f
+            val sigmaL = 0.020f + nr * 0.085f
+            val sigmaC = 0.018f + nr * 0.075f
             val negInv2L = -0.5f / (sigmaL * sigmaL)
             val negInv2C = -0.5f / (sigmaC * sigmaC)
-            val strength = (nr * 0.90f).coerceIn(0f, 0.90f)
+            val strength = (nr * 0.88f).coerceIn(0f, 0.88f)
             var sumU = centerU
             var sumV = centerV
             var wSum = 1f
@@ -304,13 +304,11 @@ data class VideoEditParams(
                         val detailBoost = rawDetail * hiMask * pull * 2.0f
                         targetLuma = (targetLuma - broadDim + detailBoost).coerceIn(0.08f, 1f)
                     }
-                    // Preserve highlight chroma smoothly so skies/sunsets stay rich instead of grey.
+                    // Preserve exact highlight chromaticity without artificial saturation inflation.
                     val lumScaled = setLumaPreservingChroma(cr, cg, cb, targetLuma)
-                    val ratioProtect = mix(1f, 1.12f, hiMask * pull * 0.65f)
-                    val outL = luma(lumScaled[0], lumScaled[1], lumScaled[2])
-                    cr = (outL + (lumScaled[0] - outL) * ratioProtect).coerceAtLeast(0f)
-                    cg = (outL + (lumScaled[1] - outL) * ratioProtect).coerceAtLeast(0f)
-                    cb = (outL + (lumScaled[2] - outL) * ratioProtect).coerceAtLeast(0f)
+                    cr = lumScaled[0].coerceAtLeast(0f)
+                    cg = lumScaled[1].coerceAtLeast(0f)
+                    cb = lumScaled[2].coerceAtLeast(0f)
                 } else {
                     val lumScaled = setLumaPreservingChroma(cr, cg, cb, targetLuma)
                     cr = lumScaled[0]
@@ -393,11 +391,7 @@ data class VideoEditParams(
             cg = finalLuma + (cg - finalLuma) * saturationScale
             cb = finalLuma + (cb - finalLuma) * saturationScale
 
-            return floatArrayOf(
-                cr.coerceIn(0f, 1f),
-                cg.coerceIn(0f, 1f),
-                cb.coerceIn(0f, 1f)
-            )
+            return ColorScience.softGamutCompressRgb(cr, cg, cb)
         }
 
         private fun luma(r: Float, g: Float, b: Float): Float =

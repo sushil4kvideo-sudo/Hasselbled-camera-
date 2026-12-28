@@ -809,6 +809,13 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
                 return mix(lo, hi, step(vec3(0.081), c));
             }
 
+            vec3 linearToRec709(vec3 c) {
+                vec3 x = max(c, vec3(0.0));
+                vec3 lo = x * 4.5;
+                vec3 hi = 1.099 * pow(x, vec3(0.45)) - 0.099;
+                return clamp(mix(lo, hi, step(vec3(0.018), x)), 0.0, 1.0);
+            }
+
             vec3 linearRec709ToBt2020(vec3 c) {
                 return vec3(
                     0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
@@ -830,10 +837,14 @@ class GlLutPreviewView(context: Context) : TextureView(context), TextureView.Sur
             }
 
             vec3 applyLogCurve(vec3 rec709Rgb, int logMode, float useBt2020) {
-                if (logMode == 0) return rec709Rgb;
+                // Critical colour-management fix: NEVER label raw Rec.709 primaries as BT.2020.
+                if (logMode == 0 && useBt2020 <= 0.5) return rec709Rgb;
                 vec3 lin = rec709ToLinear(clamp(rec709Rgb, 0.0, 1.0));
                 if (useBt2020 > 0.5) {
                     lin = max(linearRec709ToBt2020(lin), vec3(0.0));
+                }
+                if (logMode == 0) {
+                    return linearToRec709(lin);
                 }
                 if (logMode == 1) {
                     return encodeOLog(lin);

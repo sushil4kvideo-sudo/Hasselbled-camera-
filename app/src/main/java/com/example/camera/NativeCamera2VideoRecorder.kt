@@ -1122,6 +1122,11 @@ class NativeCamera2VideoRecorder(private val context: Context) {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, outputFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && operatingRateFps != null) {
                     setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRateFps)
                 }
@@ -1137,6 +1142,11 @@ class NativeCamera2VideoRecorder(private val context: Context) {
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, outputFps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
                 }
                 mc.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
@@ -1200,7 +1210,11 @@ class NativeCamera2VideoRecorder(private val context: Context) {
                                 videoTrackIndex = mx.addTrack(fmt)
                                 mx.start()
                                 muxerStarted = true
-                                Log.i(tag, "MediaMuxer started: track=$videoTrackIndex outFps=$outputFps slowMo=$isSlowMo")
+                                Log.i(
+                                    tag,
+                                    "[COLOR_SCIENCE] NativeCamera2 MediaMuxer started: track=$videoTrackIndex " +
+                                        "outFps=$outputFps slowMo=$isSlowMo fmt=$fmt"
+                                )
                             }
                         }
                     }

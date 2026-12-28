@@ -13,6 +13,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -25,6 +26,7 @@ import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
+import android.util.Rational
 import android.util.Size
 import android.view.Surface
 import com.example.data.FlashMode
@@ -860,12 +862,22 @@ class Camera2SpecialCapture(private val context: Context) {
         }
     }
 
+    @Volatile private var lastPrimaryColorTransform: ColorSpaceTransform? = null
+    @Volatile private var lastStandbyColorTransform: ColorSpaceTransform? = null
+
     internal fun activeLensWbGains(): Triple<Float, Float, Float> = synchronized(sessionLock) {
         val ring = when (activeYuvInputIdentity) {
             yuvStandbyLens?.identityKey -> standbyTimingRing
             else -> primaryTimingRing
         }
         Triple(ring.lastWbRed, ring.lastWbGreen, ring.lastWbBlue)
+    }
+
+    internal fun activeLensColorTransform(): ColorSpaceTransform? = synchronized(sessionLock) {
+        when (activeYuvInputIdentity) {
+            yuvStandbyLens?.identityKey -> lastStandbyColorTransform ?: lastPrimaryColorTransform
+            else -> lastPrimaryColorTransform ?: lastStandbyColorTransform
+        }
     }
 
     internal fun timingRingForLens(lensKey: String?): PerLensTimingRing? {
@@ -948,8 +960,33 @@ class Camera2SpecialCapture(private val context: Context) {
             val wbR = wbGains?.red ?: 0f
             val wbG = wbGains?.let { (it.greenEven + it.greenOdd) * 0.5f } ?: 0f
             val wbB = wbGains?.blue ?: 0f
+            val ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
             val isStandbyLens = synchronized(sessionLock) {
                 yuvStandbyLens?.identityKey == lens.identityKey
+            }
+            if (ccm != null) {
+                if (isStandbyLens) {
+                    lastStandbyColorTransform = ccm
+                } else {
+                    lastPrimaryColorTransform = ccm
+                }
+            }
+            sensorFrames++
+            if (sensorFrames == 1L || sensorFrames % 120L == 0L) {
+                val awbState = result.get(CaptureResult.CONTROL_AWB_STATE) ?: -1
+                val ccModeActual = result.get(CaptureResult.COLOR_CORRECTION_MODE) ?: -1
+                val tmModeActual = result.get(CaptureResult.TONEMAP_MODE) ?: -1
+                val diagStr = ccm?.let { t ->
+                    "diag=(${"%.2f".format(Locale.US, t.getElement(0, 0).toFloat())}," +
+                        "${"%.2f".format(Locale.US, t.getElement(1, 1).toFloat())}," +
+                        "${"%.2f".format(Locale.US, t.getElement(2, 2).toFloat())})"
+                } ?: "null"
+                Log.i(
+                    yuvTag,
+                    "[COLOR_SCIENCE] lens=${lens.identityKey} frame=$sensorFrames awbState=$awbState " +
+                        "wb=(${"%.3f".format(Locale.US, wbR)},${"%.3f".format(Locale.US, wbG)},${"%.3f".format(Locale.US, wbB)}) " +
+                        "ccm=$diagStr ccMode=$ccModeActual tonemap=$tmModeActual"
+                )
             }
             val renderedZoom = extractRenderedZoomRatio(lens, result)
             if (renderedZoom > 0f) {

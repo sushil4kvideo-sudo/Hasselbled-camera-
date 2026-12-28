@@ -2186,12 +2186,13 @@ class CustomVideoPipeline(private val context: Context) {
                         DataSpace.STANDARD_BT601_625,
                         DataSpace.STANDARD_BT601_625_UNADJUSTED,
                         DataSpace.STANDARD_BT601_525,
-                        DataSpace.STANDARD_BT601_525_UNADJUSTED -> 1
-                        else -> 0
+                        DataSpace.STANDARD_BT601_525_UNADJUSTED -> ColorScience.MATRIX_BT601
+                        DataSpace.STANDARD_BT2020 -> ColorScience.MATRIX_BT2020
+                        else -> ColorScience.MATRIX_BT709
                     }
                     frameColorRangeLimited = when (rng) {
-                        DataSpace.RANGE_LIMITED -> 1
-                        else -> 0
+                        DataSpace.RANGE_LIMITED -> ColorScience.RANGE_LIMITED
+                        else -> ColorScience.RANGE_FULL
                     }
                 }
             }
@@ -2268,27 +2269,30 @@ class CustomVideoPipeline(private val context: Context) {
                 val ds = runCatching { image.dataSpace }.getOrDefault(DataSpace.DATASPACE_UNKNOWN)
                 val std = DataSpace.getStandard(ds)
                 val rng = DataSpace.getRange(ds)
+                val trf = DataSpace.getTransfer(ds)
                 frameColorMatrixMode = when (std) {
                     DataSpace.STANDARD_BT601_625,
                     DataSpace.STANDARD_BT601_625_UNADJUSTED,
                     DataSpace.STANDARD_BT601_525,
-                    DataSpace.STANDARD_BT601_525_UNADJUSTED -> 1
-                    DataSpace.STANDARD_BT709 -> 0
-                    else -> 0
+                    DataSpace.STANDARD_BT601_525_UNADJUSTED -> ColorScience.MATRIX_BT601
+                    DataSpace.STANDARD_BT2020 -> ColorScience.MATRIX_BT2020
+                    DataSpace.STANDARD_BT709 -> ColorScience.MATRIX_BT709
+                    else -> ColorScience.MATRIX_BT709
                 }
                 frameColorRangeLimited = when (rng) {
-                    DataSpace.RANGE_LIMITED -> 1
-                    DataSpace.RANGE_FULL -> 0
-                    else -> 0
+                    DataSpace.RANGE_LIMITED -> ColorScience.RANGE_LIMITED
+                    DataSpace.RANGE_FULL -> ColorScience.RANGE_FULL
+                    else -> ColorScience.RANGE_FULL
                 }
-                val dsKey = "${evenCrop.width}x${evenCrop.height}:$frameColorMatrixMode:$frameColorRangeLimited:$ds"
+                val dsKey = "${evenCrop.width}x${evenCrop.height}:$frameColorMatrixMode:$frameColorRangeLimited:$trf:$ds"
                 if (dsKey != lastLoggedDataSpaceKey) {
                     lastLoggedDataSpaceKey = dsKey
                     Log.i(
                         tag,
-                        "[YUV_COLOR] size=${evenCrop.width}x${evenCrop.height} dataSpace=$ds " +
-                            "matrix=${if (frameColorMatrixMode == 0) "BT.709" else "BT.601"} " +
-                            "range=${if (frameColorRangeLimited == 1) "LIMITED" else "FULL"}"
+                        "[COLOR_SCIENCE] [YUV_COLOR] size=${evenCrop.width}x${evenCrop.height} dataSpace=$ds " +
+                            "matrix=${ColorScience.matrixLabel(frameColorMatrixMode)} " +
+                            "range=${if (frameColorRangeLimited == ColorScience.RANGE_LIMITED) "LIMITED" else "FULL"} " +
+                            "transfer=$trf"
                     )
                 }
             }
@@ -3629,8 +3633,8 @@ class CustomVideoPipeline(private val context: Context) {
                     YuvPipelineStage.FIRST_YUV_PROCESSED_GPU,
                     "input=${frame.width}x${frame.height} enc=${encoderWidth}x${encoderHeight} " +
                         "nativeMatch=$nativeMatch path=${frame.uvLayout.label}/${if (useFusedSinglePass) "1pass" else "2pass"} " +
-                        "matrix=${if (frame.colorMatrixMode == 0) "BT.709" else "BT.601"} " +
-                        "range=${if (frame.colorRangeLimited == 1) "LIMITED" else "FULL"} " +
+                        "matrix=${ColorScience.matrixLabel(frame.colorMatrixMode)} " +
+                        "range=${if (frame.colorRangeLimited == ColorScience.RANGE_LIMITED) "LIMITED" else "FULL"} " +
                         "glErr=${gpuErrorCount.get()} ptsMs=${relativePtsNs / 1_000_000L}"
                 )
             }
@@ -4919,7 +4923,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uFrameSize;
             varying vec2 vYuvCoord;
             varying vec2 vScreenCoord;
-        """ + GLSL_EIS_ROW_MESH_FUNCTION + """
+        """ + GLSL_EIS_ROW_MESH_FUNCTION + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + """
 
             vec3 sampleYuvRaw(vec2 uv) {
                 float y = texture2D(uYTex, uv).r;
@@ -4955,20 +4959,25 @@ class CustomVideoPipeline(private val context: Context) {
                     rgb.r = y + 1.5748 * v;
                     rgb.g = y - 0.187324 * u - 0.468124 * v;
                     rgb.b = y + 1.8556 * u;
+                } else if (uColorMatrixMode == 2) {
+                    // BT.2020 NCL (matches COLOR_STANDARD_BT2020)
+                    rgb.r = y + 1.4746 * v;
+                    rgb.g = y - 0.164553 * u - 0.571353 * v;
+                    rgb.b = y + 1.8814 * u;
                 } else {
                     // BT.601
                     rgb.r = y + 1.402 * v;
                     rgb.g = y - 0.344136 * u - 0.714136 * v;
                     rgb.b = y + 1.772 * u;
                 }
-                return clamp(rgb, 0.0, 1.0);
+                return softGamutCompressRgb(rgb, uColorMatrixMode);
             }
 
             void main() {
                 vec2 sampleCoord = applyEisRowMesh(vYuvCoord);
 
                 vec3 rgb = yuvToRgb(sampleYuvRaw(sampleCoord));
-                gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+                gl_FragColor = vec4(rgb, 1.0);
             }
         """
 
@@ -5102,9 +5111,7 @@ class CustomVideoPipeline(private val context: Context) {
                             targetLuma = clamp(targetLuma - broadDim + detailBoost, 0.08, 1.0);
                         }
                         vec3 lumScaled = setVideoEditLumaPreservingChroma(color, targetLuma);
-                        float ratioProtect = mix(1.0, 1.12, hiMask * pull * 0.65);
-                        float outL = videoEditLuma(lumScaled);
-                        color = max(vec3(outL) + (lumScaled - vec3(outL)) * ratioProtect, vec3(0.0));
+                        color = max(lumScaled, vec3(0.0));
                     } else {
                         color = setVideoEditLumaPreservingChroma(color, targetLuma);
                     }
@@ -5171,7 +5178,7 @@ class CustomVideoPipeline(private val context: Context) {
                 float finalLuma = videoEditLuma(c);
                 c = mix(vec3(finalLuma), c, 1.0 + uEditSaturation * 0.85);
 
-                return clamp(c, 0.0, 1.0);
+                return softGamutCompressRgb(c, 0);
             }
         """
 
@@ -5220,7 +5227,7 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 float ratio = clamp(targetLuma / luma, 0.4, 3.2);
-                vec3 outRgb = clamp(rgb * ratio, 0.0, 1.0);
+                vec3 outRgb = softGamutCompressRgb(rgb * ratio, 0);
 
                 // Subtle noise-aware chroma suppression strictly in deeply lifted high-ISO shadows.
                 if (uAutoShadowNoiseGuard > 0.15 && uAutoShadowRecovery > 0.05 && luma < 0.14) {
@@ -5259,7 +5266,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uTransitionGain;
             uniform vec3 uTransitionRgbGain;
             varying vec2 vYuvCoord;
-        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
+        """ + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -5306,12 +5313,16 @@ class CustomVideoPipeline(private val context: Context) {
                     rgb.r = y + 1.5748 * v;
                     rgb.g = y - 0.187324 * u - 0.468124 * v;
                     rgb.b = y + 1.8556 * u;
+                } else if (uColorMatrixMode == 2) {
+                    rgb.r = y + 1.4746 * v;
+                    rgb.g = y - 0.164553 * u - 0.571353 * v;
+                    rgb.b = y + 1.8814 * u;
                 } else {
                     rgb.r = y + 1.402 * v;
                     rgb.g = y - 0.344136 * u - 0.714136 * v;
                     rgb.b = y + 1.772 * u;
                 }
-                return clamp(rgb, 0.0, 1.0);
+                return softGamutCompressRgb(rgb, uColorMatrixMode);
             }
 
             void main() {
@@ -5370,16 +5381,16 @@ class CustomVideoPipeline(private val context: Context) {
                         float wSum = 1.0 + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
                         rawYuv.x = mix(cY, ySum / wSum, nrStrength);
 
-                        // Joint-bilateral chroma denoising across a wider radius removes
-                        // red/green/purple blotches without bleeding color across edges.
+                        // Tighter joint-bilateral chroma denoising preserves neighbouring red/orange/yellow
+                        // shade boundaries while still suppressing colour blotches on uniform surfaces.
                         vec2 cUv = rawYuv.yz;
-                        vec2 chStep = yTexel * (2.2 + nr * 2.8);
+                        vec2 chStep = yTexel * (1.6 + nr * 2.0);
                         vec2 chDiag = chStep * 0.85;
-                        float sigCL = (0.022 + nr * 0.095) * rangeScale;
-                        float sigCC = (0.024 + nr * 0.11) * rangeScale;
+                        float sigCL = (0.020 + nr * 0.085) * rangeScale;
+                        float sigCC = (0.018 + nr * 0.075) * rangeScale;
                         float negInv2CL = -0.5 / max(sigCL * sigCL, 0.00001);
                         float negInv2CC = -0.5 / max(sigCC * sigCC, 0.00001);
-                        float chStrength = clamp(nr * 0.90, 0.0, 0.90);
+                        float chStrength = clamp(nr * 0.88, 0.0, 0.88);
 
                         vec3 s0 = sampleYuvRawF(clamp(sampleCoord + vec2(chStep.x, 0.0), uvMin, uvMax));
                         vec3 s1 = sampleYuvRawF(clamp(sampleCoord - vec2(chStep.x, 0.0), uvMin, uvMax));
@@ -5453,7 +5464,7 @@ class CustomVideoPipeline(private val context: Context) {
                     workRgb = applyVideoEdit(workRgb, sharedLocalLuma);
                 }
                 if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
-                    workRgb = clamp(workRgb * uTransitionRgbGain * uTransitionGain, 0.0, 1.0);
+                    workRgb = applyLinearRgbGainCs(workRgb, uTransitionRgbGain, uTransitionGain);
                 }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
@@ -5526,7 +5537,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uEisRot;
             uniform vec2 uFrameSize;
             varying vec2 vTexCoord;
-        """ + GLSL_EIS_ROW_MESH_FUNCTION + """
+        """ + GLSL_EIS_ROW_MESH_FUNCTION + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + """
 
             vec2 fboUvToMaskUv(vec2 fboUv, int rotDeg, float mirrorX) {
                 vec2 sensorTopDown = vec2(fboUv.x, 1.0 - fboUv.y);
@@ -5568,8 +5579,13 @@ class CustomVideoPipeline(private val context: Context) {
                 vec3 s1 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2( d.x, -d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
                 vec3 s2 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2(-d.x,  d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
                 vec3 s3 = clamp(texture2D(uSceneTex, clamp(vTexCoord + vec2( d.x,  d.y), vec2(0.001), vec2(0.999))).rgb, 0.0, 1.0);
-                // Average in linear light for energy-preserving highlights and smooth dark tones.
-                vec3 lin = (s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3) * 0.25;
+                // Average in exact Rec.709 linear light for hue-accurate bokeh highlights and shadows.
+                vec3 lin = (
+                    csRec709ToLinear(s0) +
+                    csRec709ToLinear(s1) +
+                    csRec709ToLinear(s2) +
+                    csRec709ToLinear(s3)
+                ) * 0.25;
                 float lum = dot(lin, vec3(0.2126, 0.7152, 0.0722));
                 float specGain = mix(0.22, 0.62, uBokehStyle);
                 float specT = smoothstep(mix(0.48, 0.34, uBokehStyle), 0.96, lum);
@@ -5621,7 +5637,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uEisRot;
             uniform vec2 uFrameSize;
             varying vec2 vTexCoord;
-        """ + GLSL_EIS_ROW_MESH_FUNCTION + """
+        """ + GLSL_EIS_ROW_MESH_FUNCTION + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + """
 
             vec2 fboUvToMaskUv(vec2 fboUv, int rotDeg, float mirrorX) {
                 vec2 sensorTopDown = vec2(fboUv.x, 1.0 - fboUv.y);
@@ -5722,7 +5738,7 @@ class CustomVideoPipeline(private val context: Context) {
                 float validCov = smoothstep(0.0001, 0.004, accumA);
                 if (accumA > 0.0001) {
                     vec3 linOut = clamp(accumRgb / accumA, 0.0, 1.0);
-                    vec3 srgbOut = sqrt(linOut);
+                    vec3 srgbOut = csLinearToRec709(linOut);
                     gl_FragColor = vec4(srgbOut, validCov);
                 } else {
                     gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
@@ -5760,7 +5776,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uTransitionGain;
             uniform vec3 uTransitionRgbGain;
             varying vec2 vTexCoord;
-        """ + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
+        """ + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -5958,11 +5974,11 @@ class CustomVideoPipeline(private val context: Context) {
                         vec2 nrStep = uTexelSize * (1.0 + nr * 1.25);
                         vec2 nrDiag = nrStep * 0.92;
                         float sigL = 0.015 + nr * 0.115;
-                        float sigC = 0.024 + nr * 0.11;
+                        float sigC = 0.018 + nr * 0.075;
                         float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
                         float negInv2C = -0.5 / max(sigC * sigC, 0.00001);
                         float lumaStrength = clamp(nr * 0.96, 0.0, 0.96);
-                        float chromaStrength = clamp(nr * 0.90, 0.0, 0.90);
+                        float chromaStrength = clamp(nr * 0.88, 0.0, 0.88);
 
                         float cL = dot(workRgb, lumaWB);
                         vec3 cCh = workRgb - vec3(cL);
@@ -6060,7 +6076,7 @@ class CustomVideoPipeline(private val context: Context) {
                     workRgb = applyAdaptiveLocalShadowRecovery(workRgb, blAvg);
                 }
                 if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
-                    workRgb = clamp(workRgb * uTransitionRgbGain * uTransitionGain, 0.0, 1.0);
+                    workRgb = applyLinearRgbGainCs(workRgb, uTransitionRgbGain, uTransitionGain);
                 }
 
                 vec3 logRgb = applyLogCurve(workRgb, uLogMode, uUseBt2020);
@@ -6137,7 +6153,7 @@ class CustomVideoPipeline(private val context: Context) {
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
@@ -6184,7 +6200,7 @@ class CustomVideoPipeline(private val context: Context) {
         activeColorMatrixMode = 0
         Log.i(
             tag,
-            "Configured 8-bit AVC Rec.709 encoder: $encoderCodecName " +
+            "[COLOR_SCIENCE] Configured 8-bit AVC Rec.709 LIMITED encoder: $encoderCodecName " +
                 "size=${encoderWidth}x${encoderHeight} fps=$targetFps " +
                 "opRate=${if (appliedOperatingRate > 0) appliedOperatingRate else "omitted"} " +
                 "capsSupported=${avcRateSupported ?: "unknown"} bitrate=$bitrateBps"

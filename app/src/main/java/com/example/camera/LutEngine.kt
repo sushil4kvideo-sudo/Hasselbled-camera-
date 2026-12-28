@@ -399,15 +399,15 @@ class LutRepository(private val context: Context) {
 object BuiltInLuts {
     fun generate(id: String, size: Int = 17): Lut3DData? = when (id) {
         LutRepository.ID_OLOG_TO_709 -> buildCube(size, "O-Log to Rec.709", isConversion = true) { r, g, b ->
-            // Invert official OPPO O-Log -> scene linear -> soft-knee tone map -> Rec.709
+            // Invert official OPPO O-Log -> scene linear -> soft-knee tone map -> Rec.709 (neutral saturation)
             val lr = LogColorMath.softKneeToneMap(LogColorMath.decodeOLog(r))
             val lg = LogColorMath.softKneeToneMap(LogColorMath.decodeOLog(g))
             val lb = LogColorMath.softKneeToneMap(LogColorMath.decodeOLog(b))
-            val satBoost = applySaturation(lr, lg, lb, 1.06f)
+            val mapped = ColorScience.softGamutCompressRgb(lr, lg, lb)
             floatArrayOf(
-                LogColorMath.linearToRec709(satBoost[0]),
-                LogColorMath.linearToRec709(satBoost[1]),
-                LogColorMath.linearToRec709(satBoost[2])
+                LogColorMath.linearToRec709(mapped[0]),
+                LogColorMath.linearToRec709(mapped[1]),
+                LogColorMath.linearToRec709(mapped[2])
             )
         }
 
@@ -415,32 +415,27 @@ object BuiltInLuts {
             val lr = LogColorMath.softKneeToneMap(LogColorMath.decodeProLog(r))
             val lg = LogColorMath.softKneeToneMap(LogColorMath.decodeProLog(g))
             val lb = LogColorMath.softKneeToneMap(LogColorMath.decodeProLog(b))
-            val satBoost = applySaturation(lr, lg, lb, 1.05f)
+            val mapped = ColorScience.softGamutCompressRgb(lr, lg, lb)
             floatArrayOf(
-                LogColorMath.linearToRec709(satBoost[0]),
-                LogColorMath.linearToRec709(satBoost[1]),
-                LogColorMath.linearToRec709(satBoost[2])
+                LogColorMath.linearToRec709(mapped[0]),
+                LogColorMath.linearToRec709(mapped[1]),
+                LogColorMath.linearToRec709(mapped[2])
             )
         }
 
         LutRepository.ID_NATURAL_COLOR -> buildCube(size, "Natural Color") { r, g, b ->
-            // Clean natural medium-format inspired neutral curve: gentle S-curve, restrained greens
-            val rr = sCurve(r, 0.14f)
-            val gg = sCurve(g, 0.12f)
-            val bb = sCurve(b, 0.13f)
-            val luma = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb
-            // Slightly calm overly electric yellows/greens while preserving skin warmth
-            val outR = luma + (rr - luma) * 1.04f
-            val outG = luma + (gg - luma) * 0.96f
-            val outB = luma + (bb - luma) * 1.01f
-            floatArrayOf(outR, outG, outB)
+            // Strictly neutral medium-format tonal curve with zero artificial R/G/B channel bias.
+            val rr = sCurve(r, 0.08f)
+            val gg = sCurve(g, 0.08f)
+            val bb = sCurve(b, 0.08f)
+            ColorScience.softGamutCompressRgb(rr, gg, bb)
         }
 
         LutRepository.ID_REC709_CLEAN -> buildCube(size, "Rec.709 Clean") { r, g, b ->
-            val rr = sCurve(r, 0.20f)
-            val gg = sCurve(g, 0.20f)
-            val bb = sCurve(b, 0.20f)
-            applySaturation(rr, gg, bb, 1.08f)
+            val rr = sCurve(r, 0.10f)
+            val gg = sCurve(g, 0.10f)
+            val bb = sCurve(b, 0.10f)
+            ColorScience.softGamutCompressRgb(rr, gg, bb)
         }
 
         LutRepository.ID_CINEMA_2383 -> buildCube(size, "Cinema 2383") { r, g, b ->
@@ -509,10 +504,11 @@ object BuiltInLuts {
                 val gf = g / denom
                 for (r in 0 until size) {
                     val rf = r / denom
-                    val out = fn(rf, gf, bf)
-                    data[idx++] = out[0].coerceIn(0f, 1f)
-                    data[idx++] = out[1].coerceIn(0f, 1f)
-                    data[idx++] = out[2].coerceIn(0f, 1f)
+                    val rawOut = fn(rf, gf, bf)
+                    val out = ColorScience.softGamutCompressRgb(rawOut[0], rawOut[1], rawOut[2])
+                    data[idx++] = out[0]
+                    data[idx++] = out[1]
+                    data[idx++] = out[2]
                 }
             }
         }
