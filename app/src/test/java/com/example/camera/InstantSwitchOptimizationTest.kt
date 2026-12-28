@@ -169,10 +169,10 @@ class InstantSwitchOptimizationTest {
             abs(sMid.exposureGain - 1.0f) < abs(startGain - 1.0f)
         )
 
-        val sStillActive = engine.sample(out, startNs + 480_000_000L)
-        assertTrue("Transition must still be completing cleanly before 500ms", sStillActive.active)
+        val sStillActive = engine.sample(out, startNs + 380_000_000L)
+        assertTrue("Transition must still be active before the shared 400ms endpoint", sStillActive.active)
 
-        val sEnd = engine.sample(out, startNs + 510_000_000L)
+        val sEnd = engine.sample(out, startNs + 400_000_000L)
         assertFalse(sEnd.active)
         assertEquals(1.0f, sEnd.scale, 0.0001f)
         assertEquals(1.0f, sEnd.exposureGain, 0.0001f)
@@ -266,7 +266,7 @@ class InstantSwitchOptimizationTest {
 
         // CameraScreen uses async callback for video instant switch too, never covers live EIS+ video
         // preview with raw TextureViews, and removes dimming/pre-zoom delay overlaps.
-        assertTrue(screen.contains("frameBasedPhotoHandoff = true"))
+        assertTrue(screen.contains("frameBasedHandoff = useOppoFrameBasedHandoff"))
         assertFalse(
             "All directions must use symmetric frame-based handoff (no hard cut on UW -> 1x)",
             screen.contains("frameBasedPhotoHandoff = false")
