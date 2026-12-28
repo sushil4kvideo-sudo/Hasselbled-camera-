@@ -113,8 +113,11 @@ class CameraEngine(private val context: Context) {
     private var pendingZoomRatio: Float? = null
     private var zoomDispatchScheduled = false
     private var lastZoomDispatchUptimeMs = 0L
-    private val nativeZoomThread = HandlerThread("ProCamZoomDispatch", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
-    private val nativeZoomHandler = Handler(nativeZoomThread.looper)
+    private val nativeZoomThreadDelegate = lazy {
+        HandlerThread("ProCamZoomDispatch", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    }
+    private val nativeZoomThread get() = nativeZoomThreadDelegate.value
+    private val nativeZoomHandler by lazy { Handler(nativeZoomThread.looper) }
     private val nativeZoomLock = Any()
     private var pendingNativeZoomRatio: Float? = null
     private var pendingNativeZoomLensKey: String = ""
@@ -146,17 +149,13 @@ class CameraEngine(private val context: Context) {
     }
     private val masterRawCapture = MasterRawCapture(context)
     private val nativeHardwareCapsCache = ConcurrentHashMap<String, CameraHardwareCaps>()
-    private val powerManager: PowerManager? =
+    private val powerManager: PowerManager? by lazy {
         runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
-    private val thermalStatusListener: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && powerManager != null) {
-        PowerManager.OnThermalStatusChangedListener { status ->
-            yuvVideoPipeline.updateThermalStatus(status)
-        }.also { listener ->
-            runCatching { powerManager?.addThermalStatusListener(listener) }
-        }
-    } else null
+    }
+    @Volatile private var thermalStatusListener: Any? = null
+    @Volatile private var thermalListenerRegistered = false
     private val lutRepository = LutRepository(context)
-    private val gyroTracker = GyroMotionTracker(context)
+    private val gyroTracker by lazy { GyroMotionTracker(context) }
     val aiAeController = AiAutoExposureController()
     @Volatile private var aiAeEnabled = false
     @Volatile private var activeAiEvDelta = 0f
@@ -187,16 +186,92 @@ class CameraEngine(private val context: Context) {
     }
     @Volatile private var tiltListenerRegistered = false
     @Volatile private var aiAeDecisionCallback: ((AiExposureDecision) -> Unit)? = null
-    private val yuvAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ProCamYuvAnalyzer").apply { priority = Thread.NORM_PRIORITY + 1 }
+    private val yuvAnalyzerExecutorDelegate = lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ProCamYuvAnalyzer").apply { priority = Thread.NORM_PRIORITY + 1 }
+        }
     }
-    private val portraitAnalyzerExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ProCamPortraitAnalyzer").apply { priority = Thread.NORM_PRIORITY }
+    private val yuvAnalyzerExecutor get() = yuvAnalyzerExecutorDelegate.value
+    private val portraitAnalyzerExecutorDelegate = lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ProCamPortraitAnalyzer").apply { priority = Thread.NORM_PRIORITY }
+        }
     }
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val portraitAnalyzerExecutor get() = portraitAnalyzerExecutorDelegate.value
+    private val audioManager by lazy { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
-    var discoveryReport: AuxiliaryDiscoveryReport = lensDetector.discoverAll()
+    @Volatile
+    var discoveryReport: AuxiliaryDiscoveryReport = AuxiliaryDiscoveryReport(
+        allPublicCameraIds = emptyList(),
+        allDiscoveredRearLenses = emptyList(),
+        rearLenses = emptyList(),
+        frontLens = null,
+        logicalMultiCamPhysicalIds = emptyMap(),
+        physicalIdErrors = emptyMap(),
+        accessibleVendorTagsSample = emptyList(),
+        inaccessibleNote = null
+    )
         private set
+
+    @Volatile var isLensDiscoveryReady: Boolean = false
+        private set
+    private val discoveryLock = Any()
+    private var discoveryDeferred: CompletableDeferred<AuxiliaryDiscoveryReport>? = null
+
+    private fun ensureThermalListenerRegistered() {
+        if (thermalListenerRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val pm = powerManager ?: return
+        synchronized(this) {
+            if (thermalListenerRegistered) return
+            thermalListenerRegistered = true
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                yuvVideoPipeline.updateThermalStatus(status)
+            }
+            thermalStatusListener = listener
+            runCatching { pm.addThermalStatusListener(listener) }
+        }
+    }
+
+    /**
+     * Runs Camera2 lens enumeration once on Dispatchers.Default so cold start never stalls
+     * the main UI thread on Binder IPC or MediaCodecList queries.
+     */
+    suspend fun ensureLensDiscovery(): AuxiliaryDiscoveryReport {
+        if (isLensDiscoveryReady) return discoveryReport
+        val deferred = synchronized(discoveryLock) {
+            discoveryDeferred?.let { return@synchronized it }
+            CompletableDeferred<AuxiliaryDiscoveryReport>().also { newDef ->
+                discoveryDeferred = newDef
+                scope.launch(Dispatchers.Default) {
+                    val t0 = SystemClock.elapsedRealtime()
+                    val report = runCatching { lensDetector.discoverAll() }.getOrElse { err ->
+                        Log.w(lensTag, "Background lens discovery failed: ${err.message}")
+                        discoveryReport
+                    }
+                    discoveryReport = report
+                    isLensDiscoveryReady = true
+                    StartupProfiler.markMilestone(
+                        "Background lens discovery (${report.rearLenses.size} rear)",
+                        durationMs = SystemClock.elapsedRealtime() - t0
+                    )
+                    newDef.complete(report)
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    /**
+     * Warms up lens discovery, CameraX ProcessCameraProvider, and thermal monitoring
+     * asynchronously without blocking the first rendered frame.
+     */
+    fun prewarmAsync() {
+        scope.launch(Dispatchers.Default) {
+            ensureThermalListenerRegistered()
+            ensureLensDiscovery()
+        }
+        runCatching { ProcessCameraProvider.getInstance(context) }
+    }
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
@@ -869,6 +944,7 @@ class CameraEngine(private val context: Context) {
 
     fun refreshLensReport() {
         discoveryReport = lensDetector.discoverAll()
+        isLensDiscoveryReady = true
     }
 
     private fun resolveMainRearIndex(): Int {
@@ -1710,7 +1786,16 @@ class CameraEngine(private val context: Context) {
             isCapturingHiRes
         ) return
 
+        val bindStartMs = SystemClock.elapsedRealtime()
+        ensureThermalListenerRegistered()
+        // Run background Camera2 lens discovery and CameraX provider init in parallel.
+        val discoveryTask = if (!isLensDiscoveryReady) scope.launch(Dispatchers.Default) { ensureLensDiscovery() } else null
         val provider = cameraProvider ?: getCameraProvider(context).also { cameraProvider = it }
+        if (discoveryTask != null) {
+            ensureLensDiscovery()
+        }
+        if (myBindGen != bindRequestGeneration) return
+        StartupProfiler.markMilestone("bindCamera prerequisites ready", durationMs = SystemClock.elapsedRealtime() - bindStartMs)
         val activeRearLens = resolveActiveRearLens(state.selectedRearLensIndex)
         val activeLens = if (state.isFrontCamera) discoveryReport.frontLens else activeRearLens
         val targetLensKey = if (state.isFrontCamera) {
@@ -6298,13 +6383,17 @@ class CameraEngine(private val context: Context) {
             pendingNativeZoomRatio = null
             nativeZoomScheduled = false
         }
-        nativeZoomHandler.removeCallbacksAndMessages(null)
+        if (nativeZoomThreadDelegate.isInitialized()) {
+            nativeZoomHandler.removeCallbacksAndMessages(null)
+        }
         scopeJob.cancel()
         lastCameraXControlsRef = null
         lastCameraXFlashMode = -1
         lastCameraXTorchOn = null
         lastCameraXEvIdx = null
-        runCatching { nativeZoomThread.quitSafely() }
+        if (nativeZoomThreadDelegate.isInitialized()) {
+            runCatching { nativeZoomThread.quitSafely() }
+        }
         lastAppliedZoomRatio = null
         usingYuvVideoRecording = false
         usingNativeCam2Session = false
@@ -6313,8 +6402,12 @@ class CameraEngine(private val context: Context) {
         boundTimeLapseIntervalSec = null
         panoFrames.forEach { runCatching { it.recycle() } }
         panoFrames.clear()
-        runCatching { yuvAnalyzerExecutor.shutdown() }
-        runCatching { portraitAnalyzerExecutor.shutdown() }
+        if (yuvAnalyzerExecutorDelegate.isInitialized()) {
+            runCatching { yuvAnalyzerExecutor.shutdown() }
+        }
+        if (portraitAnalyzerExecutorDelegate.isInitialized()) {
+            runCatching { portraitAnalyzerExecutor.shutdown() }
+        }
         runCatching { portraitAiEngine.close() }
         runCatching { depthAnythingV2Engine.close() }
         runCatching { aiZoomEngine.close() }

@@ -56,9 +56,12 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
 
     private val tag = "[AI_ZOOM_ESRGAN]"
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ProCamRealEsrgan").apply { priority = Thread.NORM_PRIORITY }
+    private val executorDelegate = lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ProCamRealEsrgan").apply { priority = Thread.NORM_PRIORITY }
+        }
     }
+    private val executor get() = executorDelegate.value
 
     private val isClosed = AtomicBoolean(false)
     private val activeCancelFlag = AtomicBoolean(false)
@@ -68,23 +71,20 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
     private var session: EsrganSession? = null
     private var initFailed = false
 
-    // Single reusable tile I/O buffers (owned strictly by [executor], zero per-tile GC)
-    private val tileInputBuf = FloatArray(RealEsrganZoomMath.INPUT_FLOATS)
-    private var tilePixelsScratch = IntArray(RealEsrganZoomMath.TILE_IN * RealEsrganZoomMath.TILE_IN)
+    // Single reusable tile I/O buffers (lazily allocated strictly on [executor], zero per-tile GC)
+    private val tileInputBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(RealEsrganZoomMath.INPUT_FLOATS) }
+    private var tilePixelsScratch: IntArray = IntArray(0)
 
-    private val vulkanInfo = detectVulkanHardware(context)
-    private val memoryClassMb: Int = runCatching {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        am?.memoryClass ?: 256
-    }.getOrDefault(256)
+    private val vulkanInfo: Pair<Boolean, String> by lazy { detectVulkanHardware(context) }
+    private val memoryClassMb: Int by lazy {
+        runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.memoryClass ?: 256
+        }.getOrDefault(256)
+    }
 
     private val _diagnostics = MutableStateFlow(
-        AiZoomDiagnostics(
-            modelStatus = if (hasBundledModelAsset()) AiZoomModelStatus.UNINITIALIZED else AiZoomModelStatus.UNAVAILABLE,
-            vulkanSupported = vulkanInfo.first,
-            vulkanVersionLabel = vulkanInfo.second,
-            lastError = if (hasBundledModelAsset()) null else "Model asset missing: ${RealEsrganZoomMath.ASSET_PATH}"
-        )
+        AiZoomDiagnostics(modelStatus = AiZoomModelStatus.UNINITIALIZED)
     )
     val diagnostics: StateFlow<AiZoomDiagnostics> = _diagnostics.asStateFlow()
 
@@ -413,10 +413,13 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
     private fun ensureSession(): EsrganSession? {
         session?.let { return it }
         if (initFailed || isClosed.get()) return null
+        val vk = vulkanInfo
         if (!hasBundledModelAsset()) {
             initFailed = true
             _diagnostics.value = _diagnostics.value.copy(
                 modelStatus = AiZoomModelStatus.UNAVAILABLE,
+                vulkanSupported = vk.first,
+                vulkanVersionLabel = vk.second,
                 acceleratorLabel = "AssetMissing",
                 isGpuAccelerated = false,
                 lastError = "Bundled model asset missing: ${RealEsrganZoomMath.ASSET_PATH}"
@@ -425,6 +428,8 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
         }
 
         _diagnostics.value = _diagnostics.value.copy(
+            vulkanSupported = vk.first,
+            vulkanVersionLabel = vk.second,
             modelStatus = AiZoomModelStatus.LOADING,
             lastError = null
         )
@@ -595,13 +600,15 @@ class RealEsrganZoomEngine(private val context: Context) : AutoCloseable {
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
         activeCancelFlag.set(true)
-        executor.execute {
-            runCatching { session?.close() }
-            session = null
-            runCatching { env?.close() }
-            env = null
+        if (executorDelegate.isInitialized()) {
+            executor.execute {
+                runCatching { session?.close() }
+                session = null
+                runCatching { env?.close() }
+                env = null
+            }
+            executor.shutdown()
         }
-        executor.shutdown()
     }
 
     private fun detectVulkanHardware(ctx: Context): Pair<Boolean, String> {

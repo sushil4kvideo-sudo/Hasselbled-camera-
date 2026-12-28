@@ -359,8 +359,10 @@ internal object GyroMotionMath {
  */
 class GyroMotionTracker(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+    private val gyroSensor: Sensor? by lazy {
+        sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+    }
 
     // Primitive ring buffer: zero heap allocations per high-frequency sensor event (O(1) push/trim).
     private val capacity = 4096

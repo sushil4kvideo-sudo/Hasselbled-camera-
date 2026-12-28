@@ -71,9 +71,12 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
 
     private val tag = "[PORTRAIT_AI]"
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ProCamPortraitAi").apply { priority = Thread.NORM_PRIORITY + 1 }
+    private val executorDelegate = lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ProCamPortraitAi").apply { priority = Thread.NORM_PRIORITY + 1 }
+        }
     }
+    private val executor get() = executorDelegate.value
 
     private val isClosed = AtomicBoolean(false)
     private val inferenceInFlight = AtomicBoolean(false)
@@ -115,26 +118,26 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
     private var activeSlot = PendingYuvSlot()
     private var pendingRowScratch = ByteArray(0)
 
-    // Reusable zero-GC inference & refinement buffers (owned strictly by [executor] thread)
+    // Reusable zero-GC inference & refinement buffers (lazily allocated strictly on [executor] thread)
     private val side = PortraitMaskMath.MODEL_INPUT_SIZE
     private val pixelCount = side * side
-    private val guidedWorkspace = PortraitMaskMath.GuidedFilterWorkspace(pixelCount)
-    private val inputTensorBuf = FloatArray(pixelCount * 3)
-    private val guideLumaBuf = FloatArray(pixelCount)
-    private val rawAlphaBuf = FloatArray(pixelCount)
-    private val refinedAlphaBuf = FloatArray(pixelCount)
-    private val hairRefinedBuf = FloatArray(pixelCount)
-    private val hairWeightBuf = FloatArray(pixelCount)
-    private val backgroundProbBuf = FloatArray(pixelCount)
-    private val prevStabilizedBuf = FloatArray(pixelCount)
-    private val stabilizedBuf = FloatArray(pixelCount)
-    private val rawDepthBuf = FloatArray(pixelCount)
-    private val prevDepthBuf = FloatArray(pixelCount)
-    private val stabilizedDepthBuf = FloatArray(pixelCount)
+    private val guidedWorkspace by lazy(LazyThreadSafetyMode.NONE) { PortraitMaskMath.GuidedFilterWorkspace(pixelCount) }
+    private val inputTensorBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount * 3) }
+    private val guideLumaBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val rawAlphaBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val refinedAlphaBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val hairRefinedBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val hairWeightBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val backgroundProbBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val prevStabilizedBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val stabilizedBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val rawDepthBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val prevDepthBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
+    private val stabilizedDepthBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(pixelCount) }
 
     // Triple-buffered output pools: prevents overwriting a mask while the GL thread uploads it.
-    private val outputMaskPool = Array(3) { ByteArray(pixelCount) }
-    private val outputLaPool = Array(3) { ByteArray(pixelCount * 2) }
+    private val outputMaskPool by lazy(LazyThreadSafetyMode.NONE) { Array(3) { ByteArray(pixelCount) } }
+    private val outputLaPool by lazy(LazyThreadSafetyMode.NONE) { Array(3) { ByteArray(pixelCount * 2) } }
     private var outputPoolIdx = 0
     private var hasPreviousFrame = false
     private var hasPreviousDepth = false
@@ -1275,12 +1278,16 @@ class PortraitAiEngine(private val context: Context) : AutoCloseable {
             writeSlot.callback = null
             activeSlot.callback = null
         }
-        executor.execute {
-            realtimeSession?.close(); realtimeSession = null
-            captureSession?.close(); captureSession = null
+        if (executorDelegate.isInitialized()) {
+            executor.execute {
+                realtimeSession?.close(); realtimeSession = null
+                captureSession?.close(); captureSession = null
+                latestMaskFrame = null
+            }
+            executor.shutdown()
+        } else {
             latestMaskFrame = null
         }
-        executor.shutdown()
     }
 
     companion object {

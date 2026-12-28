@@ -8,7 +8,6 @@ import android.graphics.Bitmap
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.provider.Settings
 import android.view.Display
 import android.view.Surface
 import androidx.activity.compose.BackHandler
@@ -74,9 +73,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -120,6 +116,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -132,6 +130,7 @@ import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
 import com.example.camera.InstantLensPreviewView
 import com.example.camera.LogProfile
+import com.example.camera.StartupProfiler
 import com.example.camera.YuvPreviewView
 import com.example.camera.MasterControlMode
 import com.example.camera.UnifiedZoomController
@@ -224,20 +223,39 @@ fun CameraScreen(
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
-    val glLutPreviewView = remember { GlLutPreviewView(context) }
-    val yuvPreviewView = remember { YuvPreviewView(context) }
-    val instantLensPreviewView = remember { InstantLensPreviewView(context) }
+    val glLutPreviewViewRef = remember { arrayOfNulls<GlLutPreviewView>(1) }
+    val yuvPreviewViewRef = remember { arrayOfNulls<YuvPreviewView>(1) }
+    val instantLensPreviewViewRef = remember { arrayOfNulls<InstantLensPreviewView>(1) }
+
+    val needGlLutView = state.useGlLutPreview
+    val needYuvView = state.isVideoActive || instantPhotoPreviewActive || state.settings.instantLensSwitchEnabled
+    val needInstantLensView = (!state.isVideoActive && instantPhotoPreviewActive) || state.settings.instantLensSwitchEnabled
+
+    val glLutPreviewView = if (needGlLutView || glLutPreviewViewRef[0] != null) {
+        glLutPreviewViewRef[0] ?: GlLutPreviewView(context).also { glLutPreviewViewRef[0] = it }
+    } else null
+    val yuvPreviewView = if (needYuvView || yuvPreviewViewRef[0] != null) {
+        yuvPreviewViewRef[0] ?: YuvPreviewView(context).also { yuvPreviewViewRef[0] = it }
+    } else null
+    val instantLensPreviewView = if (needInstantLensView || instantLensPreviewViewRef[0] != null) {
+        instantLensPreviewViewRef[0] ?: InstantLensPreviewView(context).also { instantLensPreviewViewRef[0] = it }
+    } else null
     val rootScope = rememberCoroutineScope()
     LaunchedEffect(cameraEngine, yuvPreviewView, instantLensPreviewView) {
-        cameraEngine.setYuvPreviewView(yuvPreviewView)
-        cameraEngine.setInstantLensPreviewView(instantLensPreviewView)
+        if (yuvPreviewView != null) {
+            cameraEngine.setYuvPreviewView(yuvPreviewView)
+        }
+        if (instantLensPreviewView != null) {
+            cameraEngine.setInstantLensPreviewView(instantLensPreviewView)
+        }
     }
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
 
-    LaunchedEffect(state.settings.aiZoomEnhanceEnabled) {
-        if (state.settings.aiZoomEnhanceEnabled) {
+    LaunchedEffect(state.settings.aiZoomEnhanceEnabled, cameraReadyEpoch) {
+        // Defer optional Real-ESRGAN warm-up until after the first live camera frame is ready.
+        if (state.settings.aiZoomEnhanceEnabled && cameraReadyEpoch > 0) {
             cameraEngine.warmUpAiZoomEnhance()
         }
     }
@@ -271,7 +289,7 @@ fun CameraScreen(
         backdropState.previewView = previewView
         backdropState.directTextureView = when {
             (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
-                instantLensPreviewView.activeTextureView
+                instantLensPreviewView?.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> null
@@ -291,15 +309,62 @@ fun CameraScreen(
         )
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        hasCameraPermission = results[Manifest.permission.CAMERA] == true ||
+    var requestedAudioThisSession by remember { mutableStateOf(false) }
+
+    val startRecordingWithAudioState: (Boolean) -> Unit = { audioGranted ->
+        val s = latestState
+        cameraEngine.startVideoRecording(
+            lifecycleOwner = lifecycleOwner,
+            state = s,
+            hasAudioPermission = audioGranted,
+            onStarted = viewModel::onRecordingStarted,
+            onSaved = viewModel::onMediaSaved,
+            onError = { err ->
+                viewModel.onRecordingStopped()
+                viewModel.showToast(err)
+            }
+        )
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
-        hasAudioPermission = results[Manifest.permission.RECORD_AUDIO] == true ||
+        if (hasCameraPermission) {
+            cameraEngine.prewarmAsync()
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAudioPermission = granted ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+        if (latestState.isVideoActive && !latestState.isRecording) {
+            startRecordingWithAudioState(hasAudioPermission)
+        }
+    }
+
+    // Refresh permissions on warm resume (e.g. after returning from Android Settings).
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val camNow = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                val audNow = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (camNow != hasCameraPermission) hasCameraPermission = camNow
+                if (audNow != hasAudioPermission) hasAudioPermission = audNow
+                if (camNow && cameraReadyEpoch > 0) {
+                    StartupProfiler.markWarmResumeReady()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Zero-permission Photo Picker for viewing captured photos safely per Play Policy
@@ -326,10 +391,13 @@ fun CameraScreen(
     }
 
     LaunchedEffect(Unit) {
+        // Kick off background lens discovery + CameraX initialization immediately in parallel with frame 1.
+        cameraEngine.prewarmAsync()
+        // Wait until the camera home UI draws its very first frame before triggering any native dialog.
+        withFrameNanos { }
+        StartupProfiler.markFirstComposeFrame()
         if (!hasCameraPermission) {
-            permissionLauncher.launch(
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-            )
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
@@ -373,7 +441,7 @@ fun CameraScreen(
         onDispose {
             panoStripBitmap?.let { if (!it.isRecycled) it.recycle() }
             panoStripBitmap = null
-            glLutPreviewView.release()
+            glLutPreviewViewRef[0]?.release()
             cameraEngine.release()
         }
     }
@@ -413,7 +481,11 @@ fun CameraScreen(
                 yuvPreviewView = yuvPreviewView,
                 onFacesDetected = viewModel::updateTrackedFaces,
                 onLensSwitchFallback = viewModel::onLensSwitchFallback,
-                onCameraReady = { cameraReadyEpoch += 1 }
+                onCameraReady = {
+                    StartupProfiler.markFirstCameraReady()
+                    StartupProfiler.markWarmResumeReady()
+                    cameraReadyEpoch += 1
+                }
             )
         }
     }
@@ -509,7 +581,7 @@ fun CameraScreen(
             if (state.isPortraitActive) {
                 cameraEngine.updatePortraitEffects(state)
             }
-            if (state.useGlLutPreview) {
+            if (state.useGlLutPreview && glLutPreviewView != null) {
                 cameraEngine.updateGlLutPreview(glLutPreviewView, state)
             }
         }
@@ -546,25 +618,18 @@ fun CameraScreen(
     val triggerCapture: () -> Unit = {
         val s = latestState
         if (!hasCameraPermission) {
-            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         } else if (s.countdownSec > 0) {
             viewModel.cancelCountdown()
         } else if (s.isVideoActive) {
             if (s.isRecording) {
                 cameraEngine.stopVideoRecording(playSound = s.settings.shutterSound)
                 viewModel.onRecordingStopped()
+            } else if (s.settings.recordAudio && !hasAudioPermission && !requestedAudioThisSession) {
+                requestedAudioThisSession = true
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             } else {
-                cameraEngine.startVideoRecording(
-                    lifecycleOwner = lifecycleOwner,
-                    state = s,
-                    hasAudioPermission = hasAudioPermission,
-                    onStarted = viewModel::onRecordingStarted,
-                    onSaved = viewModel::onMediaSaved,
-                    onError = { err ->
-                        viewModel.onRecordingStopped()
-                        viewModel.showToast(err)
-                    }
-                )
+                startRecordingWithAudioState(hasAudioPermission)
             }
         } else if (!s.isProcessingCapture) {
             viewModel.triggerCaptureFlash()
@@ -718,17 +783,6 @@ fun CameraScreen(
                     onImportCubeLut = {
                         cubeLutPickerLauncher.launch(arrayOf("*/*"))
                     },
-                    onGrantPermission = {
-                        permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
-                    },
-                    onOpenAppSettings = {
-                        runCatching {
-                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
-                            }
-                            context.startActivity(intent)
-                        }
-                    },
                     onFocusTap = { x, y ->
                         if (hasCameraPermission) {
                             cameraEngine.focusAt(
@@ -786,10 +840,10 @@ private fun CameraMainViewport(
     cameraEngine: CameraEngine,
     cameraReadyEpoch: Int,
     previewView: PreviewView,
-    glLutPreviewView: GlLutPreviewView,
-    yuvPreviewView: YuvPreviewView,
+    glLutPreviewView: GlLutPreviewView?,
+    yuvPreviewView: YuvPreviewView?,
     instantPhotoPreviewActive: Boolean,
-    instantLensPreviewView: InstantLensPreviewView,
+    instantLensPreviewView: InstantLensPreviewView?,
     instantNativePreviewVisible: Boolean,
     panoStripBitmap: Bitmap?,
     backdropState: LiveBackdropState,
@@ -798,8 +852,6 @@ private fun CameraMainViewport(
     zoomFrameScratch: ZoomTransitionFrame,
     onDirectZoomDispatched: (Float) -> Unit,
     onImportCubeLut: () -> Unit,
-    onGrantPermission: () -> Unit,
-    onOpenAppSettings: () -> Unit,
     onFocusTap: (Float, Float) -> Unit,
     onShutterClick: () -> Unit,
     onGalleryClick: () -> Unit,
@@ -854,8 +906,8 @@ private fun CameraMainViewport(
             zoomInputValue = displayZoomRatio
         }
     }
-    LaunchedEffect(zoomInputValue, ultraWideZoomLens?.zoomEquivalent, state.isVideoActive) {
-        instantLensPreviewView.updateHandoffZoomRatio(
+    LaunchedEffect(zoomInputValue, ultraWideZoomLens?.zoomEquivalent, state.isVideoActive, instantLensPreviewView) {
+        instantLensPreviewView?.updateHandoffZoomRatio(
             globalZoom = zoomInputValue,
             ultraWideEquivalent = ultraWideZoomLens?.let { zoomEquivalent(it) } ?: 0.7f
         )
@@ -910,7 +962,7 @@ private fun CameraMainViewport(
     fun retainCurrentPreviewFrame() {
         val textureView: TextureView? = when {
             (state.isVideoActive || instantPhotoPreviewActive) && instantNativePreviewVisible ->
-                instantLensPreviewView.activeTextureView
+                instantLensPreviewView?.activeTextureView
             state.isVideoActive || instantPhotoPreviewActive -> yuvPreviewView
             state.useGlLutPreview -> glLutPreviewView
             else -> (0 until previewView.childCount)
@@ -966,7 +1018,7 @@ private fun CameraMainViewport(
         val nextGlobal = safeLocal * eqFactor
         zoomInputValue = nextGlobal
         if (cachedUwEq != null) {
-            instantLensPreviewView.updateHandoffZoomRatio(nextGlobal, cachedUwEq)
+            instantLensPreviewView?.updateHandoffZoomRatio(nextGlobal, cachedUwEq)
         }
         onDirectZoomDispatched(safeLocal)
         if (syncViewModel) {
@@ -1501,7 +1553,7 @@ private fun CameraMainViewport(
 
                     val nextGlobal = zoomFrameScratch.logicalGlobalZoom
                     zoomInputValue = nextGlobal
-                    instantLensPreviewView.updateHandoffZoomRatio(nextGlobal, uwEqSnapshot)
+                    instantLensPreviewView?.updateHandoffZoomRatio(nextGlobal, uwEqSnapshot)
 
                     if (zoomFrameScratch.requiresLensSwitch &&
                         activeSwitchRequestedForIdx != zoomFrameScratch.targetLensIndex
@@ -1532,7 +1584,7 @@ private fun CameraMainViewport(
                             mainSettleHoldStartNs = frameTimeNs
                             unifiedZoomController.holdTimeline(gen, frameTimeNs)
                             zoomInputValue = mainEq
-                            instantLensPreviewView.updateHandoffZoomRatio(mainEq, uwEqSnapshot)
+                            instantLensPreviewView?.updateHandoffZoomRatio(mainEq, uwEqSnapshot)
                             applyZoomFrame(
                                 localZoom = 1.0f,
                                 immediate = true,
@@ -1926,7 +1978,7 @@ private fun CameraMainViewport(
                     }
             ) {
                 if (hasCameraPermission) {
-                    if (state.isVideoActive || instantPhotoPreviewActive) {
+                    if ((state.isVideoActive || instantPhotoPreviewActive) && yuvPreviewView != null) {
                         Box(Modifier.fillMaxSize()) {
                             AndroidView(
                                 factory = {
@@ -1945,7 +1997,8 @@ private fun CameraMainViewport(
                             // are mounted only for instant Photo preview outside Portrait Video.
                             if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO &&
                                 !state.isVideoActive &&
-                                instantPhotoPreviewActive
+                                instantPhotoPreviewActive &&
+                                instantLensPreviewView != null
                             ) {
                                 AndroidView(
                                     factory = {
@@ -1956,7 +2009,7 @@ private fun CameraMainViewport(
                                 )
                             }
                         }
-                    } else if (state.useGlLutPreview) {
+                    } else if (state.useGlLutPreview && glLutPreviewView != null) {
                         AndroidView(
                             factory = {
                                 (glLutPreviewView.parent as? android.view.ViewGroup)?.removeView(glLutPreviewView)
@@ -1981,11 +2034,6 @@ private fun CameraMainViewport(
                             }
                         )
                     }
-                } else {
-                    PermissionEmptyView(
-                        onGrant = onGrantPermission,
-                        onOpenSettings = onOpenAppSettings
-                    )
                 }
 
                 androidx.compose.animation.AnimatedVisibility(
@@ -3176,76 +3224,6 @@ private fun FocusReticle(x: Float, y: Float, triggerKey: Long) {
             color = AccentOrange.copy(alpha = a),
             radius = 2.6.dp.toPx(),
             center = Offset(x, y)
-        )
-    }
-}
-
-@Composable
-private fun PermissionEmptyView(
-    onGrant: () -> Unit,
-    onOpenSettings: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0A0A0C))
-            .padding(32.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            modifier = Modifier
-                .size(64.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF1C1C1E)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.CameraAlt,
-                contentDescription = null,
-                tint = AccentOrange,
-                modifier = Modifier.size(30.dp)
-            )
-        }
-        Spacer(modifier = Modifier.height(18.dp))
-        Text(
-            text = stringResource(R.string.permission_camera_title),
-            fontFamily = JakartaFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 18.sp,
-            color = PrimaryWhite,
-            textAlign = TextAlign.Center
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = stringResource(R.string.permission_camera_desc),
-            fontFamily = InterFontFamily,
-            fontSize = 13.5.sp,
-            color = MutedGrey,
-            textAlign = TextAlign.Center
-        )
-        Spacer(modifier = Modifier.height(22.dp))
-        Button(
-            onClick = onGrant,
-            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = PureBlack),
-            shape = CircleShape
-        ) {
-            Text(
-                text = stringResource(R.string.permission_grant),
-                fontFamily = InterFontFamily,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-        Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = stringResource(R.string.permission_open_settings),
-            fontFamily = InterFontFamily,
-            fontSize = 13.sp,
-            color = SubtleWhite,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onOpenSettings)
-                .padding(horizontal = 14.dp, vertical = 8.dp)
         )
     }
 }

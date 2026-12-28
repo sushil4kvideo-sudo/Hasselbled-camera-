@@ -231,7 +231,7 @@ object CubeLutParser {
  */
 class LutRepository(private val context: Context) {
     private val tag = "[LUT_ENGINE]"
-    private val customLutDir: File = File(context.filesDir, "luts").apply { mkdirs() }
+    private val customLutDir: File by lazy { File(context.filesDir, "luts").apply { mkdirs() } }
     private val cache = mutableMapOf<String, Lut3DData>()
 
     val builtInPresets: List<LutPreset> = listOf(

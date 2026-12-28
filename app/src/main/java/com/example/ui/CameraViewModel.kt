@@ -76,28 +76,35 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val focusKeyGenerator = AtomicLong(1L)
 
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            var loggedFirstSettings = false
             settingsRepo.settingsFlow.collect { saved ->
+                if (!loggedFirstSettings) {
+                    loggedFirstSettings = true
+                    com.example.camera.StartupProfiler.markMilestone("Settings DataStore loaded")
+                }
                 _uiState.update { it.copy(settings = saved) }
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             settingsRepo.videoEditFlow.collect { saved ->
                 if (!videoEditUserModifiedSinceLaunch) {
                     _uiState.update { it.copy(videoEdit = saved) }
                 }
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             settingsRepo.aiExposureProfilesFlow.collect { encoded ->
-                val decoded = withContext(Dispatchers.Default) {
-                    AiExposureProfileCodec.decode(encoded)
-                }
+                val decoded = AiExposureProfileCodec.decode(encoded)
                 _learnedAiProfiles.value = decoded
                 _uiState.update { it.copy(aiAeLearnedCount = decoded.size) }
             }
         }
-        refreshLutPresets()
+        viewModelScope.launch(Dispatchers.IO) {
+            // Delay custom .cube directory scan slightly so cold-start I/O serves camera & settings first.
+            delay(150L)
+            refreshLutPresets()
+        }
     }
 
     fun refreshLutPresets() {

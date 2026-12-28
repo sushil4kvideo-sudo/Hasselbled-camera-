@@ -17,7 +17,6 @@ import com.example.camera.MasterStyleRegistry
 import com.example.camera.VideoEditParams
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
 
 private val Context.cameraSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "pro_camera_settings"
@@ -77,15 +76,24 @@ class SettingsRepository(private val context: Context) {
             booleanPreferencesKey("video_edit_neutral_defaults_migrated_v1")
     }
 
+    @Volatile private var mirrorSelfieMigrationChecked = false
+    @Volatile private var videoEditMigrationChecked = false
+
     val settingsFlow: Flow<CameraSettings> = context.cameraSettingsDataStore.data
-        .onStart {
-            // Existing installs previously defaulted this preference to false. Upgrade them
-            // once to the expected mirror-style selfie behavior while preserving future toggles.
-            context.cameraSettingsDataStore.edit { prefs ->
-                if (prefs[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] != true) {
-                    prefs[Keys.MIRROR_SELFIE] = true
-                    prefs[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] = true
+        .map { prefs ->
+            if (!mirrorSelfieMigrationChecked && prefs[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] != true) {
+                mirrorSelfieMigrationChecked = true
+                // Existing installs previously defaulted this preference to false. Upgrade once
+                // without forcing a disk write transaction on every subsequent cold start.
+                context.cameraSettingsDataStore.edit { mutable ->
+                    if (mutable[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] != true) {
+                        mutable[Keys.MIRROR_SELFIE] = true
+                        mutable[Keys.MIRROR_SELFIE_DEFAULT_MIGRATED] = true
+                    }
                 }
+            } else {
+                mirrorSelfieMigrationChecked = true
+                prefs
             }
         }
         .map { prefs ->
@@ -144,23 +152,29 @@ class SettingsRepository(private val context: Context) {
      * genuine user adjustments are preserved.
      */
     val videoEditFlow: Flow<VideoEditParams> = context.cameraSettingsDataStore.data
-        .onStart {
-            context.cameraSettingsDataStore.edit { prefs ->
-                if (prefs[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] != true) {
-                    if (prefs[Keys.VIDEO_EDIT_CONTRAST] == -0.30f) {
-                        prefs[Keys.VIDEO_EDIT_CONTRAST] = 0f
+        .map { prefs ->
+            if (!videoEditMigrationChecked && prefs[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] != true) {
+                videoEditMigrationChecked = true
+                context.cameraSettingsDataStore.edit { mutable ->
+                    if (mutable[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] != true) {
+                        if (mutable[Keys.VIDEO_EDIT_CONTRAST] == -0.30f) {
+                            mutable[Keys.VIDEO_EDIT_CONTRAST] = 0f
+                        }
+                        if (mutable[Keys.VIDEO_EDIT_SHADOW_CONTRAST] == -0.20f) {
+                            mutable[Keys.VIDEO_EDIT_SHADOW_CONTRAST] = 0f
+                        }
+                        if (mutable[Keys.VIDEO_EDIT_TONALITY] == 0.50f) {
+                            mutable[Keys.VIDEO_EDIT_TONALITY] = 0f
+                        }
+                        if (mutable[Keys.VIDEO_EDIT_SHADOWS] == 0.19f) {
+                            mutable[Keys.VIDEO_EDIT_SHADOWS] = 0f
+                        }
+                        mutable[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] = true
                     }
-                    if (prefs[Keys.VIDEO_EDIT_SHADOW_CONTRAST] == -0.20f) {
-                        prefs[Keys.VIDEO_EDIT_SHADOW_CONTRAST] = 0f
-                    }
-                    if (prefs[Keys.VIDEO_EDIT_TONALITY] == 0.50f) {
-                        prefs[Keys.VIDEO_EDIT_TONALITY] = 0f
-                    }
-                    if (prefs[Keys.VIDEO_EDIT_SHADOWS] == 0.19f) {
-                        prefs[Keys.VIDEO_EDIT_SHADOWS] = 0f
-                    }
-                    prefs[Keys.VIDEO_EDIT_NEUTRAL_DEFAULTS_MIGRATED] = true
                 }
+            } else {
+                videoEditMigrationChecked = true
+                prefs
             }
         }
         .map { prefs ->

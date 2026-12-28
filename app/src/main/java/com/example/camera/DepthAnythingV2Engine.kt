@@ -43,9 +43,12 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
 
     private val tag = "[DEPTH_V2]"
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ProCamDepthAnythingV2").apply { priority = Thread.NORM_PRIORITY + 1 }
+    private val executorDelegate = lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ProCamDepthAnythingV2").apply { priority = Thread.NORM_PRIORITY + 1 }
+        }
     }
+    private val executor get() = executorDelegate.value
 
     private val isClosed = AtomicBoolean(false)
     private val inferenceInFlight = AtomicBoolean(false)
@@ -83,23 +86,23 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
     @Volatile private var focusNormX: Float? = null
     @Volatile private var focusNormY: Float? = null
 
-    // Zero-GC reusable live buffers (owned strictly by [executor])
+    // Zero-GC reusable live buffers (lazily allocated strictly on [executor] when Depth mode is used)
     private val liveW = DepthAnythingV2Math.LIVE_MASK_W
     private val liveH = DepthAnythingV2Math.LIVE_MASK_H
     private val liveN = liveW * liveH
-    private val inputTensorBuf = FloatArray(DepthAnythingV2Math.INPUT_FLOATS)
-    private val guideLumaBuf = FloatArray(liveN)
-    private val rawUprightDispBuf = FloatArray(liveN)
-    private val refinedDispBuf = FloatArray(liveN)
-    private val prevDispBuf = FloatArray(liveN)
-    private val stabilizedDispBuf = FloatArray(liveN)
-    private val fgSharpBuf = FloatArray(liveN)
-    private val cocBuf = FloatArray(liveN)
-    private val pctScratch = FloatArray(1024)
-    private val guidedWorkspace = PortraitMaskMath.GuidedFilterWorkspace(liveN)
-    private val normState = DepthAnythingV2Math.DisparityNormState()
-    private val outputLaPool = Array(3) { ByteArray(liveN * 2) }
-    private val outputAlphaPool = Array(3) { ByteArray(liveN) }
+    private val inputTensorBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(DepthAnythingV2Math.INPUT_FLOATS) }
+    private val guideLumaBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val rawUprightDispBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val refinedDispBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val prevDispBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val stabilizedDispBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val fgSharpBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val cocBuf by lazy(LazyThreadSafetyMode.NONE) { FloatArray(liveN) }
+    private val pctScratch by lazy(LazyThreadSafetyMode.NONE) { FloatArray(1024) }
+    private val guidedWorkspace by lazy(LazyThreadSafetyMode.NONE) { PortraitMaskMath.GuidedFilterWorkspace(liveN) }
+    private val normState by lazy(LazyThreadSafetyMode.NONE) { DepthAnythingV2Math.DisparityNormState() }
+    private val outputLaPool by lazy(LazyThreadSafetyMode.NONE) { Array(3) { ByteArray(liveN * 2) } }
+    private val outputAlphaPool by lazy(LazyThreadSafetyMode.NONE) { Array(3) { ByteArray(liveN) } }
     private var outputPoolIdx = 0
     private var hasPrevDisp = false
     private var lastLensKey = ""
@@ -121,9 +124,12 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
     var latestDepthFrame: PortraitMaskFrame? = null
         private set
 
-    init {
-        // Fast synchronous asset presence check (~0.05 ms) so missing optional weights
-        // never stall Portrait Video startup across GPU/CPU delegate retries.
+    @Volatile
+    private var assetPresenceChecked = false
+
+    private fun ensureAssetAvailabilityChecked(): Boolean {
+        if (assetPresenceChecked) return !isUnavailable
+        assetPresenceChecked = true
         val assetExists = hasBundledModelAsset()
         if (!assetExists) {
             initFailed = true
@@ -135,6 +141,7 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
                     "marking Depth Anything V2 unavailable for immediate PortraitAiEngine fallback."
             )
         }
+        return assetExists
     }
 
     private fun hasBundledModelAsset(): Boolean = try {
@@ -815,6 +822,7 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
     private fun ensureSession(): DepthSession? {
         session?.let { return it }
         if (initFailed || isClosed.get()) return null
+        if (!ensureAssetAvailabilityChecked()) return null
 
         val localEnv = try {
             env ?: Environment.create().also { env = it }
@@ -1022,10 +1030,14 @@ class DepthAnythingV2Engine(private val context: Context) : AutoCloseable {
             writeSlot.callback = null
             activeSlot.callback = null
         }
-        executor.execute {
-            session?.close(); session = null
+        if (executorDelegate.isInitialized()) {
+            executor.execute {
+                session?.close(); session = null
+                latestDepthFrame = null
+            }
+            executor.shutdown()
+        } else {
             latestDepthFrame = null
         }
-        executor.shutdown()
     }
 }
