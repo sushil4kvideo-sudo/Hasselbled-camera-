@@ -299,8 +299,12 @@ class UnifiedZoomTransitionTest {
 
         // OPPO-style 400 ms frame-based hand-off & constant-brightness crossfade checks
         assertTrue(
-            "InstantLensPreviewView must use ZoomStopAnimationDurationMillis (400 ms)",
-            preview.contains("ZoomStopAnimationDurationMillis.toLong()")
+            "CameraScreen must drive the shared Oppo 400ms zoom timeline",
+            screen.contains("durationMillis = ZoomStopAnimationDurationMillis")
+        )
+        assertTrue(
+            "InstantLensPreviewView must use the configured overlap duration",
+            preview.contains("duration = lensOverlapDurationMs")
         )
         assertTrue(
             "InstantLensPreviewView must track real SurfaceTexture timestamps",
