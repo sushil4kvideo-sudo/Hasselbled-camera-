@@ -208,6 +208,7 @@ fun CameraScreen(
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
     val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
     val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
+    val instantLensSwitchFirstFrameSerial by cameraEngine.instantLensSwitchFirstFrameSerial.collectAsStateWithLifecycle()
     val aiZoomDiagnostics by cameraEngine.aiZoomDiagnostics.collectAsStateWithLifecycle()
     val eisDiagnostics by cameraEngine.eisDiagnostics.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
@@ -839,10 +840,33 @@ private fun CameraMainViewport(
     var lensHandoffSnapshot by remember { mutableStateOf<ImageBitmap?>(null) }
     var lensHandoffSnapshotVisible by remember { mutableStateOf(false) }
     var lensHandoffSnapshotRequestedEpoch by remember { mutableStateOf<Int?>(null) }
+    var videoLensSwitchAwaitingFirstFrame by remember { mutableStateOf(false) }
+    var videoLensSwitchFrameBaseline by remember { mutableStateOf(0L) }
+
+    // Video keeps its processed YUV/EIS+ preview mounted instead of the Photo dual-TextureView
+    // compositor. Hold the outgoing processed frame until the GPU reports the first new-lens frame.
+    LaunchedEffect(instantLensSwitchFirstFrameSerial, videoLensSwitchAwaitingFirstFrame) {
+        if (videoLensSwitchAwaitingFirstFrame &&
+            instantLensSwitchFirstFrameSerial > videoLensSwitchFrameBaseline
+        ) {
+            videoLensSwitchAwaitingFirstFrame = false
+            val requestedEpoch = lensHandoffSnapshotRequestedEpoch
+            if (requestedEpoch != null && lensHandoffSnapshot != null) {
+                lensHandoffSnapshotVisible = false
+                delay(state.settings.lensSwitchOverlapDurationMs.coerceIn(100, 1_000).toLong())
+                if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+                    lensHandoffSnapshot = null
+                    lensHandoffSnapshotRequestedEpoch = null
+                }
+            }
+        }
+    }
 
     LaunchedEffect(cameraReadyEpoch, lensHandoffSnapshot, lensHandoffSnapshotRequestedEpoch) {
         val requestedEpoch = lensHandoffSnapshotRequestedEpoch ?: return@LaunchedEffect
-        if (lensHandoffSnapshot != null && cameraReadyEpoch > requestedEpoch) {
+        if (!videoLensSwitchAwaitingFirstFrame &&
+            lensHandoffSnapshot != null && cameraReadyEpoch > requestedEpoch
+        ) {
             delay(90L)
             if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
                 lensHandoffSnapshotVisible = false
@@ -859,6 +883,7 @@ private fun CameraMainViewport(
         // Release the overlay even if the new sensor fails before reporting CameraReady.
         delay(2200L)
         if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
+            videoLensSwitchAwaitingFirstFrame = false
             lensHandoffSnapshotVisible = false
             delay(180L)
             if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
@@ -1113,8 +1138,20 @@ private fun CameraMainViewport(
             fallbackStartZoom: Float,
             animateFallbackAfterReady: Boolean
         ): Boolean {
-            if (!latestState.isVideoActive) {
+            if (latestState.isVideoActive) {
+                // The recording/Video preview is the processed YUV stream, not the Photo
+                // dual-TextureView compositor. Keep its last good frame above the preview until
+                // CameraEngine reports a fresh target-lens frame after EIS+ rendering.
+                retainCurrentPreviewFrame()
+                videoLensSwitchFrameBaseline = instantLensSwitchFirstFrameSerial
+                videoLensSwitchAwaitingFirstFrame = lensHandoffSnapshot != null
+            } else {
                 photoSwitchInFlightGeneration = timelineGen
+            }
+            if (latestState.isVideoActive) {
+                // Hold the one zoom timeline until the Camera2 repeating request accepts the
+                // destination lens; completeInstantSwitch releases this generation on Main.
+                lensSwitchHoldGeneration = timelineGen
             }
             if (holdBeforeInstantSwitchMs > 0L) {
                 lensSwitchHoldGeneration = timelineGen
@@ -1130,7 +1167,6 @@ private fun CameraMainViewport(
                         }
                         return@launch
                     }
-                    lensSwitchHoldGeneration = null
                     val started = cameraEngine.switchRearLensInstantly(
                         index = index,
                         targetZoomRatio = switchZoom,
@@ -1973,7 +2009,7 @@ private fun CameraMainViewport(
                     visible = lensHandoffSnapshotVisible,
                     modifier = Modifier.fillMaxSize(),
                     enter = EnterTransition.None,
-                    exit = fadeOut(tween(160))
+                    exit = fadeOut(tween(state.settings.lensSwitchOverlapDurationMs.coerceIn(100, 1_000)))
                 ) {
                     lensHandoffSnapshot?.let { frame ->
                         Image(
