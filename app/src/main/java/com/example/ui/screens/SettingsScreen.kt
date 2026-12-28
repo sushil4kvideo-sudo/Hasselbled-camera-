@@ -1,22 +1,10 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -93,7 +81,6 @@ import com.example.data.VolumeAction
 import com.example.ui.components.BackArrowIcon
 import com.example.ui.components.CameraLensDiagnosticsDialog
 import com.example.ui.theme.AccentOrange
-import com.example.ui.theme.CameraMotion
 import com.example.ui.theme.DarkButtonBg
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.JakartaFontFamily
@@ -105,7 +92,6 @@ import com.example.ui.theme.SettingsDividerColor
 import com.example.ui.theme.SettingsSegmentedActive
 import com.example.ui.theme.SettingsSegmentedTrack
 import com.example.ui.theme.ToggleOffTrack
-import com.example.ui.theme.pressScale
 
 private enum class ActiveSettingsDialog {
     NONE,
@@ -169,13 +155,11 @@ fun SettingsScreen(
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val backInteraction = remember { MutableInteractionSource() }
                 Box(
                     modifier = Modifier
                         .size(48.dp)
-                        .pressScale(backInteraction, pressedScale = 0.88f)
                         .clickable(
-                            interactionSource = backInteraction,
+                            interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             onClick = onBack
                         )
@@ -214,34 +198,15 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Scrollable grouped cards with independent scroll position & directional transition per tab
-            val generalScrollState = rememberScrollState()
-            val photoScrollState = rememberScrollState()
-            AnimatedContent(
-                targetState = activeTab,
+            // Scrollable grouped cards
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                transitionSpec = {
-                    val forward = targetState == SettingsTab.PHOTO
-                    (slideInHorizontally(
-                        animationSpec = tween(220, easing = CameraMotion.DecelEasing)
-                    ) { w -> if (forward) (w * 0.14f).toInt() else -(w * 0.14f).toInt() } +
-                        fadeIn(CameraMotion.enterTween(190))) togetherWith
-                        (slideOutHorizontally(
-                            animationSpec = tween(160, easing = CameraMotion.AccelEasing)
-                        ) { w -> if (forward) -(w * 0.10f).toInt() else (w * 0.10f).toInt() } +
-                            fadeOut(CameraMotion.exitTween(130)))
-                },
-                label = "settings_tab_content"
-            ) { currentTab ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(if (currentTab == SettingsTab.GENERAL) generalScrollState else photoScrollState)
-                        .padding(horizontal = 16.dp)
-                ) {
-                if (currentTab == SettingsTab.GENERAL) {
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+            ) {
+                if (activeTab == SettingsTab.GENERAL) {
                     SettingsSectionHeader(stringResource(R.string.settings_section_general))
                     SettingsGroupCard {
                         SettingsUiSizeRow(
@@ -563,7 +528,6 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(28.dp))
-                }
             }
         }
     }
@@ -708,11 +672,6 @@ private fun SettingsTabItem(
     testTag: String,
     modifier: Modifier = Modifier
 ) {
-    val labelColor by animateColorAsState(
-        targetValue = if (selected) PrimaryWhite else Color(0xB8FFFFFF),
-        animationSpec = CameraMotion.enterTween(160),
-        label = "settings_tab_label_color"
-    )
     Box(
         modifier = modifier
             .fillMaxHeight()
@@ -730,7 +689,7 @@ private fun SettingsTabItem(
             fontFamily = InterFontFamily,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             fontSize = 15.sp,
-            color = labelColor
+            color = if (selected) PrimaryWhite else Color(0xCCFFFFFF)
         )
     }
 }
@@ -910,11 +869,7 @@ private fun SettingsUiSizeRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                AnimatedVisibility(
-                    visible = displayPercent != 100,
-                    enter = fadeIn(CameraMotion.enterTween(150)) + scaleIn(initialScale = 0.88f, animationSpec = CameraMotion.snappySpring()),
-                    exit = fadeOut(CameraMotion.exitTween(120)) + scaleOut(targetScale = 0.88f, animationSpec = CameraMotion.exitTween(120))
-                ) {
+                if (displayPercent != 100) {
                     Text(
                         text = "Reset",
                         fontFamily = InterFontFamily,
@@ -922,7 +877,6 @@ private fun SettingsUiSizeRow(
                         fontSize = 12.sp,
                         color = MutedGrey,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
                             .clip(CircleShape)
                             .background(Color(0xFF242428))
                             .clickable {
@@ -1029,11 +983,7 @@ private fun SettingsVideoLevelRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                AnimatedVisibility(
-                    visible = isActive,
-                    enter = fadeIn(CameraMotion.enterTween(150)) + scaleIn(initialScale = 0.88f, animationSpec = CameraMotion.snappySpring()),
-                    exit = fadeOut(CameraMotion.exitTween(120)) + scaleOut(targetScale = 0.88f, animationSpec = CameraMotion.exitTween(120))
-                ) {
+                if (isActive) {
                     Box(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -1142,20 +1092,9 @@ private fun SettingsOptionDialog(
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
-        val enterProgress = remember { Animatable(0f) }
-        LaunchedEffect(Unit) {
-            enterProgress.animateTo(1f, CameraMotion.snappySpring())
-        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer {
-                    val p = enterProgress.value
-                    alpha = p.coerceIn(0f, 1f)
-                    val s = 0.92f + 0.08f * p
-                    scaleX = s
-                    scaleY = s
-                }
                 .clip(RoundedCornerShape(24.dp))
                 .background(SettingsCardBg)
                 .border(0.7.dp, Color(0x28FFFFFF), RoundedCornerShape(24.dp))
@@ -1171,11 +1110,6 @@ private fun SettingsOptionDialog(
             )
             Spacer(modifier = Modifier.height(6.dp))
             options.forEachIndexed { idx, (label, selected) ->
-                val optionColor by animateColorAsState(
-                    targetValue = if (selected) AccentOrange else PrimaryWhite,
-                    animationSpec = CameraMotion.enterTween(140),
-                    label = "settings_option_color"
-                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1189,7 +1123,7 @@ private fun SettingsOptionDialog(
                         fontFamily = InterFontFamily,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         fontSize = 15.sp,
-                        color = optionColor
+                        color = if (selected) AccentOrange else PrimaryWhite
                     )
                     if (selected) {
                         Icon(
