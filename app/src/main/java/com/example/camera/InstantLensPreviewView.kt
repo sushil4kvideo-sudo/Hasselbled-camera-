@@ -12,6 +12,7 @@ import android.view.Surface
 import android.view.TextureView
 import android.animation.TimeInterpolator
 import android.widget.FrameLayout
+import kotlin.math.roundToInt
 
 /**
  * Oppo-style persistent dual native preview.
@@ -75,7 +76,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var lensTransitionAnimator: ValueAnimator? = null
     private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
     private val frameHandoffWarmupFrames = 2
-    private val frameHandoffRequiredFrames = 16
+    private var frameHandoffRequiredFrames = 16
     private val maxFrameHoldMs = 900L
     private val maxHandoffAlphaStep = 0.30f
     @Volatile private var lensOverlapDurationMs = 300L
@@ -264,6 +265,11 @@ class InstantLensPreviewView @JvmOverloads constructor(
         overlapDurationMs: Long = 300L
     ) {
         lensOverlapDurationMs = overlapDurationMs.coerceIn(100L, 1_000L)
+        // Oppo's default 300ms setting maps to its exact 16-frame blend. The setting scales
+        // the frame count while every update remains gated by a genuinely new target buffer.
+        frameHandoffRequiredFrames = (
+            16f * lensOverlapDurationMs.toFloat() / 300f
+        ).roundToInt().coerceIn(5, 54)
         val previous = activeUltraWide
         if (previous == enabled) {
             // Repeated Compose updates or callbacks must never cancel an in-flight handoff or
