@@ -81,6 +81,18 @@ class UnifiedZoomTransitionTest {
     }
 
     @Test
+    fun timelineCurveUsesTheSameOppoEasingAsThePhotoZoomStop() {
+        for (i in 0..100) {
+            val progress = i / 100f
+            assertEquals(
+                evaluateOppoZoomTransitionProgress(progress),
+                UnifiedZoomMath.evaluateSmoothCurve(progress),
+                0.0001f
+            )
+        }
+    }
+
+    @Test
     fun ultraWideMaxLocalZoom_strictlyCapsAtOneXEquivalent() {
         assertEquals(expectedUwMaxLocal, ultraWideMaxLocalZoom(0.7f, hardwareMaxZoom = 10.0f), 0.0005f)
         assertEquals(1.6666667f, ultraWideMaxLocalZoom(0.6f, hardwareMaxZoom = 10.0f), 0.0005f)
