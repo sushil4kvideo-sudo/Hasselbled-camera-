@@ -236,7 +236,7 @@ class InstantSwitchOptimizationTest {
         assertTrue("Video branch must end before the Photo fast-path", photoBranchStart > videoBranchStart)
         val videoBranch = engine.substring(videoBranchStart, photoBranchStart)
         val requestAccepted = videoBranch.indexOf("val requestAccepted =")
-        val completion = videoBranch.indexOf("onComplete(handoffAccepted)")
+        val completion = videoBranch.indexOf("videoSwitchCompletion(handoffAccepted)")
         assertTrue("Camera2 repeating request must be evaluated before completing the switch", requestAccepted >= 0 && completion > requestAccepted)
         assertFalse("Do not tell Compose the Video switch succeeded before Camera2 accepts it", videoBranch.contains("onComplete(true)"))
         assertTrue("Compose completion must be dispatched back to Main", videoBranch.contains("scope.launch(Dispatchers.Main.immediate)"))
