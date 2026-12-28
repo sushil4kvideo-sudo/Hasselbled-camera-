@@ -208,7 +208,6 @@ fun CameraScreen(
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
     val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
     val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
-    val instantLensSwitchFirstFrameSerial by cameraEngine.instantLensSwitchFirstFrameSerial.collectAsStateWithLifecycle()
     val aiZoomDiagnostics by cameraEngine.aiZoomDiagnostics.collectAsStateWithLifecycle()
     val eisDiagnostics by cameraEngine.eisDiagnostics.collectAsStateWithLifecycle()
     val backdropState = remember { LiveBackdropState() }
@@ -768,6 +767,7 @@ private fun CameraMainViewport(
     quickInlinePickerResetToken: Int = 0,
     onQuickInlinePickerExpandedChanged: (Boolean) -> Unit = {}
 ) {
+    val instantLensSwitchFirstFrameSerial by cameraEngine.instantLensSwitchFirstFrameSerial.collectAsStateWithLifecycle()
     val isVideo = state.isVideoActive
     val isPano = state.activeMoreSubMode == MoreSubMode.PANO
     val isProVideo = state.activeMoreSubMode == MoreSubMode.PRO_VIDEO
