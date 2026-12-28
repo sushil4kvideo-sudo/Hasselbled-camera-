@@ -69,6 +69,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var awaitingFrameBasedHandoff = true
     private var frameHandoffWarmupCount = 0
     private var frameHandoffBlendCount = 0
+    private var frameHandoffEstimatedIntervalNs = 33_333_333L
+    private var frameHandoffHasMeasuredInterval = false
     private var frameHandoffPreviousProgress = 0f
     private var holdTimeoutRunnable: Runnable? = null
     private var lensTransitionGeneration = 0
@@ -161,6 +163,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
         awaitingFrameBasedHandoff = true
         frameHandoffWarmupCount = 0
         frameHandoffBlendCount = 0
+        frameHandoffEstimatedIntervalNs = 33_333_333L
+        frameHandoffHasMeasuredInterval = false
         frameHandoffPreviousProgress = 0f
         holdTimeoutRunnable?.let { removeCallbacks(it) }
         holdTimeoutRunnable = null
@@ -188,6 +192,15 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private fun advanceFrameBasedHandoff(isUltraWide: Boolean, frameTimestampNs: Long) {
         if (!awaitingTargetFrame || isUltraWide != awaitingTargetIsUltraWide || frameTimestampNs <= 0L) return
         if (frameTimestampNs <= awaitingTargetTimestampNs) return
+        val observedIntervalNs = frameTimestampNs - awaitingTargetTimestampNs
+        if (observedIntervalNs in 5_000_000L..100_000_000L) {
+            frameHandoffEstimatedIntervalNs = if (frameHandoffHasMeasuredInterval) {
+                (frameHandoffEstimatedIntervalNs * 3L + observedIntervalNs) / 4L
+            } else {
+                observedIntervalNs
+            }
+            frameHandoffHasMeasuredInterval = true
+        }
         awaitingTargetTimestampNs = frameTimestampNs
         if (!awaitingFrameBasedHandoff) {
             finishFrameBasedHandoff(isUltraWide, lensTransitionGeneration)
@@ -206,6 +219,21 @@ class InstantLensPreviewView @JvmOverloads constructor(
             return
         }
 
+        if (frameHandoffBlendCount == 0) {
+            val desiredFrames = when {
+                lensOverlapDurationMs == 300L -> 16
+                lensOverlapDurationMs < 300L ->
+                    (16f * lensOverlapDurationMs.toFloat() / 300f).roundToInt()
+                else -> kotlin.math.ceil(
+                    lensOverlapDurationMs.toDouble() * 1_000_000.0 /
+                        frameHandoffEstimatedIntervalNs.coerceAtLeast(1L).toDouble()
+                ).toInt().coerceAtLeast(16)
+            }
+            val timeoutFrameLimit = (
+                maxFrameHoldMs * 1_000_000L / frameHandoffEstimatedIntervalNs.coerceAtLeast(1L)
+            ).toInt().coerceIn(5, 54)
+            frameHandoffRequiredFrames = desiredFrames.coerceIn(5, timeoutFrameLimit)
+        }
         frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
         // Oppo's real frame-based handoff: cosine frame pacing plus FOV-aware acceleration.
         // The target stream must supply all 16 blend frames; no stale buffer or timer can finish it.
@@ -259,11 +287,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         overlapDurationMs: Long = 300L
     ) {
         lensOverlapDurationMs = overlapDurationMs.coerceIn(100L, 1_000L)
-        // Oppo's default 300ms setting maps to its exact 16-frame blend. The setting scales
-        // the frame count while every update remains gated by a genuinely new target buffer.
-        frameHandoffRequiredFrames = (
-            16f * lensOverlapDurationMs.toFloat() / 300f
-        ).roundToInt().coerceIn(5, 54)
+        frameHandoffRequiredFrames = 16
         val previous = activeUltraWide
         if (previous == enabled) {
             // Repeated Compose updates or callbacks must never cancel an in-flight handoff or
