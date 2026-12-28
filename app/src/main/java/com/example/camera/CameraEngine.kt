@@ -1294,7 +1294,7 @@ class CameraEngine(private val context: Context) {
 
         // Video mode swaps Camera2 YUV ingest + GPU EIS+ coordinator atomically right now so
         // ZERO frames are dropped during the off-main repeating-request zoom/EV update, and the
-        // 500 ms frame-based handoff anchors to the very first valid frame from the new sensor.
+        // 400 ms frame-based handoff anchors to the very first valid frame from the new sensor.
         if (onComplete != null && state.isVideoActive) {
             commitTargetLens()
             val submittedGen = ++instantSwitchZoomGeneration
