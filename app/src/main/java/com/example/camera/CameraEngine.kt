@@ -1211,8 +1211,11 @@ class CameraEngine(private val context: Context) {
             lastAppliedZoomLensKey = boundLensKey
             if (state.isVideoActive) {
                 val prevCfg = resolveVerifiedVideoConfig(previousLens, state.videoResolution)
-                val prevFocalPx = (prevCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
-                    (previousLens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+                val prevFocalPx = OpticalCalibrationMath.computeFocalLengthPx(
+                    previousLens,
+                    prevCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920,
+                    prevCfg?.height ?: latestYuvPreviewConfig?.height ?: 1080
+                )
                 yuvVideoPipeline.switchToPrewarmedLens(
                     cameraId = previousLens.cameraId,
                     physicalId = previousLens.physicalId,
@@ -1253,8 +1256,11 @@ class CameraEngine(private val context: Context) {
             lastAppliedZoomLensKey = boundLensKey
             if (state.isVideoActive) {
                 val cfg = resolveVerifiedVideoConfig(target, state.videoResolution)
-                val targetFocalPx = (cfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
-                    (target.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+                val targetFocalPx = OpticalCalibrationMath.computeFocalLengthPx(
+                    target,
+                    cfg?.width ?: latestYuvPreviewConfig?.width ?: 1920,
+                    cfg?.height ?: latestYuvPreviewConfig?.height ?: 1080
+                )
                 val fromEq = previousEq * previousZoomRatio
                 val toEq = targetEq * zoom
                 yuvVideoPipeline.switchToPrewarmedLens(
@@ -1567,8 +1573,11 @@ class CameraEngine(private val context: Context) {
                 lastLensSwitchError = null
                 lastAppliedZoomRatio = zoom
 
-                val focalLengthPx = config.width *
-                    (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+                val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
+                    lens,
+                    config.width,
+                    config.height
+                )
                 yuvVideoPipeline.updateEisLensMetadata(
                     focalLengthPx = focalLengthPx,
                     sensorOrientationDegrees = lens.sensorOrientation,
@@ -1796,8 +1805,11 @@ class CameraEngine(private val context: Context) {
             lastLensSwitchError = null
             val liveState = latestCameraUiState ?: state
             val switchedCfg = resolveVerifiedVideoConfig(activeRearLens, liveState.videoResolution)
-            val switchedFocalPx = (switchedCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920) *
-                (activeRearLens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+            val switchedFocalPx = OpticalCalibrationMath.computeFocalLengthPx(
+                activeRearLens,
+                switchedCfg?.width ?: latestYuvPreviewConfig?.width ?: 1920,
+                switchedCfg?.height ?: latestYuvPreviewConfig?.height ?: 1080
+            )
             // Zero-delay handoff: swap to the pre-warmed per-lens EIS+ context without resetting!
             val mainEq = mainRearZoomEquivalent(liveState.isVideoActive)
             val prevEq = calibratedZoomEquivalent(previousInstantLens, liveState.isVideoActive)
@@ -2657,7 +2669,7 @@ class CameraEngine(private val context: Context) {
         val cameraId = lens.physicalId ?: lens.cameraId
         val orientationHint = computeOrientationHint(cameraId, state.isFrontCamera, displayRot)
         val instantStandbyPair = resolveInstantStandbyPair(lens, state, config)
-        val focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
+        val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(lens, config.width, config.height)
         // The GL shader owns mirroring in the processed YUV path; clear any TextureView
         // transform left by a previous direct-Surface Slow-Mo/Time-Lapse session.
         previewView.scaleX = 1f
@@ -3152,7 +3164,7 @@ class CameraEngine(private val context: Context) {
             physicalId = lens.physicalId,
             gyroTracker = gyroTracker,
             enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
-            focalLengthPx = config.width * (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f,
+            focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(lens, config.width, config.height),
             sensorOrientationDegrees = lens.sensorOrientation,
             isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
             initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
@@ -6006,7 +6018,7 @@ class CameraEngine(private val context: Context) {
             mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie,
             gyroTracker = gyroTracker,
             enableGyroEis = gyroActiveForRecording,
-            focalLengthPx = (inputW * (targetLens?.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f),
+            focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(targetLens, inputW, inputH),
             sensorOrientationDegrees = targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90,
             isTimestampSourceRealtime = targetLens?.isTimestampSourceRealtime == true,
             initialZoomRatio = state.zoomRatio,

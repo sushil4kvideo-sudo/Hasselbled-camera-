@@ -191,6 +191,45 @@ object OpticalCalibrationMath {
     }
 
     /**
+     * Exact horizontal focal length in pixels for a given output frame size, using physical
+     * Camera2 `SENSOR_INFO_PHYSICAL_SIZE`, `LENS_INFO_AVAILABLE_FOCAL_LENGTHS`, active-array
+     * crop, and aspect-ratio crop (e.g., 4:3 sensor -> 16:9 video).
+     *
+     * Avoids the 8%-22% FOV error introduced by rounding to 35mm-equivalent integers, which
+     * otherwise makes EIS background motion swim during pans.
+     */
+    fun computeFocalLengthPx(
+        lens: DetectedLensInfo?,
+        frameWidth: Int,
+        frameHeight: Int
+    ): Float {
+        val longPx = maxOf(frameWidth, frameHeight).coerceAtLeast(16).toFloat()
+        val shortPx = minOf(frameWidth, frameHeight).coerceAtLeast(16).toFloat()
+        val outputAspect = (longPx / shortPx).coerceIn(1.0f, 3.0f)
+        if (lens != null) {
+            val focalMm = lens.focalLengthMm?.takeIf { it.isFinite() && it > 0.1f }
+            val eff = computeEffectiveSensorSizeMm(
+                sensorWidthMm = lens.sensorWidthMm,
+                sensorHeightMm = lens.sensorHeightMm,
+                pixelArraySize = lens.pixelArraySize,
+                activeArraySize = lens.activeArraySize
+            )
+            if (focalMm != null && eff != null) {
+                val croppedWidthMm = computeAspectCroppedWidthMm(eff, outputAspect)
+                if (croppedWidthMm.isFinite() && croppedWidthMm > 0.5f) {
+                    val computed = longPx * (focalMm / croppedWidthMm)
+                    if (computed.isFinite() && computed in (longPx * 0.2f)..(longPx * 8.0f)) {
+                        return computed
+                    }
+                }
+            }
+            val eq35 = (lens.focalLength35mmEquiv ?: 24).coerceIn(12, 200)
+            return (longPx * eq35 / 36f).coerceAtLeast(1f)
+        }
+        return (longPx * 24f / 36f).coerceAtLeast(1f)
+    }
+
+    /**
      * Convenience helper deriving exact optical equivalence between two [DetectedLensInfo]
      * entries using actual Camera2 metadata.
      */

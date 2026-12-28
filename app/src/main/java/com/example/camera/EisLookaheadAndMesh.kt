@@ -220,11 +220,32 @@ internal class EisLookaheadStabilizer(
     private var stationaryDurationSec = 0.0
     private var hasValidOutput = false
 
+    // Dedicated strictly-rigid, zero-latency live quaternion stabilizer state used by emitLatestExact().
+    // Eliminates the 400ms one-sided Gaussian lag, 4.5x sigma pumping, non-rigid row warping,
+    // and permanent delayed-gyro interval drops that caused liquid/jelly/floating video.
+    private var liveInit = false
+    private var liveQw = 1.0
+    private var liveQx = 0.0
+    private var liveQy = 0.0
+    private var liveQz = 0.0
+    private var liveSmoothQw = 1.0
+    private var liveSmoothQx = 0.0
+    private var liveSmoothQy = 0.0
+    private var liveSmoothQz = 0.0
+    private var liveLastIntegratedTsNs = 0L
+    private var livePrevEmitMotionTsNs = 0L
+    private var liveLastOffsetU = 0f
+    private var liveLastOffsetV = 0f
+    private var liveLastRollRad = 0f
+    private var liveCropZoom = 1.0f
+    private var liveStationarySec = 0.0
+    private var liveHeldDurationSec = 0.0
+    private var liveHasValidOutput = false
+
     // Scratch arrays (zero per-frame heap allocation)
     private val deltaScratch = DoubleArray(3)
     private val rowOffsetsRawU = FloatArray(EisRowMeshTransform.KNOT_COUNT)
     private val rowOffsetsRawV = FloatArray(EisRowMeshTransform.KNOT_COUNT)
-    private val rowRollsRaw = FloatArray(EisRowMeshTransform.KNOT_COUNT)
     private val rowOffsetsSmoothU = FloatArray(EisRowMeshTransform.KNOT_COUNT)
     private val rowOffsetsSmoothV = FloatArray(EisRowMeshTransform.KNOT_COUNT)
     private val rowRollsSmooth = FloatArray(EisRowMeshTransform.KNOT_COUNT)
@@ -275,6 +296,18 @@ internal class EisLookaheadStabilizer(
         heldDurationSec = 0.0
         stationaryDurationSec = 0.0
         hasValidOutput = false
+        liveInit = false
+        liveQw = 1.0; liveQx = 0.0; liveQy = 0.0; liveQz = 0.0
+        liveSmoothQw = 1.0; liveSmoothQx = 0.0; liveSmoothQy = 0.0; liveSmoothQz = 0.0
+        liveLastIntegratedTsNs = 0L
+        livePrevEmitMotionTsNs = 0L
+        liveLastOffsetU = 0f
+        liveLastOffsetV = 0f
+        liveLastRollRad = 0f
+        liveCropZoom = 1.0f
+        liveStationarySec = 0.0
+        liveHeldDurationSec = 0.0
+        liveHasValidOutput = false
         integratedFrames = 0L
         heldFrames = 0L
         recoveredFrames = 0L
@@ -341,9 +374,18 @@ internal class EisLookaheadStabilizer(
     fun canEmit(): Boolean = emittedCursorOffset >= lookaheadFrames.coerceAtLeast(1)
 
     /**
-     * Emits the newest enqueued frame using ALL available past gyro pose history while advancing
-     * past any un-rendered metadata-only warm-up entries. Guarantees `matchedFrameTimestampNs`
-     * equals the exact real frame being displayed/encoded (zero stale 200 ms gyro lag!).
+     * Live rigid EIS+ solver for the newest real frame.
+     *
+     * Key guarantees:
+     * - Strictly RIGID global rotation + translation (`rollingShutterActive = false`,
+     *   `maxRowDeltaPx = 0f`) — straight lines remain mathematically straight, eliminating
+     *   liquid/jelly/rubber-sheet warping and curving.
+     * - Zero artificial queue/Gaussian phase lag: uses frame-rate-independent critically-damped
+     *   exponential quaternion `slerp` with monotonic C1 pan-follow and crisp zero-overshoot
+     *   settling when motion stops.
+     * - Delayed-gyro grace window: if SensorHub delivers a batch 1-2 frames late, keeps the
+     *   integration anchor intact and holds the rigid transform cleanly instead of permanently
+     *   dropping the interval and triggering recovery stutter.
      */
     fun emitLatestExact(
         config: EisConfig,
@@ -352,9 +394,351 @@ internal class EisLookaheadStabilizer(
         if (emittedCursorOffset <= 0 || size <= 0) {
             return outputTransform
         }
-        // Keep the pose history continuous, then point emission strictly at the newest real frame.
-        emittedCursorOffset = 1
-        return emitNext(config = config, flushing = false, integrateSignedFn = integrateSignedFn)
+        val target = entryAt(size - 1)
+        emittedCursorOffset = 0
+
+        val w = config.width.coerceAtLeast(16)
+        val h = config.height.coerceAtLeast(16)
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+        val effectiveFocalPx = (config.focalLengthPx * config.zoomRatio.coerceAtLeast(1f))
+            .coerceAtLeast(1f)
+        val frameTs = target.frameTimestampNs
+        val motionTs = target.motionTimestampNs
+        lastCommittedFrameTsNs = frameTs
+
+        val stepDtSec = if (livePrevEmitMotionTsNs > 0L && motionTs > livePrevEmitMotionTsNs) {
+            ((motionTs - livePrevEmitMotionTsNs) / 1_000_000_000.0).coerceIn(0.001, 0.25)
+        } else {
+            1.0 / 30.0
+        }
+        livePrevEmitMotionTsNs = motionTs
+
+        if (!liveInit) {
+            liveInit = true
+            liveQw = 1.0; liveQx = 0.0; liveQy = 0.0; liveQz = 0.0
+            liveSmoothQw = 1.0; liveSmoothQx = 0.0; liveSmoothQy = 0.0; liveSmoothQz = 0.0
+            liveLastIntegratedTsNs = motionTs
+            liveLastOffsetU = 0f
+            liveLastOffsetV = 0f
+            liveLastRollRad = 0f
+            liveCropZoom = config.baseCropZoom.coerceIn(1.0f, config.maxCropZoom)
+            liveStationarySec = 0.0
+            liveHeldDurationSec = 0.0
+            liveHasValidOutput = true
+
+            // Seed from pre-warmed standby metadata entries so instant Main <-> Ultra-Wide
+            // switches start with warm rigid pose continuity on frame 0 (no cold reset jump).
+            if (size > 1) {
+                var seeded = false
+                for (i in 0 until size) {
+                    val e = entryAt(i)
+                    if (e.gyroValid) {
+                        if (!seeded) {
+                            liveQw = e.qw; liveQx = e.qx; liveQy = e.qy; liveQz = e.qz
+                            liveSmoothQw = e.qw; liveSmoothQx = e.qx; liveSmoothQy = e.qy; liveSmoothQz = e.qz
+                            seeded = true
+                        } else {
+                            liveQw = e.qw; liveQx = e.qx; liveQy = e.qy; liveQz = e.qz
+                            slerpIntoScratch(
+                                liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+                                liveQw, liveQx, liveQy, liveQz,
+                                0.12
+                            )
+                            liveSmoothQw = quatScratch[0]
+                            liveSmoothQx = quatScratch[1]
+                            liveSmoothQy = quatScratch[2]
+                            liveSmoothQz = quatScratch[3]
+                        }
+                        liveLastIntegratedTsNs = e.motionTimestampNs
+                    }
+                }
+            }
+            if (liveLastIntegratedTsNs >= motionTs || !integrateSignedFn(liveLastIntegratedTsNs, motionTs, deltaScratch)) {
+                liveLastIntegratedTsNs = motionTs
+                integratedFrames++
+                return writeLiveRigidOutput(
+                    offsetU = 0f,
+                    offsetV = 0f,
+                    rollRad = 0f,
+                    cropZoom = liveCropZoom,
+                    wf = wf,
+                    hf = hf,
+                    frameTs = frameTs,
+                    motionTs = motionTs,
+                    holding = false
+                )
+            }
+        }
+
+        val dtNs = motionTs - liveLastIntegratedTsNs
+        if (dtNs <= 0L) {
+            heldFrames++
+            return writeLiveRigidOutput(
+                offsetU = liveLastOffsetU,
+                offsetV = liveLastOffsetV,
+                rollRad = liveLastRollRad,
+                cropZoom = liveCropZoom,
+                wf = wf,
+                hf = hf,
+                frameTs = frameTs,
+                motionTs = motionTs,
+                holding = true
+            )
+        }
+
+        if (dtNs > config.maxFrameDeltaNs) {
+            // Long stall/pause (or switching back to an idle lens): re-anchor cleanly,
+            // smoothly decay stale offset toward center (no slam), and resume ACTIVE immediately.
+            liveLastIntegratedTsNs = motionTs
+            liveHeldDurationSec = 0.0
+            missingGyroIntervals++
+            integratedFrames++
+            val decay = exp(-stepDtSec / LIVE_HOLD_DECAY_TAU_SEC)
+            slerpIntoScratch(
+                liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+                liveQw, liveQx, liveQy, liveQz,
+                1.0 - decay
+            )
+            liveSmoothQw = quatScratch[0]
+            liveSmoothQx = quatScratch[1]
+            liveSmoothQy = quatScratch[2]
+            liveSmoothQz = quatScratch[3]
+            val fDecay = decay.toFloat()
+            liveLastOffsetU *= fDecay
+            liveLastOffsetV *= fDecay
+            liveLastRollRad *= fDecay
+            return writeLiveRigidOutput(
+                offsetU = liveLastOffsetU,
+                offsetV = liveLastOffsetV,
+                rollRad = liveLastRollRad,
+                cropZoom = liveCropZoom,
+                wf = wf,
+                hf = hf,
+                frameTs = frameTs,
+                motionTs = motionTs,
+                holding = false
+            )
+        }
+
+        deltaScratch[0] = 0.0; deltaScratch[1] = 0.0; deltaScratch[2] = 0.0
+        val ok = integrateSignedFn(liveLastIntegratedTsNs, motionTs, deltaScratch)
+        val rxRaw = deltaScratch[0]
+        val ryRaw = deltaScratch[1]
+        val rzRaw = deltaScratch[2]
+        val finite = rxRaw.isFinite() && ryRaw.isFinite() && rzRaw.isFinite()
+        val angMagRaw = if (finite) sqrt(rxRaw * rxRaw + ryRaw * ryRaw + rzRaw * rzRaw) else Double.NaN
+        val corruptSpike = !finite || angMagRaw > LIVE_MAX_VALID_INTERVAL_RAD
+
+        if (!ok || corruptSpike) {
+            liveHeldDurationSec = (liveHeldDurationSec + stepDtSec).coerceAtMost(10.0)
+            heldFrames++
+            if (liveHeldDurationSec <= LIVE_DELAY_HOLD_SEC && !corruptSpike) {
+                // Keep liveLastIntegratedTsNs anchored so delayed SensorHub samples integrate intact!
+                return writeLiveRigidOutput(
+                    offsetU = liveLastOffsetU,
+                    offsetV = liveLastOffsetV,
+                    rollRad = liveLastRollRad,
+                    cropZoom = liveCropZoom,
+                    wf = wf,
+                    hf = hf,
+                    frameTs = frameTs,
+                    motionTs = motionTs,
+                    holding = true
+                )
+            }
+            // Genuine prolonged gap or corrupt reading: re-anchor cleanly and decay gently.
+            liveLastIntegratedTsNs = motionTs
+            missingGyroIntervals++
+            val decay = exp(-stepDtSec / LIVE_HOLD_DECAY_TAU_SEC)
+            slerpIntoScratch(
+                liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+                liveQw, liveQx, liveQy, liveQz,
+                1.0 - decay
+            )
+            liveSmoothQw = quatScratch[0]
+            liveSmoothQx = quatScratch[1]
+            liveSmoothQy = quatScratch[2]
+            liveSmoothQz = quatScratch[3]
+            val fDecay = decay.toFloat()
+            liveLastOffsetU *= fDecay
+            liveLastOffsetV *= fDecay
+            liveLastRollRad *= fDecay
+            return writeLiveRigidOutput(
+                offsetU = liveLastOffsetU,
+                offsetV = liveLastOffsetV,
+                rollRad = liveLastRollRad,
+                cropZoom = liveCropZoom,
+                wf = wf,
+                hf = hf,
+                frameTs = frameTs,
+                motionTs = motionTs,
+                holding = true
+            )
+        }
+
+        // Valid gyro delta arrived!
+        val integratedDtSec = (dtNs / 1_000_000_000.0).coerceIn(0.001, 0.25)
+        var rx = rxRaw
+        var ry = ryRaw
+        var rz = rzRaw
+        val angSpeed = angMagRaw / integratedDtSec
+        if (angSpeed < config.deadzoneRadPerSec) {
+            val t = (angSpeed / config.deadzoneRadPerSec.coerceAtLeast(1e-4f)).coerceIn(0.0, 1.0)
+            val s = t * t
+            rx *= s; ry *= s; rz *= s
+        }
+        multiplyLiveQuaternion(rx, ry, rz)
+        liveLastIntegratedTsNs = motionTs
+        liveHeldDurationSec = 0.0
+
+        if (angSpeed < LIVE_STOP_SPEED_RAD_PER_SEC) {
+            liveStationarySec = (liveStationarySec + integratedDtSec).coerceAtMost(10.0)
+        } else {
+            liveStationarySec = 0.0
+        }
+
+        // Critically-damped, monotonic C1 exponential slerp follow (zero overshoot, zero rebound):
+        // - Small tremors / walking bob -> firm ~0.34s tau
+        // - Deliberate / fast pans -> smoothstep tightens to ~0.10s tau (even ~0.065s at high angle)
+        // - Stopped camera -> crisp zero-overshoot settle at ~0.14s tau
+        val excursionRad = quatAngleBetween(
+            liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+            liveQw, liveQx, liveQy, liveQz
+        )
+        val panAngleU = ((excursionRad - 0.04) / 0.14).coerceIn(0.0, 1.0)
+        val panSpeedU = ((angSpeed - 0.18) / 0.85).coerceIn(0.0, 1.0)
+        val panDrive = max(panAngleU, panSpeedU * 0.85)
+        val panT = panDrive * panDrive * (3.0 - 2.0 * panDrive)
+        var followTauSec = LIVE_BASE_TAU_SEC + (LIVE_FAST_PAN_TAU_SEC - LIVE_BASE_TAU_SEC) * panT
+
+        // Extra gentle tightening only when approaching large angular excursions so pan hits feel natural
+        val whipU = ((excursionRad - 0.18) / 0.20).coerceIn(0.0, 1.0)
+        if (whipU > 0.0) {
+            val whipT = whipU * whipU * (3.0 - 2.0 * whipU)
+            followTauSec += (LIVE_WHIP_TAU_SEC - followTauSec) * whipT
+        }
+
+        // Crisp settle once hand stops moving (prevents post-stop floating!)
+        val settleU = ((liveStationarySec - LIVE_SETTLE_DELAY_SEC) / LIVE_SETTLE_RAMP_SEC)
+            .coerceIn(0.0, 1.0)
+        if (settleU > 0.0) {
+            val settleT = settleU * settleU * (3.0 - 2.0 * settleU)
+            followTauSec += (min(followTauSec, LIVE_SETTLE_TAU_SEC) - followTauSec) * settleT
+        }
+
+        val followAlpha = (1.0 - exp(-integratedDtSec / followTauSec.coerceAtLeast(0.03))).coerceIn(0.0, 1.0)
+        slerpIntoScratch(
+            liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+            liveQw, liveQx, liveQy, liveQz,
+            followAlpha
+        )
+        liveSmoothQw = quatScratch[0]
+        liveSmoothQx = quatScratch[1]
+        liveSmoothQy = quatScratch[2]
+        liveSmoothQz = quatScratch[3]
+
+        // Exact error quaternion q_err = q_smooth^-1 * q_curr
+        val err = computeRelativeRotationVector(
+            liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+            liveQw, liveQx, liveQy, liveQz
+        )
+        val shiftXUpRad = err[1]
+        val shiftYUpRad = if (config.isFrontCamera) err[0] else -err[0]
+        val rawRollRad = if (config.enableRollCompensation) {
+            val signed = if (config.isFrontCamera) -err[2] else err[2]
+            softClamp(signed.toFloat(), config.maxRollRadians)
+        } else {
+            0f
+        }
+        val rawShiftPx = mapUprightToRawSensorPx(
+            dxUpPx = (shiftXUpRad * effectiveFocalPx).toFloat(),
+            dyUpPx = (shiftYUpRad * effectiveFocalPx).toFloat(),
+            sensorOrientationDegrees = config.sensorOrientationDegrees
+        )
+
+        val marginU = 2f / wf
+        val marginV = 2f / hf
+        val absCos = abs(cos(rawRollRad))
+        val absSin = abs(sin(rawRollRad))
+        val minRollZoomU = (absCos + (hf / wf) * absSin) / (1f - 2f * marginU).coerceAtLeast(0.5f)
+        val minRollZoomV = ((wf / hf) * absSin + absCos) / (1f - 2f * marginV).coerceAtLeast(0.5f)
+        val minSafeRollZoom = max(minRollZoomU, minRollZoomV)
+        val targetCropZoom = max(config.baseCropZoom, minSafeRollZoom + 0.015f)
+            .coerceIn(1.0f, config.maxCropZoom)
+        val zoomAlpha = if (targetCropZoom > liveCropZoom) {
+            (1.0 - exp(-integratedDtSec / 0.08)).toFloat()
+        } else {
+            (1.0 - exp(-integratedDtSec / 0.55)).toFloat()
+        }
+        liveCropZoom += (targetCropZoom - liveCropZoom) * zoomAlpha
+        if (liveCropZoom < minSafeRollZoom) {
+            liveCropZoom = minSafeRollZoom.coerceAtMost(config.maxCropZoom)
+        }
+
+        val safeMarginU = safeMarginUForRoll(absCos, absSin, wf, hf, liveCropZoom, marginU)
+        val safeMarginV = safeMarginVForRoll(absCos, absSin, wf, hf, liveCropZoom, marginV)
+        val clamped = isotropicSoftClamp(
+            rawShiftPxX = rawShiftPx[0],
+            rawShiftPxY = rawShiftPx[1],
+            safeMarginU = safeMarginU,
+            safeMarginV = safeMarginV,
+            wf = wf,
+            hf = hf
+        )
+        val appliedU = clamped[0].coerceIn(-safeMarginU, safeMarginU)
+        val appliedV = clamped[1].coerceIn(-safeMarginV, safeMarginV)
+        val appliedRoll = rawRollRad
+
+        liveLastOffsetU = appliedU
+        liveLastOffsetV = appliedV
+        liveLastRollRad = appliedRoll
+        liveHasValidOutput = true
+        integratedFrames++
+
+        return writeLiveRigidOutput(
+            offsetU = appliedU,
+            offsetV = appliedV,
+            rollRad = appliedRoll,
+            cropZoom = liveCropZoom,
+            wf = wf,
+            hf = hf,
+            frameTs = frameTs,
+            motionTs = motionTs,
+            holding = false
+        )
+    }
+
+    private fun writeLiveRigidOutput(
+        offsetU: Float,
+        offsetV: Float,
+        rollRad: Float,
+        cropZoom: Float,
+        wf: Float,
+        hf: Float,
+        frameTs: Long,
+        motionTs: Long,
+        holding: Boolean
+    ): EisFrameTransform {
+        val safeZoom = cropZoom.coerceAtLeast(1f)
+        val cr = cos(rollRad)
+        val sr = sin(rollRad)
+        outputTransform.offsetU = offsetU
+        outputTransform.offsetV = offsetV
+        outputTransform.cosRoll = cr
+        outputTransform.sinRoll = sr
+        outputTransform.cropZoom = safeZoom
+        outputTransform.zoomInv = 1f / safeZoom
+        outputTransform.rollRadians = rollRad
+        outputTransform.active = liveHasValidOutput
+        outputTransform.holding = holding
+        outputTransform.rawCorrectionPxX = offsetU * wf
+        outputTransform.rawCorrectionPxY = offsetV * hf
+        outputTransform.matchedFrameTimestampNs = frameTs
+        outputTransform.matchedMotionTimestampNs = motionTs
+        outputTransform.lookaheadActive = size > 1
+        outputTransform.mesh.setUniform(offsetU, offsetV, cr, sr)
+        return outputTransform
     }
 
     /**
@@ -529,69 +913,72 @@ internal class EisLookaheadStabilizer(
         val useRollingShutter = target.rollingShutterSkewNs in 1L..50_000_000L && target.hasRowDeltas
         var maxRowDeltaPx = 0f
         if (useRollingShutter) {
-            // Compute raw per-row offsets relative to the center pose
+            // Compute raw per-row translation deltas relative to the center pose.
+            // Roll stays strictly CONSTANT (global rigid roll) so straight lines never arc/curve.
+            val centerIdx = EisRowMeshTransform.ROW_BANDS / 2
+            var sumDkSq = 0.0
+            var sumDkDu = 0.0
+            var sumDkDv = 0.0
             for (k in 0 until EisRowMeshTransform.KNOT_COUNT) {
                 val dRx = target.rowDeltaRx[k]
                 val dRy = target.rowDeltaRy[k]
-                val dRz = target.rowDeltaRz[k]
                 val rowUpDx = (dRy * effectiveFocalPx).toFloat()
                 val rowUpDy = ((if (config.isFrontCamera) dRx else -dRx) * effectiveFocalPx).toFloat()
                 val rowRawShift = mapUprightToRawSensorPx(rowUpDx, rowUpDy, config.sensorOrientationDegrees)
-                val rowRoll = if (config.enableRollCompensation) {
-                    val signedRowRoll = if (config.isFrontCamera) -dRz else dRz
-                    softClamp(appliedCenterRoll + signedRowRoll.toFloat(), config.maxRollRadians)
-                } else {
-                    0f
-                }
-                rowOffsetsRawU[k] = appliedCenterU + rowRawShift[0] / wf
-                rowOffsetsRawV[k] = appliedCenterV + rowRawShift[1] / hf
-                rowRollsRaw[k] = rowRoll
+                val du = (rowRawShift[0] / wf)
+                val dv = (rowRawShift[1] / hf)
+                rowOffsetsRawU[k] = appliedCenterU + du
+                rowOffsetsRawV[k] = appliedCenterV + dv
+                val dk = (k - centerIdx).toDouble()
+                sumDkSq += dk * dk
+                sumDkDu += dk * du.toDouble()
+                sumDkDv += dk * dv.toDouble()
             }
 
-            // Light 1-2-1 spatial smoothing along rows removes single-knot sensor quantization
-            // while preserving true rolling-shutter linear/quadratic skew correction (zero jelly!).
-            for (k in 0 until EisRowMeshTransform.KNOT_COUNT) {
-                val kPrev = (k - 1).coerceAtLeast(0)
-                val kNext = (k + 1).coerceAtMost(EisRowMeshTransform.KNOT_COUNT - 1)
-                rowOffsetsSmoothU[k] = 0.2f * rowOffsetsRawU[kPrev] + 0.6f * rowOffsetsRawU[k] + 0.2f * rowOffsetsRawU[kNext]
-                rowOffsetsSmoothV[k] = 0.2f * rowOffsetsRawV[kPrev] + 0.6f * rowOffsetsRawV[k] + 0.2f * rowOffsetsRawV[kNext]
-                rowRollsSmooth[k] = 0.2f * rowRollsRaw[kPrev] + 0.6f * rowRollsRaw[k] + 0.2f * rowRollsRaw[kNext]
-            }
-
-            // Enforce monotonic row-to-row delta limits and strict inscribed crop bounds per knot
+            // Pure least-squares linear (affine) slope fit across all 13 knots:
+            // eliminates per-knot sensor quantization ripples so vertical lines stay perfectly straight.
             val maxAdjacentDeltaU = MAX_ROW_SHEAR_PX_PER_BAND / wf
             val maxAdjacentDeltaV = MAX_ROW_SHEAR_PX_PER_BAND / hf
-            val centerIdx = EisRowMeshTransform.ROW_BANDS / 2
-            var prevU = rowOffsetsSmoothU[centerIdx].coerceIn(-finalSafeU, finalSafeU)
-            var prevV = rowOffsetsSmoothV[centerIdx].coerceIn(-finalSafeV, finalSafeV)
-            rowOffsetsSmoothU[centerIdx] = prevU
-            rowOffsetsSmoothV[centerIdx] = prevV
-            for (k in centerIdx - 1 downTo 0) {
-                val rSafeU = safeMarginUForRoll(abs(cos(rowRollsSmooth[k])), abs(sin(rowRollsSmooth[k])), wf, hf, currentCropZoom, marginU)
-                val rSafeV = safeMarginVForRoll(abs(cos(rowRollsSmooth[k])), abs(sin(rowRollsSmooth[k])), wf, hf, currentCropZoom, marginV)
-                val u = rowOffsetsSmoothU[k].coerceIn(prevU - maxAdjacentDeltaU, prevU + maxAdjacentDeltaU).coerceIn(-rSafeU, rSafeU)
-                val v = rowOffsetsSmoothV[k].coerceIn(prevV - maxAdjacentDeltaV, prevV + maxAdjacentDeltaV).coerceIn(-rSafeV, rSafeV)
-                rowOffsetsSmoothU[k] = u
-                rowOffsetsSmoothV[k] = v
-                prevU = u; prevV = v
-            }
-            prevU = rowOffsetsSmoothU[centerIdx]
-            prevV = rowOffsetsSmoothV[centerIdx]
-            for (k in centerIdx + 1 until EisRowMeshTransform.KNOT_COUNT) {
-                val rSafeU = safeMarginUForRoll(abs(cos(rowRollsSmooth[k])), abs(sin(rowRollsSmooth[k])), wf, hf, currentCropZoom, marginU)
-                val rSafeV = safeMarginVForRoll(abs(cos(rowRollsSmooth[k])), abs(sin(rowRollsSmooth[k])), wf, hf, currentCropZoom, marginV)
-                val u = rowOffsetsSmoothU[k].coerceIn(prevU - maxAdjacentDeltaU, prevU + maxAdjacentDeltaU).coerceIn(-rSafeU, rSafeU)
-                val v = rowOffsetsSmoothV[k].coerceIn(prevV - maxAdjacentDeltaV, prevV + maxAdjacentDeltaV).coerceIn(-rSafeV, rSafeV)
-                rowOffsetsSmoothU[k] = u
-                rowOffsetsSmoothV[k] = v
-                prevU = u; prevV = v
-            }
+            val rawSlopeU = if (sumDkSq > 1e-6) (sumDkDu / sumDkSq).toFloat() else 0f
+            val rawSlopeV = if (sumDkSq > 1e-6) (sumDkDv / sumDkSq).toFloat() else 0f
+            val slopeU = rawSlopeU.coerceIn(-maxAdjacentDeltaU, maxAdjacentDeltaU)
+            val slopeV = rawSlopeV.coerceIn(-maxAdjacentDeltaV, maxAdjacentDeltaV)
 
+            // Scale linear slope uniformly if extreme rows would touch the inscribed crop boundary,
+            // preserving exact straight-line collinearity across every row.
+            var slopeScale = 1.0f
+            val halfSpan = centerIdx.toFloat()
+            if (halfSpan > 0f) {
+                val topU = appliedCenterU - slopeU * halfSpan
+                val botU = appliedCenterU + slopeU * halfSpan
+                val topV = appliedCenterV - slopeV * halfSpan
+                val botV = appliedCenterV + slopeV * halfSpan
+                if (abs(topU) > finalSafeU && abs(slopeU * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (topU > 0f) finalSafeU else -finalSafeU) - appliedCenterU) / (-slopeU * halfSpan))
+                }
+                if (abs(botU) > finalSafeU && abs(slopeU * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (botU > 0f) finalSafeU else -finalSafeU) - appliedCenterU) / (slopeU * halfSpan))
+                }
+                if (abs(topV) > finalSafeV && abs(slopeV * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (topV > 0f) finalSafeV else -finalSafeV) - appliedCenterV) / (-slopeV * halfSpan))
+                }
+                if (abs(botV) > finalSafeV && abs(slopeV * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (botV > 0f) finalSafeV else -finalSafeV) - appliedCenterV) / (slopeV * halfSpan))
+                }
+                slopeScale = slopeScale.coerceIn(0f, 1f)
+            }
+            val effSlopeU = slopeU * slopeScale
+            val effSlopeV = slopeV * slopeScale
+            val cosC = cos(appliedCenterRoll)
+            val sinC = sin(appliedCenterRoll)
             for (k in 0 until EisRowMeshTransform.KNOT_COUNT) {
-                val u = rowOffsetsSmoothU[k]
-                val v = rowOffsetsSmoothV[k]
-                val r = rowRollsSmooth[k]
-                mesh.setKnot(k, u, v, cos(r), sin(r))
+                val dk = (k - centerIdx).toFloat()
+                val u = (appliedCenterU + effSlopeU * dk).coerceIn(-finalSafeU, finalSafeU)
+                val v = (appliedCenterV + effSlopeV * dk).coerceIn(-finalSafeV, finalSafeV)
+                rowOffsetsSmoothU[k] = u
+                rowOffsetsSmoothV[k] = v
+                rowRollsSmooth[k] = appliedCenterRoll
+                mesh.setKnot(k, u, v, cosC, sinC)
                 val deltaPx = hypot((u - appliedCenterU) * wf, (v - appliedCenterV) * hf)
                 if (deltaPx > maxRowDeltaPx) maxRowDeltaPx = deltaPx
             }
@@ -906,6 +1293,66 @@ internal class EisLookaheadStabilizer(
         }
     }
 
+    private fun multiplyLiveQuaternion(rx: Double, ry: Double, rz: Double) {
+        val theta = sqrt(rx * rx + ry * ry + rz * rz)
+        if (theta < 1e-10) return
+        val half = theta * 0.5
+        val s = sin(half) / theta
+        val dw = cos(half)
+        val dx = rx * s
+        val dy = ry * s
+        val dz = rz * s
+        val nw = liveQw * dw - liveQx * dx - liveQy * dy - liveQz * dz
+        val nx = liveQw * dx + liveQx * dw + liveQy * dz - liveQz * dy
+        val ny = liveQw * dy - liveQx * dz + liveQy * dw + liveQz * dx
+        val nz = liveQw * dz + liveQx * dy - liveQy * dx + liveQz * dw
+        val norm = sqrt(nw * nw + nx * nx + ny * ny + nz * nz)
+        if (norm > 1e-10 && norm.isFinite()) {
+            val inv = 1.0 / norm
+            liveQw = nw * inv; liveQx = nx * inv; liveQy = ny * inv; liveQz = nz * inv
+        }
+    }
+
+    private fun slerpIntoScratch(
+        aw: Double, ax: Double, ay: Double, az: Double,
+        bw: Double, bx: Double, by: Double, bz: Double,
+        t: Double
+    ) {
+        val u = t.coerceIn(0.0, 1.0)
+        var dot = aw * bw + ax * bx + ay * by + az * bz
+        var tbw = bw; var tbx = bx; var tby = by; var tbz = bz
+        if (dot < 0.0) {
+            dot = -dot
+            tbw = -tbw; tbx = -tbx; tby = -tby; tbz = -tbz
+        }
+        val cw: Double; val cx: Double; val cy: Double; val cz: Double
+        if (dot > 0.9995) {
+            cw = aw + u * (tbw - aw)
+            cx = ax + u * (tbx - ax)
+            cy = ay + u * (tby - ay)
+            cz = az + u * (tbz - az)
+        } else {
+            val theta = acos(dot.coerceIn(-1.0, 1.0))
+            val sinTheta = sin(theta)
+            val w0 = sin((1.0 - u) * theta) / sinTheta
+            val w1 = sin(u * theta) / sinTheta
+            cw = w0 * aw + w1 * tbw
+            cx = w0 * ax + w1 * tbx
+            cy = w0 * ay + w1 * tby
+            cz = w0 * az + w1 * tbz
+        }
+        val norm = sqrt(cw * cw + cx * cx + cy * cy + cz * cz)
+        if (norm > 1e-10 && norm.isFinite()) {
+            val inv = 1.0 / norm
+            quatScratch[0] = cw * inv
+            quatScratch[1] = cx * inv
+            quatScratch[2] = cy * inv
+            quatScratch[3] = cz * inv
+        } else {
+            quatScratch[0] = aw; quatScratch[1] = ax; quatScratch[2] = ay; quatScratch[3] = az
+        }
+    }
+
     private fun computeRelativeRotationVector(
         aw: Double, ax: Double, ay: Double, az: Double,
         bw: Double, bx: Double, by: Double, bz: Double
@@ -1002,6 +1449,18 @@ internal class EisLookaheadStabilizer(
         private const val RECOVERY_BLEND_TAU_SEC = 0.05
         private const val MAX_STEP_FRAC_PER_SEC = 1.6 // ~5.3% of frame width max per 30fps frame
         private const val MAX_ROLL_RAD_PER_SEC = 1.4
-        private const val MAX_ROW_SHEAR_PX_PER_BAND = 22f
+        private const val MAX_ROW_SHEAR_PX_PER_BAND = 4.5f
+
+        // Live rigid tracker tuning (firm, natural, zero overshoot, zero liquid/float lag)
+        private const val LIVE_BASE_TAU_SEC = 0.34
+        private const val LIVE_FAST_PAN_TAU_SEC = 0.10
+        private const val LIVE_WHIP_TAU_SEC = 0.065
+        private const val LIVE_STOP_SPEED_RAD_PER_SEC = 0.045
+        private const val LIVE_SETTLE_DELAY_SEC = 0.05
+        private const val LIVE_SETTLE_RAMP_SEC = 0.12
+        private const val LIVE_SETTLE_TAU_SEC = 0.14
+        private const val LIVE_DELAY_HOLD_SEC = 0.065
+        private const val LIVE_HOLD_DECAY_TAU_SEC = 0.22
+        private const val LIVE_MAX_VALID_INTERVAL_RAD = 0.45
     }
 }

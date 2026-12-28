@@ -916,7 +916,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private fun lookupRollingShutterSkewNs(imageTimestampNs: Long, isStandby: Boolean = false): Long {
         val ring = if (isStandby) standbyTimingRing else primaryTimingRing
         val skew = ring.lookupRollingShutterSkewNs(imageTimestampNs)
-        return if (skew > 0L) skew else lastCapturedRollingShutterSkewNs
+        return if (skew > 0L) skew else 0L
     }
 
     private fun clearFrameTiming() {
@@ -1106,7 +1106,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                     isFrontCamera = logicalStandby.isFront,
                                     isTimestampSourceRealtime = logicalStandby.isTimestampSourceRealtime,
                                     focalLength35mmEquiv = logicalStandby.focalLength35mmEquiv ?: 24,
-                                    standbyZoomRatio = computeStandbyMatchedZoom(logicalStandby)
+                                    standbyZoomRatio = computeStandbyMatchedZoom(logicalStandby),
+                                    lensInfo = logicalStandby
                                 )
                             }
                         }
@@ -1134,7 +1135,8 @@ class Camera2SpecialCapture(private val context: Context) {
                             isFrontCamera = lens.isFront,
                             isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
                             focalLength35mmEquiv = lens.focalLength35mmEquiv ?: 24,
-                            standbyZoomRatio = computeStandbyMatchedZoom(lens)
+                            standbyZoomRatio = computeStandbyMatchedZoom(lens),
+                            lensInfo = lens
                         )
                     }
                 }

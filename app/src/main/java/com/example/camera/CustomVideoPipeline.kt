@@ -916,6 +916,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var pEisRotUniform = -1
     private var pEisRowOffsetUniform = -1
     private var pEisRowRotUniform = -1
+    private var pEisRigidUniform = -1
     private var pFrameSizeUniform = -1
     private var pRotationUniform = -1
     private var pCropScaleUniform = -1
@@ -934,6 +935,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bhEisRotUniform = -1
     private var bhEisRowOffsetUniform = -1
     private var bhEisRowRotUniform = -1
+    private var bhEisRigidUniform = -1
     private var bhFrameSizeUniform = -1
 
     private var bsPosLoc = -1
@@ -957,6 +959,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bvEisRotUniform = -1
     private var bvEisRowOffsetUniform = -1
     private var bvEisRowRotUniform = -1
+    private var bvEisRigidUniform = -1
     private var bvFrameSizeUniform = -1
 
     private var bPosLoc = -1
@@ -987,6 +990,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bEisRotUniform = -1
     private var bEisRowOffsetUniform = -1
     private var bEisRowRotUniform = -1
+    private var bEisRigidUniform = -1
     private var bFrameSizeUniform = -1
     private var bMirrorXUniform = -1
     private var bMirrorYUniform = -1
@@ -1025,6 +1029,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fEisRotUniform = -1
     private var fEisRowOffsetUniform = -1
     private var fEisRowRotUniform = -1
+    private var fEisRigidUniform = -1
     private var fFrameSizeUniform = -1
     private var fRotationUniform = -1
     private var fCropScaleUniform = -1
@@ -1549,14 +1554,19 @@ class CustomVideoPipeline(private val context: Context) {
         isFrontCamera: Boolean,
         isTimestampSourceRealtime: Boolean,
         focalLength35mmEquiv: Int,
-        standbyZoomRatio: Float = 1.0f
+        standbyZoomRatio: Float = 1.0f,
+        lensInfo: DetectedLensInfo? = null
     ) {
         if (!gyroEisEnabled) return
         val tracker = gyroTrackerForEis ?: return
         if (!tracker.isActive) return
         val refWidth = if (encoderWidth > 0) encoderWidth else 1920
         val refHeight = if (encoderHeight > 0) encoderHeight else 1080
-        val focalPx = (refWidth * focalLength35mmEquiv.coerceIn(12, 200) / 36f).coerceAtLeast(1f)
+        val focalPx = if (lensInfo != null) {
+            OpticalCalibrationMath.computeFocalLengthPx(lensInfo, refWidth, refHeight)
+        } else {
+            (refWidth * focalLength35mmEquiv.coerceIn(12, 200) / 36f).coerceAtLeast(1f)
+        }
         val safeStandbyZoom = if (standbyZoomRatio.isFinite() && standbyZoomRatio > 0f) {
             standbyZoomRatio.coerceAtLeast(1.0f)
         } else 1.0f
@@ -1736,16 +1746,21 @@ class CustomVideoPipeline(private val context: Context) {
         rotLoc: Int,
         rowOffsetLoc: Int,
         rowRotLoc: Int,
+        rigidModeLoc: Int,
         eis: EisFrameTransform
     ) {
         if (offsetLoc >= 0) GLES20.glUniform2f(offsetLoc, eis.offsetU, eis.offsetV)
         if (zoomInvLoc >= 0) GLES20.glUniform1f(zoomInvLoc, eis.zoomInv)
         if (rotLoc >= 0) GLES20.glUniform2f(rotLoc, eis.cosRoll, eis.sinRoll)
-        if (rowOffsetLoc >= 0) {
-            GLES20.glUniform2fv(rowOffsetLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowOffsets, 0)
-        }
-        if (rowRotLoc >= 0) {
-            GLES20.glUniform2fv(rowRotLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowRots, 0)
+        val isRigid = !eis.mesh.rollingShutterActive
+        if (rigidModeLoc >= 0) GLES20.glUniform1f(rigidModeLoc, if (isRigid) 1f else 0f)
+        if (!isRigid) {
+            if (rowOffsetLoc >= 0) {
+                GLES20.glUniform2fv(rowOffsetLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowOffsets, 0)
+            }
+            if (rowRotLoc >= 0) {
+                GLES20.glUniform2fv(rowRotLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowRots, 0)
+            }
         }
     }
 
@@ -2847,6 +2862,7 @@ class CustomVideoPipeline(private val context: Context) {
             rotLoc = bhEisRotUniform,
             rowOffsetLoc = bhEisRowOffsetUniform,
             rowRotLoc = bhEisRowRotUniform,
+            rigidModeLoc = bhEisRigidUniform,
             eis = eis
         )
         if (bhFrameSizeUniform >= 0) GLES20.glUniform2f(bhFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
@@ -2924,6 +2940,7 @@ class CustomVideoPipeline(private val context: Context) {
             rotLoc = bvEisRotUniform,
             rowOffsetLoc = bvEisRowOffsetUniform,
             rowRotLoc = bvEisRowRotUniform,
+            rigidModeLoc = bvEisRigidUniform,
             eis = eis
         )
         if (bvFrameSizeUniform >= 0) GLES20.glUniform2f(bvFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
@@ -2973,6 +2990,7 @@ class CustomVideoPipeline(private val context: Context) {
             rotLoc = bEisRotUniform,
             rowOffsetLoc = bEisRowOffsetUniform,
             rowRotLoc = bEisRowRotUniform,
+            rigidModeLoc = bEisRigidUniform,
             eis = eis
         )
         if (bFrameSizeUniform >= 0) GLES20.glUniform2f(bFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
@@ -3064,6 +3082,7 @@ class CustomVideoPipeline(private val context: Context) {
             rotLoc = fEisRotUniform,
             rowOffsetLoc = fEisRowOffsetUniform,
             rowRotLoc = fEisRowRotUniform,
+            rigidModeLoc = fEisRigidUniform,
             eis = eis
         )
         if (fFrameSizeUniform >= 0) GLES20.glUniform2f(fFrameSizeUniform, frame.width.toFloat(), frame.height.toFloat())
@@ -3510,6 +3529,7 @@ class CustomVideoPipeline(private val context: Context) {
                     rotLoc = pEisRotUniform,
                     rowOffsetLoc = pEisRowOffsetUniform,
                     rowRotLoc = pEisRowRotUniform,
+                    rigidModeLoc = pEisRigidUniform,
                     eis = eis
                 )
                 if (pFrameSizeUniform >= 0) {
@@ -3623,6 +3643,7 @@ class CustomVideoPipeline(private val context: Context) {
                         "offsetPx=(${"%.2f".format(Locale.US, eis.rawCorrectionPxX)}, ${"%.2f".format(Locale.US, eis.rawCorrectionPxY)}) " +
                         "roll=${"%.2f".format(Locale.US, rollDeg)}deg " +
                         "la=${activeLa.pendingEmitCount}/${lastActiveLookaheadDepth} " +
+                        "mode=${if (eis.mesh.rollingShutterActive) "RS_LINEAR" else "RIGID"} " +
                         "rs=${if (eis.mesh.rollingShutterActive) "${EisRowMeshTransform.ROW_BANDS}r/${"%.1f".format(Locale.US, eis.mesh.maxRowDeltaPx)}px" else "off"} " +
                         "integrated=${activeLa.integratedFrames + eisEngine.integratedFrames} held=${activeLa.heldFrames + eisEngine.heldFrames}"
                 )
@@ -4260,6 +4281,7 @@ class CustomVideoPipeline(private val context: Context) {
         pEisRotUniform = GLES20.glGetUniformLocation(processProgram, "uEisRot")
         pEisRowOffsetUniform = GLES20.glGetUniformLocation(processProgram, "uEisRowOffset")
         pEisRowRotUniform = GLES20.glGetUniformLocation(processProgram, "uEisRowRot")
+        pEisRigidUniform = GLES20.glGetUniformLocation(processProgram, "uEisRigidMode")
         pFrameSizeUniform = GLES20.glGetUniformLocation(processProgram, "uFrameSize")
         pRotationUniform = GLES20.glGetUniformLocation(processProgram, "uRotationDegrees")
         pCropScaleUniform = GLES20.glGetUniformLocation(processProgram, "uCropScale")
@@ -4279,6 +4301,7 @@ class CustomVideoPipeline(private val context: Context) {
         bhEisRotUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisRot")
         bhEisRowOffsetUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisRowOffset")
         bhEisRowRotUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisRowRot")
+        bhEisRigidUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uEisRigidMode")
         bhFrameSizeUniform = GLES20.glGetUniformLocation(bokehBlurHProgram, "uFrameSize")
 
         bokehSepProgram = buildProgram(BOKEH_PYRAMID_VERTEX_SHADER, BOKEH_SEP_BLUR_FRAGMENT_SHADER)
@@ -4304,6 +4327,7 @@ class CustomVideoPipeline(private val context: Context) {
         bvEisRotUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisRot")
         bvEisRowOffsetUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisRowOffset")
         bvEisRowRotUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisRowRot")
+        bvEisRigidUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uEisRigidMode")
         bvFrameSizeUniform = GLES20.glGetUniformLocation(bokehBlurVProgram, "uFrameSize")
 
         blitProgram = buildProgram(BLIT_VERTEX_SHADER, BLIT_LOG_LUT_FRAGMENT_SHADER)
@@ -4339,6 +4363,7 @@ class CustomVideoPipeline(private val context: Context) {
         bEisRotUniform = GLES20.glGetUniformLocation(blitProgram, "uEisRot")
         bEisRowOffsetUniform = GLES20.glGetUniformLocation(blitProgram, "uEisRowOffset")
         bEisRowRotUniform = GLES20.glGetUniformLocation(blitProgram, "uEisRowRot")
+        bEisRigidUniform = GLES20.glGetUniformLocation(blitProgram, "uEisRigidMode")
         bFrameSizeUniform = GLES20.glGetUniformLocation(blitProgram, "uFrameSize")
         bEditEnabledUniform = GLES20.glGetUniformLocation(blitProgram, "uEditEnabled")
         bEditContrastUniform = GLES20.glGetUniformLocation(blitProgram, "uEditContrast")
@@ -4374,6 +4399,7 @@ class CustomVideoPipeline(private val context: Context) {
         fEisRotUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisRot")
         fEisRowOffsetUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisRowOffset")
         fEisRowRotUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisRowRot")
+        fEisRigidUniform = GLES20.glGetUniformLocation(fusedProgram, "uEisRigidMode")
         fFrameSizeUniform = GLES20.glGetUniformLocation(fusedProgram, "uFrameSize")
         fRotationUniform = GLES20.glGetUniformLocation(fusedProgram, "uRotationDegrees")
         fCropScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uCropScale")
@@ -4853,9 +4879,16 @@ class CustomVideoPipeline(private val context: Context) {
         // Uses a constant-index loop with hat weights summing to 1.0 for exact piecewise-linear
         // row interpolation matching EisRowMeshTransform.sampleRow() with zero dynamic array indexing.
         private const val GLSL_EIS_ROW_MESH_FUNCTION = """
+            uniform float uEisRigidMode;
             uniform vec2 uEisRowOffset[13];
             uniform vec2 uEisRowRot[13];
             vec2 applyEisRowMesh(vec2 sensorUv) {
+                if (uEisRigidMode > 0.5) {
+                    vec2 pEis = (sensorUv - vec2(0.5)) * uFrameSize;
+                    vec2 rEis = vec2(pEis.x * uEisRot.x - pEis.y * uEisRot.y,
+                                     pEis.x * uEisRot.y + pEis.y * uEisRot.x);
+                    return clamp((rEis * uEisZoomInv) / uFrameSize + vec2(0.5) + uEisOffset, vec2(0.001), vec2(0.999));
+                }
                 float s = clamp(sensorUv.y, 0.0, 1.0) * 12.0;
                 vec2 rowOff = vec2(0.0);
                 vec2 rowRot = vec2(0.0);
