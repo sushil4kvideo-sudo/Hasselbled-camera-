@@ -1602,7 +1602,7 @@ class CustomVideoPipeline(private val context: Context) {
      * Eliminates the ~7-frame stabilization delay by keeping the incoming lens's independent
      * gyro pose history, rolling-shutter deltas, and crop state alive across the handoff.
      *
-     * Also triggers the shared 300 ms optical settle + exposure/WB gain matching curve used
+     * Also triggers the shared 400 ms optical settle + exposure/WB gain matching curve used
      * by the encoded MP4 shader pipeline so the recorded file matches the seamless preview.
      */
     internal fun switchToPrewarmedLens(
@@ -2677,7 +2677,7 @@ class CustomVideoPipeline(private val context: Context) {
                     recycleSlot(incoming)
                     continue
                 }
-                // Anchor the 500 ms frame-based hand-off curve to the exact first valid frame
+                // Anchor the 400 ms frame-based hand-off curve to the exact first valid frame
                 // delivered by the incoming physical sensor.
                 transitionEngine.onIncomingFramePresented(incoming.timestampNs)
 
