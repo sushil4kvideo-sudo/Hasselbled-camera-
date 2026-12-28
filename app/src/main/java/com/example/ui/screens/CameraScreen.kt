@@ -1151,7 +1151,7 @@ private fun CameraMainViewport(
                 }
                 return true
             }
-            // Symmetric, continuous, frame-based handoff in EVERY direction (1x <-> UW, UW <-> 2x, etc.).
+            // Oppo-style fresh-frame blending is reserved for direct UW <-> 2x/3x presets; UW <-> 1x uses the configured hold.
             // Both Photo and Video dispatch Camera2 repeating-request updates off-main (or commit
             // synchronously on frame 0 when pre-synced) so the UI thread never stalls.
             return cameraEngine.switchRearLensInstantly(
