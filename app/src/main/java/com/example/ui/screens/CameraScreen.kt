@@ -1158,7 +1158,7 @@ private fun CameraMainViewport(
                         requestedBlendFrames.coerceAtMost(timeoutFrameLimit) * frameIntervalMs
                     ).toInt().coerceIn(100, 900)
                     retainCurrentPreviewFrame()
-                    videoLensSwitchFrameBaseline = instantLensSwitchFirstFrameSerial
+                    videoLensSwitchFrameBaseline = cameraEngine.instantLensSwitchFirstFrameSerial.value
                     videoLensSwitchAwaitingFirstFrame = lensHandoffSnapshot != null
                 }
             } else {
@@ -1234,6 +1234,7 @@ private fun CameraMainViewport(
             }
 
             // Reopen only the sensor input; the current YUV encoder and MP4 muxer stay active.
+            videoLensSwitchAwaitingFirstFrame = false
             retainCurrentPreviewFrame()
             val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
                 index = index,
