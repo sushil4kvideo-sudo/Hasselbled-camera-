@@ -366,7 +366,7 @@ fun SettingsScreen(
                         SettingsDivider()
                         SettingsRowToggle(
                             title = "Frame-based lens handoff",
-                            subtitle = "Wait for fresh target-camera frames and blend the outgoing and incoming preview.",
+                            subtitle = "Blend fresh target frames on direct Ultra-wide to 2×/3× preset switches; other switches wait for a fresh target frame.",
                             checked = settings.frameBasedLensHandoffEnabled,
                             onCheckedChange = { enabled ->
                                 onUpdateSettings { it.copy(frameBasedLensHandoffEnabled = enabled) }
