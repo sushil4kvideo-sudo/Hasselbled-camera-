@@ -1,55 +1,20 @@
 package com.example.camera
 
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import kotlin.math.exp
 import kotlin.math.ln
 
-/** Camera Pro / OPPO-style zoom-stop & lens-switch motion: exact 500 ms monotonic ease-out with log-space zoom. */
-internal const val ZoomStopAnimationDurationMillis = 500
-internal const val ZoomBezierX1 = 0.22f
-internal const val ZoomBezierY1 = 0.0f
-internal const val ZoomBezierX2 = 0.0f
-internal const val ZoomBezierY2 = 1.0f
-internal val ZoomStopAnimationEasing = CubicBezierEasing(
-    ZoomBezierX1,
-    ZoomBezierY1,
-    ZoomBezierX2,
-    ZoomBezierY2
-)
+/** Oppo photo-mode duration, shared identically by Photo, Video, Cinema and every resolution. */
+internal const val ZoomStopAnimationDurationMillis = 400
 
-/**
- * Exact zero-allocation solver for `cubic-bezier(0.22, 0.0, 0.0, 1.0)`.
- * Matches [ZoomStopAnimationEasing] and `PathInterpolator(0.22f, 0f, 0f, 1f)`:
- * normal start velocity, steady middle, very slow smooth settle, strictly monotonic, zero overshoot.
- */
-internal fun evaluateZoomBezier(t: Float): Float {
-    val x = t.coerceIn(0f, 1f).toDouble()
-    if (x <= 0.0) return 0f
-    if (x >= 1.0) return 1f
-    val cx = 3.0 * ZoomBezierX1
-    val bx = 3.0 * (ZoomBezierX2 - ZoomBezierX1) - cx
-    val ax = 1.0 - cx - bx
-    val cy = 3.0 * ZoomBezierY1
-    val by = 3.0 * (ZoomBezierY2 - ZoomBezierY1) - cy
-    val ay = 1.0 - cy - by
+/** Oppo's cubic zoom easing shared by Compose zoom stops and frame-driven lens transitions. */
+internal val ZoomStopAnimationEasing = Easing { progress ->
+    evaluateOppoZoomTransitionProgress(progress)
+}
 
-    var u = x
-    var lo = 0.0
-    var hi = 1.0
-    for (i in 0 until 8) {
-        val xVal = ((ax * u + bx) * u + cx) * u
-        val err = xVal - x
-        if (kotlin.math.abs(err) < 1e-6) break
-        if (err < 0.0) lo = u else hi = u
-        val dx = (3.0 * ax * u + 2.0 * bx) * u + cx
-        u = if (kotlin.math.abs(dx) > 1e-6) {
-            val next = u - err / dx
-            if (next > lo && next < hi) next else 0.5 * (lo + hi)
-        } else {
-            0.5 * (lo + hi)
-        }
-    }
-    return (((ay * u + by) * u + cy) * u).toFloat().coerceIn(0f, 1f)
+internal fun evaluateOppoZoomTransitionProgress(progress: Float): Float {
+    val t = progress.coerceIn(0f, 1f)
+    return (0.45f * t + 2.10f * t * t - 1.55f * t * t * t).coerceIn(0f, 1f)
 }
 
 internal fun interpolateZoomRatio(startZoom: Float, targetZoom: Float, progress: Float): Float {
