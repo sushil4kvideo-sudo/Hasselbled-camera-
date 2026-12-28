@@ -122,6 +122,8 @@ class CameraEngine(private val context: Context) {
     @Volatile private var lastAppliedZoomLensKey: String = ""
     /** True while UnifiedZoomController is driving a live transition so applyLiveControls never snaps back to stale state.zoomRatio. */
     @Volatile var isUnifiedZoomAnimating: Boolean = false
+    private val _instantLensSwitchFirstFrameSerial = MutableStateFlow(0L)
+    val instantLensSwitchFirstFrameSerial: StateFlow<Long> = _instantLensSwitchFirstFrameSerial.asStateFlow()
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
@@ -1258,6 +1260,12 @@ class CameraEngine(private val context: Context) {
                     (target.focalLength35mmEquiv ?: 24).coerceIn(12, 200) / 36f
                 val fromEq = previousEq * previousZoomRatio
                 val toEq = targetEq * zoom
+                // The UI can keep the outgoing processed preview above the new stream until
+                // this destination frame has completed the EIS+/GPU preview render.
+                yuvVideoPipeline.onFirstFrameAfterLensSwitch = {
+                    _instantLensSwitchFirstFrameSerial.value =
+                        _instantLensSwitchFirstFrameSerial.value + 1L
+                }
                 yuvVideoPipeline.switchToPrewarmedLens(
                     cameraId = target.cameraId,
                     physicalId = target.physicalId,
@@ -1300,7 +1308,6 @@ class CameraEngine(private val context: Context) {
             val submittedGen = ++instantSwitchZoomGeneration
             val targetKey = "rear_${target.identityKey}"
             dispatchCachedOrQueriedCaps()
-            runCatching { onComplete(true) }
             // Serialize the initial repeating-request sync through the SAME nativeZoomHandler
             // as continuous animation frames so two threads can NEVER submit out-of-order
             // Camera2 setRepeatingRequest calls during a lens handoff.
@@ -1328,15 +1335,22 @@ class CameraEngine(private val context: Context) {
                         )
                     }.getOrDefault(false)
                 }
-                if (!requestAccepted && activeNativeRearLens?.identityKey == target.identityKey) {
+                val stillTargetIsActive = activeNativeRearLens?.identityKey == target.identityKey
+                if (!requestAccepted && stillTargetIsActive) {
                     restorePreviousLens()
                     Log.w(lensTag, "Instant Video repeating request rejected; rolled back to ${previousLens.identityKey}")
-                } else if (activeNativeRearLens?.identityKey == target.identityKey) {
+                } else if (requestAccepted && stillTargetIsActive) {
                     // Keep the now-inactive sensor pre-aimed at 1.0x equivalence for rapid switching.
                     specialCapture.syncInactiveLensForHandoff(
                         targetGlobalZoom = mainEq,
                         mainEquivalent = mainEq
                     )
+                }
+                val handoffAccepted = requestAccepted && stillTargetIsActive
+                // completeInstantSwitch mutates Compose-backed state, so return to Main after
+                // Camera2 has accepted (or rejected) the destination repeating request.
+                scope.launch(Dispatchers.Main.immediate) {
+                    runCatching { onComplete(handoffAccepted) }
                 }
             }
             return true
