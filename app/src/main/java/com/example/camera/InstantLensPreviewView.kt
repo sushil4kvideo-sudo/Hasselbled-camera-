@@ -69,12 +69,10 @@ class InstantLensPreviewView @JvmOverloads constructor(
     private var awaitingFrameBasedHandoff = true
     private var frameHandoffWarmupCount = 0
     private var frameHandoffBlendCount = 0
-    private var frameHandoffStartSensorTsNs = 0L
     private var frameHandoffPreviousProgress = 0f
     private var holdTimeoutRunnable: Runnable? = null
     private var lensTransitionGeneration = 0
     private var lensTransitionAnimator: ValueAnimator? = null
-    private val lensTransitionDurationMs = ZoomStopAnimationDurationMillis.toLong()
     private val frameHandoffWarmupFrames = 2
     private var frameHandoffRequiredFrames = 16
     private val maxFrameHoldMs = 900L
@@ -163,7 +161,6 @@ class InstantLensPreviewView @JvmOverloads constructor(
         awaitingFrameBasedHandoff = true
         frameHandoffWarmupCount = 0
         frameHandoffBlendCount = 0
-        frameHandoffStartSensorTsNs = 0L
         frameHandoffPreviousProgress = 0f
         holdTimeoutRunnable?.let { removeCallbacks(it) }
         holdTimeoutRunnable = null
@@ -209,9 +206,6 @@ class InstantLensPreviewView @JvmOverloads constructor(
             return
         }
 
-        if (frameHandoffStartSensorTsNs == 0L) {
-            frameHandoffStartSensorTsNs = frameTimestampNs
-        }
         frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
         // Oppo's real frame-based handoff: cosine frame pacing plus FOV-aware acceleration.
         // The target stream must supply all 16 blend frames; no stale buffer or timer can finish it.
