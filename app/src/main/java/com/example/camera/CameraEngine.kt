@@ -1303,7 +1303,8 @@ class CameraEngine(private val context: Context) {
         // Video mode swaps Camera2 YUV ingest + GPU EIS+ coordinator atomically right now so
         // ZERO frames are dropped during the off-main repeating-request zoom/EV update, and the
         // 400 ms frame-based handoff anchors to the very first valid frame from the new sensor.
-        if (onComplete != null && state.isVideoActive) {
+        val videoSwitchCompletion = onComplete
+        if (videoSwitchCompletion != null && state.isVideoActive) {
             commitTargetLens()
             val submittedGen = ++instantSwitchZoomGeneration
             val targetKey = "rear_${target.identityKey}"
@@ -1350,7 +1351,7 @@ class CameraEngine(private val context: Context) {
                 // completeInstantSwitch mutates Compose-backed state, so return to Main after
                 // Camera2 has accepted (or rejected) the destination repeating request.
                 scope.launch(Dispatchers.Main.immediate) {
-                    runCatching { onComplete(handoffAccepted) }
+                    runCatching { videoSwitchCompletion(handoffAccepted) }
                 }
             }
             return true
