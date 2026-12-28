@@ -842,6 +842,7 @@ private fun CameraMainViewport(
     var lensHandoffSnapshotRequestedEpoch by remember { mutableStateOf<Int?>(null) }
     var videoLensSwitchAwaitingFirstFrame by remember { mutableStateOf(false) }
     var videoLensSwitchFrameBaseline by remember { mutableStateOf(0L) }
+    var videoLensSwitchFadeDurationMs by remember { mutableStateOf(300) }
 
     // Video keeps its processed YUV/EIS+ preview mounted instead of the Photo dual-TextureView
     // compositor. Hold the outgoing processed frame until the GPU reports the first new-lens frame.
@@ -853,7 +854,7 @@ private fun CameraMainViewport(
             val requestedEpoch = lensHandoffSnapshotRequestedEpoch
             if (requestedEpoch != null && lensHandoffSnapshot != null) {
                 lensHandoffSnapshotVisible = false
-                delay(state.settings.lensSwitchOverlapDurationMs.coerceIn(100, 1_000).toLong())
+                delay(videoLensSwitchFadeDurationMs.toLong())
                 if (lensHandoffSnapshotRequestedEpoch == requestedEpoch) {
                     lensHandoffSnapshot = null
                     lensHandoffSnapshotRequestedEpoch = null
@@ -1142,6 +1143,20 @@ private fun CameraMainViewport(
                 // Oppo frame blending is used for direct Ultra-wide <-> 2x/3x presets.
                 // Direct Ultra-wide <-> 1x keeps the separate short hold-time handoff.
                 if (frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled) {
+                    val overlapMs = latestState.settings.lensSwitchOverlapDurationMs.coerceIn(100, 1_000).toLong()
+                    val targetFps = latestState.videoFrameRate.value.coerceIn(24, 60)
+                    val frameIntervalMs = (1_000L / targetFps.toLong()).coerceIn(16L, 42L)
+                    val requestedBlendFrames = when {
+                        overlapMs == 300L -> 16
+                        overlapMs < 300L ->
+                            ((16.0 * overlapMs.toDouble() / 300.0) + 0.5).toInt().coerceIn(5, 16)
+                        else ->
+                            kotlin.math.ceil(overlapMs.toDouble() / frameIntervalMs.toDouble()).toInt().coerceAtLeast(16)
+                    }
+                    val timeoutFrameLimit = (900L / frameIntervalMs).toInt().coerceIn(5, 54)
+                    videoLensSwitchFadeDurationMs = (
+                        requestedBlendFrames.coerceAtMost(timeoutFrameLimit) * frameIntervalMs
+                    ).toInt().coerceIn(100, 900)
                     retainCurrentPreviewFrame()
                     videoLensSwitchFrameBaseline = instantLensSwitchFirstFrameSerial
                     videoLensSwitchAwaitingFirstFrame = lensHandoffSnapshot != null
@@ -1345,15 +1360,12 @@ private fun CameraMainViewport(
                 (currentDesc?.isUltraWide != true && directTelePresetStart &&
                     targetGlobal <= ultraWideEq + 0.05f)
             )
-        val isDirectUltraWideMainOneX = (
+        // Oppo's hold-time route is directional: direct Ultra-wide -> Main 1x only.
+        // Main 1x -> Ultra-wide remains on the normal zoom timeline with no extra hold.
+        val isDirectUltraWideMainOneX =
             currentDesc?.isUltraWide == true &&
                 kotlin.math.abs(startGlobal - ultraWideEq) < 0.05f &&
                 kotlin.math.abs(targetGlobal - mainEq) < 0.05f
-            ) || (
-            currentDesc?.isUltraWide != true &&
-                kotlin.math.abs(startGlobal - mainEq) < 0.05f &&
-                kotlin.math.abs(targetGlobal - ultraWideEq) < 0.05f
-            )
         val handoffHoldDurationMs = if (isDirectUltraWideMainOneX) {
             latestState.settings.lensSwitchHoldDurationMs.coerceIn(0, 300).toLong()
         } else 0L
@@ -2015,7 +2027,7 @@ private fun CameraMainViewport(
                     visible = lensHandoffSnapshotVisible,
                     modifier = Modifier.fillMaxSize(),
                     enter = EnterTransition.None,
-                    exit = fadeOut(tween(state.settings.lensSwitchOverlapDurationMs.coerceIn(100, 1_000)))
+                    exit = fadeOut(tween(videoLensSwitchFadeDurationMs))
                 ) {
                     lensHandoffSnapshot?.let { frame ->
                         Image(
