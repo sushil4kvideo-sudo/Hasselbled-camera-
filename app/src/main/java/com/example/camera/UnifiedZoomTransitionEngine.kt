@@ -357,6 +357,7 @@ internal class UnifiedZoomController(
         isAnimating = false
         clockAnchored = false
         holdStartNs = 0L
+        holdMaxDurationNs = MAX_TIMELINE_HOLD_NS
         accumulatedHoldNs = 0L
         startGlobalZoom = currentLogicalZoom
         targetGlobalZoom = currentLogicalZoom
@@ -390,6 +391,7 @@ internal class UnifiedZoomController(
         startTimeNs = nowNs
         clockAnchored = !anchorOnFirstFrame
         holdStartNs = 0L
+        holdMaxDurationNs = MAX_TIMELINE_HOLD_NS
         accumulatedHoldNs = 0L
         lastFrameCount = 0
         lastMaxLogStep = 0f
