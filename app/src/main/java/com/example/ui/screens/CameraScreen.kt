@@ -1498,6 +1498,13 @@ private fun CameraMainViewport(
             var awaitingMainSettleForUw = false
             var mainSettleHoldStartNs = 0L
             var mainSettleDone = false
+            // Oppo sends Camera2 zoom requests at the active recording cadence (bounded to
+            // 24–60fps), while the logical curve itself remains frame-sampled and exactly 400ms.
+            val videoZoomDispatchIntervalNs = if (videoModeSnapshot) {
+                (1_000_000_000L / latestState.videoFrameRate.value.coerceAtLeast(1).toLong())
+                    .coerceIn(16_000_000L, 42_000_000L)
+            } else 0L
+            var lastCameraZoomDispatchFrameNs = 0L
             try {
                 while (unifiedZoomController.generation == gen) {
                     val frameTimeNs = withFrameNanos { it }
@@ -1551,8 +1558,16 @@ private fun CameraMainViewport(
                     if (!sampled) break
 
                     val nextGlobal = zoomFrameScratch.logicalGlobalZoom
-                    zoomInputValue = nextGlobal
-                    instantLensPreviewView.updateHandoffZoomRatio(nextGlobal, uwEqSnapshot)
+                    val forceCameraZoomDispatch = zoomFrameScratch.requiresLensSwitch || zoomFrameScratch.finished
+                    val shouldDispatchCameraZoomFrame = !videoModeSnapshot ||
+                        lastCameraZoomDispatchFrameNs == 0L ||
+                        frameTimeNs - lastCameraZoomDispatchFrameNs >= videoZoomDispatchIntervalNs ||
+                        forceCameraZoomDispatch
+                    if (shouldDispatchCameraZoomFrame) {
+                        lastCameraZoomDispatchFrameNs = frameTimeNs
+                        zoomInputValue = nextGlobal
+                        instantLensPreviewView.updateHandoffZoomRatio(nextGlobal, uwEqSnapshot)
+                    }
 
                     if (zoomFrameScratch.requiresLensSwitch &&
                         activeSwitchRequestedForIdx != zoomFrameScratch.targetLensIndex
@@ -1664,7 +1679,7 @@ private fun CameraMainViewport(
                             cachedMainEq = mainEq,
                             cachedUwEq = uwEqSnapshot
                         )
-                    } else {
+                    } else if (shouldDispatchCameraZoomFrame) {
                         val targetLensDesc = descriptors.firstOrNull { it.index == zoomFrameScratch.targetLensIndex } ?: activeDesc
                         applyZoomFrame(
                             localZoom = zoomFrameScratch.targetLocalZoom,
