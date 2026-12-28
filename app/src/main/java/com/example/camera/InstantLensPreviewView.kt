@@ -236,7 +236,7 @@ class InstantLensPreviewView @JvmOverloads constructor(
         }
         frameHandoffBlendCount = (frameHandoffBlendCount + 1).coerceAtMost(frameHandoffRequiredFrames)
         // Oppo's real frame-based handoff: cosine frame pacing plus FOV-aware acceleration.
-        // The target stream must supply all 16 blend frames; no stale buffer or timer can finish it.
+        // The target stream must supply the measured number of fresh blend frames; no stale buffer or timer can finish it.
         val frameProgress = frameHandoffBlendCount.toFloat() / frameHandoffRequiredFrames.toFloat()
         val frameEased = (0.5f * (
             1f - kotlin.math.cos(Math.PI.toDouble() * frameProgress).toFloat()
@@ -340,7 +340,8 @@ class InstantLensPreviewView @JvmOverloads constructor(
             target.scaleY = 1f
             frameHandoffWarmupCount = if (skipWarmupIfPrewarmed && hasFreshPreparedTargetFrames) frameHandoffWarmupFrames else 0
             frameHandoffBlendCount = 0
-            frameHandoffStartSensorTsNs = 0L
+            frameHandoffEstimatedIntervalNs = 33_333_333L
+            frameHandoffHasMeasuredInterval = false
             frameHandoffPreviousProgress = 0f
             if (enabled) ultraWidePrewarmedFrameCount = 0 else mainPrewarmedFrameCount = 0
             lensTransitionRunning = true
