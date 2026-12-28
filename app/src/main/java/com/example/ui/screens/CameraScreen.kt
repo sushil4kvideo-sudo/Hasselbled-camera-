@@ -827,7 +827,7 @@ private fun CameraMainViewport(
     val isVideoQualityOpen = isVideo && state.activePanel == ActivePanel.VIDEO_QUALITY
     val infoCd = stringResource(R.string.cd_info)
 
-    // Camera Pro-style 300 ms log-space zoom-stop animation. Dedicated sensor changes also
+    // Oppo-matched 400 ms log-space zoom-stop animation. Dedicated sensor changes also
     // receive a short viewfinder handoff pulse while Camera2 rebinds the selected lens.
     val lensTransitionScope = rememberCoroutineScope()
     val zoomStopProgress = remember { Animatable(0f) }
