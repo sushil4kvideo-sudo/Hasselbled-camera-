@@ -111,18 +111,7 @@ internal object UnifiedZoomMath {
      */
     const val UW_TO_MAIN_HANDOFF_EPSILON = 0.008f
 
-    /**
-     * Smooth physical-camera S-curve: `cubic-bezier(0.30, 0.0, 0.20, 1.0)`.
-     * Produces gentle start acceleration, steady fluid movement through the middle
-     * (including across the 1.0x lens boundary), and velvety deceleration without overshoot.
-     * Much smoother than `cubic-bezier(0.22, 0.0, 0.0, 1.0)` which compressed ~80% of the
-     * zoom into the first ~120 ms (only 3-4 frames on a 30 fps camera).
-     */
-    const val UNIFIED_CURVE_X1 = 0.30
-    const val UNIFIED_CURVE_Y1 = 0.0
-    const val UNIFIED_CURVE_X2 = 0.20
-    const val UNIFIED_CURVE_Y2 = 1.0
-
+    /** Oppo's shared zoom curve keeps frame-driven and Compose motion identical. */
     /**
      * Small drag dead-band for interactive pinch/dial scrubbing to prevent ping-ponging
      * right on the 1.0x lens boundary.
@@ -132,36 +121,8 @@ internal object UnifiedZoomMath {
 
     const val LOG_EQUALITY_EPSILON = 0.0008f
 
-    /** Zero-allocation solver for [UNIFIED_CURVE_X1]/[UNIFIED_CURVE_Y1]/[UNIFIED_CURVE_X2]/[UNIFIED_CURVE_Y2]. */
-    fun evaluateSmoothCurve(t: Float): Float {
-        val x = t.coerceIn(0f, 1f).toDouble()
-        if (x <= 0.0) return 0f
-        if (x >= 1.0) return 1f
-        val cx = 3.0 * UNIFIED_CURVE_X1
-        val bx = 3.0 * (UNIFIED_CURVE_X2 - UNIFIED_CURVE_X1) - cx
-        val ax = 1.0 - cx - bx
-        val cy = 3.0 * UNIFIED_CURVE_Y1
-        val by = 3.0 * (UNIFIED_CURVE_Y2 - UNIFIED_CURVE_Y1) - cy
-        val ay = 1.0 - cy - by
-
-        var u = x
-        var lo = 0.0
-        var hi = 1.0
-        for (i in 0 until 8) {
-            val xVal = ((ax * u + bx) * u + cx) * u
-            val err = xVal - x
-            if (abs(err) < 1e-6) break
-            if (err < 0.0) lo = u else hi = u
-            val dx = (3.0 * ax * u + 2.0 * bx) * u + cx
-            u = if (abs(dx) > 1e-6) {
-                val next = u - err / dx
-                if (next > lo && next < hi) next else 0.5 * (lo + hi)
-            } else {
-                0.5 * (lo + hi)
-            }
-        }
-        return (((ay * u + by) * u + cy) * u).toFloat().coerceIn(0f, 1f)
-    }
+    /** Zero-allocation evaluation of Oppo's cubic zoom easing. */
+    fun evaluateSmoothCurve(t: Float): Float = evaluateOppoZoomTransitionProgress(t)
 
     /**
      * Resolves the correct physical lens descriptor for a given [globalZoom] along an animated
@@ -335,6 +296,7 @@ internal class UnifiedZoomController(
     @Volatile private var clockAnchored: Boolean = false
     @Volatile private var effectiveDurationNs: Long = durationMs * 1_000_000L
     @Volatile private var holdStartNs: Long = 0L
+    @Volatile private var holdMaxDurationNs: Long = MAX_TIMELINE_HOLD_NS
     @Volatile private var accumulatedHoldNs: Long = 0L
     @Volatile private var lastSampledGlobalZoom: Float = 1.0f
     @Volatile private var lastSampledLensIndex: Int = -1
@@ -346,6 +308,7 @@ internal class UnifiedZoomController(
         isAnimating = false
         clockAnchored = false
         holdStartNs = 0L
+        holdMaxDurationNs = MAX_TIMELINE_HOLD_NS
         accumulatedHoldNs = 0L
         startGlobalZoom = safe
         targetGlobalZoom = safe
@@ -366,20 +329,26 @@ internal class UnifiedZoomController(
      * so the transition never skips ahead or teleports when the destination sensor reports ready.
      * Automatically releases after [MAX_TIMELINE_HOLD_NS] so the animation can never freeze.
      */
-    fun holdTimeline(expectedGeneration: Long, nowNs: Long) = synchronized(lock) {
+    fun holdTimeline(
+        expectedGeneration: Long,
+        nowNs: Long,
+        maxHoldDurationNs: Long = MAX_TIMELINE_HOLD_NS
+    ) = synchronized(lock) {
         if (expectedGeneration != generation || !isAnimating) return@synchronized
         if (holdStartNs == 0L) {
             holdStartNs = nowNs
+            holdMaxDurationNs = maxHoldDurationNs.coerceAtLeast(1L)
         }
     }
 
     /** Resumes the curve clock seamlessly from the exact held zoom position. */
     fun resumeTimeline(expectedGeneration: Long, nowNs: Long) = synchronized(lock) {
         if (expectedGeneration != generation || holdStartNs == 0L) return@synchronized
-        val paused = (nowNs - holdStartNs).coerceIn(0L, MAX_TIMELINE_HOLD_NS)
+        val paused = (nowNs - holdStartNs).coerceIn(0L, holdMaxDurationNs)
         accumulatedHoldNs += paused
         lastPausedTotalNs = accumulatedHoldNs
         holdStartNs = 0L
+        holdMaxDurationNs = MAX_TIMELINE_HOLD_NS
     }
 
     /** Cancels any active transition cleanly while holding the exact current logical zoom. */
@@ -462,10 +431,11 @@ internal class UnifiedZoomController(
         // Enforce bounded hold safety timeout so a slow sensor can never freeze the transition.
         if (holdStartNs != 0L) {
             val heldFor = (nowNs - holdStartNs).coerceAtLeast(0L)
-            if (heldFor >= MAX_TIMELINE_HOLD_NS) {
-                accumulatedHoldNs += MAX_TIMELINE_HOLD_NS
+            if (heldFor >= holdMaxDurationNs) {
+                accumulatedHoldNs += holdMaxDurationNs
                 lastPausedTotalNs = accumulatedHoldNs
                 holdStartNs = 0L
+                holdMaxDurationNs = MAX_TIMELINE_HOLD_NS
             }
         }
 
