@@ -1010,7 +1010,8 @@ private fun CameraMainViewport(
         animateAfterNonInstantReady: Boolean,
         continueTimelineOnInstant: Boolean,
         isInteractiveDrag: Boolean,
-        holdBeforeInstantSwitchMs: Long = 0L
+        holdBeforeInstantSwitchMs: Long = 0L,
+        frameBasedHandoff: Boolean = false
     ): Boolean {
         val latestState = viewModel.uiState.value
         val options = latestState.hardwareCaps.rearLensOptions
@@ -1119,7 +1120,7 @@ private fun CameraMainViewport(
                 lensSwitchHoldGeneration = timelineGen
                 lensSwitchHoldJob?.cancel()
                 lensSwitchHoldJob = lensTransitionScope.launch {
-                    delay(holdBeforeInstantSwitchMs.coerceIn(0L, 120L))
+                    delay(holdBeforeInstantSwitchMs.coerceIn(0L, 300L))
                     if (unifiedZoomController.generation != timelineGen) {
                         if (photoSwitchInFlightGeneration == timelineGen) {
                             photoSwitchInFlightGeneration = null
@@ -1139,7 +1140,7 @@ private fun CameraMainViewport(
                                 fallbackStartZoom, animateFallbackAfterReady
                             )
                         },
-                        frameBasedPhotoHandoff = true
+                        frameBasedPhotoHandoff = frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled
                     )
                     if (!started) {
                         completeInstantSwitch(
@@ -1162,7 +1163,7 @@ private fun CameraMainViewport(
                         fallbackStartZoom, animateFallbackAfterReady
                     )
                 },
-                frameBasedPhotoHandoff = true
+                frameBasedPhotoHandoff = frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled
             )
         }
 
@@ -1257,7 +1258,7 @@ private fun CameraMainViewport(
      * Single unified entry point for all animated zoom preset taps (0.7x <-> 1x, 1x <-> 2x,
      * 2x -> 0.7x, 0.7x -> 2x, 0.7x -> 10x, 10x -> 0.7x).
      *
-     * Drives ONE continuous 500 ms monotonic log-space ease-out curve and triggers the physical
+     * Drives ONE continuous 400 ms monotonic log-space ease-out curve and triggers the physical
      * Instant Switch right at the exact visual-equivalence crossing (1.0x for UW <-> Main).
      * Ultra-Wide is NEVER initialized above 1.0x equivalent crop.
      */
@@ -1295,6 +1296,30 @@ private fun CameraMainViewport(
             UnifiedZoomMath.toGlobalZoom(latestState.zoomRatio, currentDesc, isFrontCamera = false)
                 .coerceIn(effectiveZoomMin, effectiveZoomMax)
         }
+        val ultraWideEq = descriptors.firstOrNull { it.isUltraWide }?.minEquivalentZoom ?: 0.7f
+        val directTelePresetTarget = kotlin.math.abs(targetGlobal - 2.0f) < 0.08f ||
+            kotlin.math.abs(targetGlobal - 3.0f) < 0.08f
+        val directTelePresetStart = kotlin.math.abs(startGlobal - 2.0f) < 0.08f ||
+            kotlin.math.abs(startGlobal - 3.0f) < 0.08f
+        // Oppo reserves the 2-frame + 16-frame composite handoff for direct UW <-> 2x/3x
+        // preset transitions. A direct UW <-> 1x switch instead uses the user's hold duration.
+        val useOppoFrameBasedHandoff = latestState.settings.frameBasedLensHandoffEnabled && (
+            (currentDesc?.isUltraWide == true && directTelePresetTarget) ||
+                (currentDesc?.isUltraWide != true && directTelePresetStart &&
+                    targetGlobal <= ultraWideEq + 0.05f)
+            )
+        val isDirectUltraWideMainOneX = (
+            currentDesc?.isUltraWide == true &&
+                kotlin.math.abs(startGlobal - ultraWideEq) < 0.05f &&
+                kotlin.math.abs(targetGlobal - mainEq) < 0.05f
+            ) || (
+            currentDesc?.isUltraWide != true &&
+                kotlin.math.abs(startGlobal - mainEq) < 0.05f &&
+                kotlin.math.abs(targetGlobal - ultraWideEq) < 0.05f
+            )
+        val handoffHoldDurationMs = if (isDirectUltraWideMainOneX) {
+            latestState.settings.lensSwitchHoldDurationMs.coerceIn(0, 300).toLong()
+        } else 0L
 
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
@@ -1339,7 +1364,9 @@ private fun CameraMainViewport(
                         timelineGen = gen,
                         animateAfterNonInstantReady = false,
                         continueTimelineOnInstant = true,
-                        isInteractiveDrag = false
+                        isInteractiveDrag = false,
+                        frameBasedHandoff = useOppoFrameBasedHandoff,
+                        holdBeforeInstantSwitchMs = handoffHoldDurationMs
                     )
                 }
             } else if (currentDesc != null) {
@@ -1391,7 +1418,9 @@ private fun CameraMainViewport(
                         timelineGen = gen,
                         animateAfterNonInstantReady = targetLocalFinal > targetStartLocal + 0.01f,
                         continueTimelineOnInstant = false,
-                        isInteractiveDrag = false
+                        isInteractiveDrag = false,
+                        frameBasedHandoff = useOppoFrameBasedHandoff,
+                        holdBeforeInstantSwitchMs = handoffHoldDurationMs
                     )
                 }
                 return
@@ -1424,10 +1453,16 @@ private fun CameraMainViewport(
                     val frameTimeNs = withFrameNanos { it }
                     val inFlight = photoSwitchInFlightGeneration == gen || lensSwitchHoldGeneration == gen
                     if (inFlight) {
-                        // Pause curve progression cleanly while awaiting cold Photo Camera2 IO
-                        // (bounded by UnifiedZoomController.MAX_TIMELINE_HOLD_NS) so we never skip
-                        // forward or teleport past 1x!
-                        unifiedZoomController.holdTimeline(gen, frameTimeNs)
+                        // Hold the single zoom timeline during the user-configured Oppo delay
+                        // plus the bounded Camera2 request acceptance window.
+                        val holdLimitNs = (
+                            handoffHoldDurationMs + UnifiedZoomController.MAX_TIMELINE_HOLD_NS / 1_000_000L
+                        ) * 1_000_000L
+                        unifiedZoomController.holdTimeline(
+                            gen,
+                            frameTimeNs,
+                            maxHoldDurationNs = holdLimitNs
+                        )
                         continue
                     } else if (awaitingMainSettleForUw) {
                         val timedOut = frameTimeNs - mainSettleHoldStartNs >= UnifiedZoomController.MAX_TIMELINE_HOLD_NS
@@ -1528,7 +1563,9 @@ private fun CameraMainViewport(
                                 timelineGen = gen,
                                 animateAfterNonInstantReady = true,
                                 continueTimelineOnInstant = false,
-                                isInteractiveDrag = false
+                                isInteractiveDrag = false,
+                                frameBasedHandoff = useOppoFrameBasedHandoff,
+                                holdBeforeInstantSwitchMs = handoffHoldDurationMs
                             )
                             return@launch
                         }
@@ -1542,9 +1579,10 @@ private fun CameraMainViewport(
                             animateAfterNonInstantReady = false,
                             continueTimelineOnInstant = true,
                             isInteractiveDrag = false,
-                            // Symmetric continuous handoff in BOTH Photo and Video modes — zero
-                            // 200 ms hold freeze on UW -> 1x!
-                            holdBeforeInstantSwitchMs = 0L
+                            // Direct UW <-> Main 1x uses the configurable short hold;
+                            // eligible UW <-> 2x/3x preset moves use fresh-frame compositing.
+                            frameBasedHandoff = useOppoFrameBasedHandoff,
+                            holdBeforeInstantSwitchMs = handoffHoldDurationMs
                         )
                         if (pendingLensZoomTransition != null) {
                             return@launch
