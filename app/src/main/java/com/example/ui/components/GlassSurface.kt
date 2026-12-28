@@ -522,12 +522,15 @@ fun LiveBackdropUpdater(
 
         // On API 31+ with working GPU RenderEffect, Choreographer handles 100% same-frame updates
         // with zero coroutine/CPU work! Only run the zero-alloc bitmap capture on fallback devices.
-        if (backdropState.isGpuPathActive()) return@LaunchedEffect
         val minIntervalNs = 1_000_000_000L / fps.coerceIn(15, 60)
         var lastCaptureNs = 0L
         while (isActive) {
             val frameNs = awaitFrame()
-            if (backdropState.isGpuPathActive()) break
+            if (backdropState.isGpuPathActive()) {
+                // Keep monitoring in case driver fallback flips mid-session; otherwise zero work!
+                if (!active && !backdropState.hasMountedPanels) break
+                continue
+            }
             if (!active && !backdropState.hasMountedPanels) break
             if (frameNs - lastCaptureNs >= minIntervalNs) {
                 lastCaptureNs = frameNs
