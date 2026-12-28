@@ -230,7 +230,7 @@ class InstantSwitchOptimizationTest {
         val pipeline = readCameraSource("CustomVideoPipeline.kt")
         val screen = readScreenSource("CameraScreen.kt")
 
-        val videoBranchStart = engine.indexOf("if (onComplete != null && state.isVideoActive)")
+        val videoBranchStart = engine.indexOf("if (videoSwitchCompletion != null && state.isVideoActive)")
         val photoBranchStart = engine.indexOf("// Photo preview fast-path", videoBranchStart)
         assertTrue("Native Video instant-switch branch must exist", videoBranchStart >= 0)
         assertTrue("Video branch must end before the Photo fast-path", photoBranchStart > videoBranchStart)
@@ -321,7 +321,7 @@ class InstantSwitchOptimizationTest {
         assertTrue(capture.contains("val hasStandbyOutputTarget = (includeYuvOutput && includeStandbyYuvOutput) ||"))
         assertTrue(capture.contains("retryWithoutLogicalStandby"))
         assertTrue(engine.contains("instantPhotoUnavailableKeys"))
-        assertTrue(engine.contains("if (onComplete != null && state.isVideoActive) {\n            commitTargetLens()"))
+        assertTrue(engine.contains("if (videoSwitchCompletion != null && state.isVideoActive) {\n            commitTargetLens()"))
         assertTrue(pipeline.contains("activeLensGeneration.incrementAndGet()"))
         assertTrue(pipeline.contains("cachedUvLayoutKey"))
         assertTrue(pipeline.contains("uvLayoutCache"))
