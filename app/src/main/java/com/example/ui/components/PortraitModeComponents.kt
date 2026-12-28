@@ -1,17 +1,11 @@
 package com.example.ui.components
 
 import android.net.Uri
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,11 +35,8 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,7 +45,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -75,7 +65,6 @@ import com.example.data.MoreSubMode
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.AccentOrangeBright
 import com.example.ui.theme.AccentOrangeDeep
-import com.example.ui.theme.CameraMotion
 import com.example.ui.theme.GalleryBorderColor
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.PrimaryWhite
@@ -83,7 +72,6 @@ import com.example.ui.theme.PureBlack
 import com.example.ui.theme.RecordRed
 import com.example.ui.theme.RecordRedDeep
 import com.example.ui.theme.SubtleWhite
-import com.example.ui.theme.pressScale
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -435,27 +423,11 @@ fun PortraitShutterDeck(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .let { mod ->
-                    val galleryInteraction = remember { MutableInteractionSource() }
-                    val thumbPop = remember { Animatable(1f) }
-                    LaunchedEffect(lastCapturedUri) {
-                        if (lastCapturedUri != null) {
-                            thumbPop.snapTo(0.80f)
-                            thumbPop.animateTo(1f, CameraMotion.subtleBounceSpring())
-                        }
-                    }
-                    mod
-                        .pressScale(galleryInteraction, pressedScale = 0.88f)
-                        .graphicsLayer {
-                            scaleX = thumbPop.value
-                            scaleY = thumbPop.value
-                        }
-                        .clickable(
-                            interactionSource = galleryInteraction,
-                            indication = null,
-                            onClick = onGalleryClick
-                        )
-                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onGalleryClick
+                )
                 .semantics { contentDescription = galleryCd }
                 .testTag("portrait_gallery_button"),
             contentAlignment = Alignment.Center
@@ -472,24 +444,13 @@ fun PortraitShutterDeck(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                AnimatedContent(
-                    targetState = lastCapturedUri,
-                    transitionSpec = {
-                        (fadeIn(CameraMotion.enterTween(170)) + scaleIn(initialScale = 1.12f, animationSpec = CameraMotion.snappySpring()))
-                            .togetherWith(fadeOut(CameraMotion.exitTween(120)))
-                    },
-                    label = "portrait_gallery_swap"
-                ) { uri ->
-                    if (uri != null) {
-                        AsyncImage(
-                            model = uri,
-                            contentDescription = galleryCd,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.fillMaxSize())
-                    }
+                if (lastCapturedUri != null) {
+                    AsyncImage(
+                        model = lastCapturedUri,
+                        contentDescription = galleryCd,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
@@ -528,33 +489,20 @@ fun PortraitShutterDeck(
         }
 
         // Right: Clean white rotating double-arrow camera switch icon (matches Screenshot 2!)
-        val switchInteraction = remember { MutableInteractionSource() }
-        var switchTurns by remember { mutableIntStateOf(0) }
-        val switchRotation by animateFloatAsState(
-            targetValue = switchTurns * 180f,
-            animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
-            label = "portrait_switch_rotation"
-        )
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .pressScale(switchInteraction, pressedScale = 0.88f)
                 .clip(CircleShape)
                 .clickable(
-                    interactionSource = switchInteraction,
+                    interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = {
-                        switchTurns++
-                        onSwitchCamera()
-                    }
+                    onClick = onSwitchCamera
                 )
                 .semantics { contentDescription = switchCd }
                 .testTag("portrait_switch_camera_button"),
             contentAlignment = Alignment.Center
         ) {
-            Box(modifier = Modifier.graphicsLayer { rotationZ = switchRotation }) {
-                CameraSwitchIcon(color = PrimaryWhite, size = 24.dp)
-            }
+            CameraSwitchIcon(color = PrimaryWhite, size = 24.dp)
         }
     }
 }

@@ -4,9 +4,7 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -19,8 +17,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -48,12 +44,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -96,7 +89,6 @@ import com.example.data.PrimaryMode
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.AccentOrangeBright
 import com.example.ui.theme.AccentOrangeDeep
-import com.example.ui.theme.CameraMotion
 import com.example.ui.theme.DarkButtonBg
 import com.example.ui.theme.DarkPillBg
 import com.example.ui.theme.GalleryBorderColor
@@ -106,7 +98,6 @@ import com.example.ui.theme.PrimaryWhite
 import com.example.ui.theme.PureBlack
 import com.example.ui.theme.RecordRed
 import com.example.ui.theme.RecordRedDeep
-import com.example.ui.theme.pressScale
 import com.example.ui.theme.ShutterOuterRing
 import com.example.ui.theme.ShutterOuterStroke
 import com.example.ui.theme.SubtleWhite
@@ -287,18 +278,11 @@ fun TopControlBar(
                     val buttonBg = if (isVideo) VideoGlassButtonBg else DarkButtonBg
                     if (isPro) {
                         // Circular Flash Button (Pro / Pro Video)
-                        val flashBtnInteraction = remember { MutableInteractionSource() }
-                        val flashIconColor by animateColorAsState(
-                            targetValue = if (state.flashMode != FlashMode.OFF) AccentOrange else PrimaryWhite,
-                            animationSpec = CameraMotion.enterTween(140),
-                            label = "pro_flash_icon_color"
-                        )
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
-                                .pressScale(flashBtnInteraction, pressedScale = 0.88f)
                                 .clickable(
-                                    interactionSource = flashBtnInteraction,
+                                    interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
                                     onClick = onFlashTogglePanel
                                 )
@@ -316,7 +300,7 @@ fun TopControlBar(
                             ) {
                                 FlashBurstIcon(
                                     mode = state.flashMode,
-                                    color = flashIconColor,
+                                    color = if (state.flashMode != FlashMode.OFF) AccentOrange else PrimaryWhite,
                                     size = 21.dp
                                 )
                             }
@@ -336,25 +320,9 @@ fun TopControlBar(
                                     .padding(start = 6.dp, end = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val evHighlighted = state.activePanel == ActivePanel.EV || abs(state.evValue) > 0.05f
-                                val flashPillColor by animateColorAsState(
-                                    targetValue = if (state.flashMode != FlashMode.OFF) AccentOrange else PrimaryWhite,
-                                    animationSpec = CameraMotion.enterTween(140),
-                                    label = "pill_flash_color"
-                                )
-                                val evLabelColor by animateColorAsState(
-                                    targetValue = if (evHighlighted) AccentOrange else SubtleWhite,
-                                    animationSpec = CameraMotion.enterTween(140),
-                                    label = "ev_label_color"
-                                )
-                                val evValueColor by animateColorAsState(
-                                    targetValue = if (evHighlighted) AccentOrange else PrimaryWhite,
-                                    animationSpec = CameraMotion.enterTween(140),
-                                    label = "ev_value_color"
-                                )
                                 FlashBurstIcon(
                                     mode = state.flashMode,
-                                    color = flashPillColor,
+                                    color = if (state.flashMode != FlashMode.OFF) AccentOrange else PrimaryWhite,
                                     size = 18.dp
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -363,7 +331,7 @@ fun TopControlBar(
                                     fontFamily = InterFontFamily,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 9.5.sp,
-                                    color = evLabelColor,
+                                    color = if (state.activePanel == ActivePanel.EV || abs(state.evValue) > 0.05f) AccentOrange else SubtleWhite,
                                     modifier = Modifier.padding(end = 3.dp, bottom = 2.5.dp)
                                 )
                                 Text(
@@ -371,7 +339,7 @@ fun TopControlBar(
                                     fontFamily = InterFontFamily,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 12.5.sp,
-                                    color = evValueColor
+                                    color = if (state.activePanel == ActivePanel.EV || abs(state.evValue) > 0.05f) AccentOrange else PrimaryWhite
                                 )
                             }
                             Row(
@@ -406,18 +374,30 @@ fun TopControlBar(
                     }
 
                     // Center recording indicator when actively recording video
-                    AnimatedVisibility(
-                        visible = state.isRecording,
-                        enter = fadeIn(CameraMotion.enterTween(160)) + scaleIn(
-                            initialScale = 0.88f,
-                            animationSpec = CameraMotion.snappySpring()
-                        ),
-                        exit = fadeOut(CameraMotion.exitTween(130)) + scaleOut(
-                            targetScale = 0.90f,
-                            animationSpec = CameraMotion.exitTween(130)
-                        )
-                    ) {
-                        RecordingTimerBadge(durationSec = state.recordingDurationSec)
+                    if (state.isRecording) {
+                        Row(
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xB8000000))
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(RecordRed)
+                            )
+                            Text(
+                                text = formatDuration(state.recordingDurationSec),
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = PrimaryWhite
+                            )
+                        }
                     }
 
                     // Right controls
@@ -427,21 +407,9 @@ fun TopControlBar(
                     ) {
                         if (isVideo) {
                             // Video resolution·FPS pill (Screenshot 10: "1080·30")
-                            val videoPillInteraction = remember { MutableInteractionSource() }
-                            val videoPillBg by animateColorAsState(
-                                targetValue = if (state.activePanel == ActivePanel.VIDEO_QUALITY) PrimaryWhite else VideoGlassButtonBg,
-                                animationSpec = CameraMotion.enterTween(150),
-                                label = "video_quality_pill_bg"
-                            )
-                            val videoPillFg by animateColorAsState(
-                                targetValue = if (state.activePanel == ActivePanel.VIDEO_QUALITY) PureBlack else PrimaryWhite,
-                                animationSpec = CameraMotion.enterTween(150),
-                                label = "video_quality_pill_fg"
-                            )
                             Box(
                                 modifier = Modifier
                                     .height(39.dp)
-                                    .pressScale(videoPillInteraction, pressedScale = 0.93f)
                                     .onGloballyPositioned { coords ->
                                         onVideoQualityPillBounds(
                                             Rect(
@@ -451,13 +419,12 @@ fun TopControlBar(
                                         )
                                     }
                                     .clip(CircleShape)
-                                    .background(videoPillBg)
-                                    .border(0.6.dp, Color(0x28FFFFFF), CircleShape)
-                                    .clickable(
-                                        interactionSource = videoPillInteraction,
-                                        indication = null,
-                                        onClick = onVideoQualityToggle
+                                    .background(
+                                        if (state.activePanel == ActivePanel.VIDEO_QUALITY) PrimaryWhite
+                                        else VideoGlassButtonBg
                                     )
+                                    .border(0.6.dp, Color(0x28FFFFFF), CircleShape)
+                                    .clickable(onClick = onVideoQualityToggle)
                                     .padding(horizontal = 14.dp)
                                     .testTag("video_quality_pill"),
                                 contentAlignment = Alignment.Center
@@ -487,18 +454,16 @@ fun TopControlBar(
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 14.sp,
                                     letterSpacing = 0.2.sp,
-                                    color = videoPillFg
+                                    color = if (state.activePanel == ActivePanel.VIDEO_QUALITY) PureBlack else PrimaryWhite
                                 )
                             }
                         } else if (!isPro) {
                             // Smart Scan / Lens button (33dp visual inside 48dp touch target, spaced 43dp center-to-center)
-                            val scanInteraction = remember { MutableInteractionSource() }
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
-                                    .pressScale(scanInteraction, pressedScale = 0.88f)
                                     .clickable(
-                                        interactionSource = scanInteraction,
+                                        interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
                                         onClick = onLensScanClick
                                     )
@@ -532,12 +497,10 @@ fun TopControlBar(
                             targetValue = if (isQuickOpen) PureBlack else PrimaryWhite,
                             label = "quick_dots_fg"
                         )
-                        val dotsInteraction = remember { MutableInteractionSource() }
                         val dotsVisualSize = if (!isVideo && !isPro) 33.dp else 39.dp
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
-                                .pressScale(dotsInteraction, pressedScale = 0.88f)
                                 .onGloballyPositioned { coords ->
                                     onQuickButtonBounds(
                                         Rect(
@@ -547,7 +510,7 @@ fun TopControlBar(
                                     )
                                 }
                                 .clickable(
-                                    interactionSource = dotsInteraction,
+                                    interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
                                     onClick = onQuickSettingsToggle
                                 )
@@ -583,89 +546,18 @@ private fun FlashOptionText(
     onClick: () -> Unit,
     testTag: String
 ) {
-    val textColor by animateColorAsState(
-        targetValue = if (selected) AccentOrange else PrimaryWhite,
-        animationSpec = CameraMotion.enterTween(140),
-        label = "flash_option_color"
-    )
     Text(
         text = label,
         fontFamily = InterFontFamily,
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
         fontSize = 14.sp,
-        color = textColor,
+        color = if (selected) AccentOrange else PrimaryWhite,
         modifier = Modifier
             .clip(CircleShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 8.dp)
             .testTag(testTag)
     )
-}
-
-@Composable
-private fun RecordingTimerBadge(durationSec: Long) {
-    val pulseTransition = rememberInfiniteTransition(label = "rec_dot_pulse")
-    val dotAlpha by pulseTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = 0.28f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 650, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "rec_dot_alpha"
-    )
-    Row(
-        modifier = Modifier
-            .height(30.dp)
-            .clip(CircleShape)
-            .background(Color(0xB8000000))
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(7.dp)
-                .graphicsLayer { alpha = dotAlpha }
-                .clip(CircleShape)
-                .background(RecordRed)
-        )
-        Text(
-            text = formatDuration(durationSec),
-            fontFamily = InterFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
-            color = PrimaryWhite
-        )
-    }
-}
-
-@Composable
-private fun NightCaptureRingOverlay(modifier: Modifier = Modifier) {
-    val nightRingTransition = rememberInfiniteTransition(label = "night_shutter_ring")
-    val nightRingRotation by nightRingTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 950, easing = LinearEasing)
-        ),
-        label = "night_shutter_ring_rotation"
-    )
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val inset = 2.0.dp.toPx()
-        drawArc(
-            color = AccentOrangeBright,
-            startAngle = nightRingRotation - 90f,
-            sweepAngle = 265f,
-            useCenter = false,
-            topLeft = Offset(inset, inset),
-            size = Size(size.width - inset * 2f, size.height - inset * 2f),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(
-                width = 2.5.dp.toPx(),
-                cap = androidx.compose.ui.graphics.StrokeCap.Round
-            )
-        )
-    }
 }
 
 /**
@@ -810,29 +702,11 @@ fun ZoomSelectorRow(
                 label = "zoom_pill_size"
             )
 
-            val pillBg by animateColorAsState(
-                targetValue = if (isSelected) Color(0xB8565A62) else Color.Transparent,
-                animationSpec = CameraMotion.enterTween(150),
-                label = "zoom_pill_bg"
-            )
-            val pillBorder by animateColorAsState(
-                targetValue = if (isSelected) Color(0x28FFFFFF) else Color.Transparent,
-                animationSpec = CameraMotion.enterTween(150),
-                label = "zoom_pill_border"
-            )
-            val pillTextColor by animateColorAsState(
-                targetValue = if (isSelected) AccentOrange else PrimaryWhite,
-                animationSpec = CameraMotion.enterTween(150),
-                label = "zoom_pill_text"
-            )
-            val pillInteraction = remember { MutableInteractionSource() }
-
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .pressScale(pillInteraction, pressedScale = 0.88f)
                     .clickable(
-                        interactionSource = pillInteraction,
+                        interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
                         if (isSelected) {
@@ -851,10 +725,10 @@ fun ZoomSelectorRow(
                         .padding(top = if (bottomAligned) 9.dp else 0.dp)
                         .size(sizeDp)
                         .clip(CircleShape)
-                        .background(pillBg)
+                        .background(if (isSelected) Color(0xB8565A62) else Color.Transparent)
                         .border(
                             width = if (isSelected) 0.5.dp else 0.dp,
-                            color = pillBorder,
+                            color = if (isSelected) Color(0x28FFFFFF) else Color.Transparent,
                             shape = CircleShape
                         ),
                     contentAlignment = Alignment.Center
@@ -866,7 +740,7 @@ fun ZoomSelectorRow(
                         fontSize = 11.5.sp,
                         maxLines = 1,
                         softWrap = false,
-                        color = pillTextColor,
+                        color = if (isSelected) AccentOrange else PrimaryWhite,
                         style = androidx.compose.ui.text.TextStyle(
                             shadow = if (!isSelected) {
                                 androidx.compose.ui.graphics.Shadow(
@@ -899,6 +773,15 @@ fun ShutterDeck(
     val shutterCd = stringResource(if (state.isVideoActive) R.string.cd_shutter_video else R.string.cd_shutter_photo)
     val switchCd = stringResource(R.string.cd_switch_camera)
     val nightCaptureActive = state.activeMoreSubMode == MoreSubMode.NIGHT && state.isProcessingCapture
+    val nightRingTransition = rememberInfiniteTransition(label = "night_shutter_ring")
+    val nightRingRotation by nightRingTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 950, easing = LinearEasing)
+        ),
+        label = "night_shutter_ring_rotation"
+    )
 
     val shutterInteraction = remember { MutableInteractionSource() }
     val isPressed by shutterInteraction.collectIsPressedAsState()
@@ -928,27 +811,11 @@ fun ShutterDeck(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         // Left: Gallery rounded-square thumbnail (exact Original 41dp visual inside 48dp touch box)
-        val galleryInteraction = remember { MutableInteractionSource() }
-        val thumbPopScale = remember { Animatable(1f) }
-        LaunchedEffect(state.lastCapturedUri) {
-            if (state.lastCapturedUri != null) {
-                thumbPopScale.snapTo(0.80f)
-                thumbPopScale.animateTo(
-                    targetValue = 1f,
-                    animationSpec = CameraMotion.subtleBounceSpring()
-                )
-            }
-        }
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .pressScale(galleryInteraction, pressedScale = 0.88f)
-                .graphicsLayer {
-                    scaleX = thumbPopScale.value
-                    scaleY = thumbPopScale.value
-                }
                 .clickable(
-                    interactionSource = galleryInteraction,
+                    interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onGalleryClick
                 )
@@ -968,24 +835,13 @@ fun ShutterDeck(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                AnimatedContent(
-                    targetState = state.lastCapturedUri,
-                    transitionSpec = {
-                        (fadeIn(CameraMotion.enterTween(170)) + scaleIn(initialScale = 1.12f, animationSpec = CameraMotion.snappySpring()))
-                            .togetherWith(fadeOut(CameraMotion.exitTween(120)))
-                    },
-                    label = "gallery_thumb_swap"
-                ) { uri ->
-                    if (uri != null) {
-                        AsyncImage(
-                            model = uri,
-                            contentDescription = galleryCd,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.fillMaxSize())
-                    }
+                if (state.lastCapturedUri != null) {
+                    AsyncImage(
+                        model = state.lastCapturedUri,
+                        contentDescription = galleryCd,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
@@ -1026,9 +882,21 @@ fun ShutterDeck(
                     radius = r - 0.8.dp.toPx(),
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.0.dp.toPx())
                 )
-            }
-            if (nightCaptureActive) {
-                NightCaptureRingOverlay()
+                if (nightCaptureActive) {
+                    val inset = 2.0.dp.toPx()
+                    drawArc(
+                        color = AccentOrangeBright,
+                        startAngle = nightRingRotation - 90f,
+                        sweepAngle = 265f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = Size(size.width - inset * 2f, size.height - inset * 2f),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(
+                            width = 2.5.dp.toPx(),
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
+                    )
+                }
             }
 
             // Inner radiant shutter core
@@ -1050,24 +918,13 @@ fun ShutterDeck(
         if (state.primaryMode == PrimaryMode.PRO && state.activeMoreSubMode == null) {
             Spacer(modifier = Modifier.size(48.dp))
         } else {
-            val switchInteraction = remember { MutableInteractionSource() }
-            var switchTurns by remember { mutableIntStateOf(0) }
-            val switchRotation by animateFloatAsState(
-                targetValue = switchTurns * 180f,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
-                label = "switch_camera_rotation"
-            )
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .pressScale(switchInteraction, pressedScale = 0.88f)
                     .clickable(
-                        interactionSource = switchInteraction,
+                        interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = {
-                            switchTurns++
-                            onSwitchCamera()
-                        }
+                        onClick = onSwitchCamera
                     )
                     .semantics { contentDescription = switchCd }
                     .testTag("switch_camera_button"),
@@ -1081,9 +938,7 @@ fun ShutterDeck(
                         .border(0.55.dp, Color(0x20FFFFFF), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.graphicsLayer { rotationZ = switchRotation }) {
-                        CameraSwitchIcon(color = PrimaryWhite, size = 20.dp)
-                    }
+                    CameraSwitchIcon(color = PrimaryWhite, size = 20.dp)
                 }
             }
         }
@@ -1219,32 +1074,21 @@ fun ModeSelectorRow(
 
         val selectedIndex = modes.indexOf(selectedMode).coerceAtLeast(0)
         val targetMetrics = itemBounds[selectedIndex]
-        val hasValidTarget = rowContainerWidthPx > 1f && targetMetrics != null
-        val targetTranslationX = if (hasValidTarget) {
-            val itemCenter = targetMetrics!!.first + targetMetrics.second / 2f
+        val targetTranslationX = if (rowContainerWidthPx > 1f && targetMetrics != null) {
+            val itemCenter = targetMetrics.first + targetMetrics.second / 2f
             (rowContainerWidthPx / 2f) - itemCenter
         } else {
             0f
         }
 
-        // Snap directly on the very first valid layout so the carousel never sweeps in from x=0 on launch.
-        var hasSnappedInitial by remember { mutableStateOf(false) }
-        val carouselTranslation = remember { Animatable(0f) }
-        LaunchedEffect(targetTranslationX, hasValidTarget) {
-            if (!hasValidTarget) return@LaunchedEffect
-            if (!hasSnappedInitial) {
-                hasSnappedInitial = true
-                carouselTranslation.snapTo(targetTranslationX)
-            } else {
-                carouselTranslation.animateTo(
-                    targetValue = targetTranslationX,
-                    animationSpec = spring(
-                        dampingRatio = 0.88f,
-                        stiffness = Spring.StiffnessMedium
-                    )
-                )
-            }
-        }
+        val animatedTranslationX by animateFloatAsState(
+            targetValue = targetTranslationX,
+            animationSpec = spring(
+                dampingRatio = 0.86f,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "mode_carousel_center_translation"
+        )
 
         Box(
             modifier = Modifier
@@ -1257,10 +1101,7 @@ fun ModeSelectorRow(
             Row(
                 modifier = Modifier
                     .wrapContentWidth(unbounded = true, align = Alignment.Start)
-                    .graphicsLayer {
-                        translationX = if (hasSnappedInitial) carouselTranslation.value else targetTranslationX
-                        alpha = if (hasValidTarget) 1f else 0f
-                    },
+                    .graphicsLayer { translationX = animatedTranslationX },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {

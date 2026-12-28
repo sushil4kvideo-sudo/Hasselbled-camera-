@@ -2,10 +2,8 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
-import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import java.util.concurrent.atomic.AtomicLong
 import com.example.camera.AiAutoExposureController
 import com.example.camera.AiExposureDecision
 import com.example.camera.AiExposureProfileCodec
@@ -68,12 +66,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timerJob: Job? = null
     private var recordingTickerJob: Job? = null
     private var toastJob: Job? = null
-    private var flashJob: Job? = null
-    private var focusJob: Job? = null
-    private var lutIntensitySaveJob: Job? = null
-    private var beautySaveJob: Job? = null
-    private var videoEditSaveJob: Job? = null
-    private val focusKeyGenerator = AtomicLong(1L)
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -164,18 +156,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val restoredRes = if (leavingPortraitVideo) {
                 (savedNormalVideoResolution?.also { savedNormalVideoResolution = null }) ?: state.videoResolution
             } else state.videoResolution
-            val fpsAllowed = state.hardwareCaps.supportedFpsByRes[restoredRes].orEmpty()
-            val restoredFps = if (fpsAllowed.isNotEmpty() && !fpsAllowed.contains(state.videoFrameRate)) {
-                if (fpsAllowed.contains(VideoFrameRate.FPS_30)) VideoFrameRate.FPS_30 else fpsAllowed.first()
-            } else state.videoFrameRate
             state.copy(
                 primaryMode = PrimaryMode.PHOTO,
                 activeMoreSubMode = null,
                 activePanel = ActivePanel.NONE,
                 panoCapturedCount = 0,
                 proVideoToolsVisible = false,
-                videoResolution = restoredRes,
-                videoFrameRate = restoredFps
+                videoResolution = restoredRes
             )
         }
     }
@@ -194,7 +181,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectMoreSubMode(subMode: MoreSubMode) {
-        if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
         _uiState.update { state ->
             val enteringPortraitVideo = subMode == MoreSubMode.PORTRAIT_VIDEO &&
                 state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO
@@ -411,13 +397,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleActionMode() {
-        var enabled = false
         _uiState.update {
             val next = !it.actionModeEnabled
-            enabled = next
+            showToast(if (next) "Action mode on — faster shutter priority" else "Action mode off")
             it.copy(actionModeEnabled = next)
         }
-        showToast(if (enabled) "Action mode on — faster shutter priority" else "Action mode off")
     }
 
     fun setTimerOption(option: TimerOption, closePanel: Boolean = true) {
@@ -571,13 +555,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleNightTripodMode() {
-        var enabled = false
         _uiState.update {
             val next = !it.nightTripodMode
-            enabled = next
+            showToast(if (next) "Tripod mode on — skips motion rejection" else "Handheld alignment on")
             it.copy(nightTripodMode = next)
         }
-        showToast(if (enabled) "Tripod mode on — skips motion rejection" else "Handheld alignment on")
     }
 
     fun setProcessingCapture(processing: Boolean) {
@@ -658,9 +640,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setLutIntensity(intensity: Float) {
         val clamped = intensity.coerceIn(0f, 1f)
         _uiState.update { it.copy(settings = it.settings.copy(proVideoLutIntensity = clamped)) }
-        lutIntensitySaveJob?.cancel()
-        lutIntensitySaveJob = viewModelScope.launch {
-            delay(180)
+        viewModelScope.launch {
             settingsRepo.update { it.copy(proVideoLutIntensity = clamped) }
         }
     }
@@ -839,9 +819,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setPortraitFaceBeauty(level: Float) {
         val clamped = level.coerceIn(0f, 1f)
         _uiState.update { it.copy(settings = it.settings.copy(portraitFaceBeautyLevel = clamped)) }
-        beautySaveJob?.cancel()
-        beautySaveJob = viewModelScope.launch {
-            delay(180)
+        viewModelScope.launch {
             settingsRepo.update { it.copy(portraitFaceBeautyLevel = clamped) }
         }
     }
@@ -1145,8 +1123,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun triggerCaptureFlash() {
-        flashJob?.cancel()
-        flashJob = viewModelScope.launch {
+        viewModelScope.launch {
             _uiState.update { it.copy(isCapturingFlash = true) }
             delay(110)
             _uiState.update { it.copy(isCapturingFlash = false) }
@@ -1154,10 +1131,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun showFocusPoint(x: Float, y: Float) {
-        val key = focusKeyGenerator.incrementAndGet()
-        focusJob?.cancel()
+        val key = System.currentTimeMillis()
         _uiState.update { it.copy(focusPoint = FocusPointUi(x, y, key)) }
-        focusJob = viewModelScope.launch {
+        viewModelScope.launch {
             delay(1400)
             _uiState.update { if (it.focusPoint?.key == key) it.copy(focusPoint = null) else it }
         }
@@ -1186,16 +1162,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onRecordingStarted() {
         recordingTickerJob?.cancel()
-        val startMs = SystemClock.elapsedRealtime()
         _uiState.update { it.copy(isRecording = true, recordingDurationSec = 0L, activePanel = ActivePanel.NONE) }
         recordingTickerJob = viewModelScope.launch {
             while (true) {
-                val elapsedSec = ((SystemClock.elapsedRealtime() - startMs) / 1000L).coerceAtLeast(0L)
-                val nextTickMs = startMs + (elapsedSec + 1L) * 1000L
-                val waitMs = (nextTickMs - SystemClock.elapsedRealtime()).coerceAtLeast(100L)
-                delay(waitMs)
-                val updatedSec = ((SystemClock.elapsedRealtime() - startMs) / 1000L).coerceAtLeast(0L)
-                _uiState.update { it.copy(recordingDurationSec = updatedSec) }
+                delay(1000)
+                _uiState.update { it.copy(recordingDurationSec = it.recordingDurationSec + 1) }
             }
         }
     }
@@ -1237,9 +1208,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         videoEditUserModifiedSinceLaunch = true
         val updated = _uiState.value.videoEdit.withParam(param, value)
         _uiState.update { it.copy(videoEdit = updated) }
-        videoEditSaveJob?.cancel()
-        videoEditSaveJob = viewModelScope.launch {
-            delay(180)
+        viewModelScope.launch {
             settingsRepo.saveVideoEditParams(updated)
         }
     }
@@ -1248,8 +1217,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         videoEditUserModifiedSinceLaunch = true
         val updated = _uiState.value.videoEdit.resetParam(param)
         _uiState.update { it.copy(videoEdit = updated) }
-        videoEditSaveJob?.cancel()
-        videoEditSaveJob = viewModelScope.launch {
+        viewModelScope.launch {
             settingsRepo.saveVideoEditParams(updated)
         }
     }
@@ -1258,8 +1226,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         videoEditUserModifiedSinceLaunch = true
         val defaults = com.example.camera.VideoEditParams.DEFAULT
         _uiState.update { it.copy(videoEdit = defaults) }
-        videoEditSaveJob?.cancel()
-        videoEditSaveJob = viewModelScope.launch {
+        viewModelScope.launch {
             settingsRepo.saveVideoEditParams(defaults)
         }
     }

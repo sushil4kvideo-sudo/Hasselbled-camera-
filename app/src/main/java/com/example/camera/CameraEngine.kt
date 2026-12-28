@@ -127,10 +127,6 @@ class CameraEngine(private val context: Context) {
     @Volatile private var instantSwitchZoomGeneration: Long = 0L
     @Volatile private var lastAppliedZoomLensKey: String = ""
     @Volatile private var bindRequestGeneration: Long = 0L
-    private var lastCameraXControlsRef: Camera? = null
-    private var lastCameraXFlashMode: Int = -1
-    private var lastCameraXTorchOn: Boolean? = null
-    private var lastCameraXEvIdx: Int? = null
     /** True while UnifiedZoomController is driving a live transition so applyLiveControls never snaps back to stale state.zoomRatio. */
     @Volatile var isUnifiedZoomAnimating: Boolean = false
     private val lensDetector = CameraLensDetector(context)
@@ -1955,17 +1951,14 @@ class CameraEngine(private val context: Context) {
         if (yuvVideoPipeline.isPreviewing) {
             yuvVideoPipeline.stopPreview {
                 scope.launch {
-                    if (myBindGen != bindRequestGeneration) return@launch
                     if (specialCapture.isNativePhysicalSessionActive()) {
                         specialCapture.stopNativeYuvVideoSession()
                     }
                     usingNativeCam2Session = false
                     activeNativeRearLens = null
                     releaseYuvPreviewSurface()
-                    if (myBindGen != bindRequestGeneration) return@launch
-                    val newestState = latestCameraUiState ?: state
                     bindCamera(
-                        lifecycleOwner, previewView, newestState, onCapsDiscovered, onError,
+                        lifecycleOwner, previewView, state, onCapsDiscovered, onError,
                         glLutPreviewView, yuvPreviewView, onFacesDetected, onLensSwitchFallback, onCameraReady
                     )
                 }
@@ -3464,6 +3457,7 @@ class CameraEngine(private val context: Context) {
         state.activeLogProfile.name,
         state.activeLutPreset?.id.orEmpty(),
         state.settings.proVideoLutEnabled,
+        state.settings.proVideoLutIntensity,
         state.settings.proVideoMonitoringLut,
         state.settings.proVideoBakedLut,
         state.settings.proVideo10BitHevc
@@ -3848,25 +3842,11 @@ class CameraEngine(private val context: Context) {
         val targetZoom = state.zoomRatio.coerceIn(minZ, maxZ.coerceAtLeast(minZ))
         dispatchLiveZoom(targetZoom)
 
-        if (lastCameraXControlsRef !== cam) {
-            lastCameraXControlsRef = cam
-            lastCameraXFlashMode = -1
-            lastCameraXTorchOn = null
-            lastCameraXEvIdx = null
-        }
-
-        val nextFlashMode = mapImageFlashMode(state.flashMode)
-        if (nextFlashMode != lastCameraXFlashMode) {
-            imageCapture?.flashMode = nextFlashMode
-            lastCameraXFlashMode = nextFlashMode
-        }
+        imageCapture?.flashMode = mapImageFlashMode(state.flashMode)
         if (cam.cameraInfo.hasFlashUnit()) {
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
-            if (torchOn != lastCameraXTorchOn) {
-                runCatching { cam.cameraControl.enableTorch(torchOn) }
-                lastCameraXTorchOn = torchOn
-            }
+            runCatching { cam.cameraControl.enableTorch(torchOn) }
         }
 
         val evState = cam.cameraInfo.exposureState
@@ -3874,11 +3854,8 @@ class CameraEngine(private val context: Context) {
             val step = evState.exposureCompensationStep.toFloat().takeIf { it > 0f } ?: 0.33f
             val idx = (effectiveEvValue(state) / step).roundToInt()
                 .coerceIn(evState.exposureCompensationRange.lower, evState.exposureCompensationRange.upper)
-            if (idx != lastCameraXEvIdx) {
-                lastAppliedEvIdx = idx
-                lastCameraXEvIdx = idx
-                runCatching { cam.cameraControl.setExposureCompensationIndex(idx) }
-            }
+            lastAppliedEvIdx = idx
+            runCatching { cam.cameraControl.setExposureCompensationIndex(idx) }
         }
 
         val c2Control = runCatching { Camera2CameraControl.from(cam.cameraControl) }.getOrNull() ?: return
@@ -6378,19 +6355,11 @@ class CameraEngine(private val context: Context) {
             pendingZoomRatio = null
             zoomDispatchScheduled = false
         }
-        zoomDispatchHandler.removeCallbacksAndMessages(null)
         synchronized(nativeZoomLock) {
             pendingNativeZoomRatio = null
             nativeZoomScheduled = false
         }
-        if (nativeZoomThreadDelegate.isInitialized()) {
-            nativeZoomHandler.removeCallbacksAndMessages(null)
-        }
         scopeJob.cancel()
-        lastCameraXControlsRef = null
-        lastCameraXFlashMode = -1
-        lastCameraXTorchOn = null
-        lastCameraXEvIdx = null
         if (nativeZoomThreadDelegate.isInitialized()) {
             runCatching { nativeZoomThread.quitSafely() }
         }
