@@ -242,10 +242,11 @@ class InstantSwitchOptimizationTest {
         assertTrue("Compose completion must be dispatched back to Main", videoBranch.contains("scope.launch(Dispatchers.Main.immediate)"))
 
         val renderStart = pipeline.indexOf("private fun renderAndEncodeFrame(")
-        val firstFrameSignal = pipeline.indexOf("val firstFrameCallback = onFirstFrameAfterLensSwitch", renderStart)
+        val firstFrameSignal = pipeline.indexOf("val frameHandoffReady = onFirstFrameAfterLensSwitch", renderStart)
         val previewSwap = pipeline.lastIndexOf("eglSwapBuffers(previewEglSurface)", firstFrameSignal)
-        assertTrue("YUV pipeline must publish a first-frame callback", firstFrameSignal > renderStart)
-        assertTrue("The callback must run only after the destination frame was rendered to preview", previewSwap > renderStart && firstFrameSignal > previewSwap)
+        assertTrue("YUV pipeline must publish a frame-handoff callback", firstFrameSignal > renderStart)
+        assertTrue("The callback must run only after the two-frame warmup reached the preview", previewSwap > renderStart && firstFrameSignal > previewSwap)
+        assertTrue("Keep the old preview through Oppo's two fresh-frame warmup buffers", pipeline.contains("if (switchWindowFramesRemaining == 15)"))
 
         assertTrue("CameraEngine must expose the rendered frame serial to the UI", engine.contains("instantLensSwitchFirstFrameSerial: StateFlow<Long>"))
         assertTrue("CameraEngine must bind the serial to the processed YUV first-frame callback", engine.contains("yuvVideoPipeline.onFirstFrameAfterLensSwitch ="))
