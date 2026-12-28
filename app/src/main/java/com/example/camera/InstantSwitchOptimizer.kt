@@ -636,7 +636,7 @@ internal class SeamlessTransitionState(
  * 1. [TransitionStage.AWAITING_FIRST_FRAME]: holds matched gain/WB/scale at t = 0 until the
  *    first valid frame from the incoming physical sensor arrives (with a bounded safety timeout
  *    so a stalled sensor never freezes the preview).
- * 2. [TransitionStage.SETTLING]: advances strictly monotonically over [durationMs] (500 ms)
+ * 2. [TransitionStage.SETTLING]: advances strictly monotonically over [durationMs] (400 ms)
  *    using actual sensor frame timestamps when available, falling back to monotonic `nowNs`.
  * 3. [TransitionStage.IDLE]: restores exact unity uniforms (1.0f).
  *
