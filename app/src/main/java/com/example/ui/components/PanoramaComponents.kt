@@ -84,22 +84,34 @@ fun PanoramaGuideOverlay(
         }
         while (true) {
             val sampled = runCatching {
-                val bmp = previewView.bitmap ?: return@runCatching null
+                val srcW = previewView.width
+                val srcH = previewView.height
+                if (srcW <= 0 || srcH <= 0) return@runCatching null
                 val targetW = 148
-                val aspect = bmp.height.toFloat() / bmp.width.coerceAtLeast(1)
-                val targetH = (targetW * aspect).toInt().coerceIn(80, 320)
-                val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
-                if (scaled !== bmp) bmp.recycle()
-                scaled
+                val targetH = (targetW * (srcH.toFloat() / srcW)).toInt().coerceIn(80, 320)
+                val tv = (0 until previewView.childCount)
+                    .asSequence()
+                    .mapNotNull { previewView.getChildAt(it) as? android.view.TextureView }
+                    .firstOrNull { it.isAvailable }
+                if (tv != null) {
+                    tv.getBitmap(targetW, targetH)
+                } else {
+                    val bmp = previewView.bitmap ?: return@runCatching null
+                    val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+                    if (scaled !== bmp) bmp.recycle()
+                    scaled
+                }
             }.getOrNull()
             if (sampled != null) {
                 val previous = liveThumb
                 liveThumb = sampled
                 if (previous != null && previous !== sampled && !previous.isRecycled) {
-                    previous.recycle()
+                    previewView.post {
+                        if (liveThumb !== previous && !previous.isRecycled) previous.recycle()
+                    }
                 }
             }
-            delay(85L)
+            delay(110L)
         }
     }
 

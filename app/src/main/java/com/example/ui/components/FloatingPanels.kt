@@ -128,8 +128,10 @@ import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.MutedGrey
 import com.example.ui.theme.PrimaryWhite
 import com.example.ui.theme.ProDividerColor
+import com.example.ui.theme.CameraMotion
 import com.example.ui.theme.PureBlack
 import com.example.ui.theme.SubtleWhite
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlin.math.atan2
@@ -660,6 +662,15 @@ fun ZoomArcDialContent(
     val touchSlopPx = with(density) { 6.dp.toPx() }
     val dismissThresholdPx = with(density) { 30.dp.toPx() }
     val decaySpec = remember { exponentialDecay<Float>(frictionMultiplier = 2.6f) }
+    val stopLabelLayouts = remember(stops, whiteLabelStyle, measurer) {
+        stops.associateWith { measurer.measure(text = it.label, style = whiteLabelStyle) }
+    }
+    val stopMmLayouts = remember(stops, mmLabelStyle, measurer) {
+        stops.mapNotNull { stop ->
+            stop.mmLabel?.let { mm -> stop to measurer.measure(text = mm, style = mmLabelStyle) }
+        }.toMap()
+    }
+    val activeDialAnimJobRef = remember { arrayOfNulls<Job>(1) }
 
     fun emitZoomFromLog(logVal: Float) {
         val z = exp(logVal.coerceIn(logMin, logMax))
@@ -682,15 +693,18 @@ fun ZoomArcDialContent(
             .pointerInput(logMin, logMax, majorZoomValues) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    activeDialAnimJobRef[0]?.cancel()
+                    activeDialAnimJobRef[0] = null
                     // One conflated worker handles all pointer deltas. It always snaps to the
                     // newest dial position and cannot accumulate one coroutine per touch event.
                     val dragUpdateChannel = Channel<Float>(Channel.CONFLATED)
-                    scope.launch {
+                    val dragWorkerJob = scope.launch {
                         dialLogZoom.stop()
                         for (targetLog in dragUpdateChannel) {
                             dialLogZoom.snapTo(targetLog)
                         }
                     }
+                    activeDialAnimJobRef[0] = dragWorkerJob
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
 
@@ -766,10 +780,11 @@ fun ZoomArcDialContent(
                                 maxZoom = safeMax
                             )
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch {
+                            activeDialAnimJobRef[0]?.cancel()
+                            activeDialAnimJobRef[0] = scope.launch {
                                 dialLogZoom.animateTo(
                                     targetValue = snappedLog,
-                                    animationSpec = tween(durationMillis = 240)
+                                    animationSpec = tween(durationMillis = 240, easing = CameraMotion.DecelEasing)
                                 ) {
                                     emitZoomFromLog(value)
                                 }
@@ -777,7 +792,8 @@ fun ZoomArcDialContent(
                         } else if (axis == DialDragAxis.HORIZONTAL) {
                             val velPxPerSec = velocityTracker.calculateVelocity().x
                             val velLogPerSec = RotatingZoomDialMath.logZoomDeltaFromArcDrag(velPxPerSec, tickRadiusPx)
-                            scope.launch {
+                            activeDialAnimJobRef[0]?.cancel()
+                            activeDialAnimJobRef[0] = scope.launch {
                                 if (abs(velLogPerSec) > 0.18f) {
                                     dialLogZoom.animateDecay(velLogPerSec, decaySpec) {
                                         emitZoomFromLog(value)
@@ -907,7 +923,7 @@ fun ZoomArcDialContent(
                 val ly = pivotY + sinA * labelBandR
                 val edgeFade = ((halfSweep - abs(angleDeg)) / 8f).coerceIn(0f, 1f)
 
-                val labelLayout = measurer.measure(text = stop.label, style = whiteLabelStyle)
+                val labelLayout = stopLabelLayouts[stop] ?: continue
                 val labelHalfW = labelLayout.size.width / 2f
                 val clearDist = abs(lx - cx) - (activeHalfW + labelHalfW + collisionPadPx)
                 val labelAlpha = edgeFade * (clearDist / 5.dp.toPx()).coerceIn(0f, 1f)
@@ -921,12 +937,12 @@ fun ZoomArcDialContent(
                 }
 
                 // Focal length rides smoothly beneath its zoom stop (strictly upright 0°)
-                if (stop.mmLabel != null) {
+                val mmLayout = stopMmLayouts[stop]
+                if (mmLayout != null) {
                     val mx = cx + cosA * mmBandR
                     val my = pivotY + sinA * mmBandR
                     val bottomLimit = h - bottomReserveDp.toPx() - 2.dp.toPx()
                     if (my < bottomLimit) {
-                        val mmLayout = measurer.measure(text = stop.mmLabel, style = mmLabelStyle)
                         val isAlignedUnderActive = abs(angleDeg) < 2.2f
                         val mmColor = if (isAlignedUnderActive) {
                             AccentOrange.copy(alpha = 0.85f * edgeFade)
@@ -1081,6 +1097,11 @@ fun VideoQualityPanelContent(
             ) {
                 availableRes.forEach { res ->
                     val selected = res == resolution
+                    val resColor by animateColorAsState(
+                        targetValue = if (selected) AccentOrange else PrimaryWhite,
+                        animationSpec = CameraMotion.enterTween(140),
+                        label = "video_res_color"
+                    )
                     Box(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
@@ -1095,7 +1116,7 @@ fun VideoQualityPanelContent(
                             fontFamily = InterFontFamily,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             fontSize = 15.sp,
-                            color = if (selected) AccentOrange else PrimaryWhite,
+                            color = resColor,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -1134,6 +1155,11 @@ fun VideoQualityPanelContent(
             ) {
                 availableFps.forEach { fps ->
                     val selected = fps == frameRate
+                    val fpsColor by animateColorAsState(
+                        targetValue = if (selected) AccentOrange else PrimaryWhite,
+                        animationSpec = CameraMotion.enterTween(140),
+                        label = "video_fps_color"
+                    )
                     val fpsLabel = if (isSlowMo) {
                         val factor = (fps.value / 30).coerceAtLeast(1)
                         "${fps.value} · ${factor}×"
@@ -1154,7 +1180,7 @@ fun VideoQualityPanelContent(
                             fontFamily = InterFontFamily,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             fontSize = 15.sp,
-                            color = if (selected) AccentOrange else PrimaryWhite,
+                            color = fpsColor,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -2494,6 +2520,16 @@ fun ProControlStrip(
                 else -> !item.isAuto
             }
             val accent = isSelected || isManualOrActive
+            val itemAccentColor by animateColorAsState(
+                targetValue = if (accent) AccentOrange else PrimaryWhite,
+                animationSpec = CameraMotion.enterTween(140),
+                label = "pro_strip_color"
+            )
+            val badgeBg by animateColorAsState(
+                targetValue = if (item.isAuto) PrimaryWhite else AccentOrange,
+                animationSpec = CameraMotion.enterTween(140),
+                label = "pro_strip_badge"
+            )
 
             Column(
                 modifier = Modifier
@@ -2514,9 +2550,7 @@ fun ProControlStrip(
                             modifier = Modifier
                                 .size(13.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (item.isAuto) PrimaryWhite else AccentOrange
-                                ),
+                                .background(badgeBg),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -2534,7 +2568,7 @@ fun ProControlStrip(
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.Medium,
                         fontSize = 10.sp,
-                        color = if (accent) AccentOrange else PrimaryWhite,
+                        color = itemAccentColor,
                         maxLines = 1
                     )
                 }
@@ -2543,7 +2577,7 @@ fun ProControlStrip(
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.sp,
-                    color = if (accent) AccentOrange else PrimaryWhite,
+                    color = itemAccentColor,
                     maxLines = 1
                 )
             }

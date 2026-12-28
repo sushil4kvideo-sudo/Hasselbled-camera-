@@ -565,6 +565,16 @@ class InstantLensPreviewView @JvmOverloads constructor(
         ultraWideTexture?.let { configureTexture(ultraWideTextureView, it, ultraWideConfig, true) }
     }
 
+    override fun onDetachedFromWindow() {
+        cancelPendingHold()
+        lensTransitionAnimator?.cancel()
+        lensTransitionAnimator = null
+        lensTransitionRunning = false
+        mainTextureView.animate().cancel()
+        ultraWideTextureView.animate().cancel()
+        super.onDetachedFromWindow()
+    }
+
     fun releasePreviewSurfaces() {
         pendingSurfaceCallback = null
         mainTextureView.animate().cancel()

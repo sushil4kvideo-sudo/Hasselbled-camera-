@@ -25,6 +25,7 @@ import android.util.Log
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -34,7 +35,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.graphics.TransformOrigin
@@ -119,9 +122,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.example.R
 import com.example.camera.CameraEngine
 import com.example.camera.GlLutPreviewView
@@ -185,6 +190,7 @@ import com.example.ui.components.VideoQualityPanelContent
 import com.example.ui.components.ZoomArcDialPanel
 import com.example.ui.components.ZoomSelectorRow
 import com.example.ui.theme.AccentOrange
+import com.example.ui.theme.CameraMotion
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.JakartaFontFamily
 import com.example.ui.theme.MutedGrey
@@ -221,8 +227,11 @@ fun CameraScreen(
     val glLutPreviewView = remember { GlLutPreviewView(context) }
     val yuvPreviewView = remember { YuvPreviewView(context) }
     val instantLensPreviewView = remember { InstantLensPreviewView(context) }
-    cameraEngine.setYuvPreviewView(yuvPreviewView)
-    cameraEngine.setInstantLensPreviewView(instantLensPreviewView)
+    val rootScope = rememberCoroutineScope()
+    LaunchedEffect(cameraEngine, yuvPreviewView, instantLensPreviewView) {
+        cameraEngine.setYuvPreviewView(yuvPreviewView)
+        cameraEngine.setInstantLensPreviewView(instantLensPreviewView)
+    }
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val latestState by rememberUpdatedState(state)
@@ -303,12 +312,16 @@ fun CameraScreen(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val displayName = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
+            rootScope.launch {
+                val displayName = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0) else null
+                        }
+                    }.getOrNull()
                 }
-            }.getOrNull()
-            viewModel.importCubeLut(uri, displayName)
+                viewModel.importCubeLut(uri, displayName)
+            }
         }
     }
 
@@ -323,8 +336,13 @@ fun CameraScreen(
     LaunchedEffect(state.activeMoreSubMode) {
         if (state.activeMoreSubMode != MoreSubMode.PANO) {
             cameraEngine.clearPanoramaFrames()
-            panoStripBitmap?.let { if (!it.isRecycled) it.recycle() }
+            val prev = panoStripBitmap
             panoStripBitmap = null
+            if (prev != null && !prev.isRecycled) {
+                previewView.post {
+                    if (panoStripBitmap !== prev && !prev.isRecycled) prev.recycle()
+                }
+            }
         }
     }
 
@@ -374,7 +392,6 @@ fun CameraScreen(
         state.activeLogProfile,
         state.activeLutPreset?.id,
         state.settings.proVideoLutEnabled,
-        state.settings.proVideoLutIntensity,
         state.settings.proVideoMonitoringLut,
         state.settings.proVideoBakedLut,
         state.settings.proVideo10BitHevc,
@@ -563,7 +580,9 @@ fun CameraScreen(
                         val prev = panoStripBitmap
                         panoStripBitmap = thumb
                         if (prev != null && prev !== thumb && !prev.isRecycled) {
-                            prev.recycle()
+                            previewView.post {
+                                if (panoStripBitmap !== prev && !prev.isRecycled) prev.recycle()
+                            }
                         }
                     }
                 )
@@ -636,7 +655,27 @@ fun CameraScreen(
         AnimatedContent(
             targetState = state.isSettingsOpen,
             transitionSpec = {
-                fadeIn(tween(200)) togetherWith fadeOut(tween(180))
+                if (targetState) {
+                    (slideInHorizontally(
+                        animationSpec = tween(CameraMotion.ScreenTransitionMs, easing = CameraMotion.DecelEasing)
+                    ) { fullWidth -> (fullWidth * 0.24f).toInt() } +
+                        fadeIn(CameraMotion.enterTween(200))) togetherWith
+                        (slideOutHorizontally(
+                            animationSpec = tween(CameraMotion.ExitTransitionMs, easing = CameraMotion.StandardEasing)
+                        ) { fullWidth -> -(fullWidth * 0.10f).toInt() } +
+                            scaleOut(targetScale = 0.96f, animationSpec = tween(CameraMotion.ExitTransitionMs)) +
+                            fadeOut(CameraMotion.exitTween(170)))
+                } else {
+                    (slideInHorizontally(
+                        animationSpec = tween(CameraMotion.ScreenTransitionMs, easing = CameraMotion.DecelEasing)
+                    ) { fullWidth -> -(fullWidth * 0.10f).toInt() } +
+                        scaleIn(initialScale = 0.96f, animationSpec = tween(CameraMotion.ScreenTransitionMs, easing = CameraMotion.DecelEasing)) +
+                        fadeIn(CameraMotion.enterTween(210))) togetherWith
+                        (slideOutHorizontally(
+                            animationSpec = tween(CameraMotion.ExitTransitionMs, easing = CameraMotion.AccelEasing)
+                        ) { fullWidth -> (fullWidth * 0.24f).toInt() } +
+                            fadeOut(CameraMotion.exitTween(160)))
+                }
             },
             label = "camera_settings_switch"
         ) { settingsOpen ->
@@ -1673,8 +1712,13 @@ private fun CameraMainViewport(
         animateUnifiedZoomTo(targetGlobalZoom)
     }
 
+    val latestZoomValueState = rememberUpdatedState(zoomInputValue)
     val latestZoomInput = rememberUpdatedState<(Float) -> Unit> { ratio ->
         applyZoomFromUser(ratio)
+    }
+    val switchCameraWithHandoff: () -> Unit = {
+        retainCurrentPreviewFrame()
+        viewModel.switchCamera()
     }
 
     LaunchedEffect(cameraReadyEpoch, state.selectedRearLensIndex, pendingLensZoomTransition) {
@@ -1733,11 +1777,16 @@ private fun CameraMainViewport(
         val baselineOverhead = baselineTopBarH + baselineShutterH + baselineModeH
         val maxPreviewH = (maxHeight - baselineOverhead - desiredBottom).coerceAtLeast(0.dp)
         val videoMaxPreviewH = (maxHeight - baselineModeH - desiredBottom).coerceAtLeast(0.dp)
-        val previewTargetHeight = when {
+        val targetPreviewHeight = when {
             isStandardFramed -> minOf(maxWidth / state.effectiveAspectRatio.ratio, maxPreviewH)
             isVideoFramed -> minOf(maxWidth / state.effectiveAspectRatio.ratio, videoMaxPreviewH)
             else -> maxHeight
         }
+        val previewTargetHeight by animateDpAsState(
+            targetValue = targetPreviewHeight,
+            animationSpec = CameraMotion.dpLayoutSpring(),
+            label = "preview_target_height"
+        )
         val baseNonBottomGaps = 11.dp + 17.dp + 18.dp + 35.dp // 81dp -> matches 1080x2400 daytime reference exactly
         val remainingSpace = (maxHeight - previewTargetHeight - baselineOverhead).coerceAtLeast(0.dp)
         val nonBottomPool = (remainingSpace - desiredBottom).coerceAtLeast(0.dp)
@@ -1753,7 +1802,7 @@ private fun CameraMainViewport(
         val previewToShutterSpacer = if (isStandardFramed) 18.dp * shrinkScale + extraSpace * 0.28f else 14.dp
         val shutterToModeSpacer = if (isStandardFramed) 35.dp * shrinkScale + extraSpace * 0.38f else 14.dp
         val bottomSpacer = desiredBottom + extraSpace * 0.34f
-        LaunchedEffect(bottomSpacer) {
+        if (resolvedBottomPad != bottomSpacer) {
             resolvedBottomPad = bottomSpacer
         }
 
@@ -1761,9 +1810,20 @@ private fun CameraMainViewport(
         if (!isOverlayChrome) {
             // Pure black Top Bar above 4:3 preview (exact daytime reference vertical rhythm)
             Spacer(modifier = Modifier.height(topBarTopSpacer))
-            when {
-                state.isMasterMode && state.activePanel != ActivePanel.FLASH -> {
-                    MasterTopBar(
+            val topBarKind = when {
+                state.isMasterMode && state.activePanel != ActivePanel.FLASH -> 1
+                state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null && state.activePanel != ActivePanel.FLASH -> 2
+                else -> 0
+            }
+            AnimatedContent(
+                targetState = topBarKind,
+                transitionSpec = {
+                    fadeIn(CameraMotion.enterTween(160)) togetherWith fadeOut(CameraMotion.exitTween(110))
+                },
+                label = "top_bar_mode_transition"
+            ) { kind ->
+                when (kind) {
+                    1 -> MasterTopBar(
                         state = state,
                         onFlashClick = { viewModel.togglePanel(ActivePanel.FLASH) },
                         onAutoNightToggle = viewModel::toggleMasterAutoNight,
@@ -1772,9 +1832,7 @@ private fun CameraMainViewport(
                         onQuickSettingsClick = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
                         onQuickButtonBounds = { quickButtonBounds = it }
                     )
-                }
-                state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null && state.activePanel != ActivePanel.FLASH -> {
-                    PortraitTopBar(
+                    2 -> PortraitTopBar(
                         state = state,
                         onFlashClick = { viewModel.togglePanel(ActivePanel.FLASH) },
                         onApertureClick = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
@@ -1782,9 +1840,7 @@ private fun CameraMainViewport(
                         onQuickSettingsClick = { viewModel.togglePanel(ActivePanel.QUICK_SETTINGS) },
                         onQuickButtonBounds = { quickButtonBounds = it }
                     )
-                }
-                else -> {
-                    TopControlBar(
+                    else -> TopControlBar(
                         state = state,
                         onFlashTogglePanel = { viewModel.togglePanel(ActivePanel.FLASH) },
                         onFlashSelected = viewModel::setFlashMode,
@@ -1850,7 +1906,8 @@ private fun CameraMainViewport(
                         detectTransformGestures { _, _, zoomChange, _ ->
                             if (zoomChange != 1f) {
                                 val (minZoom, reportedMaxZoom) = latestZoomBounds.value
-                                val nextZoom = (zoomInputValue * zoomChange).coerceIn(
+                                val baseZoom = latestZoomValueState.value
+                                val nextZoom = (baseZoom * zoomChange).coerceIn(
                                     minZoom,
                                     reportedMaxZoom.coerceAtLeast(minZoom)
                                 )
@@ -1968,16 +2025,20 @@ private fun CameraMainViewport(
                 }
 
                 // Watermark badge if enabled in Settings
-                if (state.settings.watermarkEnabled && !isMoreSheet) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.settings.watermarkEnabled && !isMoreSheet,
+                    enter = fadeIn(CameraMotion.enterTween(160)),
+                    exit = fadeOut(CameraMotion.exitTween(130)),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 14.dp, bottom = if (isPro) 68.dp else 52.dp)
+                ) {
                     Text(
                         text = state.settings.watermarkText,
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.Medium,
                         fontSize = 11.sp,
-                        color = Color(0xCCFFFFFF),
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(start = 14.dp, bottom = if (isPro) 68.dp else 52.dp)
+                        color = Color(0xCCFFFFFF)
                     )
                 }
 
@@ -1995,19 +2056,42 @@ private fun CameraMainViewport(
                     FocusReticle(x = fp.x, y = fp.y, triggerKey = fp.key)
                 }
 
-                // Timer countdown overlay
-                if (state.countdownSec > 0) {
+                // Timer countdown overlay with crisp per-second scale+fade animation
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.countdownSec > 0,
+                    enter = fadeIn(CameraMotion.enterTween(140)),
+                    exit = fadeOut(CameraMotion.exitTween(120)),
+                    modifier = Modifier.fillMaxSize()
+                ) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = state.countdownSec.toString(),
-                            fontFamily = JakartaFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 76.sp,
-                            color = PrimaryWhite
-                        )
+                        AnimatedContent(
+                            targetState = state.countdownSec,
+                            transitionSpec = {
+                                (fadeIn(CameraMotion.enterTween(140)) + scaleIn(
+                                    initialScale = 1.32f,
+                                    animationSpec = CameraMotion.crispSpring()
+                                )) togetherWith (fadeOut(CameraMotion.exitTween(110)) + scaleOut(
+                                    targetScale = 0.78f,
+                                    animationSpec = CameraMotion.exitTween(110)
+                                ))
+                            },
+                            label = "timer_countdown_digit"
+                        ) { sec ->
+                            if (sec > 0) {
+                                Text(
+                                    text = sec.toString(),
+                                    fontFamily = JakartaFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 76.sp,
+                                    color = PrimaryWhite
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.size(1.dp))
+                            }
+                        }
                     }
                 }
 
@@ -2162,13 +2246,17 @@ private fun CameraMainViewport(
                 }
 
                 // Compact HI-RES toggle pill (50MP 4-Frame SR vs Sensor Max)
-                if (state.activeMoreSubMode == MoreSubMode.HI_RES && !isMoreSheet && state.activePanel == ActivePanel.NONE) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.activeMoreSubMode == MoreSubMode.HI_RES && !isMoreSheet && state.activePanel == ActivePanel.NONE,
+                    enter = fadeIn(CameraMotion.enterTween(160)) + scaleIn(initialScale = 0.90f, animationSpec = CameraMotion.snappySpring()),
+                    exit = fadeOut(CameraMotion.exitTween(120)) + scaleOut(targetScale = 0.92f, animationSpec = CameraMotion.exitTween(120)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                ) {
                     HiResModeTogglePill(
                         multiFrameEnabled = state.settings.hiResMultiFrameEnabled,
-                        onToggle = viewModel::toggleHiResMultiFrame,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 12.dp)
+                        onToggle = viewModel::toggleHiResMultiFrame
                     )
                 }
 
@@ -2200,8 +2288,12 @@ private fun CameraMainViewport(
                 // Subtle transient status toast pill
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.statusToast != null && !hideViewfinderStatusText,
-                    enter = fadeIn(tween(160)),
-                    exit = fadeOut(tween(180)),
+                    enter = fadeIn(CameraMotion.enterTween(160)) +
+                        slideInVertically(animationSpec = CameraMotion.snappySpring()) { -it / 3 } +
+                        scaleIn(initialScale = 0.92f, animationSpec = CameraMotion.snappySpring()),
+                    exit = fadeOut(CameraMotion.exitTween(150)) +
+                        slideOutVertically(animationSpec = CameraMotion.exitTween(150)) { -it / 4 } +
+                        scaleOut(targetScale = 0.94f, animationSpec = CameraMotion.exitTween(150)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(
@@ -2236,8 +2328,9 @@ private fun CameraMainViewport(
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.subjectHint != null && state.statusToast == null &&
                         !isMoreSheet && !hideViewfinderStatusText,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(180)),
+                    enter = fadeIn(CameraMotion.enterTween(170)) +
+                        slideInVertically(animationSpec = CameraMotion.snappySpring()) { -it / 3 },
+                    exit = fadeOut(CameraMotion.exitTween(140)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = if (isVideo) 72.dp else 18.dp)
@@ -2264,8 +2357,8 @@ private fun CameraMainViewport(
                 // Multi-frame / computational capture processing indicator
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.isProcessingCapture && !hideViewfinderStatusText,
-                    enter = fadeIn(tween(120)),
-                    exit = fadeOut(tween(150)),
+                    enter = fadeIn(CameraMotion.enterTween(130)) + scaleIn(initialScale = 0.90f, animationSpec = CameraMotion.snappySpring()),
+                    exit = fadeOut(CameraMotion.exitTween(140)) + scaleOut(targetScale = 0.92f, animationSpec = CameraMotion.exitTween(140)),
                     modifier = Modifier
                         .align(Alignment.Center)
                 ) {
@@ -2323,14 +2416,14 @@ private fun CameraMainViewport(
                                         lastCapturedUri = state.lastCapturedUri,
                                         onGalleryClick = onGalleryClick,
                                         onShutterClick = onShutterClick,
-                                        onSwitchCamera = viewModel::switchCamera
+                                        onSwitchCamera = switchCameraWithHandoff
                                     )
                                 } else {
                                     ShutterDeck(
                                         state = state,
                                         onGalleryClick = onGalleryClick,
                                         onShutterClick = onShutterClick,
-                                        onSwitchCamera = viewModel::switchCamera
+                                        onSwitchCamera = switchCameraWithHandoff
                                     )
                                 }
                             }
@@ -2500,6 +2593,9 @@ private fun CameraMainViewport(
                             // PHOTO / PRO / PORTRAIT bottom overlays inside 4:3 preview with bouncy expand transitions
                             AnimatedContent(
                                 targetState = state.activePanel,
+                                contentKey = { panel ->
+                                    if (panel == ActivePanel.FLASH) ActivePanel.NONE else panel
+                                },
                                 transitionSpec = {
                                     (fadeIn(tween(150)) + scaleIn(
                                         initialScale = 0.84f,
@@ -2815,28 +2911,33 @@ private fun CameraMainViewport(
                 modifier = Modifier.graphicsLayer { alpha = shutterAlpha }
             ) {
                 Spacer(modifier = Modifier.height(previewToShutterSpacer))
-                when {
-                    state.isMasterMode -> {
-                        MasterShutterDeck(
-                            onShutterClick = onShutterClick
-                        )
-                    }
-                    state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null -> {
-                        PortraitShutterDeck(
+                val shutterDeckKind = when {
+                    state.isMasterMode -> 1
+                    state.primaryMode == PrimaryMode.PORTRAIT && state.activeMoreSubMode == null -> 2
+                    else -> 0
+                }
+                AnimatedContent(
+                    targetState = shutterDeckKind,
+                    transitionSpec = {
+                        fadeIn(CameraMotion.enterTween(160)) togetherWith fadeOut(CameraMotion.exitTween(110))
+                    },
+                    label = "shutter_deck_mode_transition"
+                ) { kind ->
+                    when (kind) {
+                        1 -> MasterShutterDeck(onShutterClick = onShutterClick)
+                        2 -> PortraitShutterDeck(
                             isVideoMode = false,
                             isRecording = false,
                             lastCapturedUri = state.lastCapturedUri,
                             onGalleryClick = onGalleryClick,
                             onShutterClick = onShutterClick,
-                            onSwitchCamera = viewModel::switchCamera
+                            onSwitchCamera = switchCameraWithHandoff
                         )
-                    }
-                    else -> {
-                        ShutterDeck(
+                        else -> ShutterDeck(
                             state = state,
                             onGalleryClick = onGalleryClick,
                             onShutterClick = onShutterClick,
-                            onSwitchCamera = viewModel::switchCamera
+                            onSwitchCamera = switchCameraWithHandoff
                         )
                     }
                 }
@@ -3044,25 +3145,35 @@ private fun CameraMainViewport(
 @Composable
 private fun FocusReticle(x: Float, y: Float, triggerKey: Long) {
     val scale = remember(triggerKey) { Animatable(1.52f) }
+    val alpha = remember(triggerKey) { Animatable(1f) }
     LaunchedEffect(triggerKey) {
-        scale.animateTo(
-            targetValue = 1.0f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioMediumBouncy,
-                stiffness = Spring.StiffnessMedium
+        launch {
+            scale.animateTo(
+                targetValue = 1.0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
             )
+        }
+        delay(980L)
+        alpha.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = 360, easing = CameraMotion.StandardEasing)
         )
     }
     Canvas(modifier = Modifier.fillMaxSize()) {
+        val a = alpha.value
+        if (a <= 0.01f) return@Canvas
         val r = 28.dp.toPx() * scale.value
         drawCircle(
-            color = AccentOrange,
+            color = AccentOrange.copy(alpha = a),
             radius = r,
             center = Offset(x, y),
             style = Stroke(width = 1.7.dp.toPx())
         )
         drawCircle(
-            color = AccentOrange,
+            color = AccentOrange.copy(alpha = a),
             radius = 2.6.dp.toPx(),
             center = Offset(x, y)
         )
