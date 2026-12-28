@@ -1139,12 +1139,13 @@ private fun CameraMainViewport(
             animateFallbackAfterReady: Boolean
         ): Boolean {
             if (latestState.isVideoActive) {
-                // The recording/Video preview is the processed YUV stream, not the Photo
-                // dual-TextureView compositor. Keep its last good frame above the preview until
-                // CameraEngine reports a fresh target-lens frame after EIS+ rendering.
-                retainCurrentPreviewFrame()
-                videoLensSwitchFrameBaseline = instantLensSwitchFirstFrameSerial
-                videoLensSwitchAwaitingFirstFrame = lensHandoffSnapshot != null
+                // Oppo frame blending is used for direct Ultra-wide <-> 2x/3x presets.
+                // Direct Ultra-wide <-> 1x keeps the separate short hold-time handoff.
+                if (frameBasedHandoff && latestState.settings.frameBasedLensHandoffEnabled) {
+                    retainCurrentPreviewFrame()
+                    videoLensSwitchFrameBaseline = instantLensSwitchFirstFrameSerial
+                    videoLensSwitchAwaitingFirstFrame = lensHandoffSnapshot != null
+                }
             } else {
                 photoSwitchInFlightGeneration = timelineGen
             }
@@ -1491,8 +1492,13 @@ private fun CameraMainViewport(
                     if (inFlight) {
                         // Hold the single zoom timeline during the user-configured Oppo delay
                         // plus the bounded Camera2 request acceptance window.
+                        val cameraRequestSafetyHoldMs = if (videoModeSnapshot) {
+                            900L
+                        } else {
+                            UnifiedZoomController.MAX_TIMELINE_HOLD_NS / 1_000_000L
+                        }
                         val holdLimitNs = (
-                            handoffHoldDurationMs + UnifiedZoomController.MAX_TIMELINE_HOLD_NS / 1_000_000L
+                            handoffHoldDurationMs + cameraRequestSafetyHoldMs
                         ) * 1_000_000L
                         unifiedZoomController.holdTimeline(
                             gen,
