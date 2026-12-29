@@ -237,9 +237,6 @@ internal class EisLookaheadStabilizer(
     private var liveLastOffsetU = 0f
     private var liveLastOffsetV = 0f
     private var liveLastRollRad = 0f
-    private var liveLastSlopeU = 0f
-    private var liveLastSlopeV = 0f
-    private var liveLastSkewNs = 0L
     private var liveCropZoom = 1.0f
     private var liveStationarySec = 0.0
     private var liveHeldDurationSec = 0.0
@@ -247,8 +244,6 @@ internal class EisLookaheadStabilizer(
 
     // Scratch arrays (zero per-frame heap allocation)
     private val deltaScratch = DoubleArray(3)
-    private val rsDeltaScratch = DoubleArray(3)
-    private val deskewCenterScratch = FloatArray(2)
     private val rowOffsetsRawU = FloatArray(EisRowMeshTransform.KNOT_COUNT)
     private val rowOffsetsRawV = FloatArray(EisRowMeshTransform.KNOT_COUNT)
     private val rowOffsetsSmoothU = FloatArray(EisRowMeshTransform.KNOT_COUNT)
@@ -309,9 +304,6 @@ internal class EisLookaheadStabilizer(
         liveLastOffsetU = 0f
         liveLastOffsetV = 0f
         liveLastRollRad = 0f
-        liveLastSlopeU = 0f
-        liveLastSlopeV = 0f
-        liveLastSkewNs = 0L
         liveCropZoom = 1.0f
         liveStationarySec = 0.0
         liveHeldDurationSec = 0.0
@@ -382,20 +374,17 @@ internal class EisLookaheadStabilizer(
     fun canEmit(): Boolean = emittedCursorOffset >= lookaheadFrames.coerceAtLeast(1)
 
     /**
-     * Live EIS+ solver for the newest real frame.
+     * Live rigid EIS+ solver for the newest real frame.
      *
      * Key guarantees:
-     * - Strictly AFFINE transform: global rigid rotation + translation PLUS exact linear
-     *   rolling-shutter deskew when real Camera2 `SENSOR_ROLLING_SHUTTER_SKEW` is reported.
-     *   Because rotation stays strictly constant across all rows and row translation varies
-     *   purely linearly with sensor row `v`, straight buildings/walls/poles remain 100%
-     *   mathematically straight — eliminating diagonal shear during fast left-right pans
-     *   without introducing liquid/jelly/rubber-sheet curvature.
+     * - Strictly RIGID global rotation + translation (`rollingShutterActive = false`,
+     *   `maxRowDeltaPx = 0f`) — straight lines remain mathematically straight, eliminating
+     *   liquid/jelly/rubber-sheet warping and curving.
      * - Zero artificial queue/Gaussian phase lag: uses frame-rate-independent critically-damped
      *   exponential quaternion `slerp` with monotonic C1 pan-follow and crisp zero-overshoot
      *   settling when motion stops.
      * - Delayed-gyro grace window: if SensorHub delivers a batch 1-2 frames late, keeps the
-     *   integration anchor intact and holds the transform cleanly instead of permanently
+     *   integration anchor intact and holds the rigid transform cleanly instead of permanently
      *   dropping the interval and triggering recovery stutter.
      */
     fun emitLatestExact(
@@ -519,15 +508,10 @@ internal class EisLookaheadStabilizer(
             liveLastOffsetU *= fDecay
             liveLastOffsetV *= fDecay
             liveLastRollRad *= fDecay
-            liveLastSlopeU *= fDecay
-            liveLastSlopeV *= fDecay
-            return writeLiveAffineOutput(
+            return writeLiveRigidOutput(
                 offsetU = liveLastOffsetU,
                 offsetV = liveLastOffsetV,
                 rollRad = liveLastRollRad,
-                slopeU = liveLastSlopeU,
-                slopeV = liveLastSlopeV,
-                skewNs = liveLastSkewNs,
                 cropZoom = liveCropZoom,
                 wf = wf,
                 hf = hf,
@@ -551,13 +535,10 @@ internal class EisLookaheadStabilizer(
             heldFrames++
             if (liveHeldDurationSec <= LIVE_DELAY_HOLD_SEC && !corruptSpike) {
                 // Keep liveLastIntegratedTsNs anchored so delayed SensorHub samples integrate intact!
-                return writeLiveAffineOutput(
+                return writeLiveRigidOutput(
                     offsetU = liveLastOffsetU,
                     offsetV = liveLastOffsetV,
                     rollRad = liveLastRollRad,
-                    slopeU = liveLastSlopeU,
-                    slopeV = liveLastSlopeV,
-                    skewNs = liveLastSkewNs,
                     cropZoom = liveCropZoom,
                     wf = wf,
                     hf = hf,
@@ -583,15 +564,10 @@ internal class EisLookaheadStabilizer(
             liveLastOffsetU *= fDecay
             liveLastOffsetV *= fDecay
             liveLastRollRad *= fDecay
-            liveLastSlopeU *= fDecay
-            liveLastSlopeV *= fDecay
-            return writeLiveAffineOutput(
+            return writeLiveRigidOutput(
                 offsetU = liveLastOffsetU,
                 offsetV = liveLastOffsetV,
                 rollRad = liveLastRollRad,
-                slopeU = liveLastSlopeU,
-                slopeV = liveLastSlopeV,
-                skewNs = liveLastSkewNs,
                 cropZoom = liveCropZoom,
                 wf = wf,
                 hf = hf,
@@ -714,174 +690,23 @@ internal class EisLookaheadStabilizer(
         val appliedV = clamped[1].coerceIn(-safeMarginV, safeMarginV)
         val appliedRoll = rawRollRad
 
-        // Exact linear affine rolling-shutter deskew for the current readout window.
-        // Preserves 100% collinearity of vertical/horizontal straight lines while eliminating
-        // the diagonal CMOS shear during fast left-right pans.
-        val skewNs = target.rollingShutterSkewNs
-        var rawSlopeU = 0f
-        var rawSlopeV = 0f
-        if (skewNs in 1L..MAX_VALID_RS_SKEW_NS) {
-            val skewSec = skewNs / 1_000_000_000.0
-            val halfSkewNs = skewNs / 2L
-            var rsRx = 0.0
-            var rsRy = 0.0
-            var haveRs = false
-            // 1. Exact symmetric readout window [center - skew/2, center + skew/2]
-            rsDeltaScratch[0] = 0.0; rsDeltaScratch[1] = 0.0; rsDeltaScratch[2] = 0.0
-            if (integrateSignedFn(motionTs - halfSkewNs, motionTs + halfSkewNs, rsDeltaScratch) &&
-                rsDeltaScratch[0].isFinite() && rsDeltaScratch[1].isFinite()
-            ) {
-                rsRx = rsDeltaScratch[0]
-                rsRy = rsDeltaScratch[1]
-                haveRs = true
-            }
-            // 2. Causal half-window fallback if newest SensorHub sample lags slightly behind row H-1
-            if (!haveRs && halfSkewNs > 0L) {
-                rsDeltaScratch[0] = 0.0; rsDeltaScratch[1] = 0.0; rsDeltaScratch[2] = 0.0
-                if (integrateSignedFn(motionTs - halfSkewNs, motionTs, rsDeltaScratch) &&
-                    rsDeltaScratch[0].isFinite() && rsDeltaScratch[1].isFinite()
-                ) {
-                    rsRx = rsDeltaScratch[0] * 2.0
-                    rsRy = rsDeltaScratch[1] * 2.0
-                    haveRs = true
-                }
-            }
-            // 3. Validated frame-interval angular velocity fallback
-            if (!haveRs && integratedDtSec > 1e-4) {
-                val scale = skewSec / integratedDtSec
-                rsRx = rx * scale
-                rsRy = ry * scale
-                haveRs = true
-            }
-            if (haveRs) {
-                val rsRate = hypot(rsRx, rsRy) / skewSec.coerceAtLeast(1e-5)
-                if (rsRate.isFinite() && rsRate <= MAX_RS_ANGULAR_RATE_RAD_PER_SEC) {
-                    if (rsRate < config.deadzoneRadPerSec) {
-                        val t = (rsRate / config.deadzoneRadPerSec.coerceAtLeast(1e-4f)).coerceIn(0.0, 1.0)
-                        val s = t * t
-                        rsRx *= s
-                        rsRy *= s
-                    }
-                    val dRxPerBand = rsRx / EisRowMeshTransform.ROW_BANDS.toDouble()
-                    val dRyPerBand = rsRy / EisRowMeshTransform.ROW_BANDS.toDouble()
-                    val rowUpDx = (dRyPerBand * effectiveFocalPx).toFloat()
-                    val rowUpDy = ((if (config.isFrontCamera) dRxPerBand else -dRxPerBand) * effectiveFocalPx).toFloat()
-                    val bandRawPx = mapUprightToRawSensorPx(rowUpDx, rowUpDy, config.sensorOrientationDegrees)
-                    rawSlopeU = bandRawPx[0] / wf
-                    rawSlopeV = bandRawPx[1] / hf
-                }
-            }
-        }
-
-        val deskewed = applyLinearRollingShutterDeskew(
-            mesh = outputTransform.mesh,
-            centerU = appliedU,
-            centerV = appliedV,
-            rollRad = appliedRoll,
-            rawSlopeU = rawSlopeU,
-            rawSlopeV = rawSlopeV,
-            safeU = safeMarginU,
-            safeV = safeMarginV,
-            wf = wf,
-            hf = hf,
-            skewNs = skewNs,
-            maxSlopePerBandU = ((MAX_RS_ANGULAR_RATE_RAD_PER_SEC * (skewNs.coerceAtLeast(0L) / 1_000_000_000.0) * effectiveFocalPx) / EisRowMeshTransform.ROW_BANDS.toDouble()).toFloat() / wf,
-            maxSlopePerBandV = ((MAX_RS_ANGULAR_RATE_RAD_PER_SEC * (skewNs.coerceAtLeast(0L) / 1_000_000_000.0) * effectiveFocalPx) / EisRowMeshTransform.ROW_BANDS.toDouble()).toFloat() / hf,
-            reserveCenterMargin = true
-        )
-        val finalU = deskewed[0]
-        val finalV = deskewed[1]
-
-        liveLastOffsetU = finalU
-        liveLastOffsetV = finalV
+        liveLastOffsetU = appliedU
+        liveLastOffsetV = appliedV
         liveLastRollRad = appliedRoll
-        if (outputTransform.mesh.rollingShutterActive) {
-            val halfSpan = (EisRowMeshTransform.ROW_BANDS / 2).toFloat()
-            liveLastSlopeU = if (halfSpan > 0f) (outputTransform.mesh.getOffsetU(EisRowMeshTransform.ROW_BANDS) - finalU) / halfSpan else 0f
-            liveLastSlopeV = if (halfSpan > 0f) (outputTransform.mesh.getOffsetV(EisRowMeshTransform.ROW_BANDS) - finalV) / halfSpan else 0f
-            liveLastSkewNs = skewNs
-        } else {
-            liveLastSlopeU = 0f
-            liveLastSlopeV = 0f
-            liveLastSkewNs = 0L
-        }
         liveHasValidOutput = true
         integratedFrames++
 
-        val safeZoom = liveCropZoom.coerceAtLeast(1f)
-        outputTransform.offsetU = finalU
-        outputTransform.offsetV = finalV
-        outputTransform.cosRoll = cos(appliedRoll)
-        outputTransform.sinRoll = sin(appliedRoll)
-        outputTransform.cropZoom = safeZoom
-        outputTransform.zoomInv = 1f / safeZoom
-        outputTransform.rollRadians = appliedRoll
-        outputTransform.active = true
-        outputTransform.holding = false
-        outputTransform.rawCorrectionPxX = finalU * wf
-        outputTransform.rawCorrectionPxY = finalV * hf
-        outputTransform.matchedFrameTimestampNs = frameTs
-        outputTransform.matchedMotionTimestampNs = motionTs
-        outputTransform.lookaheadActive = size > 1
-        return outputTransform
-    }
-
-    private fun writeLiveAffineOutput(
-        offsetU: Float,
-        offsetV: Float,
-        rollRad: Float,
-        slopeU: Float,
-        slopeV: Float,
-        skewNs: Long,
-        cropZoom: Float,
-        wf: Float,
-        hf: Float,
-        frameTs: Long,
-        motionTs: Long,
-        holding: Boolean
-    ): EisFrameTransform {
-        val safeZoom = cropZoom.coerceAtLeast(1f)
-        val absCos = abs(cos(rollRad))
-        val absSin = abs(sin(rollRad))
-        val marginU = 2f / wf
-        val marginV = 2f / hf
-        val safeU = safeMarginUForRoll(absCos, absSin, wf, hf, safeZoom, marginU)
-        val safeV = safeMarginVForRoll(absCos, absSin, wf, hf, safeZoom, marginV)
-        val deskewed = applyLinearRollingShutterDeskew(
-            mesh = outputTransform.mesh,
-            centerU = offsetU,
-            centerV = offsetV,
-            rollRad = rollRad,
-            rawSlopeU = slopeU,
-            rawSlopeV = slopeV,
-            safeU = safeU,
-            safeV = safeV,
+        return writeLiveRigidOutput(
+            offsetU = appliedU,
+            offsetV = appliedV,
+            rollRad = appliedRoll,
+            cropZoom = liveCropZoom,
             wf = wf,
             hf = hf,
-            skewNs = skewNs,
-            maxSlopePerBandU = safeU,
-            maxSlopePerBandV = safeV,
-            reserveCenterMargin = false
+            frameTs = frameTs,
+            motionTs = motionTs,
+            holding = false
         )
-        val finalU = deskewed[0]
-        val finalV = deskewed[1]
-        val cr = cos(rollRad)
-        val sr = sin(rollRad)
-        outputTransform.offsetU = finalU
-        outputTransform.offsetV = finalV
-        outputTransform.cosRoll = cr
-        outputTransform.sinRoll = sr
-        outputTransform.cropZoom = safeZoom
-        outputTransform.zoomInv = 1f / safeZoom
-        outputTransform.rollRadians = rollRad
-        outputTransform.active = liveHasValidOutput
-        outputTransform.holding = holding
-        outputTransform.rawCorrectionPxX = finalU * wf
-        outputTransform.rawCorrectionPxY = finalV * hf
-        outputTransform.matchedFrameTimestampNs = frameTs
-        outputTransform.matchedMotionTimestampNs = motionTs
-        outputTransform.lookaheadActive = size > 1
-        return outputTransform
     }
 
     private fun writeLiveRigidOutput(
@@ -914,116 +739,6 @@ internal class EisLookaheadStabilizer(
         outputTransform.lookaheadActive = size > 1
         outputTransform.mesh.setUniform(offsetU, offsetV, cr, sr)
         return outputTransform
-    }
-
-    /**
-     * Populates a strictly affine linear rolling-shutter deskew across all 13 knots with
-     * constant global roll `(cosRoll, sinRoll)` so every straight line remains mathematically
-     * straight. Reserves up to [RS_CENTER_MARGIN_RESERVE_FRAC] of the inscribed crop margin
-     * for deskew before uniformly scaling slope, guaranteeing zero black borders and zero
-     * corner out-of-bounds. Collapses cleanly to uniform rigid mode when negligible.
-     */
-    private fun applyLinearRollingShutterDeskew(
-        mesh: EisRowMeshTransform,
-        centerU: Float,
-        centerV: Float,
-        rollRad: Float,
-        rawSlopeU: Float,
-        rawSlopeV: Float,
-        safeU: Float,
-        safeV: Float,
-        wf: Float,
-        hf: Float,
-        skewNs: Long,
-        maxSlopePerBandU: Float,
-        maxSlopePerBandV: Float,
-        reserveCenterMargin: Boolean
-    ): FloatArray {
-        val cr = cos(rollRad)
-        val sr = sin(rollRad)
-        val clampedCenterU = centerU.coerceIn(-safeU, safeU)
-        val clampedCenterV = centerV.coerceIn(-safeV, safeV)
-
-        val validSkew = skewNs in 1L..MAX_VALID_RS_SKEW_NS
-        val slopeU = rawSlopeU.coerceIn(-maxSlopePerBandU, maxSlopePerBandU)
-        val slopeV = rawSlopeV.coerceIn(-maxSlopePerBandV, maxSlopePerBandV)
-        val halfSpan = (EisRowMeshTransform.ROW_BANDS / 2).toFloat()
-        val halfShearU = slopeU * halfSpan
-        val halfShearV = slopeV * halfSpan
-        val rawPeakDeltaPx = hypot(halfShearU * wf, halfShearV * hf)
-
-        if (!validSkew || !rawPeakDeltaPx.isFinite() || rawPeakDeltaPx < MIN_RS_ACTIVATION_DELTA_PX) {
-            mesh.setUniform(clampedCenterU, clampedCenterV, cr, sr)
-            deskewCenterScratch[0] = clampedCenterU
-            deskewCenterScratch[1] = clampedCenterV
-            return deskewCenterScratch
-        }
-
-        // Priority during fast pans: reserve inscribed crop margin for rolling-shutter deskew
-        // so vertical walls stay straight instead of losing >50% of deskew near the crop rail.
-        val adjCenterU: Float
-        val adjCenterV: Float
-        if (reserveCenterMargin) {
-            val reserveU = min(abs(halfShearU), safeU * RS_CENTER_MARGIN_RESERVE_FRAC)
-            val reserveV = min(abs(halfShearV), safeV * RS_CENTER_MARGIN_RESERVE_FRAC)
-            val maxCenterU = (safeU - reserveU).coerceAtLeast(0f)
-            val maxCenterV = (safeV - reserveV).coerceAtLeast(0f)
-            adjCenterU = clampedCenterU.coerceIn(-maxCenterU, maxCenterU)
-            adjCenterV = clampedCenterV.coerceIn(-maxCenterV, maxCenterV)
-        } else {
-            adjCenterU = clampedCenterU
-            adjCenterV = clampedCenterV
-        }
-
-        // Scale slope uniformly across U & V if extreme top/bottom rows would still touch
-        // the inscribed safe crop boundary — preserves exact deskew direction and collinearity.
-        var slopeScale = 1.0f
-        val topU = adjCenterU - halfShearU
-        val botU = adjCenterU + halfShearU
-        val topV = adjCenterV - halfShearV
-        val botV = adjCenterV + halfShearV
-        if (abs(halfShearU) > 1e-6f) {
-            if (abs(topU) > safeU) {
-                slopeScale = min(slopeScale, ((if (topU > 0f) safeU else -safeU) - adjCenterU) / (-halfShearU))
-            }
-            if (abs(botU) > safeU) {
-                slopeScale = min(slopeScale, ((if (botU > 0f) safeU else -safeU) - adjCenterU) / halfShearU)
-            }
-        }
-        if (abs(halfShearV) > 1e-6f) {
-            if (abs(topV) > safeV) {
-                slopeScale = min(slopeScale, ((if (topV > 0f) safeV else -safeV) - adjCenterV) / (-halfShearV))
-            }
-            if (abs(botV) > safeV) {
-                slopeScale = min(slopeScale, ((if (botV > 0f) safeV else -safeV) - adjCenterV) / halfShearV)
-            }
-        }
-        slopeScale = slopeScale.coerceIn(0f, 1f)
-
-        val effSlopeU = slopeU * slopeScale
-        val effSlopeV = slopeV * slopeScale
-        var maxRowDeltaPx = 0f
-        for (k in 0 until EisRowMeshTransform.KNOT_COUNT) {
-            val dk = (k - EisRowMeshTransform.ROW_BANDS / 2).toFloat()
-            val u = (adjCenterU + effSlopeU * dk).coerceIn(-safeU, safeU)
-            val v = (adjCenterV + effSlopeV * dk).coerceIn(-safeV, safeV)
-            rowOffsetsSmoothU[k] = u
-            rowOffsetsSmoothV[k] = v
-            rowRollsSmooth[k] = rollRad
-            mesh.setKnot(k, u, v, cr, sr)
-            val deltaPx = hypot((u - adjCenterU) * wf, (v - adjCenterV) * hf)
-            if (deltaPx > maxRowDeltaPx) maxRowDeltaPx = deltaPx
-        }
-        if (maxRowDeltaPx < MIN_RS_ACTIVATION_DELTA_PX) {
-            mesh.setUniform(adjCenterU, adjCenterV, cr, sr)
-        } else {
-            mesh.rollingShutterActive = true
-            mesh.rollingShutterSkewNs = skewNs
-            mesh.maxRowDeltaPx = maxRowDeltaPx
-        }
-        deskewCenterScratch[0] = adjCenterU
-        deskewCenterScratch[1] = adjCenterV
-        return deskewCenterScratch
     }
 
     /**
@@ -1222,33 +937,54 @@ internal class EisLookaheadStabilizer(
 
             // Pure least-squares linear (affine) slope fit across all 13 knots:
             // eliminates per-knot sensor quantization ripples so vertical lines stay perfectly straight.
-            // Resolution-independent shear cap scales with real focal length & skew (fixes 4K clamping).
-            val skewSec = target.rollingShutterSkewNs / 1_000_000_000.0
-            val maxBandPx = ((MAX_RS_ANGULAR_RATE_RAD_PER_SEC * skewSec * effectiveFocalPx) /
-                EisRowMeshTransform.ROW_BANDS.toDouble()).toFloat()
-            val maxAdjacentDeltaU = maxBandPx / wf
-            val maxAdjacentDeltaV = maxBandPx / hf
+            val maxAdjacentDeltaU = MAX_ROW_SHEAR_PX_PER_BAND / wf
+            val maxAdjacentDeltaV = MAX_ROW_SHEAR_PX_PER_BAND / hf
             val rawSlopeU = if (sumDkSq > 1e-6) (sumDkDu / sumDkSq).toFloat() else 0f
             val rawSlopeV = if (sumDkSq > 1e-6) (sumDkDv / sumDkSq).toFloat() else 0f
-            val deskewed = applyLinearRollingShutterDeskew(
-                mesh = mesh,
-                centerU = appliedCenterU,
-                centerV = appliedCenterV,
-                rollRad = appliedCenterRoll,
-                rawSlopeU = rawSlopeU,
-                rawSlopeV = rawSlopeV,
-                safeU = finalSafeU,
-                safeV = finalSafeV,
-                wf = wf,
-                hf = hf,
-                skewNs = target.rollingShutterSkewNs,
-                maxSlopePerBandU = maxAdjacentDeltaU,
-                maxSlopePerBandV = maxAdjacentDeltaV,
-                reserveCenterMargin = true
-            )
-            appliedCenterU = deskewed[0]
-            appliedCenterV = deskewed[1]
-            maxRowDeltaPx = mesh.maxRowDeltaPx
+            val slopeU = rawSlopeU.coerceIn(-maxAdjacentDeltaU, maxAdjacentDeltaU)
+            val slopeV = rawSlopeV.coerceIn(-maxAdjacentDeltaV, maxAdjacentDeltaV)
+
+            // Scale linear slope uniformly if extreme rows would touch the inscribed crop boundary,
+            // preserving exact straight-line collinearity across every row.
+            var slopeScale = 1.0f
+            val halfSpan = centerIdx.toFloat()
+            if (halfSpan > 0f) {
+                val topU = appliedCenterU - slopeU * halfSpan
+                val botU = appliedCenterU + slopeU * halfSpan
+                val topV = appliedCenterV - slopeV * halfSpan
+                val botV = appliedCenterV + slopeV * halfSpan
+                if (abs(topU) > finalSafeU && abs(slopeU * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (topU > 0f) finalSafeU else -finalSafeU) - appliedCenterU) / (-slopeU * halfSpan))
+                }
+                if (abs(botU) > finalSafeU && abs(slopeU * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (botU > 0f) finalSafeU else -finalSafeU) - appliedCenterU) / (slopeU * halfSpan))
+                }
+                if (abs(topV) > finalSafeV && abs(slopeV * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (topV > 0f) finalSafeV else -finalSafeV) - appliedCenterV) / (-slopeV * halfSpan))
+                }
+                if (abs(botV) > finalSafeV && abs(slopeV * halfSpan) > 1e-6f) {
+                    slopeScale = min(slopeScale, ((if (botV > 0f) finalSafeV else -finalSafeV) - appliedCenterV) / (slopeV * halfSpan))
+                }
+                slopeScale = slopeScale.coerceIn(0f, 1f)
+            }
+            val effSlopeU = slopeU * slopeScale
+            val effSlopeV = slopeV * slopeScale
+            val cosC = cos(appliedCenterRoll)
+            val sinC = sin(appliedCenterRoll)
+            for (k in 0 until EisRowMeshTransform.KNOT_COUNT) {
+                val dk = (k - centerIdx).toFloat()
+                val u = (appliedCenterU + effSlopeU * dk).coerceIn(-finalSafeU, finalSafeU)
+                val v = (appliedCenterV + effSlopeV * dk).coerceIn(-finalSafeV, finalSafeV)
+                rowOffsetsSmoothU[k] = u
+                rowOffsetsSmoothV[k] = v
+                rowRollsSmooth[k] = appliedCenterRoll
+                mesh.setKnot(k, u, v, cosC, sinC)
+                val deltaPx = hypot((u - appliedCenterU) * wf, (v - appliedCenterV) * hf)
+                if (deltaPx > maxRowDeltaPx) maxRowDeltaPx = deltaPx
+            }
+            mesh.rollingShutterActive = true
+            mesh.rollingShutterSkewNs = target.rollingShutterSkewNs
+            mesh.maxRowDeltaPx = maxRowDeltaPx
         } else {
             mesh.setUniform(
                 offsetU = appliedCenterU,
@@ -1713,12 +1449,9 @@ internal class EisLookaheadStabilizer(
         private const val RECOVERY_BLEND_TAU_SEC = 0.05
         private const val MAX_STEP_FRAC_PER_SEC = 1.6 // ~5.3% of frame width max per 30fps frame
         private const val MAX_ROLL_RAD_PER_SEC = 1.4
-        private const val MAX_VALID_RS_SKEW_NS = 50_000_000L
-        private const val MAX_RS_ANGULAR_RATE_RAD_PER_SEC = 8.0
-        private const val MIN_RS_ACTIVATION_DELTA_PX = 0.25f
-        private const val RS_CENTER_MARGIN_RESERVE_FRAC = 0.48f
+        private const val MAX_ROW_SHEAR_PX_PER_BAND = 4.5f
 
-        // Live affine tracker tuning (firm, natural, zero overshoot, zero liquid/float lag)
+        // Live rigid tracker tuning (firm, natural, zero overshoot, zero liquid/float lag)
         private const val LIVE_BASE_TAU_SEC = 0.34
         private const val LIVE_FAST_PAN_TAU_SEC = 0.10
         private const val LIVE_WHIP_TAU_SEC = 0.065
