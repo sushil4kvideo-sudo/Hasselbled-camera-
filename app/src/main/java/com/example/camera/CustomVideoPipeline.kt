@@ -434,75 +434,90 @@ object YuvPlanePacker {
             return
         }
         val expectedBytes = rowBytes * uvHeight
-        val srcBuf = src.duplicate()
-        val basePos = srcBuf.position()
-        val limit = srcBuf.limit()
-
-        if (rowStride == rowBytes && cropLeftUv == 0) {
-            val start = (basePos + cropTopUv * rowStride).coerceIn(basePos, limit)
-            val end = (start + expectedBytes).coerceAtMost(limit)
-            srcBuf.position(start)
-            srcBuf.limit(end)
-            dst.put(srcBuf)
-            val missing = expectedBytes - dst.position()
-            if (missing > 0) {
-                var rem = missing
-                while (rem > 0) {
-                    val chunk = rem.coerceAtMost(rowScratch.size.coerceAtLeast(1))
-                    if (rowScratch.isEmpty()) {
-                        dst.put(padByte); rem--
-                    } else {
-                        java.util.Arrays.fill(rowScratch, 0, chunk, padByte)
-                        dst.put(rowScratch, 0, chunk)
-                        rem -= chunk
+        val basePos = src.position()
+        val limit = src.limit()
+        try {
+            if (rowStride == rowBytes && cropLeftUv == 0) {
+                val start = (basePos + cropTopUv * rowStride).coerceIn(basePos, limit)
+                val end = (start + expectedBytes).coerceAtMost(limit)
+                src.position(start)
+                src.limit(end)
+                dst.put(src)
+                val missing = expectedBytes - dst.position()
+                if (missing > 0) {
+                    var rem = missing
+                    while (rem > 0) {
+                        val chunk = rem.coerceAtMost(rowScratch.size.coerceAtLeast(1))
+                        if (rowScratch.isEmpty()) {
+                            dst.put(padByte); rem--
+                        } else {
+                            java.util.Arrays.fill(rowScratch, 0, chunk, padByte)
+                            dst.put(rowScratch, 0, chunk)
+                            rem -= chunk
+                        }
                     }
                 }
+                dst.flip()
+                return
             }
-            dst.flip()
-            return
-        }
 
-        if (srcBuf.isDirect && dst.isDirect) {
+            if (src.isDirect && dst.isDirect) {
+                val firstOffset = basePos + cropTopUv * rowStride + cropLeftUv * 2
+                val lastEnd = basePos + (cropTopUv + uvHeight - 1) * rowStride + cropLeftUv * 2 + rowBytes
+                if (firstOffset >= 0 && lastEnd in firstOffset..limit) {
+                    var offset = firstOffset
+                    for (row in 0 until uvHeight) {
+                        src.limit(offset + rowBytes)
+                        src.position(offset)
+                        dst.put(src)
+                        offset += rowStride
+                    }
+                } else {
+                    for (row in 0 until uvHeight) {
+                        val offset = basePos + (cropTopUv + row) * rowStride + cropLeftUv * 2
+                        if (offset < 0 || offset >= limit) {
+                            val padScratch = if (rowScratch.size >= rowBytes) rowScratch else ByteArray(rowBytes)
+                            java.util.Arrays.fill(padScratch, 0, rowBytes, padByte)
+                            dst.put(padScratch, 0, rowBytes)
+                            continue
+                        }
+                        val copyLen = rowBytes.coerceAtMost(limit - offset)
+                        src.limit(offset + copyLen)
+                        src.position(offset)
+                        dst.put(src)
+                        if (copyLen < rowBytes) {
+                            val missing = rowBytes - copyLen
+                            val padScratch = if (rowScratch.size >= missing) rowScratch else ByteArray(missing)
+                            java.util.Arrays.fill(padScratch, 0, missing, padByte)
+                            dst.put(padScratch, 0, missing)
+                        }
+                    }
+                }
+                dst.flip()
+                return
+            }
+
+            val scratch = if (rowScratch.size >= rowBytes) rowScratch else ByteArray(rowBytes)
             for (row in 0 until uvHeight) {
                 val offset = basePos + (cropTopUv + row) * rowStride + cropLeftUv * 2
                 if (offset < 0 || offset >= limit) {
-                    val padScratch = if (rowScratch.size >= rowBytes) rowScratch else ByteArray(rowBytes)
-                    java.util.Arrays.fill(padScratch, 0, rowBytes, padByte)
-                    dst.put(padScratch, 0, rowBytes)
+                    java.util.Arrays.fill(scratch, 0, rowBytes, padByte)
+                    dst.put(scratch, 0, rowBytes)
                     continue
                 }
                 val copyLen = rowBytes.coerceAtMost(limit - offset)
-                srcBuf.limit(offset + copyLen)
-                srcBuf.position(offset)
-                dst.put(srcBuf)
+                src.position(offset)
+                src.get(scratch, 0, copyLen)
                 if (copyLen < rowBytes) {
-                    val missing = rowBytes - copyLen
-                    val padScratch = if (rowScratch.size >= missing) rowScratch else ByteArray(missing)
-                    java.util.Arrays.fill(padScratch, 0, missing, padByte)
-                    dst.put(padScratch, 0, missing)
+                    java.util.Arrays.fill(scratch, copyLen, rowBytes, padByte)
                 }
+                dst.put(scratch, 0, rowBytes)
             }
             dst.flip()
-            return
+        } finally {
+            src.limit(limit)
+            src.position(basePos)
         }
-
-        val scratch = if (rowScratch.size >= rowBytes) rowScratch else ByteArray(rowBytes)
-        for (row in 0 until uvHeight) {
-            val offset = basePos + (cropTopUv + row) * rowStride + cropLeftUv * 2
-            if (offset < 0 || offset >= limit) {
-                java.util.Arrays.fill(scratch, 0, rowBytes, padByte)
-                dst.put(scratch, 0, rowBytes)
-                continue
-            }
-            val copyLen = rowBytes.coerceAtMost(limit - offset)
-            srcBuf.position(offset)
-            srcBuf.get(scratch, 0, copyLen)
-            if (copyLen < rowBytes) {
-                java.util.Arrays.fill(scratch, copyLen, rowBytes, padByte)
-            }
-            dst.put(scratch, 0, rowBytes)
-        }
-        dst.flip()
     }
 
     fun packPlane(
@@ -524,46 +539,78 @@ object YuvPlanePacker {
             return
         }
         val expectedBytes = planeWidth * planeHeight
-        val srcBuf = src.duplicate()
         // Android camera U/V planes can be slices into the same interleaved chroma buffer.
-        // Their ByteBuffer.position() may differ (often by one byte); preserve that offset.
-        val basePosition = srcBuf.position()
-        val limit = srcBuf.limit()
-
-        if (pixelStride == 1 && rowStride == planeWidth && cropLeft == 0) {
-            val start = (basePosition + cropTop * rowStride).coerceIn(basePosition, limit)
-            val end = (start + expectedBytes).coerceAtMost(limit)
-            srcBuf.position(start)
-            srcBuf.limit(end)
-            dst.put(srcBuf)
-            val missing = expectedBytes - dst.position()
-            if (missing > 0) {
-                var rem = missing
-                while (rem > 0) {
-                    val chunk = rem.coerceAtMost(rowScratch.size.coerceAtLeast(1))
-                    if (rowScratch.isEmpty()) {
-                        dst.put(padByte)
-                        rem--
-                    } else {
-                        java.util.Arrays.fill(rowScratch, 0, chunk, padByte)
-                        dst.put(rowScratch, 0, chunk)
-                        rem -= chunk
+        // Their ByteBuffer.position() may differ (often by one byte); preserve and restore it.
+        val basePosition = src.position()
+        val limit = src.limit()
+        val srcBuf = src
+        try {
+            if (pixelStride == 1 && rowStride == planeWidth && cropLeft == 0) {
+                val start = (basePosition + cropTop * rowStride).coerceIn(basePosition, limit)
+                val end = (start + expectedBytes).coerceAtMost(limit)
+                srcBuf.position(start)
+                srcBuf.limit(end)
+                dst.put(srcBuf)
+                val missing = expectedBytes - dst.position()
+                if (missing > 0) {
+                    var rem = missing
+                    while (rem > 0) {
+                        val chunk = rem.coerceAtMost(rowScratch.size.coerceAtLeast(1))
+                        if (rowScratch.isEmpty()) {
+                            dst.put(padByte)
+                            rem--
+                        } else {
+                            java.util.Arrays.fill(rowScratch, 0, chunk, padByte)
+                            dst.put(rowScratch, 0, chunk)
+                            rem -= chunk
+                        }
                     }
                 }
+                dst.flip()
+                return
             }
-            dst.flip()
-            return
-        }
 
-        val span = (planeWidth - 1) * pixelStride + 1
-        val scratch = if (rowScratch.size >= maxOf(planeWidth, span)) {
-            rowScratch
-        } else {
-            ByteArray(maxOf(planeWidth, span))
-        }
+            val span = (planeWidth - 1) * pixelStride + 1
+            val scratch = if (rowScratch.size >= maxOf(planeWidth, span)) {
+                rowScratch
+            } else {
+                ByteArray(maxOf(planeWidth, span))
+            }
 
-        if (pixelStride == 1) {
-            if (srcBuf.isDirect && dst.isDirect) {
+            if (pixelStride == 1) {
+                if (srcBuf.isDirect && dst.isDirect) {
+                    val firstOffset = basePosition + cropTop * rowStride + cropLeft
+                    val lastEnd = basePosition + (cropTop + planeHeight - 1) * rowStride + cropLeft + planeWidth
+                    if (firstOffset >= 0 && lastEnd in firstOffset..limit) {
+                        var offset = firstOffset
+                        for (row in 0 until planeHeight) {
+                            srcBuf.limit(offset + planeWidth)
+                            srcBuf.position(offset)
+                            dst.put(srcBuf)
+                            offset += rowStride
+                        }
+                    } else {
+                        for (row in 0 until planeHeight) {
+                            val offset = basePosition + (cropTop + row) * rowStride + cropLeft
+                            if (offset < 0 || offset >= limit) {
+                                java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
+                                dst.put(scratch, 0, planeWidth)
+                                continue
+                            }
+                            val copyLen = planeWidth.coerceAtMost(limit - offset)
+                            srcBuf.limit(offset + copyLen)
+                            srcBuf.position(offset)
+                            dst.put(srcBuf)
+                            if (copyLen < planeWidth) {
+                                val missing = planeWidth - copyLen
+                                java.util.Arrays.fill(scratch, 0, missing, padByte)
+                                dst.put(scratch, 0, missing)
+                            }
+                        }
+                    }
+                    dst.flip()
+                    return
+                }
                 for (row in 0 until planeHeight) {
                     val offset = basePosition + (cropTop + row) * rowStride + cropLeft
                     if (offset < 0 || offset >= limit) {
@@ -572,36 +619,16 @@ object YuvPlanePacker {
                         continue
                     }
                     val copyLen = planeWidth.coerceAtMost(limit - offset)
-                    srcBuf.limit(offset + copyLen)
                     srcBuf.position(offset)
-                    dst.put(srcBuf)
+                    srcBuf.get(scratch, 0, copyLen)
                     if (copyLen < planeWidth) {
-                        val missing = planeWidth - copyLen
-                        java.util.Arrays.fill(scratch, 0, missing, padByte)
-                        dst.put(scratch, 0, missing)
+                        java.util.Arrays.fill(scratch, copyLen, planeWidth, padByte)
                     }
+                    dst.put(scratch, 0, planeWidth)
                 }
                 dst.flip()
                 return
             }
-            for (row in 0 until planeHeight) {
-                val offset = basePosition + (cropTop + row) * rowStride + cropLeft
-                if (offset < 0 || offset >= limit) {
-                    java.util.Arrays.fill(scratch, 0, planeWidth, padByte)
-                    dst.put(scratch, 0, planeWidth)
-                    continue
-                }
-                val copyLen = planeWidth.coerceAtMost(limit - offset)
-                srcBuf.position(offset)
-                srcBuf.get(scratch, 0, copyLen)
-                if (copyLen < planeWidth) {
-                    java.util.Arrays.fill(scratch, copyLen, planeWidth, padByte)
-                }
-                dst.put(scratch, 0, planeWidth)
-            }
-            dst.flip()
-            return
-        }
 
         // Semi-planar or arbitrary pixelStride (e.g. NV12 / NV21 U/V planes with pixelStride == 2).
         // Batch each row into a heap ByteArray and issue ONE bulk dst.put() per row instead of
@@ -632,6 +659,10 @@ object YuvPlanePacker {
             dst.put(outRow, 0, planeWidth)
         }
         dst.flip()
+        } finally {
+            src.limit(limit)
+            src.position(basePosition)
+        }
     }
 }
 
@@ -740,13 +771,16 @@ class CustomVideoPipeline(private val context: Context) {
     private val videoSampleInfo = MediaCodec.BufferInfo()
     private val audioBufferInfo = MediaCodec.BufferInfo()
     private val audioSampleInfo = MediaCodec.BufferInfo()
+    private val pendingFlushSampleInfo = MediaCodec.BufferInfo()
     private val metricsTracker = VideoFrameMetricsTracker()
     private val runtimeMem by lazy { Runtime.getRuntime() }
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglConfig: EGLConfig? = null
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private val isTransitioningToRecord = AtomicBoolean(false)
     @Volatile private var previewOnly: Boolean = false
     private var previewOutputWidth: Int = 0
     private var previewOutputHeight: Int = 0
@@ -897,6 +931,14 @@ class CustomVideoPipeline(private val context: Context) {
     private var bokehBlurVProgram = 0
     private var blitProgram = 0
     private var fusedProgram = 0
+    private var fastCopyProgram = 0
+    private var cPosLoc = -1
+    private var cTexLoc = -1
+    private var cTexUniform = -1
+    private var cRotationUniform = -1
+    private var cCropScaleUniform = -1
+    private var cMirrorXUniform = -1
+    private var cMirrorYUniform = -1
     private var vertexBuffer: FloatBuffer? = null
     private var yuvTexCoordBuffer: FloatBuffer? = null
     private var screenTexCoordBuffer: FloatBuffer? = null
@@ -1022,6 +1064,14 @@ class CustomVideoPipeline(private val context: Context) {
     private var bTransitionScaleUniform = -1
     private var bTransitionGainUniform = -1
     private var bTransitionRgbGainUniform = -1
+    private var bAdaptEdgeScaleUniform = -1
+    private var bAdaptMicroGainUniform = -1
+    private var bAdaptCardRadiusUniform = -1
+    private var bAdaptDiagRadiusUniform = -1
+    private var bAdaptCoringUniform = -1
+    private var bAdaptHaloLimitUniform = -1
+    private var bAdaptSliderHaloExtraUniform = -1
+    private var bAdaptNrTextureGuardUniform = -1
 
     // Fused single-pass YUV -> Optional Low-Light Lift -> Log -> 3D LUT shader locations
     private var fPosLoc = -1
@@ -1080,6 +1130,14 @@ class CustomVideoPipeline(private val context: Context) {
     private var fTransitionScaleUniform = -1
     private var fTransitionGainUniform = -1
     private var fTransitionRgbGainUniform = -1
+    private var fAdaptEdgeScaleUniform = -1
+    private var fAdaptMicroGainUniform = -1
+    private var fAdaptCardRadiusUniform = -1
+    private var fAdaptDiagRadiusUniform = -1
+    private var fAdaptCoringUniform = -1
+    private var fAdaptHaloLimitUniform = -1
+    private var fAdaptSliderHaloExtraUniform = -1
+    private var fAdaptNrTextureGuardUniform = -1
 
     private var lutTexId = 0
     private var lutTexSize = 2
@@ -1130,14 +1188,18 @@ class CustomVideoPipeline(private val context: Context) {
     private val spatialSceneAnalyzer = SpatialSceneAnalyzer()
     private val adaptiveShadowController = AdaptiveShadowToneController()
     private val perceptualDepthController = PerceptualDepthController()
+    private val adaptiveSharpnessController = AdaptiveSharpnessController()
     private val multiRegionAePlanner = MultiRegionAeMeteringPlanner()
     @Volatile private var adaptiveShadowEnabled: Boolean = true
     @Volatile private var perceptualDepthEnabled: Boolean = true
+    @Volatile private var adaptiveSharpnessEnabled: Boolean = true
     @Volatile private var hardwareHdrActiveForShadow: Boolean = false
     @Volatile var maxAeRegionsForAutoMetering: Int = 0
     @Volatile var onAutoMeteringRegionsChanged: ((List<NormalizedMeteringRegion>) -> Unit)? = null
     @Volatile private var lastAutoShadowLogMs: Long = 0L
     @Volatile private var lastPdrLogMs: Long = 0L
+    @Volatile private var lastAdaptiveSharpLogMs: Long = 0L
+    @Volatile private var lastAdaptiveSharpLogKey: String = ""
 
     private var encoderWidth = 1280
     private var encoderHeight = 720
@@ -1272,6 +1334,14 @@ class CustomVideoPipeline(private val context: Context) {
         activeBokehStyle = bokehStyle
         activeVideoEdit = videoEdit
         activeIsFrontCamera = isFrontCamera
+        adaptiveSharpnessController.updateUserSharpness(videoEdit.sharpness)
+        val startOptics = adaptiveSharpnessController.currentLensOpticsOrDefault(isFrontCamera)
+        adaptiveSharpnessController.snapForLensSwitch(
+            optics = startOptics,
+            zoomRatio = initialZoomRatio,
+            width = encoderWidth,
+            height = encoderHeight
+        )
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
         activePortraitEngineLabel = "none"
@@ -1407,6 +1477,332 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    /**
+     * Zero-teardown preview -> recording transition: prepares MediaStore URI, MediaMuxer,
+     * MediaCodec encoder + input Surface, and optional AudioRecord/AAC on a background thread
+     * while the live viewfinder keeps rendering uninterrupted, then attaches the encoder
+     * EGLSurface to the ALREADY-LIVE EGL14 context, shaders, textures, and 4K staging slots.
+     *
+     * Returns `false` if no live preview EGL context is ready (caller should fall back to
+     * `stopPreview()` + `prepareAndStart()`).
+     */
+    @SuppressLint("MissingPermission")
+    fun transitionPreviewToRecording(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        orientationHint: Int,
+        previewRotationDegrees: Int = orientationHint,
+        recordAudio: Boolean,
+        logProfile: LogProfile = LogProfile.OFF,
+        prefer10BitHevc: Boolean = false,
+        bakedLutData: Lut3DData? = null,
+        bakedLutName: String? = null,
+        bakedLutIntensity: Float = 1.0f,
+        beautyLevel: Float = 0.0f,
+        bokehLevel: Float = 0.0f,
+        cameraId: String = "",
+        physicalId: String? = null,
+        requestedResolutionLabel: String = "",
+        cameraCharacteristics: CameraCharacteristics? = null,
+        previewWidth: Int = 0,
+        previewHeight: Int = 0,
+        isFrontCamera: Boolean = false,
+        gyroTracker: GyroMotionTracker? = null,
+        enableGyroEis: Boolean = false,
+        focalLengthPx: Float = 0f,
+        sensorOrientationDegrees: Int = if (isFrontCamera) 270 else 90,
+        isTimestampSourceRealtime: Boolean = false,
+        initialZoomRatio: Float = 1.0f,
+        portraitEngine: PortraitAiEngine? = null,
+        mirrorPreview: Boolean = false,
+        bokehStyle: PortraitBokehStyle = PortraitBokehStyle.NATURAL,
+        videoEdit: VideoEditParams = activeVideoEdit,
+        onStageChanged: ((YuvPipelineStage, String) -> Unit)? = null,
+        onReady: () -> Unit,
+        onSaved: (Uri, YuvPipelineStats?) -> Unit,
+        onError: (String) -> Unit
+    ): Boolean {
+        if (!isPreviewing || isStopping.get() || isTransitioningToRecord.get()) return false
+        val liveGlHandler = glHandler ?: return false
+        if (eglContext == EGL14.EGL_NO_CONTEXT || eglDisplay == EGL14.EGL_NO_DISPLAY || eglConfig == null) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (!isTransitioningToRecord.compareAndSet(false, true)) return false
+
+        val reqW = (width and -2).coerceAtLeast(16)
+        val reqH = (height and -2).coerceAtLeast(16)
+        val reqFps = fps.coerceIn(24, 60)
+        val reqOrient = PreviewTransformMath.normalizeDegrees(orientationHint)
+        val reqPrevRot = PreviewTransformMath.normalizeDegrees(previewRotationDegrees)
+
+        // Prepare slow binder/codec/audio/storage work OFF the GL thread so live 4K preview
+        // continues rendering at full FPS until the encoder surface is ready to attach.
+        val setupThread = Thread({
+            var newUri: Uri? = null
+            var newPfd: ParcelFileDescriptor? = null
+            var newMuxer: MediaMuxer? = null
+            var newVideoCodec: MediaCodec? = null
+            var newEncSurface: Surface? = null
+            var newAudioOk = false
+            var newAudioRecord: AudioRecord? = null
+            var newAudioCodec: MediaCodec? = null
+            var newCodecName = "unknown"
+            var newBitDepth = 8
+            var newUseBt2020 = false
+            var newColorSpaceLabel = "Rec.709"
+            var newColorMatrixMode = 0
+            try {
+                if (!isPreviewing || isStopping.get()) {
+                    isTransitioningToRecord.set(false)
+                    return@Thread
+                }
+                val uri = createMediaStoreVideoUri()
+                newUri = uri
+                val pfd = context.contentResolver.openFileDescriptor(uri, "rw")
+                    ?: throw IllegalStateException("Cannot open MP4 output descriptor")
+                newPfd = pfd
+                val mx = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                    setOrientationHint(reqOrient)
+                }
+                newMuxer = mx
+
+                val prevW = encoderWidth
+                val prevH = encoderHeight
+                val prevFps = targetFps
+                encoderWidth = reqW
+                encoderHeight = reqH
+                targetFps = reqFps
+                val codecPair = try {
+                    createConfiguredVideoEncoder(
+                        bitrateBps = bitrateBps,
+                        prefer10BitHevc = prefer10BitHevc,
+                        cameraChars = cameraCharacteristics
+                    )
+                } catch (t: Throwable) {
+                    encoderWidth = prevW
+                    encoderHeight = prevH
+                    targetFps = prevFps
+                    throw t
+                }
+                newVideoCodec = codecPair.first
+                newEncSurface = codecPair.second
+                newCodecName = encoderCodecName
+                newBitDepth = activeBitDepth
+                newUseBt2020 = activeUseBt2020
+                newColorSpaceLabel = activeColorSpaceLabel
+                newColorMatrixMode = activeColorMatrixMode
+
+                // Restore preview color fields until GL-thread commit so live preview stays consistent
+                activeBitDepth = 8
+                activeUseBt2020 = false
+                activeColorSpaceLabel = "Rec.709"
+                activeColorMatrixMode = 0
+
+                if (recordAudio) {
+                    val sampleRate = 48_000
+                    val channelConfig = AudioFormat.CHANNEL_IN_MONO
+                    val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+                    val audioBufSize = (minBuf * 2).coerceAtLeast(4096)
+                    val aRec = AudioRecord(
+                        MediaRecorder.AudioSource.CAMCORDER,
+                        sampleRate,
+                        channelConfig,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        audioBufSize
+                    )
+                    if (aRec.state == AudioRecord.STATE_INITIALIZED) {
+                        val aFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, audioBufSize)
+                        }
+                        val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                        aCodec.configure(aFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        aCodec.start()
+                        newAudioRecord = aRec
+                        newAudioCodec = aCodec
+                        newAudioOk = true
+                    } else {
+                        runCatching { aRec.release() }
+                        Log.w(tag, "AudioRecord not initialized during hot-swap; continuing video-only")
+                    }
+                }
+
+                val drainThread = HandlerThread("ProCamYuvMuxDrain", Process.THREAD_PRIORITY_MORE_FAVORABLE)
+                drainThread.start()
+                val drainHandler = Handler(drainThread.looper)
+
+                // Sub-millisecond attach on the already-live GL thread: zero shader recompile,
+                // zero texture deletion, zero 4K ByteBuffer reallocation!
+                liveGlHandler.post {
+                    try {
+                        val cfg = eglConfig
+                        val encSurf = newEncSurface
+                        if (!isPreviewing || isStopping.get() || cfg == null ||
+                            eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT ||
+                            encSurf == null
+                        ) {
+                            throw IllegalStateException("Live preview EGL context closed before recording attach")
+                        }
+                        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+                        val newEncEglSurface = EGL14.eglCreateWindowSurface(
+                            eglDisplay, cfg, encSurf, surfaceAttribs, 0
+                        )
+                        check(newEncEglSurface != EGL14.EGL_NO_SURFACE) { "encoder eglCreateWindowSurface failed" }
+
+                        val savedPreviewEglSurface = eglSurface
+                        if (!EGL14.eglMakeCurrent(eglDisplay, newEncEglSurface, newEncEglSurface, eglContext)) {
+                            EGL14.eglDestroySurface(eglDisplay, newEncEglSurface)
+                            throw IllegalStateException("eglMakeCurrent(encoder) failed during hot-swap")
+                        }
+
+                        // Commit recording surfaces & codecs atomically on GL thread
+                        previewEglSurface = savedPreviewEglSurface
+                        eglSurface = newEncEglSurface
+                        outputUri = newUri
+                        outputPfd = newPfd
+                        muxer = newMuxer
+                        videoEncoder = newVideoCodec
+                        encoderInputSurface = encSurf
+                        encoderCodecName = newCodecName
+                        audioRecord = newAudioRecord
+                        audioEncoder = newAudioCodec
+                        enableAudio = newAudioOk
+                        videoDrainThread = drainThread
+                        videoDrainHandler = drainHandler
+                        videoDrainPending.set(false)
+
+                        activeBitDepth = newBitDepth
+                        activeUseBt2020 = newUseBt2020
+                        activeColorSpaceLabel = newColorSpaceLabel
+                        activeColorMatrixMode = newColorMatrixMode
+
+                        encoderWidth = reqW
+                        encoderHeight = reqH
+                        targetFps = reqFps
+                        orientationHintDegrees = reqOrient
+                        previewOutputRotationDegrees = reqPrevRot
+                        activeLogProfile = logProfile
+                        val lutChanged = (bakedLutData !== activeBakedLutData) || (bakedLutName != activeBakedLutName)
+                        activeBakedLutData = bakedLutData
+                        activeBakedLutName = if (bakedLutData != null) bakedLutName else null
+                        activeBakedLutIntensity = bakedLutIntensity.coerceIn(0f, 1f)
+                        if (lutChanged && lutTexId != 0) {
+                            val lutToUpload = bakedLutData ?: BuiltInLuts.generateIdentity(size = 2)
+                            val atlasBuf = lutToUpload.packTo2DAtlasRgba8()
+                            GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.LUT_3D))
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+                            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+                            GLES20.glTexImage2D(
+                                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+                                lutToUpload.size * lutToUpload.size, lutToUpload.size,
+                                0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, atlasBuf
+                            )
+                            lutTexSize = lutToUpload.size
+                        }
+                        activeBeautyLevel = beautyLevel.coerceIn(0f, 1f)
+                        activeBokehLevel = bokehLevel.coerceIn(0f, 1f)
+                        activeBokehStyle = bokehStyle
+                        activeVideoEdit = videoEdit
+                        activeIsFrontCamera = isFrontCamera
+                        activeMirrorPreview = isFrontCamera && mirrorPreview
+                        portraitAiEngine = portraitEngine
+                        activeCameraId = cameraId
+                        activePhysicalId = physicalId
+                        requestedResLabel = requestedResolutionLabel
+                        cameraCharacteristicsForProbe = cameraCharacteristics
+                        gyroTrackerForEis = gyroTracker
+                        gyroEisEnabled = enableGyroEis
+                        eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+                        eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
+                        eisZoomRatio = initialZoomRatio.coerceAtLeast(1.0f)
+                        adaptiveSharpnessController.updateUserSharpness(videoEdit.sharpness)
+                        adaptiveSharpnessController.updateResolution(encoderWidth, encoderHeight)
+                        adaptiveSharpnessController.updateZoom(eisZoomRatio)
+                        activeClockSourceRealtime = isTimestampSourceRealtime
+                        eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
+                        val recordLensKey = currentLensKey()
+                        val keepWarmEis = enableGyroEis &&
+                            dualLensEisCoordinator.activeLensKey == recordLensKey &&
+                            dualLensEisCoordinator.activeState()?.isPrewarmed == true
+                        resetEisState(preserveCoordinator = keepWarmEis)
+                        registerActiveLensInCoordinator(encoderWidth, encoderHeight, isTimestampSourceRealtime)
+                        if (previewWidth > 0) previewOutputWidth = previewWidth
+                        if (previewHeight > 0) previewOutputHeight = previewHeight
+                        onStageChangedCallback = onStageChanged
+                        onSavedCallback = onSaved
+                        onErrorCallback = onError
+
+                        finalizedCallbackSent.set(false)
+                        loggedFirstReceived = false
+                        loggedFirstGpuProcessed = false
+                        loggedFirstEncoded = false
+                        firstFrameWallMs = 0L
+                        lastStats = null
+                        lastGpuError = null
+                        ptsTracker.reset()
+                        metricsTracker.reset()
+                        lastVideoPtsUs = -1L
+                        lastAudioPtsUs = -1L
+                        processedFrames.set(0L)
+                        droppedFrames.set(0L)
+                        encodedVideoFrames.set(0L)
+                        gpuErrorCount.set(0L)
+                        videoTrackIndex = -1
+                        audioTrackIndex = -1
+                        muxerStarted = false
+                        audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
+                        audioFormatFallbackRunnable = null
+                        synchronized(muxerLock) { pendingMuxerSamples.clear() }
+
+                        previewOnly = false
+                        isTransitioningToRecord.set(false)
+                        if (enableAudio) startAudioPump()
+
+                        reportStage(
+                            YuvPipelineStage.INITIALIZED,
+                            "[HOT_SWAP] camId=$activeCameraId physId=${activePhysicalId ?: "none"} " +
+                                "requested=${requestedResLabel.ifEmpty { "${encoderWidth}x${encoderHeight}" }} " +
+                                "encoder=${encoderWidth}x${encoderHeight}@${targetFps}fps " +
+                                "orientHint=$orientationHintDegrees previewRotation=$previewOutputRotationDegrees " +
+                                "bitrate=$bitrateBps audio=$enableAudio color=$activeColorSpaceLabel/${activeBitDepth}b " +
+                                "codec=$encoderCodecName"
+                        )
+                        onReady()
+                    } catch (t: Throwable) {
+                        Log.e(tag, "Hot-swap GL attach failed; keeping live preview intact", t)
+                        drainThread.quitSafely()
+                        runCatching { newAudioRecord?.release() }
+                        runCatching { newAudioCodec?.stop(); newAudioCodec?.release() }
+                        runCatching { newVideoCodec?.stop(); newVideoCodec?.release() }
+                        runCatching { newEncSurface?.release() }
+                        runCatching { newMuxer?.release() }
+                        runCatching { newPfd?.close() }
+                        newUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                        isTransitioningToRecord.set(false)
+                        onError(t.localizedMessage ?: "Failed to start recording from live preview")
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(tag, "Hot-swap recording setup failed; keeping live preview intact", t)
+                runCatching { newAudioRecord?.release() }
+                runCatching { newAudioCodec?.stop(); newAudioCodec?.release() }
+                runCatching { newVideoCodec?.stop(); newVideoCodec?.release() }
+                runCatching { newEncSurface?.release() }
+                runCatching { newMuxer?.release() }
+                runCatching { newPfd?.close() }
+                newUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                isTransitioningToRecord.set(false)
+                onError(t.localizedMessage ?: "Failed to prepare recording encoder")
+            }
+        }, "ProCamYuvRecSetup")
+        setupThread.start()
+        return true
+    }
+
     /** Updates preview orientation and mirroring live (e.g. device rotation or mirror toggle). */
     fun updatePreviewOrientation(orientationHint: Int, mirrorPreview: Boolean) {
         val norm = PreviewTransformMath.normalizeDegrees(orientationHint)
@@ -1434,6 +1830,7 @@ class CustomVideoPipeline(private val context: Context) {
      */
     fun updateVideoEdit(params: VideoEditParams) {
         activeVideoEdit = params
+        adaptiveSharpnessController.updateUserSharpness(params.sharpness)
         val key = "${(params.sharpness * 100f).toInt()}_${(params.noiseReduction * 100f).toInt()}_${params.isActive}"
         if (key != lastLoggedEditKey) {
             lastLoggedEditKey = key
@@ -1465,10 +1862,24 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    /** Forwards real Camera2 ISO/exposure/AE state so shadow recovery and PDR stay noise-aware. */
+    /** Configures the Intelligent Adaptive Sharpness & Detail Engine without resetting GL/recording. */
+    fun setAdaptiveSharpnessEnabled(enabled: Boolean) {
+        adaptiveSharpnessEnabled = enabled
+        if (!enabled) {
+            adaptiveSharpnessController.reset()
+        }
+    }
+
+    /** Updates optical metadata for the active video lens (UW / Main / Tele / Front). */
+    fun updateAdaptiveLensOptics(optics: AdaptiveLensOptics) {
+        adaptiveSharpnessController.updateLensOptics(optics)
+    }
+
+    /** Forwards real Camera2 ISO/exposure/AE state so shadow recovery, PDR, and sharpness stay noise-aware. */
     fun updateSensorExposureMetadata(iso: Int, exposureTimeNs: Long, aeState: Int = 0) {
         adaptiveShadowController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
         perceptualDepthController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
+        adaptiveSharpnessController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
     }
 
     /** Current adaptive local shadow recovery parameters (exposed for diagnostics and verification). */
@@ -1478,6 +1889,10 @@ class CustomVideoPipeline(private val context: Context) {
     /** Current perceptual depth preservation parameters (exposed for diagnostics and verification). */
     fun currentPerceptualDepthParams(): PerceptualDepthParams =
         if (perceptualDepthEnabled) perceptualDepthController.currentParams else PerceptualDepthParams.NEUTRAL
+
+    /** Current adaptive video sharpness parameters (exposed for diagnostics and verification). */
+    fun currentAdaptiveSharpnessParams(): AdaptiveSharpnessParams =
+        if (adaptiveSharpnessEnabled) adaptiveSharpnessController.currentParams else AdaptiveSharpnessParams.NEUTRAL_PASSTHROUGH
 
     /**
      * Lock-free live update for Portrait Face Beauty, bokeh blur strength, and bokeh style.
@@ -1554,7 +1969,9 @@ class CustomVideoPipeline(private val context: Context) {
     /** Updates live digital zoom ratio so gyro EIS+ scales angular pixel shifts accurately. */
     fun updateEisZoomRatio(zoomRatio: Float) {
         if (zoomRatio.isFinite() && zoomRatio > 0f) {
-            eisZoomRatio = zoomRatio.coerceAtLeast(1.0f)
+            val safeZoom = zoomRatio.coerceAtLeast(1.0f)
+            eisZoomRatio = safeZoom
+            adaptiveSharpnessController.updateZoom(safeZoom)
         }
     }
 
@@ -1660,7 +2077,8 @@ class CustomVideoPipeline(private val context: Context) {
         fromEquivalentZoom: Float = 1.0f,
         toEquivalentZoom: Float = 1.0f,
         fromTiming: PerLensTimingRing? = null,
-        toTiming: PerLensTimingRing? = null
+        toTiming: PerLensTimingRing? = null,
+        lensOptics: AdaptiveLensOptics? = null
     ): Boolean {
         val prevKey = currentLensKey()
         lastSwitchedFromLensKey = prevKey
@@ -1696,6 +2114,17 @@ class CustomVideoPipeline(private val context: Context) {
         activeClockSourceRealtime = isTimestampSourceRealtime
         eisZoomRatio = if (zoomRatio.isFinite() && zoomRatio > 0f) zoomRatio.coerceAtLeast(1.0f) else eisZoomRatio
         eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
+        adaptiveSharpnessController.snapForLensSwitch(
+            optics = lensOptics ?: AdaptiveLensOptics.fromFocalLength(
+                eqFocalLength35mm = null,
+                isFrontCamera = isFrontCamera,
+                isUltraWideHint = !isFrontCamera && toEquivalentZoom in 0.1f..0.85f,
+                isTelephotoHint = false
+            ),
+            zoomRatio = eisZoomRatio,
+            width = encoderWidth.coerceAtLeast(16),
+            height = encoderHeight.coerceAtLeast(16)
+        )
 
         val targetCal = PerLensEisCalibration(
             lensKey = nextKey,
@@ -2001,6 +2430,14 @@ class CustomVideoPipeline(private val context: Context) {
         activeBokehStyle = bokehStyle
         activeVideoEdit = videoEdit
         activeIsFrontCamera = isFrontCamera
+        adaptiveSharpnessController.updateUserSharpness(videoEdit.sharpness)
+        val recordOptics = adaptiveSharpnessController.currentLensOpticsOrDefault(isFrontCamera)
+        adaptiveSharpnessController.snapForLensSwitch(
+            optics = recordOptics,
+            zoomRatio = initialZoomRatio,
+            width = encoderWidth,
+            height = encoderHeight
+        )
         activeMirrorPreview = isFrontCamera && mirrorPreview
         portraitAiEngine = portraitEngine
         activePortraitEngineLabel = "none"
@@ -2100,7 +2537,7 @@ class CustomVideoPipeline(private val context: Context) {
             pendingSlot = null
         }
 
-        val drainThread = HandlerThread("ProCamYuvMuxDrain", Process.THREAD_PRIORITY_DEFAULT)
+        val drainThread = HandlerThread("ProCamYuvMuxDrain", Process.THREAD_PRIORITY_MORE_FAVORABLE)
         drainThread.start()
         videoDrainThread = drainThread
         videoDrainHandler = Handler(drainThread.looper)
@@ -2767,9 +3204,14 @@ class CustomVideoPipeline(private val context: Context) {
                     // Drop any lingering legacy 7-frame lookahead buffers back to pool immediately
                     // so 4K recording never retains ~87 MB of stale native frame slots.
                     if (lookaheadSlots.isNotEmpty()) {
+                        val isUhdSlot = incoming.width.toLong() * incoming.height.toLong() >= 3840L * 2000L
+                        val maxSlots = thermalGovernor.maxRecycledSlots(isUhdSlot)
                         synchronized(slotLock) {
                             while (lookaheadSlots.isNotEmpty()) {
-                                recycledSlotQueue.addLast(lookaheadSlots.removeFirst())
+                                val old = lookaheadSlots.removeFirst()
+                                if (recycledSlotQueue.size < maxSlots) {
+                                    recycledSlotQueue.addLast(old)
+                                }
                             }
                         }
                     }
@@ -2837,11 +3279,14 @@ class CustomVideoPipeline(private val context: Context) {
                         drainAndFlushLookaheadQueue(flushing = true)
                         eisLookahead.reset()
                     }
-                    synchronized(slotLock) {
-                        val recycled = renderSlot
+                    val recycled = synchronized(slotLock) {
+                        val prev = renderSlot
                         renderSlot = incoming
-                        freeSlotPool = recycled
+                        prev
                     }
+                    // Route previous slot through the bounded pool instead of overwriting freeSlotPool
+                    // (which silently dropped a 12.4 MB 4K direct ByteBuffer slot per frame).
+                    recycleSlot(recycled)
                     lastRenderedRollingShutterSkewNs = 0L
                     lastMatchedFrameOk = true
                     renderAndEncodeFrame(renderSlot, precomputedEis = null)
@@ -3113,18 +3558,58 @@ class CustomVideoPipeline(private val context: Context) {
             gainLoc = bTransitionGainUniform,
             rgbGainLoc = bTransitionRgbGainUniform
         )
+        uploadAdaptiveSharpnessUniforms(
+            edgeScaleLoc = bAdaptEdgeScaleUniform,
+            microGainLoc = bAdaptMicroGainUniform,
+            cardRadiusLoc = bAdaptCardRadiusUniform,
+            diagRadiusLoc = bAdaptDiagRadiusUniform,
+            coringLoc = bAdaptCoringUniform,
+            haloLimitLoc = bAdaptHaloLimitUniform,
+            sliderHaloExtraLoc = bAdaptSliderHaloExtraUniform,
+            nrTextureGuardLoc = bAdaptNrTextureGuardUniform
+        )
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("pass2_blit")
+    }
+
+    private fun drawFastCopyPass(
+        transform: YuvAspectCropCalculator.RenderTargetTransform,
+        checkErr: Boolean
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, transform.outputWidth.coerceAtLeast(1), transform.outputHeight.coerceAtLeast(1))
+        GLES20.glUseProgram(fastCopyProgram)
+        GLES20.glEnableVertexAttribArray(cPosLoc)
+        GLES20.glVertexAttribPointer(cPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        GLES20.glEnableVertexAttribArray(cTexLoc)
+        GLES20.glVertexAttribPointer(cTexLoc, 2, GLES20.GL_FLOAT, false, 0, screenTexCoordBuffer)
+        GLES20.glActiveTexture(VideoTextureUnits.glTextureEnum(VideoTextureUnits.SCENE_COLOR))
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexIds[0])
+        GLES20.glUniform1i(cTexUniform, VideoTextureUnits.SCENE_COLOR)
+        if (cCropScaleUniform >= 0) {
+            GLES20.glUniform2f(cCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
+        }
+        GLES20.glUniform1i(cRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
+        if (cMirrorXUniform >= 0) GLES20.glUniform1f(cMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
+        if (cMirrorYUniform >= 0) GLES20.glUniform1f(cMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        if (checkErr) checkGlError("fast_copy_pass")
     }
 
     private fun drawFusedYuvPass(
         frame: YuvFrameSlot,
         transform: YuvAspectCropCalculator.RenderTargetTransform,
         eis: EisFrameTransform,
-        checkErr: Boolean
+        checkErr: Boolean,
+        targetFbo: Int = 0,
+        forceSensorSpace: Boolean = false
     ) {
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        GLES20.glViewport(0, 0, transform.outputWidth.coerceAtLeast(1), transform.outputHeight.coerceAtLeast(1))
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFbo)
+        if (forceSensorSpace) {
+            GLES20.glViewport(0, 0, frame.width.coerceAtLeast(1), frame.height.coerceAtLeast(1))
+        } else {
+            GLES20.glViewport(0, 0, transform.outputWidth.coerceAtLeast(1), transform.outputHeight.coerceAtLeast(1))
+        }
         GLES20.glUseProgram(fusedProgram)
 
         GLES20.glEnableVertexAttribArray(fPosLoc)
@@ -3156,10 +3641,17 @@ class CustomVideoPipeline(private val context: Context) {
             eis = eis
         )
         if (fFrameSizeUniform >= 0) GLES20.glUniform2f(fFrameSizeUniform, frame.width.toFloat(), frame.height.toFloat())
-        GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
-        if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
-        if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
-        if (fMirrorYUniform >= 0) GLES20.glUniform1f(fMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+        if (forceSensorSpace) {
+            GLES20.glUniform1i(fRotationUniform, 0)
+            if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, 1f, 1f)
+            if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, 0f)
+            if (fMirrorYUniform >= 0) GLES20.glUniform1f(fMirrorYUniform, 0f)
+        } else {
+            GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
+            if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
+            if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
+            if (fMirrorYUniform >= 0) GLES20.glUniform1f(fMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+        }
 
         GLES20.glUniform1i(fLogModeUniform, activeLogProfile.shaderMode)
         GLES20.glUniform1f(fUseBt2020Uniform, if (activeUseBt2020) 1f else 0f)
@@ -3204,6 +3696,16 @@ class CustomVideoPipeline(private val context: Context) {
             scaleLoc = fTransitionScaleUniform,
             gainLoc = fTransitionGainUniform,
             rgbGainLoc = fTransitionRgbGainUniform
+        )
+        uploadAdaptiveSharpnessUniforms(
+            edgeScaleLoc = fAdaptEdgeScaleUniform,
+            microGainLoc = fAdaptMicroGainUniform,
+            cardRadiusLoc = fAdaptCardRadiusUniform,
+            diagRadiusLoc = fAdaptDiagRadiusUniform,
+            coringLoc = fAdaptCoringUniform,
+            haloLimitLoc = fAdaptHaloLimitUniform,
+            sliderHaloExtraLoc = fAdaptSliderHaloExtraUniform,
+            nrTextureGuardLoc = fAdaptNrTextureGuardUniform
         )
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -3299,6 +3801,31 @@ class CustomVideoPipeline(private val context: Context) {
                 ts.rgbB * aiWbTrimB
             )
         }
+    }
+
+    private fun uploadAdaptiveSharpnessUniforms(
+        edgeScaleLoc: Int,
+        microGainLoc: Int,
+        cardRadiusLoc: Int,
+        diagRadiusLoc: Int,
+        coringLoc: Int,
+        haloLimitLoc: Int,
+        sliderHaloExtraLoc: Int,
+        nrTextureGuardLoc: Int
+    ) {
+        val p = if (adaptiveSharpnessEnabled) {
+            adaptiveSharpnessController.currentParams
+        } else {
+            AdaptiveSharpnessParams.NEUTRAL_PASSTHROUGH
+        }
+        if (edgeScaleLoc >= 0) GLES20.glUniform1f(edgeScaleLoc, p.edgeScale)
+        if (microGainLoc >= 0) GLES20.glUniform1f(microGainLoc, p.microTextureGain)
+        if (cardRadiusLoc >= 0) GLES20.glUniform1f(cardRadiusLoc, p.cardRadiusPx)
+        if (diagRadiusLoc >= 0) GLES20.glUniform1f(diagRadiusLoc, p.diagRadiusPx)
+        if (coringLoc >= 0) GLES20.glUniform1f(coringLoc, p.coringThreshold)
+        if (haloLimitLoc >= 0) GLES20.glUniform1f(haloLimitLoc, p.haloLimit)
+        if (sliderHaloExtraLoc >= 0) GLES20.glUniform1f(sliderHaloExtraLoc, p.sliderHaloExtra)
+        if (nrTextureGuardLoc >= 0) GLES20.glUniform1f(nrTextureGuardLoc, p.nrTextureGuard)
     }
 
     private fun renderAndEncodeFrame(
@@ -3571,10 +4098,49 @@ class CustomVideoPipeline(private val context: Context) {
             val useFusedSinglePass = activeBeautyLevel <= 0.01f &&
                 activeBokehLevel <= 0.05f
 
+            if (adaptiveSharpnessEnabled) {
+                adaptiveSharpnessController.updateResolution(frame.width, frame.height)
+                val adapt = adaptiveSharpnessController.step(frameStartNs)
+                val nowMs = SystemClock.uptimeMillis()
+                val band = (eisZoomRatio * 2f).toInt()
+                val sharpKey = "${adapt.profile.label}_${band}"
+                if (sharpKey != lastAdaptiveSharpLogKey &&
+                    (lastAdaptiveSharpLogMs == 0L || nowMs - lastAdaptiveSharpLogMs >= 1_500L)
+                ) {
+                    lastAdaptiveSharpLogKey = sharpKey
+                    lastAdaptiveSharpLogMs = nowMs
+                    Log.i(
+                        tag,
+                        "[ADAPTIVE_SHARP] profile=${adapt.profile.label} zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x " +
+                            "curve=${"%.2f".format(Locale.US, adapt.zoomMultiplier)} edge=${"%.2f".format(Locale.US, adapt.edgeScale)} " +
+                            "micro=${"%.3f".format(Locale.US, adapt.microTextureGain)} coring=${"%.4f".format(Locale.US, adapt.coringThreshold)} " +
+                            "halo=${"%.3f".format(Locale.US, adapt.haloLimit)} nrGuard=${"%.2f".format(Locale.US, adapt.nrTextureGuard)} " +
+                            "noise=${"%.2f".format(Locale.US, adapt.noiseFactor)}"
+                    )
+                }
+            }
+            val heavySpatialShaderActive =
+                (activeVideoEdit.isActive && (activeVideoEdit.noiseReduction > 0.005f || activeVideoEdit.sharpness > 0.005f)) ||
+                    (perceptualDepthEnabled && perceptualDepthController.currentParams.strength > 0.004f) ||
+                    (adaptiveSharpnessEnabled && adaptiveSharpnessController.currentParams.microTextureGain > 0.004f)
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
-                    drawFusedYuvPass(frame, transforms.encoder, eis = eis, checkErr = checkErr)
+                    val shareHeavyPass = heavySpatialShaderActive &&
+                        previewEglSurface != EGL14.EGL_NO_SURFACE &&
+                        fastCopyProgram != 0
+                    if (shareHeavyPass) {
+                        // Execute expensive NR/Sharpness/PDR/Log/LUT shader ONCE at native sensor
+                        // resolution into fboIds[0], then 1-tap copy identically to encoder + preview.
+                        ensureFboSize(frame.width, frame.height)
+                        drawFusedYuvPass(
+                            frame, transforms.encoder, eis = eis, checkErr = checkErr,
+                            targetFbo = fboIds[0], forceSensorSpace = true
+                        )
+                        drawFastCopyPass(transforms.encoder, checkErr = false)
+                    } else {
+                        drawFusedYuvPass(frame, transforms.encoder, eis = eis, checkErr = checkErr)
+                    }
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -3591,7 +4157,11 @@ class CustomVideoPipeline(private val context: Context) {
                         check(EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                             "eglMakeCurrent(preview) failed"
                         }
-                        drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = false)
+                        if (shareHeavyPass) {
+                            drawFastCopyPass(transforms.preview, checkErr = false)
+                        } else {
+                            drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = false)
+                        }
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                             "eglMakeCurrent(encoder) restore failed"
@@ -3888,7 +4458,7 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    fun stop(onFinished: (() -> Unit)? = null) {
+    fun stop(keepPreviewAlive: Boolean = false, onFinished: (() -> Unit)? = null) {
         if (!isRecording.get() || isStopping.getAndSet(true)) {
             onFinished?.invoke()
             return
@@ -4033,9 +4603,72 @@ class CustomVideoPipeline(private val context: Context) {
                     onErrorCallback?.invoke(t.localizedMessage ?: "Failed to save YUV video")
                 }
             } finally {
-                cleanupInternal()
+                val restoredPreview = keepPreviewAlive && detachRecordingKeepPreviewAlive()
+                if (!restoredPreview) {
+                    cleanupInternal()
+                }
                 onFinished?.invoke()
             }
+        }
+    }
+
+    /**
+     * Releases ONLY recording resources (MediaCodec, AudioRecord, MediaMuxer, encoder EGLSurface)
+     * and restores the live preview EGLSurface onto the existing EGL14 context so returning from
+     * 4K recording to viewfinder requires zero shader recompiles or 4K buffer reallocations.
+     */
+    private fun detachRecordingKeepPreviewAlive(): Boolean {
+        val savedPrevSurface = previewEglSurface
+        if (savedPrevSurface == EGL14.EGL_NO_SURFACE ||
+            eglDisplay == EGL14.EGL_NO_DISPLAY ||
+            eglContext == EGL14.EGL_NO_CONTEXT
+        ) {
+            return false
+        }
+        return try {
+            audioFormatFallbackRunnable?.let { glHandler?.removeCallbacks(it) }
+            audioFormatFallbackRunnable = null
+            synchronized(muxerLock) { pendingMuxerSamples.clear() }
+            runCatching { audioRecord?.release() }; audioRecord = null
+            runCatching { audioEncoder?.stop(); audioEncoder?.release() }; audioEncoder = null
+            runCatching { videoEncoder?.stop(); videoEncoder?.release() }; videoEncoder = null
+            runCatching { encoderInputSurface?.release() }; encoderInputSurface = null
+            runCatching { muxer?.release() }; muxer = null
+            runCatching { outputPfd?.close() }; outputPfd = null
+            videoDrainThread?.quitSafely()
+            videoDrainThread = null
+            videoDrainHandler = null
+            videoDrainPending.set(false)
+
+            val oldEncSurface = eglSurface
+            check(EGL14.eglMakeCurrent(eglDisplay, savedPrevSurface, savedPrevSurface, eglContext)) {
+                "eglMakeCurrent(preview restore) failed"
+            }
+            eglSurface = savedPrevSurface
+            previewEglSurface = EGL14.EGL_NO_SURFACE
+            if (oldEncSurface != EGL14.EGL_NO_SURFACE && oldEncSurface != savedPrevSurface) {
+                EGL14.eglDestroySurface(eglDisplay, oldEncSurface)
+            }
+
+            outputUri = null
+            onSavedCallback = null
+            onErrorCallback = null
+            onStageChangedCallback = null
+            enableAudio = false
+            activeBitDepth = 8
+            activeUseBt2020 = false
+            activeColorSpaceLabel = "Rec.709"
+            activeColorMatrixMode = 0
+            orientationHintDegrees = previewOutputRotationDegrees
+            previewOnly = true
+            isStopping.set(false)
+            isRecording.set(true)
+            glReady.set(true)
+            Log.i(tag, "[HOT_SWAP] Returned to live preview with zero EGL/shader/buffer teardown")
+            true
+        } catch (t: Throwable) {
+            Log.w(tag, "Unable to keep preview EGL context alive on stop; falling back to full cleanup", t)
+            false
         }
     }
 
@@ -4181,10 +4814,8 @@ class CustomVideoPipeline(private val context: Context) {
         flags: Int
     ) {
         val mx = muxer ?: return
-        val info = MediaCodec.BufferInfo().apply {
-            set(0, bytes.size, presentationTimeUs, flags)
-        }
-        mx.writeSampleData(trackIndex, ByteBuffer.wrap(bytes), info)
+        pendingFlushSampleInfo.set(0, bytes.size, presentationTimeUs, flags)
+        mx.writeSampleData(trackIndex, ByteBuffer.wrap(bytes), pendingFlushSampleInfo)
     }
 
     /** Flush buffered early packets only after MediaMuxer.start() has succeeded. */
@@ -4211,7 +4842,7 @@ class CustomVideoPipeline(private val context: Context) {
         val sampleInfo = if (isVideo) videoSampleInfo else audioSampleInfo
         val timeoutUs = if (endOfStream) 10_000L else 0L
         var loops = 0
-        while (loops < 40) {
+        while (loops < 64) {
             loops++
             val status = runCatching { codec.dequeueOutputBuffer(info, timeoutUs) }.getOrElse { err ->
                 Log.e(tag, "MediaCodec dequeue failed (${if (isVideo) "video" else "audio"})", err)
@@ -4335,6 +4966,7 @@ class CustomVideoPipeline(private val context: Context) {
             "No recordable EGLConfig found"
         }
         val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        eglConfig = configs[0]
         eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
         check(eglContext != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
         val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
@@ -4497,6 +5129,14 @@ class CustomVideoPipeline(private val context: Context) {
         bTransitionScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionScale")
         bTransitionGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionGain")
         bTransitionRgbGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionRgbGain")
+        bAdaptEdgeScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptEdgeScale")
+        bAdaptMicroGainUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptMicroGain")
+        bAdaptCardRadiusUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptCardRadius")
+        bAdaptDiagRadiusUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptDiagRadius")
+        bAdaptCoringUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptCoring")
+        bAdaptHaloLimitUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptHaloLimit")
+        bAdaptSliderHaloExtraUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptSliderHaloExtra")
+        bAdaptNrTextureGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAdaptNrTextureGuard")
 
         fusedProgram = buildProgram(YUV_FUSED_VERTEX_SHADER, YUV_FUSED_FRAGMENT_SHADER)
         fPosLoc = GLES20.glGetAttribLocation(fusedProgram, "aPosition")
@@ -4555,6 +5195,23 @@ class CustomVideoPipeline(private val context: Context) {
         fTransitionScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionScale")
         fTransitionGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionGain")
         fTransitionRgbGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionRgbGain")
+        fAdaptEdgeScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptEdgeScale")
+        fAdaptMicroGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptMicroGain")
+        fAdaptCardRadiusUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptCardRadius")
+        fAdaptDiagRadiusUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptDiagRadius")
+        fAdaptCoringUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptCoring")
+        fAdaptHaloLimitUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptHaloLimit")
+        fAdaptSliderHaloExtraUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptSliderHaloExtra")
+        fAdaptNrTextureGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAdaptNrTextureGuard")
+
+        fastCopyProgram = buildProgram(BLIT_VERTEX_SHADER, FAST_COPY_FRAGMENT_SHADER)
+        cPosLoc = GLES20.glGetAttribLocation(fastCopyProgram, "aPosition")
+        cTexLoc = GLES20.glGetAttribLocation(fastCopyProgram, "aTexCoord")
+        cTexUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uTex")
+        cRotationUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uRotationDegrees")
+        cCropScaleUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uCropScale")
+        cMirrorXUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uMirrorX")
+        cMirrorYUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uMirrorY")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val extraTexIds = IntArray(3)
@@ -4949,12 +5606,14 @@ class CustomVideoPipeline(private val context: Context) {
                 if (bokehBlurVProgram != 0) GLES20.glDeleteProgram(bokehBlurVProgram)
                 if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
                 if (fusedProgram != 0) GLES20.glDeleteProgram(fusedProgram)
+                if (fastCopyProgram != 0) GLES20.glDeleteProgram(fastCopyProgram)
                 processProgram = 0
                 bokehBlurHProgram = 0
                 bokehSepProgram = 0
                 bokehBlurVProgram = 0
                 blitProgram = 0
                 fusedProgram = 0
+                fastCopyProgram = 0
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
                     EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
@@ -4965,9 +5624,11 @@ class CustomVideoPipeline(private val context: Context) {
             }
         }
         eglDisplay = EGL14.EGL_NO_DISPLAY
+        eglConfig = null
         eglContext = EGL14.EGL_NO_CONTEXT
         eglSurface = EGL14.EGL_NO_SURFACE
         previewEglSurface = EGL14.EGL_NO_SURFACE
+        isTransitioningToRecord.set(false)
         previewOnly = false
         previewOutputWidth = 0
         previewOutputHeight = 0
@@ -5178,6 +5839,14 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uEditNoiseReduction;
             uniform float uEditSaturation;
             uniform float uEditWarmth;
+            uniform float uAdaptEdgeScale;
+            uniform float uAdaptMicroGain;
+            uniform float uAdaptCardRadius;
+            uniform float uAdaptDiagRadius;
+            uniform float uAdaptCoring;
+            uniform float uAdaptHaloLimit;
+            uniform float uAdaptSliderHaloExtra;
+            uniform float uAdaptNrTextureGuard;
 
             float videoEditLuma(vec3 color) {
                 return dot(color, vec3(0.2126, 0.7152, 0.0722));
@@ -5203,6 +5872,32 @@ class CustomVideoPipeline(private val context: Context) {
                 float lowBound = max(0.0, minLuma - haloMargin);
                 float highBound = min(1.0, maxLuma + haloMargin);
                 return clamp(clamp(sharpened, lowBound, highBound), 0.0, 1.0);
+            }
+
+            // Resolution-, zoom-, and noise-aware micro-texture boost with silhouette halo suppression.
+            // Never modifies global contrast, exposure, tonality, or color saturation.
+            float resolveAdaptiveMicroDetail(
+                float centerLuma,
+                float avgLuma,
+                float minLuma,
+                float maxLuma,
+                float microGain,
+                float coringThreshold,
+                float haloLimit,
+                float rangeScale
+            ) {
+                if (microGain <= 0.004) return centerLuma;
+                float rawDetail = centerLuma - avgLuma;
+                float absDetail = abs(rawDetail);
+                float coring = max(coringThreshold * rangeScale, 0.002);
+                float lowGate = smoothstep(coring * 0.55, coring * 2.2, absDetail);
+                float localSpan = max(maxLuma - minLuma, 0.0);
+                float silhouetteGuard = 1.0 - smoothstep(0.16 * rangeScale, 0.44 * rangeScale, localSpan) * 0.65;
+                float detailDelta = rawDetail * (microGain * 2.35 * lowGate * silhouetteGuard);
+                float halo = max(haloLimit * rangeScale, 0.008);
+                float lo = max(0.0, minLuma - halo);
+                float hi = min(1.0, maxLuma + halo);
+                return clamp(clamp(centerLuma + detailDelta, lo, hi), 0.0, 1.0);
             }
 
             // Exact luminance-preserving chroma scaling used by Camera Pro's
@@ -5489,20 +6184,27 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 sampleCoord = applyEisRowMesh(baseUv);
 
                 vec3 rawYuv = sampleYuvRawF(sampleCoord);
+                vec2 yTexelAdapt = vec2(1.0) / max(uFrameSize, vec2(1.0));
+                vec2 uvMinAdapt = vec2(0.001);
+                vec2 uvMaxAdapt = vec2(0.999);
+                float rangeScaleAdapt = (uColorRangeLimited == 1) ? (219.0 / 255.0) : 1.0;
+                bool adaptiveDetailAppliedF = false;
                 if (uEditEnabled > 0.5) {
-                    vec2 yTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
-                    vec2 uvMin = vec2(0.001);
-                    vec2 uvMax = vec2(0.999);
-                    float rangeScale = (uColorRangeLimited == 1) ? (219.0 / 255.0) : 1.0;
+                    vec2 yTexel = yTexelAdapt;
+                    vec2 uvMin = uvMinAdapt;
+                    vec2 uvMax = uvMaxAdapt;
+                    float rangeScale = rangeScaleAdapt;
 
                     // Stage 1: Edge-preserving joint-bilateral Noise Reduction (luma + chroma)
                     // Runs before sharpening so detail boost enhances clean signal, not grain.
+                    // uAdaptNrTextureGuard gently tightens range sigma on fine texture without disabling NR.
                     if (uEditNoiseReduction > 0.005) {
                         float nr = clamp(uEditNoiseReduction, 0.0, 1.0);
+                        float nrSigmaGuard = 1.0 - clamp(uAdaptNrTextureGuard, 0.0, 0.85) * 0.22;
                         vec2 nrStep = yTexel * (1.0 + nr * 1.25);
                         vec2 nrDiag = nrStep * 0.92;
-                        float sigL = (0.015 + nr * 0.115) * rangeScale;
-                        float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
+                        float sigL = (0.015 + nr * 0.115) * rangeScale * nrSigmaGuard;
+                        float negInv2L = (-0.5 * 1.44269504) / max(sigL * sigL, 0.00001);
                         float nrStrength = clamp(nr * 0.96, 0.0, 0.96);
 
                         float cY = rawYuv.x;
@@ -5524,14 +6226,14 @@ class CustomVideoPipeline(private val context: Context) {
                         float y6 = texture2D(uYTex, nUv6).r;
                         float y7 = texture2D(uYTex, nUv7).r;
 
-                        float d0 = y0 - cY; float w0 = exp(d0 * d0 * negInv2L);
-                        float d1 = y1 - cY; float w1 = exp(d1 * d1 * negInv2L);
-                        float d2 = y2 - cY; float w2 = exp(d2 * d2 * negInv2L);
-                        float d3 = y3 - cY; float w3 = exp(d3 * d3 * negInv2L);
-                        float d4 = y4 - cY; float w4 = 0.72 * exp(d4 * d4 * negInv2L);
-                        float d5 = y5 - cY; float w5 = 0.72 * exp(d5 * d5 * negInv2L);
-                        float d6 = y6 - cY; float w6 = 0.72 * exp(d6 * d6 * negInv2L);
-                        float d7 = y7 - cY; float w7 = 0.72 * exp(d7 * d7 * negInv2L);
+                        float d0 = y0 - cY; float w0 = exp2(d0 * d0 * negInv2L);
+                        float d1 = y1 - cY; float w1 = exp2(d1 * d1 * negInv2L);
+                        float d2 = y2 - cY; float w2 = exp2(d2 * d2 * negInv2L);
+                        float d3 = y3 - cY; float w3 = exp2(d3 * d3 * negInv2L);
+                        float d4 = y4 - cY; float w4 = 0.72 * exp2(d4 * d4 * negInv2L);
+                        float d5 = y5 - cY; float w5 = 0.72 * exp2(d5 * d5 * negInv2L);
+                        float d6 = y6 - cY; float w6 = 0.72 * exp2(d6 * d6 * negInv2L);
+                        float d7 = y7 - cY; float w7 = 0.72 * exp2(d7 * d7 * negInv2L);
 
                         float ySum = cY + y0 * w0 + y1 * w1 + y2 * w2 + y3 * w3 + y4 * w4 + y5 * w5 + y6 * w6 + y7 * w7;
                         float wSum = 1.0 + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
@@ -5539,32 +6241,63 @@ class CustomVideoPipeline(private val context: Context) {
 
                         // Tighter joint-bilateral chroma denoising preserves neighbouring red/orange/yellow
                         // shade boundaries while still suppressing colour blotches on uniform surfaces.
+                        // Hoist uUvPackedMode outside the 8 chroma fetches to eliminate 8 branches per pixel.
                         vec2 cUv = rawYuv.yz;
                         vec2 chStep = yTexel * (1.6 + nr * 2.0);
                         vec2 chDiag = chStep * 0.85;
                         float sigCL = (0.020 + nr * 0.085) * rangeScale;
                         float sigCC = (0.018 + nr * 0.075) * rangeScale;
-                        float negInv2CL = -0.5 / max(sigCL * sigCL, 0.00001);
-                        float negInv2CC = -0.5 / max(sigCC * sigCC, 0.00001);
+                        float negInv2CL = (-0.5 * 1.44269504) / max(sigCL * sigCL, 0.00001);
+                        float negInv2CC = (-0.5 * 1.44269504) / max(sigCC * sigCC, 0.00001);
                         float chStrength = clamp(nr * 0.88, 0.0, 0.88);
 
-                        vec3 s0 = sampleYuvRawF(clamp(sampleCoord + vec2(chStep.x, 0.0), uvMin, uvMax));
-                        vec3 s1 = sampleYuvRawF(clamp(sampleCoord - vec2(chStep.x, 0.0), uvMin, uvMax));
-                        vec3 s2 = sampleYuvRawF(clamp(sampleCoord + vec2(0.0, chStep.y), uvMin, uvMax));
-                        vec3 s3 = sampleYuvRawF(clamp(sampleCoord - vec2(0.0, chStep.y), uvMin, uvMax));
-                        vec3 s4 = sampleYuvRawF(clamp(sampleCoord + vec2(chDiag.x, chDiag.y), uvMin, uvMax));
-                        vec3 s5 = sampleYuvRawF(clamp(sampleCoord + vec2(-chDiag.x, chDiag.y), uvMin, uvMax));
-                        vec3 s6 = sampleYuvRawF(clamp(sampleCoord + vec2(chDiag.x, -chDiag.y), uvMin, uvMax));
-                        vec3 s7 = sampleYuvRawF(clamp(sampleCoord + vec2(-chDiag.x, -chDiag.y), uvMin, uvMax));
+                        vec2 cUv0 = clamp(sampleCoord + vec2(chStep.x, 0.0), uvMin, uvMax);
+                        vec2 cUv1 = clamp(sampleCoord - vec2(chStep.x, 0.0), uvMin, uvMax);
+                        vec2 cUv2 = clamp(sampleCoord + vec2(0.0, chStep.y), uvMin, uvMax);
+                        vec2 cUv3 = clamp(sampleCoord - vec2(0.0, chStep.y), uvMin, uvMax);
+                        vec2 cUv4 = clamp(sampleCoord + vec2(chDiag.x, chDiag.y), uvMin, uvMax);
+                        vec2 cUv5 = clamp(sampleCoord + vec2(-chDiag.x, chDiag.y), uvMin, uvMax);
+                        vec2 cUv6 = clamp(sampleCoord + vec2(chDiag.x, -chDiag.y), uvMin, uvMax);
+                        vec2 cUv7 = clamp(sampleCoord + vec2(-chDiag.x, -chDiag.y), uvMin, uvMax);
 
-                        float dl0 = s0.x - cY; vec2 dc0 = s0.yz - cUv; float cw0 = exp(dl0 * dl0 * negInv2CL + dot(dc0, dc0) * negInv2CC);
-                        float dl1 = s1.x - cY; vec2 dc1 = s1.yz - cUv; float cw1 = exp(dl1 * dl1 * negInv2CL + dot(dc1, dc1) * negInv2CC);
-                        float dl2 = s2.x - cY; vec2 dc2 = s2.yz - cUv; float cw2 = exp(dl2 * dl2 * negInv2CL + dot(dc2, dc2) * negInv2CC);
-                        float dl3 = s3.x - cY; vec2 dc3 = s3.yz - cUv; float cw3 = exp(dl3 * dl3 * negInv2CL + dot(dc3, dc3) * negInv2CC);
-                        float dl4 = s4.x - cY; vec2 dc4 = s4.yz - cUv; float cw4 = 0.72 * exp(dl4 * dl4 * negInv2CL + dot(dc4, dc4) * negInv2CC);
-                        float dl5 = s5.x - cY; vec2 dc5 = s5.yz - cUv; float cw5 = 0.72 * exp(dl5 * dl5 * negInv2CL + dot(dc5, dc5) * negInv2CC);
-                        float dl6 = s6.x - cY; vec2 dc6 = s6.yz - cUv; float cw6 = 0.72 * exp(dl6 * dl6 * negInv2CL + dot(dc6, dc6) * negInv2CC);
-                        float dl7 = s7.x - cY; vec2 dc7 = s7.yz - cUv; float cw7 = 0.72 * exp(dl7 * dl7 * negInv2CL + dot(dc7, dc7) * negInv2CC);
+                        vec3 s0; vec3 s1; vec3 s2; vec3 s3; vec3 s4; vec3 s5; vec3 s6; vec3 s7;
+                        if (uUvPackedMode == 1) {
+                            s0 = vec3(texture2D(uYTex, cUv0).r, texture2D(uUvTex, cUv0).ra - 0.5);
+                            s1 = vec3(texture2D(uYTex, cUv1).r, texture2D(uUvTex, cUv1).ra - 0.5);
+                            s2 = vec3(texture2D(uYTex, cUv2).r, texture2D(uUvTex, cUv2).ra - 0.5);
+                            s3 = vec3(texture2D(uYTex, cUv3).r, texture2D(uUvTex, cUv3).ra - 0.5);
+                            s4 = vec3(texture2D(uYTex, cUv4).r, texture2D(uUvTex, cUv4).ra - 0.5);
+                            s5 = vec3(texture2D(uYTex, cUv5).r, texture2D(uUvTex, cUv5).ra - 0.5);
+                            s6 = vec3(texture2D(uYTex, cUv6).r, texture2D(uUvTex, cUv6).ra - 0.5);
+                            s7 = vec3(texture2D(uYTex, cUv7).r, texture2D(uUvTex, cUv7).ra - 0.5);
+                        } else if (uUvPackedMode == 2) {
+                            s0 = vec3(texture2D(uYTex, cUv0).r, texture2D(uUvTex, cUv0).ar - 0.5);
+                            s1 = vec3(texture2D(uYTex, cUv1).r, texture2D(uUvTex, cUv1).ar - 0.5);
+                            s2 = vec3(texture2D(uYTex, cUv2).r, texture2D(uUvTex, cUv2).ar - 0.5);
+                            s3 = vec3(texture2D(uYTex, cUv3).r, texture2D(uUvTex, cUv3).ar - 0.5);
+                            s4 = vec3(texture2D(uYTex, cUv4).r, texture2D(uUvTex, cUv4).ar - 0.5);
+                            s5 = vec3(texture2D(uYTex, cUv5).r, texture2D(uUvTex, cUv5).ar - 0.5);
+                            s6 = vec3(texture2D(uYTex, cUv6).r, texture2D(uUvTex, cUv6).ar - 0.5);
+                            s7 = vec3(texture2D(uYTex, cUv7).r, texture2D(uUvTex, cUv7).ar - 0.5);
+                        } else {
+                            s0 = vec3(texture2D(uYTex, cUv0).r, texture2D(uUTex, cUv0).r - 0.5, texture2D(uVTex, cUv0).r - 0.5);
+                            s1 = vec3(texture2D(uYTex, cUv1).r, texture2D(uUTex, cUv1).r - 0.5, texture2D(uVTex, cUv1).r - 0.5);
+                            s2 = vec3(texture2D(uYTex, cUv2).r, texture2D(uUTex, cUv2).r - 0.5, texture2D(uVTex, cUv2).r - 0.5);
+                            s3 = vec3(texture2D(uYTex, cUv3).r, texture2D(uUTex, cUv3).r - 0.5, texture2D(uVTex, cUv3).r - 0.5);
+                            s4 = vec3(texture2D(uYTex, cUv4).r, texture2D(uUTex, cUv4).r - 0.5, texture2D(uVTex, cUv4).r - 0.5);
+                            s5 = vec3(texture2D(uYTex, cUv5).r, texture2D(uUTex, cUv5).r - 0.5, texture2D(uVTex, cUv5).r - 0.5);
+                            s6 = vec3(texture2D(uYTex, cUv6).r, texture2D(uUTex, cUv6).r - 0.5, texture2D(uVTex, cUv6).r - 0.5);
+                            s7 = vec3(texture2D(uYTex, cUv7).r, texture2D(uUTex, cUv7).r - 0.5, texture2D(uVTex, cUv7).r - 0.5);
+                        }
+
+                        float dl0 = s0.x - cY; vec2 dc0 = s0.yz - cUv; float cw0 = exp2(dl0 * dl0 * negInv2CL + dot(dc0, dc0) * negInv2CC);
+                        float dl1 = s1.x - cY; vec2 dc1 = s1.yz - cUv; float cw1 = exp2(dl1 * dl1 * negInv2CL + dot(dc1, dc1) * negInv2CC);
+                        float dl2 = s2.x - cY; vec2 dc2 = s2.yz - cUv; float cw2 = exp2(dl2 * dl2 * negInv2CL + dot(dc2, dc2) * negInv2CC);
+                        float dl3 = s3.x - cY; vec2 dc3 = s3.yz - cUv; float cw3 = exp2(dl3 * dl3 * negInv2CL + dot(dc3, dc3) * negInv2CC);
+                        float dl4 = s4.x - cY; vec2 dc4 = s4.yz - cUv; float cw4 = 0.72 * exp2(dl4 * dl4 * negInv2CL + dot(dc4, dc4) * negInv2CC);
+                        float dl5 = s5.x - cY; vec2 dc5 = s5.yz - cUv; float cw5 = 0.72 * exp2(dl5 * dl5 * negInv2CL + dot(dc5, dc5) * negInv2CC);
+                        float dl6 = s6.x - cY; vec2 dc6 = s6.yz - cUv; float cw6 = 0.72 * exp2(dl6 * dl6 * negInv2CL + dot(dc6, dc6) * negInv2CC);
+                        float dl7 = s7.x - cY; vec2 dc7 = s7.yz - cUv; float cw7 = 0.72 * exp2(dl7 * dl7 * negInv2CL + dot(dc7, dc7) * negInv2CC);
 
                         vec2 uvSum = cUv + s0.yz * cw0 + s1.yz * cw1 + s2.yz * cw2 + s3.yz * cw3 +
                             s4.yz * cw4 + s5.yz * cw5 + s6.yz * cw6 + s7.yz * cw7;
@@ -5572,10 +6305,13 @@ class CustomVideoPipeline(private val context: Context) {
                         rawYuv.yz = mix(cUv, uvSum / cwSum, chStrength);
                     }
 
-                    // Stage 2: Dual-radius anti-halo adaptive Sharpness (luma only)
+                    // Stage 2: Zoom- & resolution-aware anti-halo adaptive Sharpness (luma only)
                     if (uEditSharpness > 0.005) {
-                        vec2 shCard = yTexel * 1.25;
-                        vec2 shDiag = yTexel * 1.65;
+                        float rCard = max(uAdaptCardRadius, 0.5);
+                        float rDiag = max(uAdaptDiagRadius, 0.7);
+                        vec2 shCard = yTexel * rCard;
+                        vec2 shDiag = yTexel * rDiag;
+                        float cYSh = rawYuv.x;
                         float yN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, shCard.y), uvMin, uvMax)).r;
                         float yS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, shCard.y), uvMin, uvMax)).r;
                         float yE = texture2D(uYTex, clamp(sampleCoord + vec2(shCard.x, 0.0), uvMin, uvMax)).r;
@@ -5585,13 +6321,40 @@ class CustomVideoPipeline(private val context: Context) {
                         float ySE = texture2D(uYTex, clamp(sampleCoord + vec2(shDiag.x, -shDiag.y), uvMin, uvMax)).r;
                         float ySW = texture2D(uYTex, clamp(sampleCoord + vec2(-shDiag.x, -shDiag.y), uvMin, uvMax)).r;
                         float yAvg = ((yN + yS + yE + yW) * 1.35 + (yNE + yNW + ySE + ySW) * 0.65) * 0.125;
-                        float yMin = min(rawYuv.x, min(min(min(yN, yS), min(yE, yW)), min(min(yNE, yNW), min(ySE, ySW))));
-                        float yMax = max(rawYuv.x, max(max(max(yN, yS), max(yE, yW)), max(max(yNE, yNW), max(ySE, ySW))));
-                        rawYuv.x = resolveAntiHaloSharpen(
-                            rawYuv.x, yAvg, yMin, yMax,
-                            uEditSharpness, uEditNoiseReduction, rangeScale
+                        float yMin = min(cYSh, min(min(min(yN, yS), min(yE, yW)), min(min(yNE, yNW), min(ySE, ySW))));
+                        float yMax = max(cYSh, max(max(max(yN, yS), max(yE, yW)), max(max(yNE, yNW), max(ySE, ySW))));
+                        float scaledSharp = clamp(uEditSharpness * uAdaptEdgeScale, 0.0, 1.0);
+                        float edgeOut = resolveAntiHaloSharpen(
+                            cYSh, yAvg, yMin, yMax,
+                            scaledSharp, uEditNoiseReduction, rangeScale
                         );
+                        float microOut = resolveAdaptiveMicroDetail(
+                            edgeOut, yAvg, yMin, yMax,
+                            uAdaptMicroGain, uAdaptCoring, uAdaptHaloLimit, rangeScale
+                        );
+                        float tightHalo = max(
+                            (uAdaptHaloLimit + uEditSharpness * uAdaptSliderHaloExtra) * rangeScale,
+                            0.010
+                        );
+                        rawYuv.x = clamp(clamp(microOut, max(0.0, yMin - tightHalo), min(1.0, yMax + tightHalo)), 0.0, 1.0);
+                        adaptiveDetailAppliedF = true;
                     }
+                }
+                // Automatic lightweight 4-tap micro-detail pass when manual sharpness slider is off.
+                if (!adaptiveDetailAppliedF && uAdaptMicroGain > 0.004) {
+                    vec2 mcStep = yTexelAdapt * max(uAdaptCardRadius, 0.5);
+                    float cYm = rawYuv.x;
+                    float ymN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, mcStep.y), uvMinAdapt, uvMaxAdapt)).r;
+                    float ymS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, mcStep.y), uvMinAdapt, uvMaxAdapt)).r;
+                    float ymE = texture2D(uYTex, clamp(sampleCoord + vec2(mcStep.x, 0.0), uvMinAdapt, uvMaxAdapt)).r;
+                    float ymW = texture2D(uYTex, clamp(sampleCoord - vec2(mcStep.x, 0.0), uvMinAdapt, uvMaxAdapt)).r;
+                    float ymAvg = (ymN + ymS + ymE + ymW) * 0.25;
+                    float ymMin = min(cYm, min(min(ymN, ymS), min(ymE, ymW)));
+                    float ymMax = max(cYm, max(max(ymN, ymS), max(ymE, ymW)));
+                    rawYuv.x = resolveAdaptiveMicroDetail(
+                        cYm, ymAvg, ymMin, ymMax,
+                        uAdaptMicroGain, uAdaptCoring, uAdaptHaloLimit, rangeScaleAdapt
+                    );
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
                 vec3 pdrPreRgb = workRgb;
@@ -6148,20 +6911,25 @@ class CustomVideoPipeline(private val context: Context) {
                 }
 
                 vec3 pdrPreRgbB = workRgb;
+                vec2 uvMinBAdapt = vec2(0.001);
+                vec2 uvMaxBAdapt = vec2(0.999);
+                vec3 lumaWBAdapt = vec3(0.2126, 0.7152, 0.0722);
+                bool adaptiveDetailAppliedB = false;
                 if (uEditEnabled > 0.5) {
-                    vec2 uvMinB = vec2(0.001);
-                    vec2 uvMaxB = vec2(0.999);
-                    vec3 lumaWB = vec3(0.2126, 0.7152, 0.0722);
+                    vec2 uvMinB = uvMinBAdapt;
+                    vec2 uvMaxB = uvMaxBAdapt;
+                    vec3 lumaWB = lumaWBAdapt;
 
                     // Stage 1: Edge-preserving joint-bilateral Noise Reduction (luma + chroma)
                     if (uEditNoiseReduction > 0.005) {
                         float nr = clamp(uEditNoiseReduction, 0.0, 1.0);
+                        float nrSigmaGuardB = 1.0 - clamp(uAdaptNrTextureGuard, 0.0, 0.85) * 0.22;
                         vec2 nrStep = uTexelSize * (1.0 + nr * 1.25);
                         vec2 nrDiag = nrStep * 0.92;
-                        float sigL = 0.015 + nr * 0.115;
+                        float sigL = (0.015 + nr * 0.115) * nrSigmaGuardB;
                         float sigC = 0.018 + nr * 0.075;
-                        float negInv2L = -0.5 / max(sigL * sigL, 0.00001);
-                        float negInv2C = -0.5 / max(sigC * sigC, 0.00001);
+                        float negInv2L = (-0.5 * 1.44269504) / max(sigL * sigL, 0.00001);
+                        float negInv2C = (-0.5 * 1.44269504) / max(sigC * sigC, 0.00001);
                         float lumaStrength = clamp(nr * 0.96, 0.0, 0.96);
                         float chromaStrength = clamp(nr * 0.88, 0.0, 0.88);
 
@@ -6177,14 +6945,14 @@ class CustomVideoPipeline(private val context: Context) {
                         vec3 c6 = texture2D(uTex, clamp(vTexCoord + vec2(nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
                         vec3 c7 = texture2D(uTex, clamp(vTexCoord + vec2(-nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
 
-                        float l0 = dot(c0, lumaWB); float dl0 = l0 - cL; float lw0 = exp(dl0 * dl0 * negInv2L);
-                        float l1 = dot(c1, lumaWB); float dl1 = l1 - cL; float lw1 = exp(dl1 * dl1 * negInv2L);
-                        float l2 = dot(c2, lumaWB); float dl2 = l2 - cL; float lw2 = exp(dl2 * dl2 * negInv2L);
-                        float l3 = dot(c3, lumaWB); float dl3 = l3 - cL; float lw3 = exp(dl3 * dl3 * negInv2L);
-                        float l4 = dot(c4, lumaWB); float dl4 = l4 - cL; float lw4 = 0.72 * exp(dl4 * dl4 * negInv2L);
-                        float l5 = dot(c5, lumaWB); float dl5 = l5 - cL; float lw5 = 0.72 * exp(dl5 * dl5 * negInv2L);
-                        float l6 = dot(c6, lumaWB); float dl6 = l6 - cL; float lw6 = 0.72 * exp(dl6 * dl6 * negInv2L);
-                        float l7 = dot(c7, lumaWB); float dl7 = l7 - cL; float lw7 = 0.72 * exp(dl7 * dl7 * negInv2L);
+                        float l0 = dot(c0, lumaWB); float dl0 = l0 - cL; float lw0 = exp2(dl0 * dl0 * negInv2L);
+                        float l1 = dot(c1, lumaWB); float dl1 = l1 - cL; float lw1 = exp2(dl1 * dl1 * negInv2L);
+                        float l2 = dot(c2, lumaWB); float dl2 = l2 - cL; float lw2 = exp2(dl2 * dl2 * negInv2L);
+                        float l3 = dot(c3, lumaWB); float dl3 = l3 - cL; float lw3 = exp2(dl3 * dl3 * negInv2L);
+                        float l4 = dot(c4, lumaWB); float dl4 = l4 - cL; float lw4 = 0.72 * exp2(dl4 * dl4 * negInv2L);
+                        float l5 = dot(c5, lumaWB); float dl5 = l5 - cL; float lw5 = 0.72 * exp2(dl5 * dl5 * negInv2L);
+                        float l6 = dot(c6, lumaWB); float dl6 = l6 - cL; float lw6 = 0.72 * exp2(dl6 * dl6 * negInv2L);
+                        float l7 = dot(c7, lumaWB); float dl7 = l7 - cL; float lw7 = 0.72 * exp2(dl7 * dl7 * negInv2L);
 
                         float denL = mix(
                             cL,
@@ -6193,14 +6961,14 @@ class CustomVideoPipeline(private val context: Context) {
                             lumaStrength
                         );
 
-                        vec3 dch0 = (c0 - vec3(l0)) - cCh; float cw0 = lw0 * exp(dot(dch0, dch0) * negInv2C);
-                        vec3 dch1 = (c1 - vec3(l1)) - cCh; float cw1 = lw1 * exp(dot(dch1, dch1) * negInv2C);
-                        vec3 dch2 = (c2 - vec3(l2)) - cCh; float cw2 = lw2 * exp(dot(dch2, dch2) * negInv2C);
-                        vec3 dch3 = (c3 - vec3(l3)) - cCh; float cw3 = lw3 * exp(dot(dch3, dch3) * negInv2C);
-                        vec3 dch4 = (c4 - vec3(l4)) - cCh; float cw4 = lw4 * exp(dot(dch4, dch4) * negInv2C);
-                        vec3 dch5 = (c5 - vec3(l5)) - cCh; float cw5 = lw5 * exp(dot(dch5, dch5) * negInv2C);
-                        vec3 dch6 = (c6 - vec3(l6)) - cCh; float cw6 = lw6 * exp(dot(dch6, dch6) * negInv2C);
-                        vec3 dch7 = (c7 - vec3(l7)) - cCh; float cw7 = lw7 * exp(dot(dch7, dch7) * negInv2C);
+                        vec3 dch0 = (c0 - vec3(l0)) - cCh; float cw0 = lw0 * exp2(dot(dch0, dch0) * negInv2C);
+                        vec3 dch1 = (c1 - vec3(l1)) - cCh; float cw1 = lw1 * exp2(dot(dch1, dch1) * negInv2C);
+                        vec3 dch2 = (c2 - vec3(l2)) - cCh; float cw2 = lw2 * exp2(dot(dch2, dch2) * negInv2C);
+                        vec3 dch3 = (c3 - vec3(l3)) - cCh; float cw3 = lw3 * exp2(dot(dch3, dch3) * negInv2C);
+                        vec3 dch4 = (c4 - vec3(l4)) - cCh; float cw4 = lw4 * exp2(dot(dch4, dch4) * negInv2C);
+                        vec3 dch5 = (c5 - vec3(l5)) - cCh; float cw5 = lw5 * exp2(dot(dch5, dch5) * negInv2C);
+                        vec3 dch6 = (c6 - vec3(l6)) - cCh; float cw6 = lw6 * exp2(dot(dch6, dch6) * negInv2C);
+                        vec3 dch7 = (c7 - vec3(l7)) - cCh; float cw7 = lw7 * exp2(dot(dch7, dch7) * negInv2C);
 
                         vec3 chAvg = (cCh + (c0 - vec3(l0)) * cw0 + (c1 - vec3(l1)) * cw1 +
                             (c2 - vec3(l2)) * cw2 + (c3 - vec3(l3)) * cw3 +
@@ -6211,10 +6979,10 @@ class CustomVideoPipeline(private val context: Context) {
                         workRgb = clamp(vec3(denL) + denCh, 0.0, 1.0);
                     }
 
-                    // Stage 2: Dual-radius anti-halo adaptive Sharpness (luma only)
+                    // Stage 2: Zoom- & resolution-aware anti-halo adaptive Sharpness (luma only)
                     if (uEditSharpness > 0.005) {
-                        vec2 shCard = uTexelSize * 1.25;
-                        vec2 shDiag = uTexelSize * 1.65;
+                        vec2 shCard = uTexelSize * max(uAdaptCardRadius, 0.5);
+                        vec2 shDiag = uTexelSize * max(uAdaptDiagRadius, 0.7);
                         float cL = dot(workRgb, lumaWB);
                         float nL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
                         float sL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
@@ -6227,11 +6995,19 @@ class CustomVideoPipeline(private val context: Context) {
                         float avgL = ((nL + sL + eL + wL) * 1.35 + (neL + nwL + seL + swL) * 0.65) * 0.125;
                         float minL = min(cL, min(min(min(nL, sL), min(eL, wL)), min(min(neL, nwL), min(seL, swL))));
                         float maxL = max(cL, max(max(max(nL, sL), max(eL, wL)), max(max(neL, nwL), max(seL, swL))));
-                        float sharpL = resolveAntiHaloSharpen(
+                        float scaledSharpB = clamp(uEditSharpness * uAdaptEdgeScale, 0.0, 1.0);
+                        float edgeOutB = resolveAntiHaloSharpen(
                             cL, avgL, minL, maxL,
-                            uEditSharpness, uEditNoiseReduction, 1.0
+                            scaledSharpB, uEditNoiseReduction, 1.0
                         );
+                        float microOutB = resolveAdaptiveMicroDetail(
+                            edgeOutB, avgL, minL, maxL,
+                            uAdaptMicroGain, uAdaptCoring, uAdaptHaloLimit, 1.0
+                        );
+                        float tightHaloB = max(uAdaptHaloLimit + uEditSharpness * uAdaptSliderHaloExtra, 0.010);
+                        float sharpL = clamp(clamp(microOutB, max(0.0, minL - tightHaloB), min(1.0, maxL + tightHaloB)), 0.0, 1.0);
                         workRgb = clamp(workRgb + vec3(sharpL - cL), 0.0, 1.0);
+                        adaptiveDetailAppliedB = true;
                     }
                     float blitLocalLuma = -1.0;
                     if (uEditHighlights < -0.005) {
@@ -6246,6 +7022,22 @@ class CustomVideoPipeline(private val context: Context) {
                         blitLocalLuma = (ecL * 1.4 + e0 + e1 + e2 + e3) / 5.4;
                     }
                     workRgb = applyVideoEdit(workRgb, blitLocalLuma);
+                }
+                if (!adaptiveDetailAppliedB && uAdaptMicroGain > 0.004) {
+                    vec2 mcStepB = uTexelSize * max(uAdaptCardRadius, 0.5);
+                    float cmL = dot(workRgb, lumaWBAdapt);
+                    float nmL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, mcStepB.y), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
+                    float smL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, mcStepB.y), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
+                    float emL = dot(texture2D(uTex, clamp(vTexCoord + vec2(mcStepB.x, 0.0), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
+                    float wmL = dot(texture2D(uTex, clamp(vTexCoord - vec2(mcStepB.x, 0.0), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
+                    float avgmL = (nmL + smL + emL + wmL) * 0.25;
+                    float minmL = min(cmL, min(min(nmL, smL), min(emL, wmL)));
+                    float maxmL = max(cmL, max(max(nmL, smL), max(emL, wmL)));
+                    float outmL = resolveAdaptiveMicroDetail(
+                        cmL, avgmL, minmL, maxmL,
+                        uAdaptMicroGain, uAdaptCoring, uAdaptHaloLimit, 1.0
+                    );
+                    workRgb = clamp(workRgb + vec3(outmL - cmL), 0.0, 1.0);
                 }
                 if (uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004) {
                     vec2 locStepB = uTexelSize * 12.0;
@@ -6291,6 +7083,17 @@ class CustomVideoPipeline(private val context: Context) {
                 gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
             }
         """
+
+        // Ultra-lightweight 1-tap copy shader for sharing a single heavy NR/Sharpness/PDR pass
+        // identically across both 4K encoder and live preview surfaces without re-running filters.
+        private const val FAST_COPY_FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uTex;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_FragColor = texture2D(uTex, vTexCoord);
+            }
+        """
     }
 
     private fun createConfiguredVideoEncoder(
@@ -6304,14 +7107,20 @@ class CustomVideoPipeline(private val context: Context) {
             if (caps.supports10BitHevcEncoder && caps.hevcEncoderName != null) {
                 try {
                     val hevcCodec = MediaCodec.createByCodecName(caps.hevcEncoderName)
-                    val vidCaps = runCatching {
-                        hevcCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC).videoCapabilities
+                    val hevcTypeCaps = runCatching {
+                        hevcCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
                     }.getOrNull()
+                    val vidCaps = hevcTypeCaps?.videoCapabilities
                     if (vidCaps != null && !vidCaps.areSizeAndRateSupported(encoderWidth, encoderHeight, targetFps.toDouble())) {
                         hevcCodec.release()
                         throw IllegalStateException("HEVC codec ${caps.hevcEncoderName} does not support ${encoderWidth}x${encoderHeight}@${targetFps}fps")
                     }
                     val hevcBitrate = (bitrateBps * 1.2f).toInt().coerceAtLeast(18_000_000)
+                    val hevcSupportsVbr = runCatching {
+                        hevcTypeCaps?.encoderCapabilities?.isBitrateModeSupported(
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                        ) == true
+                    }.getOrDefault(false)
                     val fmt = MediaFormat.createVideoFormat(
                         MediaFormat.MIMETYPE_VIDEO_HEVC,
                         encoderWidth,
@@ -6319,6 +7128,9 @@ class CustomVideoPipeline(private val context: Context) {
                     ).apply {
                         setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                         setInteger(MediaFormat.KEY_BIT_RATE, hevcBitrate)
+                        if (hevcSupportsVbr) {
+                            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                        }
                         setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                         setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
@@ -6330,7 +7142,15 @@ class CustomVideoPipeline(private val context: Context) {
                         setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
                         setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
                     }
-                    hevcCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    try {
+                        hevcCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    } catch (cfgErr: Throwable) {
+                        if (hevcSupportsVbr) {
+                            fmt.removeKey(MediaFormat.KEY_BITRATE_MODE)
+                            hevcCodec.reset()
+                            hevcCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        } else throw cfgErr
+                    }
                     val surface = hevcCodec.createInputSurface()
                     hevcCodec.start()
                     encoderCodecName = hevcCodec.name
@@ -6338,7 +7158,7 @@ class CustomVideoPipeline(private val context: Context) {
                     activeUseBt2020 = true
                     activeColorSpaceLabel = "BT.2020"
                     activeColorMatrixMode = 0
-                    Log.i(tag, "Configured genuine 10-bit HEVC Main10 BT.2020 encoder: $encoderCodecName bitrate=$hevcBitrate")
+                    Log.i(tag, "Configured genuine 10-bit HEVC Main10 BT.2020 encoder: $encoderCodecName bitrate=$hevcBitrate vbr=$hevcSupportsVbr")
                     return hevcCodec to surface
                 } catch (t: Throwable) {
                     Log.w(tag, "10-bit HEVC Main10 rejected by hardware codec; falling back honestly to 8-bit AVC Rec.709", t)
@@ -6346,28 +7166,12 @@ class CustomVideoPipeline(private val context: Context) {
             }
         }
 
-        val avcFormat = MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_AVC,
-            encoderWidth,
-            encoderHeight
-        ).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            }
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
-            setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
-        }
         val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoderCodecName = runCatching { vCodec.name }.getOrDefault("video/avc")
-        val avcCaps = runCatching {
-            vCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+        val avcTypeCaps = runCatching {
+            vCodec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
         }.getOrNull()
+        val avcCaps = avcTypeCaps?.videoCapabilities
         val avcRateSupported = avcCaps?.areSizeAndRateSupported(
             encoderWidth,
             encoderHeight,
@@ -6380,20 +7184,73 @@ class CustomVideoPipeline(private val context: Context) {
                     "${encoderWidth}x${encoderHeight}@${targetFps}fps"
             )
         }
+        val isUhd = encoderWidth.toLong() * encoderHeight.toLong() >= 3840L * 2000L
+        val targetMinAvcLevel = when {
+            isUhd && targetFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel52
+            isUhd -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            targetFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel4
+        }
+        val selectedAvcHighLevel = avcTypeCaps?.profileLevels
+            ?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh && it.level >= targetMinAvcLevel }
+            ?.maxByOrNull { it.level }
+            ?.level
+        val avcSupportsVbr = runCatching {
+            avcTypeCaps?.encoderCapabilities?.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            ) == true
+        }.getOrDefault(false)
+
+        val avcFormat = MediaFormat.createVideoFormat(
+            MediaFormat.MIMETYPE_VIDEO_AVC,
+            encoderWidth,
+            encoderHeight
+        ).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            if (avcSupportsVbr) {
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            }
+            if (selectedAvcHighLevel != null) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                setInteger(MediaFormat.KEY_LEVEL, selectedAvcHighLevel)
+            }
+            setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+            setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
+            setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
+        }
         var appliedOperatingRate = targetFps
+        var appliedHighProfile = selectedAvcHighLevel != null
+        var appliedVbr = avcSupportsVbr
         try {
             vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (t: Throwable) {
-            // Some OEM codecs reject explicit KEY_OPERATING_RATE while still supporting KEY_FRAME_RATE.
             Log.w(
                 tag,
-                "AVC encoder $encoderCodecName rejected KEY_OPERATING_RATE=$targetFps; retrying without it",
+                "AVC encoder $encoderCodecName rejected optional encoding key; retrying progressively",
                 t
             )
+            // First drop optional operating rate / profile / bitrate-mode keys cleanly without lowering bitrate or resolution.
             avcFormat.removeKey(MediaFormat.KEY_OPERATING_RATE)
             appliedOperatingRate = -1
             vCodec.reset()
-            vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (t2: Throwable) {
+                avcFormat.removeKey(MediaFormat.KEY_PROFILE)
+                avcFormat.removeKey(MediaFormat.KEY_LEVEL)
+                avcFormat.removeKey(MediaFormat.KEY_BITRATE_MODE)
+                appliedHighProfile = false
+                appliedVbr = false
+                vCodec.reset()
+                vCodec.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
         }
         val encSurface = vCodec.createInputSurface()
         vCodec.start()
@@ -6404,7 +7261,7 @@ class CustomVideoPipeline(private val context: Context) {
         Log.i(
             tag,
             "[COLOR_SCIENCE] Configured 8-bit AVC Rec.709 LIMITED encoder: $encoderCodecName " +
-                "size=${encoderWidth}x${encoderHeight} fps=$targetFps " +
+                "size=${encoderWidth}x${encoderHeight} fps=$targetFps highProfile=$appliedHighProfile vbr=$appliedVbr " +
                 "opRate=${if (appliedOperatingRate > 0) appliedOperatingRate else "omitted"} " +
                 "capsSupported=${avcRateSupported ?: "unknown"} bitrate=$bitrateBps"
         )

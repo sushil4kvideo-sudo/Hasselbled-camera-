@@ -143,14 +143,33 @@ object AeFpsRangeSelector {
         }
     }
 
-    /** Prefers the hardware ISP's natural FAST video edge mode instead of forcing OFF. */
-    fun chooseBestVideoEdgeMode(availableModes: IntArray?): Int? {
+    /**
+     * Matches ISP edge enhancement quality with [chooseBestVideoNoiseReductionMode]: prefers
+     * EDGE_MODE_HIGH_QUALITY for 4K/high-res video at <= 30fps so HIGH_QUALITY NR does not
+     * out-smooth FAST edge enhancement and soften fine 4K detail. Keeps FAST at 1080p and 60fps
+     * (and when called with default args) to preserve frame pacing and natural 1080p texture.
+     */
+    fun chooseBestVideoEdgeMode(
+        availableModes: IntArray?,
+        targetFps: Int = 30,
+        isHighRes: Boolean = false
+    ): Int? {
         if (availableModes == null || availableModes.isEmpty()) return null
-        return when {
-            CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
-            CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
-            else -> availableModes.first()
+        val preferHighQuality = isHighRes && targetFps <= 30
+        return if (preferHighQuality) {
+            when {
+                CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
+                CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
+                else -> availableModes.first()
+            }
+        } else {
+            when {
+                CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
+                CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
+                else -> availableModes.first()
+            }
         }
     }
 
@@ -409,7 +428,9 @@ class Camera2SpecialCapture(private val context: Context) {
         )
         nrMode?.let { builder.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
         val edgeMode = AeFpsRangeSelector.chooseBestVideoEdgeMode(
-            chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+            chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
+            targetFps = targetFps,
+            isHighRes = isHighRes
         )
         edgeMode?.let { builder.set(CaptureRequest.EDGE_MODE, it) }
         val hwLevel = chars?.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
@@ -493,6 +514,7 @@ class Camera2SpecialCapture(private val context: Context) {
     private var yuvStandbyImageHandler: Handler? = null
     @Volatile private var yuvImageThreadTid: Int = -1
     @Volatile private var yuvStandbyImageThreadTid: Int = -1
+    @Volatile private var yuvStandbyThreadTid: Int = -1
     @Volatile private var yuvPrimaryMaxAeRegions: Int = 0
     @Volatile private var yuvStandbyMaxAeRegions: Int = 0
     @Volatile private var yuvPrimaryVideoLensKey: String = ""
@@ -1313,16 +1335,19 @@ class Camera2SpecialCapture(private val context: Context) {
     private fun updateIngestThreadPrioritiesLocked(activeIsStandby: Boolean) {
         val primaryTid = yuvImageThreadTid
         val standbyTid = yuvStandbyImageThreadTid
+        val standbyCtrlTid = yuvStandbyThreadTid
         val activePriority = Process.THREAD_PRIORITY_URGENT_DISPLAY
         val idlePriority = Process.THREAD_PRIORITY_DEFAULT
         if (activeIsStandby) {
             // Promote the newly active sensor BEFORE demoting the old one so 4K frame packing
             // never stalls behind background threads during a Main -> Ultra-Wide handoff.
             if (standbyTid > 0) runCatching { Process.setThreadPriority(standbyTid, activePriority) }
+            if (standbyCtrlTid > 0) runCatching { Process.setThreadPriority(standbyCtrlTid, Process.THREAD_PRIORITY_DISPLAY) }
             if (primaryTid > 0) runCatching { Process.setThreadPriority(primaryTid, idlePriority) }
         } else {
             if (primaryTid > 0) runCatching { Process.setThreadPriority(primaryTid, activePriority) }
             if (standbyTid > 0) runCatching { Process.setThreadPriority(standbyTid, idlePriority) }
+            if (standbyCtrlTid > 0) runCatching { Process.setThreadPriority(standbyCtrlTid, idlePriority) }
         }
     }
 
@@ -2542,7 +2567,7 @@ class Camera2SpecialCapture(private val context: Context) {
         onError: (String) -> Unit
     ) {
         val openId = if (lens.physicalId != null && lens.isStandalonePublic) lens.physicalId else lens.cameraId
-        val thread = HandlerThread("ProCamInstantStandby", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        val thread = HandlerThread("ProCamInstantStandby", Process.THREAD_PRIORITY_DEFAULT).apply { start() }
         val handler = Handler(thread.looper)
         synchronized(sessionLock) {
             if (yuvStandbyReader !== reader || yuvStandbyLens?.identityKey != lens.identityKey || yuvDevice == null) {
@@ -2552,6 +2577,18 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvStandbyThread?.quitSafely()
             yuvStandbyThread = thread
             yuvStandbyHandler = handler
+            yuvStandbyThreadTid = -1
+        }
+        handler.post {
+            val tid = Process.myTid()
+            synchronized(sessionLock) {
+                if (yuvStandbyThread === thread) {
+                    yuvStandbyThreadTid = tid
+                    val isStandbyActive = yuvStandbyLens != null &&
+                        activeYuvInputIdentity == yuvStandbyLens?.identityKey
+                    updateIngestThreadPrioritiesLocked(isStandbyActive)
+                }
+            }
         }
         try {
             cameraManager.openCamera(openId, object : CameraDevice.StateCallback() {
@@ -2661,7 +2698,9 @@ class Camera2SpecialCapture(private val context: Context) {
                                                     isHighRes = standbyIsHighRes
                                                 )?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                                                 AeFpsRangeSelector.chooseBestVideoEdgeMode(
-                                                    standbyChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+                                                    standbyChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
+                                                    targetFps = targetFps,
+                                                    isHighRes = standbyIsHighRes
                                                 )?.let { set(CaptureRequest.EDGE_MODE, it) }
                                                 val standbyHwLevel = standbyChars?.get(
                                                     CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL
@@ -3034,6 +3073,7 @@ class Camera2SpecialCapture(private val context: Context) {
             yuvStandbyImageHandler = null
             yuvImageThreadTid = -1
             yuvStandbyImageThreadTid = -1
+            yuvStandbyThreadTid = -1
             yuvPrimaryMaxAeRegions = 0
             yuvStandbyMaxAeRegions = 0
             yuvPrimaryVideoLensKey = ""
