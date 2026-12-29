@@ -203,6 +203,15 @@ class AdaptiveVideoSharpnessEngineTest {
         assertTrue(pipelineSrc.contains("resolveAdaptiveMicroDetail("))
         assertTrue(pipelineSrc.contains("adaptiveSharpnessController.updateZoom("))
 
+        // Unconditional 4-tap micro-detail pass, PDR, and AdaptiveShadow must NOT run on default 4K frames.
+        assertFalse("Unconditional micro-detail pass must not force 4K FBO overhead", pipelineSrc.contains("adaptiveDetailAppliedF"))
+        assertFalse("Unconditional micro-detail pass must not force 4K FBO overhead", pipelineSrc.contains("adaptiveDetailAppliedB"))
+        assertFalse("PDR contrast-compensation layer must be removed from hot path", pipelineSrc.contains("uPdrStrength"))
+        assertFalse("Adaptive shadow pass must be removed from hot path", pipelineSrc.contains("uAutoShadowRecovery"))
+        assertTrue("heavySpatialShaderActive must only reflect user NR/Sharpness", pipelineSrc.contains("val heavySpatialShaderActive = editSpatialActive"))
+        assertTrue("Stage 1 chroma NR must reuse d0..d7 instead of fetching uYTex 8 extra times", pipelineSrc.contains("d0 * d0 * negInv2CL"))
+        assertTrue("Standby texture prewarm must not stall active 4K recording", pipelineSrc.contains("videoEncoder == null &&"))
+
         // CameraEngine must forward exact lens optics metadata.
         assertTrue(engineSrc.contains("AdaptiveLensOptics.fromFocalLength("))
         assertTrue(engineSrc.contains("yuvVideoPipeline.updateAdaptiveLensOptics("))

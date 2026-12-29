@@ -684,7 +684,7 @@ class PerceptualDepthEngineTest {
     }
 
     @Test
-    fun shaderAndPipelineContracts_wiredIdenticallyInPreviewAndRecordingPaths() {
+    fun shaderAndPipelineContracts_pdrRemovedFrom4kHotPath() {
         val candidates = listOf(
             File("src/main/java/com/example/camera/CustomVideoPipeline.kt"),
             File("app/src/main/java/com/example/camera/CustomVideoPipeline.kt")
@@ -693,36 +693,14 @@ class PerceptualDepthEngineTest {
             ?: error("Could not locate CustomVideoPipeline.kt from ${File(".").absolutePath}")
         val src = pipelineFile.readText()
 
-        // Both fused 1-pass and blit 2-pass shaders must include & call PDR v2 identically
-        assertEquals(2, Regex("PerceptualDepthEngine\\.GLSL_PERCEPTUAL_DEPTH_FUNCTIONS").findAll(src).count())
-        assertEquals(2, Regex("workRgb = applyPerceptualDepth\\(").findAll(src).count())
-        assertTrue(Regex("uploadPerceptualDepthUniforms\\(").findAll(src).count() >= 3)
-        assertTrue("uPdrScenePivot must be looked up in both shaders", Regex("\"uPdrScenePivot\"").findAll(src).count() == 2)
+        // PDR (experimental contrast-reduction compensation layer) was intentionally removed from
+        // the 4K recording hot path to eliminate 8 wide scattered texture fetches/px & 33 MB FBO churn.
+        assertEquals(0, Regex("PerceptualDepthEngine\\.GLSL_PERCEPTUAL_DEPTH_FUNCTIONS").findAll(src).count())
+        assertEquals(0, Regex("workRgb = applyPerceptualDepth\\(").findAll(src).count())
+        assertFalse("uPdrStrength must not remain in video shaders", src.contains("uPdrStrength"))
+        assertFalse("uPdrScenePivot must not remain in video shaders", src.contains("\"uPdrScenePivot\""))
 
-        // Silky optical radii (2.0 / 24.0) scaled cleanly across 1080p & 4K
-        assertTrue(src.contains("pdrTexel * (2.0 * pdrScale)"))
-        assertTrue(src.contains("pdrTexel * (24.0 * pdrScale)"))
-        assertTrue(src.contains("uTexelSize * (2.0 * pdrScaleB)"))
-        assertTrue(src.contains("uTexelSize * (24.0 * pdrScaleB)"))
-
-        // Pass order consistency: applyVideoEdit MUST run BEFORE applyAdaptiveLocalShadowRecovery in BOTH shaders
-        val fusedStart = src.indexOf("private const val YUV_FUSED_FRAGMENT_SHADER")
-        val fusedEnd = src.indexOf("private const val BLIT_VERTEX_SHADER")
-        val fusedSrc = src.substring(fusedStart, fusedEnd)
-        assertTrue(
-            "Fused shader must run applyVideoEdit before applyAdaptiveLocalShadowRecovery",
-            fusedSrc.indexOf("workRgb = applyVideoEdit(") < fusedSrc.indexOf("workRgb = applyAdaptiveLocalShadowRecovery(")
-        )
-
-        val blitStart = src.indexOf("private const val BLIT_LOG_LUT_FRAGMENT_SHADER")
-        val blitSrc = src.substring(blitStart)
-        assertTrue(
-            "Blit shader must run applyVideoEdit before applyAdaptiveLocalShadowRecovery",
-            blitSrc.indexOf("workRgb = applyVideoEdit(") < blitSrc.indexOf("workRgb = applyAdaptiveLocalShadowRecovery(")
-        )
-        assertTrue("Blit shader must compute local shadow avg from pre-edit pdrPreRgbB", blitSrc.contains("float blC = dot(pdrPreRgbB, lW);"))
-
-        // Zero-cheat & GLSL ES 1.00 safety checks
+        // Zero-cheat & GLSL ES 1.00 safety checks for retained standalone helper class
         val glsl = PerceptualDepthEngine.GLSL_PERCEPTUAL_DEPTH_FUNCTIONS
         assertFalse(glsl.contains("uEditContrast"))
         assertFalse(glsl.contains("uEditSaturation"))

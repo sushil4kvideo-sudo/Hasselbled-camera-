@@ -3265,15 +3265,9 @@ class CameraEngine(private val context: Context) {
         val bokeh = if (isPortraitVideo) state.portraitBlurLevel.coerceIn(0f, 1f) else 0f
 
         specialCapture.setNativeVideoHdrEnabled(state.settings.hdrEnabled)
-        yuvVideoPipeline.setAdaptiveShadowConfig(enabled = true, hardwareHdrActive = false)
-        yuvVideoPipeline.onAutoMeteringRegionsChanged = { regions ->
-            zoomDispatchHandler.post {
-                if (usingNativeCam2Session && (latestCameraUiState?.isVideoActive == true)) {
-                    specialCapture.applyAutoAeMeteringRegions(regions)
-                }
-            }
-        }
-        yuvVideoPipeline.maxAeRegionsForAutoMetering = specialCapture.getActiveMaxAeRegions()
+        yuvVideoPipeline.setAdaptiveShadowConfig(enabled = false, hardwareHdrActive = false)
+        yuvVideoPipeline.onAutoMeteringRegionsChanged = null
+        yuvVideoPipeline.maxAeRegionsForAutoMetering = 0
         yuvVideoPipeline.updateAdaptiveLensOptics(
             AdaptiveLensOptics.fromFocalLength(
                 eqFocalLength35mm = lens.focalLength35mmEquiv,
@@ -6130,15 +6124,9 @@ class CameraEngine(private val context: Context) {
         }
 
         specialCapture.setNativeVideoHdrEnabled(state.settings.hdrEnabled)
-        yuvVideoPipeline.setAdaptiveShadowConfig(enabled = true, hardwareHdrActive = false)
-        yuvVideoPipeline.onAutoMeteringRegionsChanged = { regions ->
-            zoomDispatchHandler.post {
-                if (usingNativeCam2Session && (latestCameraUiState?.isVideoActive == true)) {
-                    specialCapture.applyAutoAeMeteringRegions(regions)
-                }
-            }
-        }
-        yuvVideoPipeline.maxAeRegionsForAutoMetering = specialCapture.getActiveMaxAeRegions()
+        yuvVideoPipeline.setAdaptiveShadowConfig(enabled = false, hardwareHdrActive = false)
+        yuvVideoPipeline.onAutoMeteringRegionsChanged = null
+        yuvVideoPipeline.maxAeRegionsForAutoMetering = 0
 
         val onStageChangedLambda: (YuvPipelineStage, String) -> Unit = { stage, _ ->
             lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"

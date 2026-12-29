@@ -1047,20 +1047,6 @@ class CustomVideoPipeline(private val context: Context) {
     private var bEditNoiseReductionUniform = -1
     private var bEditSaturationUniform = -1
     private var bEditWarmthUniform = -1
-    private var bAutoShadowRecoveryUniform = -1
-    private var bAutoShadowCeilingUniform = -1
-    private var bAutoHighlightGuardUniform = -1
-    private var bAutoShadowNoiseGuardUniform = -1
-    private var bAutoLocalContrastMixUniform = -1
-    private var bPdrStrengthUniform = -1
-    private var bPdrReliefGainUniform = -1
-    private var bPdrTextureGainUniform = -1
-    private var bPdrChromaConstancyUniform = -1
-    private var bPdrNoiseFloorUniform = -1
-    private var bPdrShadowAnchorUniform = -1
-    private var bPdrHighlightCharUniform = -1
-    private var bPdrNoiseGuardUniform = -1
-    private var bPdrScenePivotUniform = -1
     private var bTransitionScaleUniform = -1
     private var bTransitionGainUniform = -1
     private var bTransitionRgbGainUniform = -1
@@ -1113,20 +1099,6 @@ class CustomVideoPipeline(private val context: Context) {
     private var fEditNoiseReductionUniform = -1
     private var fEditSaturationUniform = -1
     private var fEditWarmthUniform = -1
-    private var fAutoShadowRecoveryUniform = -1
-    private var fAutoShadowCeilingUniform = -1
-    private var fAutoHighlightGuardUniform = -1
-    private var fAutoShadowNoiseGuardUniform = -1
-    private var fAutoLocalContrastMixUniform = -1
-    private var fPdrStrengthUniform = -1
-    private var fPdrReliefGainUniform = -1
-    private var fPdrTextureGainUniform = -1
-    private var fPdrChromaConstancyUniform = -1
-    private var fPdrNoiseFloorUniform = -1
-    private var fPdrShadowAnchorUniform = -1
-    private var fPdrHighlightCharUniform = -1
-    private var fPdrNoiseGuardUniform = -1
-    private var fPdrScenePivotUniform = -1
     private var fTransitionScaleUniform = -1
     private var fTransitionGainUniform = -1
     private var fTransitionRgbGainUniform = -1
@@ -1184,20 +1156,13 @@ class CustomVideoPipeline(private val context: Context) {
         aiWbTrimB = if (b.isFinite()) b.coerceIn(0.80f, 1.25f) else 1f
     }
 
-    // Adaptive local shadow recovery & multi-region AE metering (shared identically by preview + MP4 encoder)
-    private val spatialSceneAnalyzer = SpatialSceneAnalyzer()
-    private val adaptiveShadowController = AdaptiveShadowToneController()
-    private val perceptualDepthController = PerceptualDepthController()
+    // Zero-overhead adaptive sharpness controller (active only when user Sharpness/NR sliders > 0).
+    // Experimental PDR (contrast-reduction compensation) and per-frame adaptive local shadow passes
+    // were removed to eliminate ~100 MB/frame FBO churn and 12+ scattered 4K texture fetches/px.
     private val adaptiveSharpnessController = AdaptiveSharpnessController()
-    private val multiRegionAePlanner = MultiRegionAeMeteringPlanner()
-    @Volatile private var adaptiveShadowEnabled: Boolean = true
-    @Volatile private var perceptualDepthEnabled: Boolean = true
     @Volatile private var adaptiveSharpnessEnabled: Boolean = true
-    @Volatile private var hardwareHdrActiveForShadow: Boolean = false
     @Volatile var maxAeRegionsForAutoMetering: Int = 0
     @Volatile var onAutoMeteringRegionsChanged: ((List<NormalizedMeteringRegion>) -> Unit)? = null
-    @Volatile private var lastAutoShadowLogMs: Long = 0L
-    @Volatile private var lastPdrLogMs: Long = 0L
     @Volatile private var lastAdaptiveSharpLogMs: Long = 0L
     @Volatile private var lastAdaptiveSharpLogKey: String = ""
 
@@ -1843,23 +1808,16 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    /** Configures adaptive local shadow recovery without resetting the active GL/recording pipeline. */
+    /** Kept as a no-op stub; per-frame adaptive local shadow pass was removed for 4K real-time speed. */
+    @Suppress("UNUSED_PARAMETER")
     fun setAdaptiveShadowConfig(enabled: Boolean, hardwareHdrActive: Boolean = false) {
-        adaptiveShadowEnabled = enabled
-        hardwareHdrActiveForShadow = hardwareHdrActive
-        if (!enabled) {
-            adaptiveShadowController.reset()
-            multiRegionAePlanner.reset()
-            onAutoMeteringRegionsChanged?.invoke(emptyList())
-        }
+        onAutoMeteringRegionsChanged?.invoke(emptyList())
     }
 
-    /** Configures the Perceptual Differential Relief (PDR) layer without altering user settings. */
+    /** Kept as a no-op stub; PDR contrast-compensation layer was removed for 4K real-time speed. */
+    @Suppress("UNUSED_PARAMETER")
     fun setPerceptualDepthEnabled(enabled: Boolean) {
-        perceptualDepthEnabled = enabled
-        if (!enabled) {
-            perceptualDepthController.reset()
-        }
+        // Intentionally removed from the 4K hot path.
     }
 
     /** Configures the Intelligent Adaptive Sharpness & Detail Engine without resetting GL/recording. */
@@ -1875,20 +1833,16 @@ class CustomVideoPipeline(private val context: Context) {
         adaptiveSharpnessController.updateLensOptics(optics)
     }
 
-    /** Forwards real Camera2 ISO/exposure/AE state so shadow recovery, PDR, and sharpness stay noise-aware. */
+    /** Forwards real Camera2 ISO/exposure/AE state so adaptive sharpness stays noise-aware. */
     fun updateSensorExposureMetadata(iso: Int, exposureTimeNs: Long, aeState: Int = 0) {
-        adaptiveShadowController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
-        perceptualDepthController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
         adaptiveSharpnessController.updateSensorMetadata(iso = iso, exposureTimeNs = exposureTimeNs, aeState = aeState)
     }
 
-    /** Current adaptive local shadow recovery parameters (exposed for diagnostics and verification). */
-    fun currentAdaptiveShadowParams(): AdaptiveShadowToneParams =
-        if (adaptiveShadowEnabled) adaptiveShadowController.currentParams else AdaptiveShadowToneParams.NEUTRAL
+    /** Returns neutral (adaptive shadow pass removed for 4K performance). */
+    fun currentAdaptiveShadowParams(): AdaptiveShadowToneParams = AdaptiveShadowToneParams.NEUTRAL
 
-    /** Current perceptual depth preservation parameters (exposed for diagnostics and verification). */
-    fun currentPerceptualDepthParams(): PerceptualDepthParams =
-        if (perceptualDepthEnabled) perceptualDepthController.currentParams else PerceptualDepthParams.NEUTRAL
+    /** Returns neutral (PDR contrast-compensation layer removed for 4K performance). */
+    fun currentPerceptualDepthParams(): PerceptualDepthParams = PerceptualDepthParams.NEUTRAL
 
     /** Current adaptive video sharpness parameters (exposed for diagnostics and verification). */
     fun currentAdaptiveSharpnessParams(): AdaptiveSharpnessParams =
@@ -2995,77 +2949,8 @@ class CustomVideoPipeline(private val context: Context) {
             }
         }
 
-        // Throttled ~10 Hz (100 ms) zero-allocation spatial scene analysis powering adaptive
-        // local shadow recovery, Perceptual Differential Relief (PDR), and multi-region AE metering.
-        if (adaptiveShadowEnabled || perceptualDepthEnabled) {
-            val nowMs = SystemClock.uptimeMillis()
-            val needShadowSample = adaptiveShadowEnabled && adaptiveShadowController.shouldSample(nowMs)
-            val needPdrSample = perceptualDepthEnabled && perceptualDepthController.shouldSample(nowMs)
-            if (needShadowSample || needPdrSample) {
-                val grid = spatialSceneAnalyzer.extractFromPackedYBuffer(
-                    yBuf = slot.yBuf,
-                    width = cropW,
-                    height = cropH,
-                    rotationDegrees = previewOutputRotationDegrees,
-                    mirrorHorizontal = activeMirrorPreview,
-                    colorRangeLimited = colorRangeLimited == 1
-                )
-                if (grid != null) {
-                    if (needShadowSample) {
-                        val updated = adaptiveShadowController.update(
-                            grid = grid,
-                            nowMs = nowMs,
-                            hardwareHdrActive = hardwareHdrActiveForShadow
-                        )
-                        val regionsCb = onAutoMeteringRegionsChanged
-                        val maxRegions = maxAeRegionsForAutoMetering
-                        if (regionsCb != null && maxRegions > 0) {
-                            val planned = multiRegionAePlanner.planIfChanged(
-                                grid = grid,
-                                maxAeRegions = maxRegions,
-                                nowMs = nowMs
-                            )
-                            if (planned != null) {
-                                regionsCb(planned)
-                            }
-                        }
-                        if (updated.isActive && (lastAutoShadowLogMs == 0L || nowMs - lastAutoShadowLogMs >= 3_000L)) {
-                            lastAutoShadowLogMs = nowMs
-                            Log.i(
-                                tag,
-                                "[AUTO_SHADOW] recovery=${"%.2f".format(Locale.US, updated.shadowRecovery)} " +
-                                    "hiGuard=${"%.2f".format(Locale.US, updated.highlightGuard)} " +
-                                    "noiseGuard=${"%.2f".format(Locale.US, updated.noiseGuard)} " +
-                                    "skyGap=${"%.2f".format(Locale.US, grid.skyShadowGap)} " +
-                                    "subj=${"%.2f".format(Locale.US, grid.subjectMeanLuma)} " +
-                                    "upper=${"%.2f".format(Locale.US, grid.upperMeanLuma)} " +
-                                    "skyShadow=${grid.isOutdoorSkyShadow} indoorLow=${grid.isIndoorLowLight}"
-                            )
-                        }
-                    }
-                    if (needPdrSample) {
-                        val postRatio = PerceptualDepthController.measurePostGradeMidtoneRatio(activeVideoEdit)
-                        val pdr = perceptualDepthController.update(
-                            grid = grid,
-                            nowMs = nowMs,
-                            postGradeMidtoneRatio = postRatio
-                        )
-                        if (pdr.isActive && (lastPdrLogMs == 0L || nowMs - lastPdrLogMs >= 3_000L)) {
-                            lastPdrLogMs = nowMs
-                            Log.i(
-                                tag,
-                                "[PDR] strength=${"%.2f".format(Locale.US, pdr.strength)} " +
-                                    "relief=${"%.2f".format(Locale.US, pdr.reliefGain)} " +
-                                    "tex=${"%.2f".format(Locale.US, pdr.textureGain)} " +
-                                    "chroma=${"%.2f".format(Locale.US, pdr.chromaConstancy)} " +
-                                    "midRatio=${"%.2f".format(Locale.US, postRatio)} " +
-                                    "noiseFloor=${"%.3f".format(Locale.US, pdr.noiseFloor)}"
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        // Per-frame CPU spatial scene grid scanning & dynamic AE-region churn removed from 4K ingest
+        // so Camera2 YUV buffer packing stays pure and non-blocking.
 
         // O(1) reference swap under lock using bounded reusable slot pool (zero alloc after warmup)
         val needSchedule: Boolean
@@ -3535,24 +3420,6 @@ class CustomVideoPipeline(private val context: Context) {
             saturationLoc = bEditSaturationUniform,
             warmthLoc = bEditWarmthUniform
         )
-        uploadAdaptiveShadowUniforms(
-            recoveryLoc = bAutoShadowRecoveryUniform,
-            ceilingLoc = bAutoShadowCeilingUniform,
-            highlightGuardLoc = bAutoHighlightGuardUniform,
-            noiseGuardLoc = bAutoShadowNoiseGuardUniform,
-            localMixLoc = bAutoLocalContrastMixUniform
-        )
-        uploadPerceptualDepthUniforms(
-            strengthLoc = bPdrStrengthUniform,
-            reliefLoc = bPdrReliefGainUniform,
-            textureLoc = bPdrTextureGainUniform,
-            chromaLoc = bPdrChromaConstancyUniform,
-            noiseFloorLoc = bPdrNoiseFloorUniform,
-            shadowAnchorLoc = bPdrShadowAnchorUniform,
-            highlightCharLoc = bPdrHighlightCharUniform,
-            noiseGuardLoc = bPdrNoiseGuardUniform,
-            scenePivotLoc = bPdrScenePivotUniform
-        )
         uploadTransitionUniforms(
             scaleLoc = bTransitionScaleUniform,
             gainLoc = bTransitionGainUniform,
@@ -3674,24 +3541,6 @@ class CustomVideoPipeline(private val context: Context) {
             saturationLoc = fEditSaturationUniform,
             warmthLoc = fEditWarmthUniform
         )
-        uploadAdaptiveShadowUniforms(
-            recoveryLoc = fAutoShadowRecoveryUniform,
-            ceilingLoc = fAutoShadowCeilingUniform,
-            highlightGuardLoc = fAutoHighlightGuardUniform,
-            noiseGuardLoc = fAutoShadowNoiseGuardUniform,
-            localMixLoc = fAutoLocalContrastMixUniform
-        )
-        uploadPerceptualDepthUniforms(
-            strengthLoc = fPdrStrengthUniform,
-            reliefLoc = fPdrReliefGainUniform,
-            textureLoc = fPdrTextureGainUniform,
-            chromaLoc = fPdrChromaConstancyUniform,
-            noiseFloorLoc = fPdrNoiseFloorUniform,
-            shadowAnchorLoc = fPdrShadowAnchorUniform,
-            highlightCharLoc = fPdrHighlightCharUniform,
-            noiseGuardLoc = fPdrNoiseGuardUniform,
-            scenePivotLoc = fPdrScenePivotUniform
-        )
         uploadTransitionUniforms(
             scaleLoc = fTransitionScaleUniform,
             gainLoc = fTransitionGainUniform,
@@ -3744,44 +3593,6 @@ class CustomVideoPipeline(private val context: Context) {
         if (warmthLoc >= 0) GLES20.glUniform1f(warmthLoc, edit.warmth)
     }
 
-    private fun uploadAdaptiveShadowUniforms(
-        recoveryLoc: Int,
-        ceilingLoc: Int,
-        highlightGuardLoc: Int,
-        noiseGuardLoc: Int,
-        localMixLoc: Int
-    ) {
-        val p = if (adaptiveShadowEnabled) adaptiveShadowController.currentParams else AdaptiveShadowToneParams.NEUTRAL
-        if (recoveryLoc >= 0) GLES20.glUniform1f(recoveryLoc, p.shadowRecovery)
-        if (ceilingLoc >= 0) GLES20.glUniform1f(ceilingLoc, p.shadowCeiling)
-        if (highlightGuardLoc >= 0) GLES20.glUniform1f(highlightGuardLoc, p.highlightGuard)
-        if (noiseGuardLoc >= 0) GLES20.glUniform1f(noiseGuardLoc, p.noiseGuard)
-        if (localMixLoc >= 0) GLES20.glUniform1f(localMixLoc, p.localContrastMix)
-    }
-
-    private fun uploadPerceptualDepthUniforms(
-        strengthLoc: Int,
-        reliefLoc: Int,
-        textureLoc: Int,
-        chromaLoc: Int,
-        noiseFloorLoc: Int,
-        shadowAnchorLoc: Int,
-        highlightCharLoc: Int,
-        noiseGuardLoc: Int,
-        scenePivotLoc: Int
-    ) {
-        val p = if (perceptualDepthEnabled) perceptualDepthController.currentParams else PerceptualDepthParams.NEUTRAL
-        if (strengthLoc >= 0) GLES20.glUniform1f(strengthLoc, p.strength)
-        if (reliefLoc >= 0) GLES20.glUniform1f(reliefLoc, p.reliefGain)
-        if (textureLoc >= 0) GLES20.glUniform1f(textureLoc, p.textureGain)
-        if (chromaLoc >= 0) GLES20.glUniform1f(chromaLoc, p.chromaConstancy)
-        if (noiseFloorLoc >= 0) GLES20.glUniform1f(noiseFloorLoc, p.noiseFloor)
-        if (shadowAnchorLoc >= 0) GLES20.glUniform1f(shadowAnchorLoc, p.shadowAnchor)
-        if (highlightCharLoc >= 0) GLES20.glUniform1f(highlightCharLoc, p.highlightChar)
-        if (noiseGuardLoc >= 0) GLES20.glUniform1f(noiseGuardLoc, p.noiseGuard)
-        if (scenePivotLoc >= 0) GLES20.glUniform1f(scenePivotLoc, p.scenePivot)
-    }
-
     private fun uploadTransitionUniforms(
         scaleLoc: Int,
         gainLoc: Int,
@@ -3813,6 +3624,8 @@ class CustomVideoPipeline(private val context: Context) {
         sliderHaloExtraLoc: Int,
         nrTextureGuardLoc: Int
     ) {
+        val edit = activeVideoEdit
+        if (!edit.isActive || (edit.sharpness <= 0.005f && edit.noiseReduction <= 0.005f)) return
         val p = if (adaptiveSharpnessEnabled) {
             adaptiveSharpnessController.currentParams
         } else {
@@ -4098,12 +3911,14 @@ class CustomVideoPipeline(private val context: Context) {
             val useFusedSinglePass = activeBeautyLevel <= 0.01f &&
                 activeBokehLevel <= 0.05f
 
-            if (adaptiveSharpnessEnabled) {
+            val editSpatialActive =
+                activeVideoEdit.isActive && (activeVideoEdit.noiseReduction > 0.005f || activeVideoEdit.sharpness > 0.005f)
+            if (adaptiveSharpnessEnabled && editSpatialActive) {
                 adaptiveSharpnessController.updateResolution(frame.width, frame.height)
                 val adapt = adaptiveSharpnessController.step(frameStartNs)
                 val nowMs = SystemClock.uptimeMillis()
                 val band = (eisZoomRatio * 2f).toInt()
-                val sharpKey = "${adapt.profile.label}_${band}"
+                val sharpKey = "${adapt.profile.label}_$band"
                 if (sharpKey != lastAdaptiveSharpLogKey &&
                     (lastAdaptiveSharpLogMs == 0L || nowMs - lastAdaptiveSharpLogMs >= 1_500L)
                 ) {
@@ -4113,16 +3928,15 @@ class CustomVideoPipeline(private val context: Context) {
                         tag,
                         "[ADAPTIVE_SHARP] profile=${adapt.profile.label} zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x " +
                             "curve=${"%.2f".format(Locale.US, adapt.zoomMultiplier)} edge=${"%.2f".format(Locale.US, adapt.edgeScale)} " +
-                            "micro=${"%.3f".format(Locale.US, adapt.microTextureGain)} coring=${"%.4f".format(Locale.US, adapt.coringThreshold)} " +
+                            "coring=${"%.4f".format(Locale.US, adapt.coringThreshold)} " +
                             "halo=${"%.3f".format(Locale.US, adapt.haloLimit)} nrGuard=${"%.2f".format(Locale.US, adapt.nrTextureGuard)} " +
                             "noise=${"%.2f".format(Locale.US, adapt.noiseFactor)}"
                     )
                 }
             }
-            val heavySpatialShaderActive =
-                (activeVideoEdit.isActive && (activeVideoEdit.noiseReduction > 0.005f || activeVideoEdit.sharpness > 0.005f)) ||
-                    (perceptualDepthEnabled && perceptualDepthController.currentParams.strength > 0.004f) ||
-                    (adaptiveSharpnessEnabled && adaptiveSharpnessController.currentParams.microTextureGain > 0.004f)
+            // Only allocate/copy the 33 MB 4K RGBA FBO when user NR or Sharpness is genuinely active.
+            // Default 4K recording stays strictly on the zero-FBO fused single-pass shader.
+            val heavySpatialShaderActive = editSpatialActive
             val gpuStartNs = System.nanoTime()
             if (useFusedSinglePass) {
                 if (videoEncoder != null) {
@@ -4281,12 +4095,13 @@ class CustomVideoPipeline(private val context: Context) {
                     )
                 }
             } else if (!standbyTexPrewarmed &&
+                videoEncoder == null &&
                 prewarmStandbyWidth > 0 && prewarmStandbyHeight > 0 &&
                 (prewarmStandbyWidth != frame.width || prewarmStandbyHeight != frame.height) &&
                 yuvTextureSetPool.size < 2
             ) {
-                // Pre-allocate the standby resolution texture set once during idle preview/recording
-                // so the very first Main -> Ultra-Wide 4K switch avoids glTexImage2D stalls.
+                // Pre-allocate standby resolution texture set only while idle in preview so active
+                // 4K recording never stalls on mid-record glTexImage2D allocation.
                 standbyTexPrewarmed = true
                 val curSet = activeYuvTexSet
                 ensureYuvTextures(prewarmStandbyWidth, prewarmStandbyHeight, useSemiPlanar)
@@ -5112,20 +4927,6 @@ class CustomVideoPipeline(private val context: Context) {
         bEditNoiseReductionUniform = GLES20.glGetUniformLocation(blitProgram, "uEditNoiseReduction")
         bEditSaturationUniform = GLES20.glGetUniformLocation(blitProgram, "uEditSaturation")
         bEditWarmthUniform = GLES20.glGetUniformLocation(blitProgram, "uEditWarmth")
-        bAutoShadowRecoveryUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowRecovery")
-        bAutoShadowCeilingUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowCeiling")
-        bAutoHighlightGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoHighlightGuard")
-        bAutoShadowNoiseGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoShadowNoiseGuard")
-        bAutoLocalContrastMixUniform = GLES20.glGetUniformLocation(blitProgram, "uAutoLocalContrastMix")
-        bPdrStrengthUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrStrength")
-        bPdrReliefGainUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrReliefGain")
-        bPdrTextureGainUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrTextureGain")
-        bPdrChromaConstancyUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrChromaConstancy")
-        bPdrNoiseFloorUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrNoiseFloor")
-        bPdrShadowAnchorUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrShadowAnchor")
-        bPdrHighlightCharUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrHighlightChar")
-        bPdrNoiseGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrNoiseGuard")
-        bPdrScenePivotUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrScenePivot")
         bTransitionScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionScale")
         bTransitionGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionGain")
         bTransitionRgbGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionRgbGain")
@@ -5178,20 +4979,6 @@ class CustomVideoPipeline(private val context: Context) {
         fEditNoiseReductionUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditNoiseReduction")
         fEditSaturationUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditSaturation")
         fEditWarmthUniform = GLES20.glGetUniformLocation(fusedProgram, "uEditWarmth")
-        fAutoShadowRecoveryUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowRecovery")
-        fAutoShadowCeilingUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowCeiling")
-        fAutoHighlightGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoHighlightGuard")
-        fAutoShadowNoiseGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoShadowNoiseGuard")
-        fAutoLocalContrastMixUniform = GLES20.glGetUniformLocation(fusedProgram, "uAutoLocalContrastMix")
-        fPdrStrengthUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrStrength")
-        fPdrReliefGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrReliefGain")
-        fPdrTextureGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrTextureGain")
-        fPdrChromaConstancyUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrChromaConstancy")
-        fPdrNoiseFloorUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrNoiseFloor")
-        fPdrShadowAnchorUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrShadowAnchor")
-        fPdrHighlightCharUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrHighlightChar")
-        fPdrNoiseGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrNoiseGuard")
-        fPdrScenePivotUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrScenePivot")
         fTransitionScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionScale")
         fTransitionGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionGain")
         fTransitionRgbGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionRgbGain")
@@ -6033,63 +5820,6 @@ class CustomVideoPipeline(private val context: Context) {
             }
         """
 
-        // Shared GLSL ES 1.00 adaptive local shadow recovery & highlight shoulder guard.
-        // Zero-cost skip when balanced (uAutoShadowRecovery <= 0.004 && uAutoHighlightGuard <= 0.004).
-        // Mirrors AdaptiveShadowToneParams.applyToRgb exactly so live preview and encoded MP4 match.
-        private const val GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS = """
-            uniform float uAutoShadowRecovery;
-            uniform float uAutoShadowCeiling;
-            uniform float uAutoHighlightGuard;
-            uniform float uAutoShadowNoiseGuard;
-            uniform float uAutoLocalContrastMix;
-
-            vec3 applyAdaptiveLocalShadowRecovery(vec3 rgb, float localLumaAvg) {
-                float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-                if (luma <= 0.0001) return rgb;
-                float safeLocal = clamp(localLumaAvg, 0.0, 1.0);
-                float mixAmt = clamp(uAutoLocalContrastMix, 0.0, 0.9);
-                float effectiveLuma = mix(luma, safeLocal, mixAmt);
-                float targetLuma = luma;
-
-                if (uAutoShadowRecovery > 0.004) {
-                    float ceilL = clamp(uAutoShadowCeiling, 0.32, 0.56);
-                    float localMask = 1.0 - smoothstep(ceilL * 0.26, ceilL, effectiveLuma);
-                    float pixelGuard = 1.0 - smoothstep(ceilL * 0.78, ceilL + 0.14, luma);
-                    float ng = clamp(uAutoShadowNoiseGuard, 0.0, 1.0);
-                    float floorStart = 0.004 + ng * 0.020;
-                    float floorEnd = 0.032 + ng * 0.085;
-                    float noiseFloorGate = smoothstep(floorStart, floorEnd, luma);
-                    float floorBlend = 1.0 - ng * 0.58;
-                    float effectiveFloor = mix(floorBlend, 1.0, noiseFloorGate);
-
-                    float mask = localMask * pixelGuard * effectiveFloor;
-                    float darkDeficit = max(ceilL - luma, 0.0) / ceilL;
-                    float liftShape = darkDeficit * (1.0 - darkDeficit * 0.28);
-                    float gainLimit = uAutoShadowRecovery * (1.0 - ng * 0.34);
-                    float localDetail = (luma - safeLocal) * (0.14 * uAutoShadowRecovery * (1.0 - ng * 0.65));
-                    float lift = (luma * 0.42 + 0.055) * liftShape * gainLimit * 2.15;
-                    targetLuma = clamp(luma + lift * mask + localDetail * mask, 0.0, 1.0);
-                }
-
-                if (uAutoHighlightGuard > 0.004 && targetLuma > 0.84) {
-                    float hiT = clamp((targetLuma - 0.84) / 0.16, 0.0, 1.0);
-                    float compressed = hiT * hiT * uAutoHighlightGuard * 0.42;
-                    targetLuma = clamp(targetLuma - compressed * 0.16, 0.0, 1.0);
-                }
-
-                float ratio = clamp(targetLuma / luma, 0.4, 3.2);
-                vec3 outRgb = softGamutCompressRgb(rgb * ratio, 0);
-
-                // Subtle noise-aware chroma suppression strictly in deeply lifted high-ISO shadows.
-                if (uAutoShadowNoiseGuard > 0.15 && uAutoShadowRecovery > 0.05 && luma < 0.14) {
-                    float chMask = (1.0 - smoothstep(0.03, 0.14, luma)) *
-                        uAutoShadowNoiseGuard * uAutoShadowRecovery * 0.45;
-                    outRgb = mix(outRgb, vec3(targetLuma), clamp(chMask, 0.0, 0.45));
-                }
-                return outRgb;
-            }
-        """
-
         // Single-pass GPU YUV -> Log -> 3D LUT shader
         private const val YUV_FUSED_FRAGMENT_SHADER = """
             precision highp float;
@@ -6117,7 +5847,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uTransitionGain;
             uniform vec3 uTransitionRgbGain;
             varying vec2 vYuvCoord;
-        """ + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + PerceptualDepthEngine.GLSL_PERCEPTUAL_DEPTH_FUNCTIONS + """
+        """ + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -6184,16 +5914,11 @@ class CustomVideoPipeline(private val context: Context) {
                 vec2 sampleCoord = applyEisRowMesh(baseUv);
 
                 vec3 rawYuv = sampleYuvRawF(sampleCoord);
-                vec2 yTexelAdapt = vec2(1.0) / max(uFrameSize, vec2(1.0));
-                vec2 uvMinAdapt = vec2(0.001);
-                vec2 uvMaxAdapt = vec2(0.999);
-                float rangeScaleAdapt = (uColorRangeLimited == 1) ? (219.0 / 255.0) : 1.0;
-                bool adaptiveDetailAppliedF = false;
                 if (uEditEnabled > 0.5) {
-                    vec2 yTexel = yTexelAdapt;
-                    vec2 uvMin = uvMinAdapt;
-                    vec2 uvMax = uvMaxAdapt;
-                    float rangeScale = rangeScaleAdapt;
+                    vec2 yTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
+                    vec2 uvMin = vec2(0.001);
+                    vec2 uvMax = vec2(0.999);
+                    float rangeScale = (uColorRangeLimited == 1) ? (219.0 / 255.0) : 1.0;
 
                     // Stage 1: Edge-preserving joint-bilateral Noise Reduction (luma + chroma)
                     // Runs before sharpening so detail boost enhances clean signal, not grain.
@@ -6260,47 +5985,49 @@ class CustomVideoPipeline(private val context: Context) {
                         vec2 cUv6 = clamp(sampleCoord + vec2(chDiag.x, -chDiag.y), uvMin, uvMax);
                         vec2 cUv7 = clamp(sampleCoord + vec2(-chDiag.x, -chDiag.y), uvMin, uvMax);
 
-                        vec3 s0; vec3 s1; vec3 s2; vec3 s3; vec3 s4; vec3 s5; vec3 s6; vec3 s7;
+                        // Reuse luma differences d0..d7 already in registers instead of fetching
+                        // uYTex 8 additional times per 4K pixel (~66M fewer fetches/frame at 4K).
+                        vec2 uv0; vec2 uv1; vec2 uv2; vec2 uv3; vec2 uv4; vec2 uv5; vec2 uv6; vec2 uv7;
                         if (uUvPackedMode == 1) {
-                            s0 = vec3(texture2D(uYTex, cUv0).r, texture2D(uUvTex, cUv0).ra - 0.5);
-                            s1 = vec3(texture2D(uYTex, cUv1).r, texture2D(uUvTex, cUv1).ra - 0.5);
-                            s2 = vec3(texture2D(uYTex, cUv2).r, texture2D(uUvTex, cUv2).ra - 0.5);
-                            s3 = vec3(texture2D(uYTex, cUv3).r, texture2D(uUvTex, cUv3).ra - 0.5);
-                            s4 = vec3(texture2D(uYTex, cUv4).r, texture2D(uUvTex, cUv4).ra - 0.5);
-                            s5 = vec3(texture2D(uYTex, cUv5).r, texture2D(uUvTex, cUv5).ra - 0.5);
-                            s6 = vec3(texture2D(uYTex, cUv6).r, texture2D(uUvTex, cUv6).ra - 0.5);
-                            s7 = vec3(texture2D(uYTex, cUv7).r, texture2D(uUvTex, cUv7).ra - 0.5);
+                            uv0 = texture2D(uUvTex, cUv0).ra - 0.5;
+                            uv1 = texture2D(uUvTex, cUv1).ra - 0.5;
+                            uv2 = texture2D(uUvTex, cUv2).ra - 0.5;
+                            uv3 = texture2D(uUvTex, cUv3).ra - 0.5;
+                            uv4 = texture2D(uUvTex, cUv4).ra - 0.5;
+                            uv5 = texture2D(uUvTex, cUv5).ra - 0.5;
+                            uv6 = texture2D(uUvTex, cUv6).ra - 0.5;
+                            uv7 = texture2D(uUvTex, cUv7).ra - 0.5;
                         } else if (uUvPackedMode == 2) {
-                            s0 = vec3(texture2D(uYTex, cUv0).r, texture2D(uUvTex, cUv0).ar - 0.5);
-                            s1 = vec3(texture2D(uYTex, cUv1).r, texture2D(uUvTex, cUv1).ar - 0.5);
-                            s2 = vec3(texture2D(uYTex, cUv2).r, texture2D(uUvTex, cUv2).ar - 0.5);
-                            s3 = vec3(texture2D(uYTex, cUv3).r, texture2D(uUvTex, cUv3).ar - 0.5);
-                            s4 = vec3(texture2D(uYTex, cUv4).r, texture2D(uUvTex, cUv4).ar - 0.5);
-                            s5 = vec3(texture2D(uYTex, cUv5).r, texture2D(uUvTex, cUv5).ar - 0.5);
-                            s6 = vec3(texture2D(uYTex, cUv6).r, texture2D(uUvTex, cUv6).ar - 0.5);
-                            s7 = vec3(texture2D(uYTex, cUv7).r, texture2D(uUvTex, cUv7).ar - 0.5);
+                            uv0 = texture2D(uUvTex, cUv0).ar - 0.5;
+                            uv1 = texture2D(uUvTex, cUv1).ar - 0.5;
+                            uv2 = texture2D(uUvTex, cUv2).ar - 0.5;
+                            uv3 = texture2D(uUvTex, cUv3).ar - 0.5;
+                            uv4 = texture2D(uUvTex, cUv4).ar - 0.5;
+                            uv5 = texture2D(uUvTex, cUv5).ar - 0.5;
+                            uv6 = texture2D(uUvTex, cUv6).ar - 0.5;
+                            uv7 = texture2D(uUvTex, cUv7).ar - 0.5;
                         } else {
-                            s0 = vec3(texture2D(uYTex, cUv0).r, texture2D(uUTex, cUv0).r - 0.5, texture2D(uVTex, cUv0).r - 0.5);
-                            s1 = vec3(texture2D(uYTex, cUv1).r, texture2D(uUTex, cUv1).r - 0.5, texture2D(uVTex, cUv1).r - 0.5);
-                            s2 = vec3(texture2D(uYTex, cUv2).r, texture2D(uUTex, cUv2).r - 0.5, texture2D(uVTex, cUv2).r - 0.5);
-                            s3 = vec3(texture2D(uYTex, cUv3).r, texture2D(uUTex, cUv3).r - 0.5, texture2D(uVTex, cUv3).r - 0.5);
-                            s4 = vec3(texture2D(uYTex, cUv4).r, texture2D(uUTex, cUv4).r - 0.5, texture2D(uVTex, cUv4).r - 0.5);
-                            s5 = vec3(texture2D(uYTex, cUv5).r, texture2D(uUTex, cUv5).r - 0.5, texture2D(uVTex, cUv5).r - 0.5);
-                            s6 = vec3(texture2D(uYTex, cUv6).r, texture2D(uUTex, cUv6).r - 0.5, texture2D(uVTex, cUv6).r - 0.5);
-                            s7 = vec3(texture2D(uYTex, cUv7).r, texture2D(uUTex, cUv7).r - 0.5, texture2D(uVTex, cUv7).r - 0.5);
+                            uv0 = vec2(texture2D(uUTex, cUv0).r - 0.5, texture2D(uVTex, cUv0).r - 0.5);
+                            uv1 = vec2(texture2D(uUTex, cUv1).r - 0.5, texture2D(uVTex, cUv1).r - 0.5);
+                            uv2 = vec2(texture2D(uUTex, cUv2).r - 0.5, texture2D(uVTex, cUv2).r - 0.5);
+                            uv3 = vec2(texture2D(uUTex, cUv3).r - 0.5, texture2D(uVTex, cUv3).r - 0.5);
+                            uv4 = vec2(texture2D(uUTex, cUv4).r - 0.5, texture2D(uVTex, cUv4).r - 0.5);
+                            uv5 = vec2(texture2D(uUTex, cUv5).r - 0.5, texture2D(uVTex, cUv5).r - 0.5);
+                            uv6 = vec2(texture2D(uUTex, cUv6).r - 0.5, texture2D(uVTex, cUv6).r - 0.5);
+                            uv7 = vec2(texture2D(uUTex, cUv7).r - 0.5, texture2D(uVTex, cUv7).r - 0.5);
                         }
 
-                        float dl0 = s0.x - cY; vec2 dc0 = s0.yz - cUv; float cw0 = exp2(dl0 * dl0 * negInv2CL + dot(dc0, dc0) * negInv2CC);
-                        float dl1 = s1.x - cY; vec2 dc1 = s1.yz - cUv; float cw1 = exp2(dl1 * dl1 * negInv2CL + dot(dc1, dc1) * negInv2CC);
-                        float dl2 = s2.x - cY; vec2 dc2 = s2.yz - cUv; float cw2 = exp2(dl2 * dl2 * negInv2CL + dot(dc2, dc2) * negInv2CC);
-                        float dl3 = s3.x - cY; vec2 dc3 = s3.yz - cUv; float cw3 = exp2(dl3 * dl3 * negInv2CL + dot(dc3, dc3) * negInv2CC);
-                        float dl4 = s4.x - cY; vec2 dc4 = s4.yz - cUv; float cw4 = 0.72 * exp2(dl4 * dl4 * negInv2CL + dot(dc4, dc4) * negInv2CC);
-                        float dl5 = s5.x - cY; vec2 dc5 = s5.yz - cUv; float cw5 = 0.72 * exp2(dl5 * dl5 * negInv2CL + dot(dc5, dc5) * negInv2CC);
-                        float dl6 = s6.x - cY; vec2 dc6 = s6.yz - cUv; float cw6 = 0.72 * exp2(dl6 * dl6 * negInv2CL + dot(dc6, dc6) * negInv2CC);
-                        float dl7 = s7.x - cY; vec2 dc7 = s7.yz - cUv; float cw7 = 0.72 * exp2(dl7 * dl7 * negInv2CL + dot(dc7, dc7) * negInv2CC);
+                        vec2 dc0 = uv0 - cUv; float cw0 = exp2(d0 * d0 * negInv2CL + dot(dc0, dc0) * negInv2CC);
+                        vec2 dc1 = uv1 - cUv; float cw1 = exp2(d1 * d1 * negInv2CL + dot(dc1, dc1) * negInv2CC);
+                        vec2 dc2 = uv2 - cUv; float cw2 = exp2(d2 * d2 * negInv2CL + dot(dc2, dc2) * negInv2CC);
+                        vec2 dc3 = uv3 - cUv; float cw3 = exp2(d3 * d3 * negInv2CL + dot(dc3, dc3) * negInv2CC);
+                        vec2 dc4 = uv4 - cUv; float cw4 = 0.72 * exp2(d4 * d4 * negInv2CL + dot(dc4, dc4) * negInv2CC);
+                        vec2 dc5 = uv5 - cUv; float cw5 = 0.72 * exp2(d5 * d5 * negInv2CL + dot(dc5, dc5) * negInv2CC);
+                        vec2 dc6 = uv6 - cUv; float cw6 = 0.72 * exp2(d6 * d6 * negInv2CL + dot(dc6, dc6) * negInv2CC);
+                        vec2 dc7 = uv7 - cUv; float cw7 = 0.72 * exp2(d7 * d7 * negInv2CL + dot(dc7, dc7) * negInv2CC);
 
-                        vec2 uvSum = cUv + s0.yz * cw0 + s1.yz * cw1 + s2.yz * cw2 + s3.yz * cw3 +
-                            s4.yz * cw4 + s5.yz * cw5 + s6.yz * cw6 + s7.yz * cw7;
+                        vec2 uvSum = cUv + uv0 * cw0 + uv1 * cw1 + uv2 * cw2 + uv3 * cw3 +
+                            uv4 * cw4 + uv5 * cw5 + uv6 * cw6 + uv7 * cw7;
                         float cwSum = 1.0 + cw0 + cw1 + cw2 + cw3 + cw4 + cw5 + cw6 + cw7;
                         rawYuv.yz = mix(cUv, uvSum / cwSum, chStrength);
                     }
@@ -6337,78 +6064,28 @@ class CustomVideoPipeline(private val context: Context) {
                             0.010
                         );
                         rawYuv.x = clamp(clamp(microOut, max(0.0, yMin - tightHalo), min(1.0, yMax + tightHalo)), 0.0, 1.0);
-                        adaptiveDetailAppliedF = true;
                     }
-                }
-                // Automatic lightweight 4-tap micro-detail pass when manual sharpness slider is off.
-                if (!adaptiveDetailAppliedF && uAdaptMicroGain > 0.004) {
-                    vec2 mcStep = yTexelAdapt * max(uAdaptCardRadius, 0.5);
-                    float cYm = rawYuv.x;
-                    float ymN = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, mcStep.y), uvMinAdapt, uvMaxAdapt)).r;
-                    float ymS = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, mcStep.y), uvMinAdapt, uvMaxAdapt)).r;
-                    float ymE = texture2D(uYTex, clamp(sampleCoord + vec2(mcStep.x, 0.0), uvMinAdapt, uvMaxAdapt)).r;
-                    float ymW = texture2D(uYTex, clamp(sampleCoord - vec2(mcStep.x, 0.0), uvMinAdapt, uvMaxAdapt)).r;
-                    float ymAvg = (ymN + ymS + ymE + ymW) * 0.25;
-                    float ymMin = min(cYm, min(min(ymN, ymS), min(ymE, ymW)));
-                    float ymMax = max(cYm, max(max(ymN, ymS), max(ymE, ymW)));
-                    rawYuv.x = resolveAdaptiveMicroDetail(
-                        cYm, ymAvg, ymMin, ymMax,
-                        uAdaptMicroGain, uAdaptCoring, uAdaptHaloLimit, rangeScaleAdapt
-                    );
                 }
                 vec3 workRgb = yuvToRgbF(rawYuv);
-                vec3 pdrPreRgb = workRgb;
-                float sharedLocalLuma = -1.0;
-                bool needAutoLocal = uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004;
-                bool needEditLocal = uEditEnabled > 0.5 && uEditHighlights < -0.005;
-                if (needAutoLocal || needEditLocal) {
-                    vec2 locStep = vec2(12.0) / max(uFrameSize, vec2(1.0));
-                    vec2 locMin = vec2(0.001);
-                    vec2 locMax = vec2(0.999);
-                    float lyC = (uColorRangeLimited == 1)
-                        ? clamp((rawYuv.x - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
-                        : rawYuv.x;
-                    float ly0 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, locStep.y), locMin, locMax)).r;
-                    float ly1 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, locStep.y), locMin, locMax)).r;
-                    float ly2 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, -locStep.y), locMin, locMax)).r;
-                    float ly3 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, -locStep.y), locMin, locMax)).r;
-                    float lyAvgRaw = (lyC * 1.4 + ly0 + ly1 + ly2 + ly3) / 5.4;
-                    sharedLocalLuma = (uColorRangeLimited == 1)
-                        ? clamp((lyAvgRaw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
-                        : lyAvgRaw;
-                }
                 if (uEditEnabled > 0.5) {
-                    workRgb = applyVideoEdit(workRgb, sharedLocalLuma);
-                }
-                if (needAutoLocal) {
-                    workRgb = applyAdaptiveLocalShadowRecovery(workRgb, sharedLocalLuma);
-                }
-                if (uPdrStrength > 0.004) {
-                    float pdrScale = max(min(uFrameSize.x, uFrameSize.y) / 1080.0, 0.5);
-                    vec2 pdrTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
-                    vec2 pdrFine = pdrTexel * (2.0 * pdrScale);
-                    vec2 pdrBroad = pdrTexel * (24.0 * pdrScale);
-                    vec2 pdrMin = vec2(0.001);
-                    vec2 pdrMax = vec2(0.999);
-                    float pf0 = texture2D(uYTex, clamp(sampleCoord + vec2(pdrFine.x, 0.0), pdrMin, pdrMax)).r;
-                    float pf1 = texture2D(uYTex, clamp(sampleCoord - vec2(pdrFine.x, 0.0), pdrMin, pdrMax)).r;
-                    float pf2 = texture2D(uYTex, clamp(sampleCoord + vec2(0.0, pdrFine.y), pdrMin, pdrMax)).r;
-                    float pf3 = texture2D(uYTex, clamp(sampleCoord - vec2(0.0, pdrFine.y), pdrMin, pdrMax)).r;
-                    float pb0 = texture2D(uYTex, clamp(sampleCoord + vec2(pdrBroad.x, pdrBroad.y), pdrMin, pdrMax)).r;
-                    float pb1 = texture2D(uYTex, clamp(sampleCoord + vec2(-pdrBroad.x, pdrBroad.y), pdrMin, pdrMax)).r;
-                    float pb2 = texture2D(uYTex, clamp(sampleCoord + vec2(pdrBroad.x, -pdrBroad.y), pdrMin, pdrMax)).r;
-                    float pb3 = texture2D(uYTex, clamp(sampleCoord + vec2(-pdrBroad.x, -pdrBroad.y), pdrMin, pdrMax)).r;
-                    if (uColorRangeLimited == 1) {
-                        pf0 = clamp((pf0 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pf1 = clamp((pf1 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pf2 = clamp((pf2 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pf3 = clamp((pf3 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pb0 = clamp((pb0 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pb1 = clamp((pb1 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pb2 = clamp((pb2 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-                        pb3 = clamp((pb3 - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
+                    float sharedLocalLuma = -1.0;
+                    if (uEditHighlights < -0.005) {
+                        vec2 locStep = vec2(12.0) / max(uFrameSize, vec2(1.0));
+                        vec2 locMin = vec2(0.001);
+                        vec2 locMax = vec2(0.999);
+                        float lyC = (uColorRangeLimited == 1)
+                            ? clamp((rawYuv.x - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
+                            : rawYuv.x;
+                        float ly0 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, locStep.y), locMin, locMax)).r;
+                        float ly1 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, locStep.y), locMin, locMax)).r;
+                        float ly2 = texture2D(uYTex, clamp(sampleCoord + vec2(locStep.x, -locStep.y), locMin, locMax)).r;
+                        float ly3 = texture2D(uYTex, clamp(sampleCoord + vec2(-locStep.x, -locStep.y), locMin, locMax)).r;
+                        float lyAvgRaw = (lyC * 1.4 + ly0 + ly1 + ly2 + ly3) / 5.4;
+                        sharedLocalLuma = (uColorRangeLimited == 1)
+                            ? clamp((lyAvgRaw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
+                            : lyAvgRaw;
                     }
-                    workRgb = applyPerceptualDepth(workRgb, pdrPreRgb, pf0, pf1, pf2, pf3, pb0, pb1, pb2, pb3);
+                    workRgb = applyVideoEdit(workRgb, sharedLocalLuma);
                 }
                 if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
                     workRgb = applyLinearRgbGainCs(workRgb, uTransitionRgbGain, uTransitionGain);
@@ -6723,7 +6400,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uTransitionGain;
             uniform vec3 uTransitionRgbGain;
             varying vec2 vTexCoord;
-        """ + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS + PerceptualDepthEngine.GLSL_PERCEPTUAL_DEPTH_FUNCTIONS + """
+        """ + ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS + GlLutPreviewView.GLSL_LOG_AND_LUT_FUNCTIONS + GLSL_VIDEO_EDIT_FUNCTIONS + GLSL_EIS_ROW_MESH_FUNCTION + """
             vec3 sampleLut3DFast(sampler2D lutTex, vec3 color) {
                 vec3 c = clamp(color, 0.0, 1.0);
                 float bScaled = c.b * uLutMaxIdx;
@@ -6910,15 +6587,10 @@ class CustomVideoPipeline(private val context: Context) {
                     }
                 }
 
-                vec3 pdrPreRgbB = workRgb;
-                vec2 uvMinBAdapt = vec2(0.001);
-                vec2 uvMaxBAdapt = vec2(0.999);
-                vec3 lumaWBAdapt = vec3(0.2126, 0.7152, 0.0722);
-                bool adaptiveDetailAppliedB = false;
                 if (uEditEnabled > 0.5) {
-                    vec2 uvMinB = uvMinBAdapt;
-                    vec2 uvMaxB = uvMaxBAdapt;
-                    vec3 lumaWB = lumaWBAdapt;
+                    vec2 uvMinB = vec2(0.001);
+                    vec2 uvMaxB = vec2(0.999);
+                    vec3 lumaWB = vec3(0.2126, 0.7152, 0.0722);
 
                     // Stage 1: Edge-preserving joint-bilateral Noise Reduction (luma + chroma)
                     if (uEditNoiseReduction > 0.005) {
@@ -7007,14 +6679,13 @@ class CustomVideoPipeline(private val context: Context) {
                         float tightHaloB = max(uAdaptHaloLimit + uEditSharpness * uAdaptSliderHaloExtra, 0.010);
                         float sharpL = clamp(clamp(microOutB, max(0.0, minL - tightHaloB), min(1.0, maxL + tightHaloB)), 0.0, 1.0);
                         workRgb = clamp(workRgb + vec3(sharpL - cL), 0.0, 1.0);
-                        adaptiveDetailAppliedB = true;
                     }
                     float blitLocalLuma = -1.0;
                     if (uEditHighlights < -0.005) {
                         vec2 eStepB = uTexelSize * 12.0;
                         vec2 eMinB = vec2(0.001);
                         vec2 eMaxB = vec2(0.999);
-                        float ecL = dot(pdrPreRgbB, lumaWB);
+                        float ecL = dot(workRgb, lumaWB);
                         float e0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
                         float e1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
                         float e2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
@@ -7022,53 +6693,6 @@ class CustomVideoPipeline(private val context: Context) {
                         blitLocalLuma = (ecL * 1.4 + e0 + e1 + e2 + e3) / 5.4;
                     }
                     workRgb = applyVideoEdit(workRgb, blitLocalLuma);
-                }
-                if (!adaptiveDetailAppliedB && uAdaptMicroGain > 0.004) {
-                    vec2 mcStepB = uTexelSize * max(uAdaptCardRadius, 0.5);
-                    float cmL = dot(workRgb, lumaWBAdapt);
-                    float nmL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, mcStepB.y), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
-                    float smL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, mcStepB.y), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
-                    float emL = dot(texture2D(uTex, clamp(vTexCoord + vec2(mcStepB.x, 0.0), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
-                    float wmL = dot(texture2D(uTex, clamp(vTexCoord - vec2(mcStepB.x, 0.0), uvMinBAdapt, uvMaxBAdapt)).rgb, lumaWBAdapt);
-                    float avgmL = (nmL + smL + emL + wmL) * 0.25;
-                    float minmL = min(cmL, min(min(nmL, smL), min(emL, wmL)));
-                    float maxmL = max(cmL, max(max(nmL, smL), max(emL, wmL)));
-                    float outmL = resolveAdaptiveMicroDetail(
-                        cmL, avgmL, minmL, maxmL,
-                        uAdaptMicroGain, uAdaptCoring, uAdaptHaloLimit, 1.0
-                    );
-                    workRgb = clamp(workRgb + vec3(outmL - cmL), 0.0, 1.0);
-                }
-                if (uAutoShadowRecovery > 0.004 || uAutoHighlightGuard > 0.004) {
-                    vec2 locStepB = uTexelSize * 12.0;
-                    vec2 locMinB = vec2(0.001);
-                    vec2 locMaxB = vec2(0.999);
-                    vec3 lW = vec3(0.2126, 0.7152, 0.0722);
-                    float blC = dot(pdrPreRgbB, lW);
-                    float bl0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(locStepB.x, locStepB.y), locMinB, locMaxB)).rgb, lW);
-                    float bl1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-locStepB.x, locStepB.y), locMinB, locMaxB)).rgb, lW);
-                    float bl2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(locStepB.x, -locStepB.y), locMinB, locMaxB)).rgb, lW);
-                    float bl3 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-locStepB.x, -locStepB.y), locMinB, locMaxB)).rgb, lW);
-                    float blAvg = (blC * 1.4 + bl0 + bl1 + bl2 + bl3) / 5.4;
-                    workRgb = applyAdaptiveLocalShadowRecovery(workRgb, blAvg);
-                }
-                if (uPdrStrength > 0.004) {
-                    float pdrWB = 1.0 / max(uTexelSize.x, 0.00001);
-                    float pdrHB = 1.0 / max(uTexelSize.y, 0.00001);
-                    float pdrScaleB = max(min(pdrWB, pdrHB) / 1080.0, 0.5);
-                    vec2 pdrFineB = uTexelSize * (2.0 * pdrScaleB);
-                    vec2 pdrBroadB = uTexelSize * (24.0 * pdrScaleB);
-                    vec2 pdrMinB = vec2(0.001);
-                    vec2 pdrMaxB = vec2(0.999);
-                    float pf0B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(pdrFineB.x, 0.0), pdrMinB, pdrMaxB)).rgb);
-                    float pf1B = pdrLuma(texture2D(uTex, clamp(vTexCoord - vec2(pdrFineB.x, 0.0), pdrMinB, pdrMaxB)).rgb);
-                    float pf2B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(0.0, pdrFineB.y), pdrMinB, pdrMaxB)).rgb);
-                    float pf3B = pdrLuma(texture2D(uTex, clamp(vTexCoord - vec2(0.0, pdrFineB.y), pdrMinB, pdrMaxB)).rgb);
-                    float pb0B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(pdrBroadB.x, pdrBroadB.y), pdrMinB, pdrMaxB)).rgb);
-                    float pb1B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(-pdrBroadB.x, pdrBroadB.y), pdrMinB, pdrMaxB)).rgb);
-                    float pb2B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(pdrBroadB.x, -pdrBroadB.y), pdrMinB, pdrMaxB)).rgb);
-                    float pb3B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(-pdrBroadB.x, -pdrBroadB.y), pdrMinB, pdrMaxB)).rgb);
-                    workRgb = applyPerceptualDepth(workRgb, pdrPreRgbB, pf0B, pf1B, pf2B, pf3B, pb0B, pb1B, pb2B, pb3B);
                 }
                 if (abs(uTransitionGain - 1.0) > 0.002 || length(uTransitionRgbGain - vec3(1.0)) > 0.004) {
                     workRgb = applyLinearRgbGainCs(workRgb, uTransitionRgbGain, uTransitionGain);

@@ -287,11 +287,8 @@ class AdaptiveShadowAndMeteringTest {
         assertFalse(VideoEditParams.DEFAULT.isActive)
 
         val pipelineSrc = readProjectFile("app/src/main/java/com/example/camera/CustomVideoPipeline.kt")
-        assertTrue(pipelineSrc.contains("private const val GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS"))
-        val shadowCalls = Regex("workRgb = applyAdaptiveLocalShadowRecovery\\(workRgb,").findAll(pipelineSrc).count()
-        assertEquals("Both 1-pass fused and 2-pass blit shaders must run adaptive local shadow recovery", 2, shadowCalls)
-        val uniformUploads = Regex("uploadAdaptiveShadowUniforms\\(").findAll(pipelineSrc).count()
-        assertTrue("Expected uploadAdaptiveShadowUniforms called in both draw passes", uniformUploads >= 3)
+        assertFalse("Per-frame adaptive local shadow shader was removed for 4K performance", pipelineSrc.contains("private const val GLSL_ADAPTIVE_LOCAL_SHADOW_FUNCTIONS"))
+        assertEquals(0, Regex("workRgb = applyAdaptiveLocalShadowRecovery\\(workRgb,").findAll(pipelineSrc).count())
         assertTrue("CameraX submitYuvFrame must read API 33+ dataSpace", pipelineSrc.contains("val rawImg = image.image"))
 
         val cap2Src = readProjectFile("app/src/main/java/com/example/camera/Camera2SpecialCapture.kt")
