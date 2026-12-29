@@ -919,11 +919,11 @@ class AdaptiveShadowToneController {
                 rawRecovery = (baseNeed * 0.72f * outdoorBoost * hdrScale * highIsoDamp * aeDamp)
                     .coerceIn(0f, MAX_SHADOW_RECOVERY)
 
-                // Slightly higher ceiling for outdoor tree-shadow contrast so shaded foliage opens naturally
+                // Keep shadow lift focused on genuinely dark recesses without lifting shaded concrete/walls into gray haze
                 ceiling = if (grid.isOutdoorSkyShadow) {
-                    (0.46f + skyGapSeverity * 0.05f).coerceIn(0.44f, 0.52f)
+                    (0.40f + skyGapSeverity * 0.05f).coerceIn(0.38f, 0.45f)
                 } else {
-                    0.42f
+                    0.40f
                 }
             }
 

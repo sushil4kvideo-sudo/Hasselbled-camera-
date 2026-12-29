@@ -1018,6 +1018,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var bPdrShadowAnchorUniform = -1
     private var bPdrHighlightCharUniform = -1
     private var bPdrNoiseGuardUniform = -1
+    private var bPdrScenePivotUniform = -1
     private var bTransitionScaleUniform = -1
     private var bTransitionGainUniform = -1
     private var bTransitionRgbGainUniform = -1
@@ -1075,6 +1076,7 @@ class CustomVideoPipeline(private val context: Context) {
     private var fPdrShadowAnchorUniform = -1
     private var fPdrHighlightCharUniform = -1
     private var fPdrNoiseGuardUniform = -1
+    private var fPdrScenePivotUniform = -1
     private var fTransitionScaleUniform = -1
     private var fTransitionGainUniform = -1
     private var fTransitionRgbGainUniform = -1
@@ -3103,7 +3105,8 @@ class CustomVideoPipeline(private val context: Context) {
             noiseFloorLoc = bPdrNoiseFloorUniform,
             shadowAnchorLoc = bPdrShadowAnchorUniform,
             highlightCharLoc = bPdrHighlightCharUniform,
-            noiseGuardLoc = bPdrNoiseGuardUniform
+            noiseGuardLoc = bPdrNoiseGuardUniform,
+            scenePivotLoc = bPdrScenePivotUniform
         )
         uploadTransitionUniforms(
             scaleLoc = bTransitionScaleUniform,
@@ -3194,7 +3197,8 @@ class CustomVideoPipeline(private val context: Context) {
             noiseFloorLoc = fPdrNoiseFloorUniform,
             shadowAnchorLoc = fPdrShadowAnchorUniform,
             highlightCharLoc = fPdrHighlightCharUniform,
-            noiseGuardLoc = fPdrNoiseGuardUniform
+            noiseGuardLoc = fPdrNoiseGuardUniform,
+            scenePivotLoc = fPdrScenePivotUniform
         )
         uploadTransitionUniforms(
             scaleLoc = fTransitionScaleUniform,
@@ -3261,7 +3265,8 @@ class CustomVideoPipeline(private val context: Context) {
         noiseFloorLoc: Int,
         shadowAnchorLoc: Int,
         highlightCharLoc: Int,
-        noiseGuardLoc: Int
+        noiseGuardLoc: Int,
+        scenePivotLoc: Int
     ) {
         val p = if (perceptualDepthEnabled) perceptualDepthController.currentParams else PerceptualDepthParams.NEUTRAL
         if (strengthLoc >= 0) GLES20.glUniform1f(strengthLoc, p.strength)
@@ -3272,6 +3277,7 @@ class CustomVideoPipeline(private val context: Context) {
         if (shadowAnchorLoc >= 0) GLES20.glUniform1f(shadowAnchorLoc, p.shadowAnchor)
         if (highlightCharLoc >= 0) GLES20.glUniform1f(highlightCharLoc, p.highlightChar)
         if (noiseGuardLoc >= 0) GLES20.glUniform1f(noiseGuardLoc, p.noiseGuard)
+        if (scenePivotLoc >= 0) GLES20.glUniform1f(scenePivotLoc, p.scenePivot)
     }
 
     private fun uploadTransitionUniforms(
@@ -4487,6 +4493,7 @@ class CustomVideoPipeline(private val context: Context) {
         bPdrShadowAnchorUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrShadowAnchor")
         bPdrHighlightCharUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrHighlightChar")
         bPdrNoiseGuardUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrNoiseGuard")
+        bPdrScenePivotUniform = GLES20.glGetUniformLocation(blitProgram, "uPdrScenePivot")
         bTransitionScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionScale")
         bTransitionGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionGain")
         bTransitionRgbGainUniform = GLES20.glGetUniformLocation(blitProgram, "uTransitionRgbGain")
@@ -4544,6 +4551,7 @@ class CustomVideoPipeline(private val context: Context) {
         fPdrShadowAnchorUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrShadowAnchor")
         fPdrHighlightCharUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrHighlightChar")
         fPdrNoiseGuardUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrNoiseGuard")
+        fPdrScenePivotUniform = GLES20.glGetUniformLocation(fusedProgram, "uPdrScenePivot")
         fTransitionScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionScale")
         fTransitionGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionGain")
         fTransitionRgbGainUniform = GLES20.glGetUniformLocation(fusedProgram, "uTransitionRgbGain")
@@ -5605,18 +5613,18 @@ class CustomVideoPipeline(private val context: Context) {
                     sharedLocalLuma = (uColorRangeLimited == 1)
                         ? clamp((lyAvgRaw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0)
                         : lyAvgRaw;
-                    if (needAutoLocal) {
-                        workRgb = applyAdaptiveLocalShadowRecovery(workRgb, sharedLocalLuma);
-                    }
                 }
                 if (uEditEnabled > 0.5) {
                     workRgb = applyVideoEdit(workRgb, sharedLocalLuma);
                 }
+                if (needAutoLocal) {
+                    workRgb = applyAdaptiveLocalShadowRecovery(workRgb, sharedLocalLuma);
+                }
                 if (uPdrStrength > 0.004) {
                     float pdrScale = max(min(uFrameSize.x, uFrameSize.y) / 1080.0, 0.5);
                     vec2 pdrTexel = vec2(1.0) / max(uFrameSize, vec2(1.0));
-                    vec2 pdrFine = pdrTexel * (1.3 * pdrScale);
-                    vec2 pdrBroad = pdrTexel * (14.0 * pdrScale);
+                    vec2 pdrFine = pdrTexel * (2.0 * pdrScale);
+                    vec2 pdrBroad = pdrTexel * (24.0 * pdrScale);
                     vec2 pdrMin = vec2(0.001);
                     vec2 pdrMax = vec2(0.999);
                     float pf0 = texture2D(uYTex, clamp(sampleCoord + vec2(pdrFine.x, 0.0), pdrMin, pdrMax)).r;
@@ -6230,7 +6238,7 @@ class CustomVideoPipeline(private val context: Context) {
                         vec2 eStepB = uTexelSize * 12.0;
                         vec2 eMinB = vec2(0.001);
                         vec2 eMaxB = vec2(0.999);
-                        float ecL = dot(workRgb, lumaWB);
+                        float ecL = dot(pdrPreRgbB, lumaWB);
                         float e0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
                         float e1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
                         float e2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
@@ -6244,7 +6252,7 @@ class CustomVideoPipeline(private val context: Context) {
                     vec2 locMinB = vec2(0.001);
                     vec2 locMaxB = vec2(0.999);
                     vec3 lW = vec3(0.2126, 0.7152, 0.0722);
-                    float blC = dot(workRgb, lW);
+                    float blC = dot(pdrPreRgbB, lW);
                     float bl0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(locStepB.x, locStepB.y), locMinB, locMaxB)).rgb, lW);
                     float bl1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-locStepB.x, locStepB.y), locMinB, locMaxB)).rgb, lW);
                     float bl2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(locStepB.x, -locStepB.y), locMinB, locMaxB)).rgb, lW);
@@ -6256,8 +6264,8 @@ class CustomVideoPipeline(private val context: Context) {
                     float pdrWB = 1.0 / max(uTexelSize.x, 0.00001);
                     float pdrHB = 1.0 / max(uTexelSize.y, 0.00001);
                     float pdrScaleB = max(min(pdrWB, pdrHB) / 1080.0, 0.5);
-                    vec2 pdrFineB = uTexelSize * (1.3 * pdrScaleB);
-                    vec2 pdrBroadB = uTexelSize * (14.0 * pdrScaleB);
+                    vec2 pdrFineB = uTexelSize * (2.0 * pdrScaleB);
+                    vec2 pdrBroadB = uTexelSize * (24.0 * pdrScaleB);
                     vec2 pdrMinB = vec2(0.001);
                     vec2 pdrMaxB = vec2(0.999);
                     float pf0B = pdrLuma(texture2D(uTex, clamp(vTexCoord + vec2(pdrFineB.x, 0.0), pdrMinB, pdrMaxB)).rgb);

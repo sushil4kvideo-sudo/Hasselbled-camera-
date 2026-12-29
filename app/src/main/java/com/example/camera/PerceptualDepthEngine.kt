@@ -4,36 +4,39 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * Immutable GPU uniform parameters for the **Perceptual Differential Relief & Chromaticity
- * Constancy (PDR)** computational imaging layer.
+ * Immutable GPU uniform parameters for the **Perceptual Differential Relief & Linear Chromaticity
+ * Constancy (PDR v2)** computational imaging layer.
  *
- * PDR operates purely in edge-stopped spatial-frequency and luminance-preserving opponent color
- * space AFTER user video grading. It NEVER modifies, overrides, or secretly replaces any user
- * slider value (`contrast`, `saturation`, `sharpness`, `shadows`, `highlights`, `tonality`,
- * `shadowContrast`, `warmth`, or `noiseReduction`).
+ * PDR operates purely in edge-stopped spatial-frequency, scene-anchored luminance poise, and
+ * linear-light opponent chromaticity space AFTER user video grading. It NEVER modifies, overrides,
+ * or secretly replaces any user slider value (`contrast`, `saturation`, `sharpness`, `shadows`,
+ * `highlights`, `tonality`, `shadowContrast`, `warmth`, or `noiseReduction`).
  *
  * Default [NEUTRAL] gives an exact zero-cost passthrough in both Kotlin reference and GLSL ES 1.00.
  */
 data class PerceptualDepthParams(
     /** Master enable/strength envelope [0..1]. Zero-cost shader skip when <= 0.004. */
     val strength: Float = 0f,
-    /** Mesoscopic 3D sculptural relief gain (Cornsweet/Stevens midtone depth separation) [0..1]. */
+    /** Silky mesoscopic 3D shading relief gain [0..1]. */
     val reliefGain: Float = 0f,
-    /** ISO-aware micro-texture preservation gain (fine fabric/foliage/skin texture) [0..1]. */
+    /** ISO-aware micro-texture fidelity gain [0..1]. */
     val textureGain: Float = 0f,
-    /** Opponent chromaticity constancy restoration (Helmholtz-Kohlrausch + skin guard) [0..1]. */
+    /** Linear-light opponent chromaticity constancy + skin hue lock gain [0..1]. */
     val chromaConstancy: Float = 0f,
     /** Adaptive micro-texture noise coring floor (scaled automatically by ISO/exposure) [0.004..0.045]. */
     val noiseFloor: Float = 0.010f,
-    /** Velvet shadow character anchor (strictly monotonic C1 kernel in [0..0.36]) [0..1]. */
+    /** Scene-anchored shadow veil removal kernel gain (strictly monotonic C1 in [0..scenePivot]) [0..1]. */
     val shadowAnchor: Float = 0f,
-    /** Delicate highlight roll-off separation (strictly monotonic C1 kernel in [0.64..1]) [0..1]. */
+    /** Scene-anchored sunlit highlight poise kernel gain (strictly monotonic C1 in [scenePivot..1]) [0..1]. */
     val highlightChar: Float = 0f,
     /** Estimated midtone noise level [0..1] for suppressing shadow grain & micro-texture noise. */
-    val noiseGuard: Float = 0f
+    val noiseGuard: Float = 0f,
+    /** Scene-adaptive midtone poise pivot [0.42..0.58] derived from the 12-region scene median. */
+    val scenePivot: Float = 0.50f
 ) {
     val isActive: Boolean
         get() = strength > 0.004f && (
@@ -51,37 +54,38 @@ data class PerceptualDepthParams(
 
 /**
  * Pure computational imaging math + GLSL ES 1.00 shader library for **Perceptual Differential
- * Relief & Chromaticity Constancy (PDR)**.
+ * Relief & Linear Chromaticity Constancy (PDR v2)**.
  *
- * Key properties:
- * 1. **Zero-Cheat Orthogonality**: Global user contrast curve, endpoints, and slider values stay
- *    100% intact. Even at minimum contrast (`-1.0` / 0%), the engine restores perceived depth by
- *    reconstructing edge-stopped mesoscopic 3D shading relief, noise-gated micro-texture, and
- *    skin-protected opponent chromaticity constancy — NOT by secretly raising contrast or saturation.
- * 2. **Zero-Halo Edge Stopping**: Bilateral Gaussian range kernels on both the fine (`~2.4 px` at
- *    1080p) and broad (`~14 px` at 1080p) diamond surrounds plus an extreme-edge suppressor ensure
- *    bright/dark silhouettes never bleed into each other.
- * 3. **Resolution Invariance (1080p & 4K)**: Tap offsets scale by `max(frameHeight / 1080.0, 0.5)`
- *    so physical angular depth structure is identical across 1080p and 4K UHD.
- * 4. **Skin-Tone & Neutral-Gray Fidelity**: Opponent chromaticity restoration keeps neutral grays
- *    bit-exact neutral (`0.000` drift), honors intentional B&W desaturation, and guards human skin
- *    tones via a soft `(Cb, Cr)` ellipsoid while aligning hue toward the pre-edit direction.
- * 5. **Strictly Monotonic Shadow/Highlight Character**: Both the velvet shadow anchor and delicate
- *    highlight separation use C1 zero-endpoint-slope kernels keeping `f(0)=0`, `f(1)=1`, and
- *    `df/dL >= 0.61` everywhere (no crushed blacks, no blown highlights).
+ * Key upgrades over v1 (diagnosed directly from real on-device minimum-contrast captures):
+ * 1. **Scene-Anchored Luminance Poise (Replaces Blind `[0..0.36]` Shadow Kernel)**:
+ *    Outdoor concrete floors, walls, and foliage under minimum contrast sit in `[0.36..0.52]` where
+ *    v1's fixed `[0..0.36]` kernel gave literally `0.000` correction. V2 uses C1 zero-endpoint-slope
+ *    kernels split at the scene-adaptive pivot `[0.42..0.58]` — removing milky gray haze and keeping
+ *    whites crisp/airy while maintaining strictly positive tone slope (`df/dL_pre >= 0.501`) and
+ *    leaving user `contrast = -1.0` genuinely softer than `contrast = 0.0` (zero slider override).
+ * 2. **Silky Optical Multi-Scale Relief (Eliminates Crunchy Twigs & Doorframe Glow)**:
+ *    Widened bilateral radii (`2.0 px` / `24.0 px` @ 1080p, scaled cleanly for 4K) with >3x gentler
+ *    gains (`0.026` relief, `0.016` micro-texture) and tight edge-stopping eliminate all visible
+ *    halos along sharp silhouettes (doorframes, roofs, pipes) and avoid synthetic HDR crunch.
+ * 3. **True Linear-Light Constant-Purity Color Separation & Skin-Tone Hue Lock**:
+ *    Restores chromaticity in true linear Rec.709 light (instead of gamma sRGB, which drained sky
+ *    and foliage purity when shadows deepened), scales chroma proportionally to linear luminance
+ *    ratio, removes v1's `hdrDamp` outdoor choke, locks human skin hue drift under `~0.8°`, adds a
+ *    subtle `+6%` max mid-saturation separation strictly on non-skin/non-gray/non-neon tones, keeps
+ *    neutral grays bit-exact neutral (`0.000` drift), and strictly honors intentional B&W.
  *
- * The GLSL ES 1.00 shader functions mirror [applyToRgb] line-for-line so JVM benchmarks and
- * GPU rendering behave identically in both live preview and encoded MP4.
+ * The GLSL ES 1.00 shader functions mirror [applyToRgb] line-for-line so JVM verification and
+ * GPU rendering behave identically across live preview and encoded MP4 (1080p & 4K).
  */
 object PerceptualDepthEngine {
 
     /** Base sampling radii in pixels at 1080p reference height (scaled linearly for 4K / 720p). */
-    const val FINE_RADIUS_PX_1080P = 1.3f
-    const val BROAD_RADIUS_PX_1080P = 14.0f
+    const val FINE_RADIUS_PX_1080P = 2.0f
+    const val BROAD_RADIUS_PX_1080P = 24.0f
 
     /** Bilateral Gaussian range sigmas (in normalized [0..1] luminance units). */
     const val FINE_RANGE_SIGMA = 0.085f
-    const val BROAD_RANGE_SIGMA = 0.160f
+    const val BROAD_RANGE_SIGMA = 0.180f
 
     private const val LUMA_R = 0.2126f
     private const val LUMA_G = 0.7152f
@@ -90,19 +94,20 @@ object PerceptualDepthEngine {
     private const val NEG_INV_2_SIGMA_FINE_SQ = -1f / (2f * FINE_RANGE_SIGMA * FINE_RANGE_SIGMA)
     private const val NEG_INV_2_SIGMA_BROAD_SQ = -1f / (2f * BROAD_RANGE_SIGMA * BROAD_RANGE_SIGMA)
 
-    // Precomputed constants mirrored in GLSL
-    private const val MAX_RELIEF_DELTA = 0.088f
-    private const val MAX_TEXTURE_DELTA = 0.058f
-    private const val MAX_SHADOW_ANCHOR = 0.045f
-    private const val MAX_HIGHLIGHT_CHAR = 0.032f
+    // Silky optical constants mirrored verbatim in GLSL
+    private const val MAX_RELIEF_DELTA = 0.026f
+    private const val MAX_TEXTURE_DELTA = 0.016f
+    private const val MAX_SHADOW_POISE = 0.084f
+    private const val MAX_HIGHLIGHT_POISE = 0.070f
+    private const val MAX_MID_SAT_SEPARATION = 0.060f
 
     /**
      * Exact Kotlin mirror of the GLSL ES 1.00 `applyPerceptualDepth` shader stage.
      *
      * @param postR/G/B Graded RGB pixel AFTER `applyVideoEdit` and `applyAdaptiveLocalShadowRecovery`.
      * @param preR/G/B Raw pre-edit RGB pixel (sensor YUV converted to RGB, before flattening curves).
-     * @param fineNeighbors Four normalized [0..1] pre-edit luminance taps at fine diamond radius (~2.4px @ 1080p).
-     * @param broadNeighbors Four normalized [0..1] pre-edit luminance taps at broad diamond radius (~14px @ 1080p).
+     * @param fineLuma0..3 Four normalized [0..1] pre-edit luminance taps at fine radius (~2.0px @ 1080p).
+     * @param broadLuma0..3 Four normalized [0..1] pre-edit luminance taps at broad radius (~24.0px @ 1080p).
      * @param params Temporally smoothed [PerceptualDepthParams] from [PerceptualDepthController].
      * @param out Optional 3-element output buffer for zero-allocation batch processing/benchmarking.
      */
@@ -142,8 +147,9 @@ object PerceptualDepthEngine {
         val preL = luma(pR, pG, pB)
         val postL = luma(cR, cG, cB)
         val ng = params.noiseGuard.coerceIn(0f, 1f)
+        val pivot = params.scenePivot.coerceIn(0.42f, 0.58f)
 
-        // Stage 1: Dual-scale bilateral edge-stopped luminance decomposition (zero-halo)
+        // Stage 1: Silky dual-scale bilateral edge-stopped luminance decomposition (zero-halo)
         val df0 = fineLuma0 - preL
         val df1 = fineLuma1 - preL
         val df2 = fineLuma2 - preL
@@ -152,8 +158,8 @@ object PerceptualDepthEngine {
         val wf1 = exp(df1 * df1 * NEG_INV_2_SIGMA_FINE_SQ)
         val wf2 = exp(df2 * df2 * NEG_INV_2_SIGMA_FINE_SQ)
         val wf3 = exp(df3 * df3 * NEG_INV_2_SIGMA_FINE_SQ)
-        val wfSum = 1f + wf0 + wf1 + wf2 + wf3
-        val fineAvg = (preL + fineLuma0 * wf0 + fineLuma1 * wf1 + fineLuma2 * wf2 + fineLuma3 * wf3) / wfSum
+        val fineAvg = (preL + fineLuma0 * wf0 + fineLuma1 * wf1 + fineLuma2 * wf2 + fineLuma3 * wf3) /
+            (1f + wf0 + wf1 + wf2 + wf3)
 
         val db0 = broadLuma0 - preL
         val db1 = broadLuma1 - preL
@@ -163,154 +169,133 @@ object PerceptualDepthEngine {
         val wb1 = exp(db1 * db1 * NEG_INV_2_SIGMA_BROAD_SQ)
         val wb2 = exp(db2 * db2 * NEG_INV_2_SIGMA_BROAD_SQ)
         val wb3 = exp(db3 * db3 * NEG_INV_2_SIGMA_BROAD_SQ)
-        val wbSum = 1f + wb0 + wb1 + wb2 + wb3
-        val broadAvg = (preL + broadLuma0 * wb0 + broadLuma1 * wb1 + broadLuma2 * wb2 + broadLuma3 * wb3) / wbSum
+        val broadAvg = (preL + broadLuma0 * wb0 + broadLuma1 * wb1 + broadLuma2 * wb2 + broadLuma3 * wb3) /
+            (1f + wb0 + wb1 + wb2 + wb3)
 
-        // Extreme-edge anti-halo guard: attenuate relief near razor-sharp step discontinuities.
+        // Strict anti-halo guard near sharp high-contrast silhouettes (doorframes, roofs, foliage sky edges)
         val maxFineDiff = max(max(abs(df0), abs(df1)), max(abs(df2), abs(df3)))
         val maxBroadDiff = max(max(abs(db0), abs(db1)), max(abs(db2), abs(db3)))
         val edgeGuardFine = 1f - smoothstep(0.18f, 0.42f, maxFineDiff)
-        val edgeGuardBroad = 1f - smoothstep(0.28f, 0.60f, maxBroadDiff)
+        val edgeGuardBroad = 1f - smoothstep(0.26f, 0.56f, maxBroadDiff)
 
-        // Decompose into mesoscopic 3D relief & high-frequency surface micro-texture.
         val mesoRelief = fineAvg - broadAvg
         val microTexture = preL - fineAvg
 
-        // Stage 2: Cornsweet/Stevens perceptual relief + ISO-aware noise-cored micro-texture.
-        // Midtone-centered envelope keeps relief richest on faces/architecture/foliage and
-        // smoothly tapered toward black and white endpoints (no clipping, no artificial HDR).
-        val midtoneEnv = 0.28f + 0.72f * (4f * postL * (1f - postL)).coerceIn(0f, 1f)
+        // Stage 2: Gentle optical 3D shading relief + ISO-aware noise-cored micro-texture
+        val midtoneEnv = 0.25f + 0.75f * (4f * postL * (1f - postL)).coerceIn(0f, 1f)
         val shadowQuiet = smoothstep(0.03f, 0.16f, postL)
-        val noiseQuiet = 1f - ng * 0.55f
+        val noiseQuiet = 1f - ng * 0.58f
 
-        val reliefNorm = tanhApprox(mesoRelief / 0.085f)
-        val reliefDelta = reliefNorm * (MAX_RELIEF_DELTA * params.reliefGain.coerceIn(0f, 1f)) *
+        val reliefDelta = tanhApprox(mesoRelief / 0.110f) *
+            (MAX_RELIEF_DELTA * params.reliefGain.coerceIn(0f, 1f)) *
             midtoneEnv * edgeGuardBroad * str
 
         val coredMicro = softCore(microTexture, params.noiseFloor.coerceIn(0.004f, 0.045f))
-        val microNorm = tanhApprox(coredMicro / 0.038f)
-        val microDelta = microNorm * (MAX_TEXTURE_DELTA * params.textureGain.coerceIn(0f, 1f)) *
+        val microDelta = tanhApprox(coredMicro / 0.055f) *
+            (MAX_TEXTURE_DELTA * params.textureGain.coerceIn(0f, 1f)) *
             midtoneEnv * shadowQuiet * noiseQuiet * edgeGuardFine * str
 
-        // Stage 3: Strictly monotonic C1 velvet shadow anchor & delicate highlight character.
-        val shadowT = (postL / 0.36f).coerceIn(0f, 1f)
+        // Stage 3: Scene-anchored strictly monotonic C1 luminance poise (no global curve override)
+        val shadowT = (postL / pivot).coerceIn(0f, 1f)
         val shadowKernel = 16f * shadowT * shadowT * (1f - shadowT) * (1f - shadowT)
-        val shadowDelta = -MAX_SHADOW_ANCHOR * params.shadowAnchor.coerceIn(0f, 1f) *
-            shadowKernel * (1f - ng * 0.80f) * str
+        val shadowDelta = -MAX_SHADOW_POISE * params.shadowAnchor.coerceIn(0f, 1f) *
+            shadowKernel * (1f - ng * 0.88f) * str
 
-        val hiU = ((postL - 0.64f) / 0.36f).coerceIn(0f, 1f)
+        val hiDenom = max(1f - pivot, 0.01f)
+        val hiU = ((postL - pivot) / hiDenom).coerceIn(0f, 1f)
         val hiKernel = 16f * hiU * hiU * (1f - hiU) * (1f - hiU)
-        val hiDelta = MAX_HIGHLIGHT_CHAR * params.highlightChar.coerceIn(0f, 1f) * hiKernel * str
+        val hiDelta = MAX_HIGHLIGHT_POISE * params.highlightChar.coerceIn(0f, 1f) * hiKernel * str
 
-        val totalDelta = reliefDelta + microDelta + shadowDelta + hiDelta
-        val targetL = (postL + totalDelta).coerceIn(0f, 1f)
+        val targetL = (postL + reliefDelta + microDelta + shadowDelta + hiDelta).coerceIn(0f, 1f)
 
-        // Apply luminance adjustment preserving post-edit chromaticity relationships.
-        val lumaScale = if (postL > 0.0005f) targetL / postL else 1f
-        var outR: Float
-        var outG: Float
-        var outB: Float
-        if (postL > 0.0005f) {
-            outR = cR * lumaScale
-            outG = cG * lumaScale
-            outB = cB * lumaScale
-        } else {
-            outR = targetL
-            outG = targetL
-            outB = targetL
-        }
-
-        // Stage 4: Helmholtz-Kohlrausch Opponent Chromaticity Constancy with Skin-Tone Guard.
-        // Restores subtle natural color richness lost during RGB midtone compression while:
-        //  - Keeping neutral grays strictly neutral (0.000 drift)
-        //  - Honoring intentional B&W / heavy desaturation (smooth fade below postChrMag = 0.045)
-        //  - Preserving human skin hue angle via a soft (Cb, Cr) ellipsoid
+        // Stage 4: Linear-light constant-purity color separation & skin-tone hue lock
         val ccGain = params.chromaConstancy.coerceIn(0f, 1f) * str
-        if (ccGain > 0.004f) {
-            val preChR = pR - preL
-            val preChG = pG - preL
-            val preChB = pB - preL
-            val preChMag = sqrt(preChR * preChR + preChG * preChG + preChB * preChB)
-
-            val postChR = cR - postL
-            val postChG = cG - postL
-            val postChB = cB - postL
-            val postChMag = sqrt(postChR * postChR + postChG * postChG + postChB * postChB)
-
-            // Gate off on neutral grays & intentional monochrome/B&W grades (even when the
-            // upstream saturation=-1.0 slider leaves ~15% residual chroma).
-            val bwGate = smoothstep(0.012f, 0.050f, postChMag)
-            val preColorGate = smoothstep(0.014f, 0.058f, preChMag)
-            val ratioGate = if (preChMag > 0.001f) {
-                smoothstep(0.22f, 0.38f, postChMag / preChMag)
-            } else {
-                0f
-            }
-            val gate = bwGate * preColorGate * ratioGate
-
-            if (gate > 0.001f && postChMag > 0.0005f && preChMag > 0.0005f) {
-                // Soft human skin-tone ellipsoid in normalized (Cb, Cr) space.
-                val skinCb = preChB * 0.564f
-                val skinCr = preChR * 0.713f
-                val dCb = (skinCb + 0.075f) / 0.095f
-                val dCr = (skinCr - 0.115f) / 0.115f
-                val skinDistSq = dCb * dCb + dCr * dCr
-                val skinWeight = exp(-skinDistSq * 0.75f).coerceIn(0f, 1f)
-
-                // Measure how much chroma was compressed relative to the pre-edit sensor color.
-                val compressionLoss = (1f - (postChMag / preChMag)).coerceIn(0f, 0.65f)
-                // Gentle richness restoration (skin slightly more restrained than foliage/sky),
-                // strictly bounded so restored chroma never exceeds original sensor chroma.
-                val richnessMix = (0.86f - 0.14f * skinWeight) * ccGain * gate
-                val maxNaturalRatio = (preChMag / postChMag).coerceAtLeast(1f)
-                val boostRatio = min(1f + compressionLoss * richnessMix * 1.45f, maxNaturalRatio)
-
-                // Align normalized chroma direction back toward pre-edit hue direction
-                // (strongest on skin tones so per-channel RGB curve hue skew is eliminated).
-                val curChR = outR - targetL
-                val curChG = outG - targetL
-                val curChB = outB - targetL
-                val curChMag = sqrt(curChR * curChR + curChG * curChG + curChB * curChB)
-
-                if (curChMag > 0.0005f) {
-                    val preDirR = preChR / preChMag
-                    val preDirG = preChG / preChMag
-                    val preDirB = preChB / preChMag
-                    val curDirR = curChR / curChMag
-                    val curDirG = curChG / curChMag
-                    val curDirB = curChB / curChMag
-
-                    val hueStrength = (0.60f + 0.37f * skinWeight)
-                    val hueAlign = (
-                        hueStrength * smoothstep(0.04f, 0.22f, compressionLoss) *
-                            (0.35f + 0.65f * ccGain) * gate
-                        ).coerceIn(0f, 0.97f)
-                    val mixDirR = curDirR + (preDirR - curDirR) * hueAlign
-                    val mixDirG = curDirG + (preDirG - curDirG) * hueAlign
-                    val mixDirB = curDirB + (preDirB - curDirB) * hueAlign
-                    val mixDirLen = sqrt(mixDirR * mixDirR + mixDirG * mixDirG + mixDirB * mixDirB).coerceAtLeast(0.0001f)
-
-                    val targetChMag = min(curChMag * boostRatio, preChMag)
-                    // Gamut-safe scaling so restoring chroma never clips a channel past [0, 1].
-                    val uDirR = mixDirR / mixDirLen
-                    val uDirG = mixDirG / mixDirLen
-                    val uDirB = mixDirB / mixDirLen
-                    var safeMag = targetChMag
-                    safeMag = clampMagForChannel(safeMag, targetL, uDirR)
-                    safeMag = clampMagForChannel(safeMag, targetL, uDirG)
-                    safeMag = clampMagForChannel(safeMag, targetL, uDirB)
-
-                    outR = targetL + uDirR * safeMag
-                    outG = targetL + uDirG * safeMag
-                    outB = targetL + uDirB * safeMag
-                }
-            }
+        if (ccGain <= 0.004f) {
+            val lumaScale = if (postL > 0.0005f) targetL / postL else 1f
+            out[0] = (if (postL > 0.0005f) cR * lumaScale else targetL).coerceIn(0f, 1f)
+            out[1] = (if (postL > 0.0005f) cG * lumaScale else targetL).coerceIn(0f, 1f)
+            out[2] = (if (postL > 0.0005f) cB * lumaScale else targetL).coerceIn(0f, 1f)
+            return out
         }
 
-        // Preserve exact gamut bounds [0..1] without hard hue distortion.
-        out[0] = outR.coerceIn(0f, 1f)
-        out[1] = outG.coerceIn(0f, 1f)
-        out[2] = outB.coerceIn(0f, 1f)
+        val lpR = rec709ToLinear(pR)
+        val lpG = rec709ToLinear(pG)
+        val lpB = rec709ToLinear(pB)
+        val lcR = rec709ToLinear(cR)
+        val lcG = rec709ToLinear(cG)
+        val lcB = rec709ToLinear(cB)
+
+        val linPreL = luma(lpR, lpG, lpB)
+        val linPostL = luma(lcR, lcG, lcB)
+        val linTargL = rec709ToLinear(targetL)
+
+        val pChR = lpR - linPreL
+        val pChG = lpG - linPreL
+        val pChB = lpB - linPreL
+        val pMag = sqrt(pChR * pChR + pChG * pChG + pChB * pChB)
+
+        val cChR = lcR - linPostL
+        val cChG = lcG - linPostL
+        val cChB = lcB - linPostL
+        val cMag = sqrt(cChR * cChR + cChG * cChG + cChB * cChB)
+
+        // Exact neutral-gray protection & intentional B&W ratio gate (allows subtle olive/stone hues)
+        val ratioGate = if (pMag > 0.0005f) smoothstep(0.20f, 0.36f, cMag / pMag) else 0f
+        val gate = smoothstep(0.002f, 0.010f, pMag) * smoothstep(0.001f, 0.008f, cMag) * ratioGate
+
+        if (gate <= 0.001f || cMag <= 0.0005f || pMag <= 0.0005f) {
+            val lumaScale = if (postL > 0.0005f) targetL / postL else 1f
+            out[0] = (if (postL > 0.0005f) cR * lumaScale else targetL).coerceIn(0f, 1f)
+            out[1] = (if (postL > 0.0005f) cG * lumaScale else targetL).coerceIn(0f, 1f)
+            out[2] = (if (postL > 0.0005f) cB * lumaScale else targetL).coerceIn(0f, 1f)
+            return out
+        }
+
+        // Soft human skin-tone ellipsoid in Rec.709 (Cb, Cr) chroma space (scale-invariant)
+        val dCb = ((pB - preL) * 0.564f + 0.075f) / 0.095f
+        val dCr = ((pR - preL) * 0.713f - 0.115f) / 0.115f
+        val skinW = exp(-(dCb * dCb + dCr * dCr) * 0.75f).coerceIn(0f, 1f)
+
+        // Align linear hue direction back toward pre-edit sensor direction (skin locked tightly under ~0.8°)
+        val hueMix = ((0.78f + 0.21f * skinW) * smoothstep(0.04f, 0.45f, ccGain) * gate).coerceIn(0f, 0.99f)
+        val pDR = pChR / pMag
+        val pDG = pChG / pMag
+        val pDB = pChB / pMag
+        val cDR = cChR / cMag
+        val cDG = cChG / cMag
+        val cDB = cChB / cMag
+        val mDR = cDR + (pDR - cDR) * hueMix
+        val mDG = cDG + (pDG - cDG) * hueMix
+        val mDB = cDB + (pDB - cDB) * hueMix
+        val mLen = sqrt(mDR * mDR + mDG * mDG + mDB * mDB).coerceAtLeast(0.0001f)
+        val uDR = mDR / mLen
+        val uDG = mDG / mLen
+        val uDB = mDB / mLen
+
+        // Constant-purity scaling in linear light so shadow poise deepens color naturally
+        val scaleRatio = (linTargL / max(linPreL, 0.015f)).coerceIn(0.35f, 1.35f)
+        val natMag = pMag * scaleRatio
+        val restoreMix = (0.95f - 0.07f * skinW) * ccGain * gate
+
+        // Subtle flagship mid-saturation shade separation (+6% max; 0% on gray, skin, or neon colors)
+        val gpR = pR - preL
+        val gpG = pG - preL
+        val gpB = pB - preL
+        val preGammaMag = sqrt(gpR * gpR + gpG * gpG + gpB * gpB)
+        val midSat = smoothstep(0.03f, 0.12f, preGammaMag) *
+            (1f - smoothstep(0.28f, 0.45f, preGammaMag)) *
+            (1f - skinW)
+        val sepBoost = 1f + MAX_MID_SAT_SEPARATION * midSat * ccGain * gate
+
+        val targetMag = (cMag + (natMag - cMag) * restoreMix) * sepBoost
+        var safeMag = targetMag
+        safeMag = clampMagForChannel(safeMag, linTargL, uDR)
+        safeMag = clampMagForChannel(safeMag, linTargL, uDG)
+        safeMag = clampMagForChannel(safeMag, linTargL, uDB)
+
+        out[0] = linearToRec709(linTargL + uDR * safeMag)
+        out[1] = linearToRec709(linTargL + uDG * safeMag)
+        out[2] = linearToRec709(linTargL + uDB * safeMag)
         return out
     }
 
@@ -319,7 +304,8 @@ object PerceptualDepthEngine {
      * (single-pass preview & recording) and `BLIT_FRAGMENT_SHADER` (portrait/beauty two-pass
      * preview & recording) so the recorded MP4 matches the live preview identically.
      *
-     * Uses only GLSL ES 1.00 primitives (no `tanh()`, no loops, no dynamic indexing).
+     * Depends on `csRec709ToLinear` and `csLinearToRec709` from `ColorScience.GLSL_COLOR_SCIENCE_FUNCTIONS`
+     * (already injected before this block in both shaders). Uses only GLSL ES 1.00 primitives.
      */
     const val GLSL_PERCEPTUAL_DEPTH_FUNCTIONS = """
             uniform float uPdrStrength;
@@ -330,6 +316,7 @@ object PerceptualDepthEngine {
             uniform float uPdrShadowAnchor;
             uniform float uPdrHighlightChar;
             uniform float uPdrNoiseGuard;
+            uniform float uPdrScenePivot;
 
             float pdrLuma(vec3 c) {
                 return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -372,10 +359,11 @@ object PerceptualDepthEngine {
                 float preL = pdrLuma(p);
                 float postL = pdrLuma(c);
                 float ng = clamp(uPdrNoiseGuard, 0.0, 1.0);
+                float pivot = clamp(uPdrScenePivot, 0.42, 0.58);
 
-                // Stage 1: Dual-scale bilateral edge-stopped luminance decomposition (zero-halo)
+                // Stage 1: Silky dual-scale bilateral edge-stopped luminance decomposition (zero-halo)
                 const float negInvFine = -69.20415;   // -1 / (2 * 0.085^2)
-                const float negInvBroad = -19.53125;  // -1 / (2 * 0.160^2)
+                const float negInvBroad = -15.43210;  // -1 / (2 * 0.180^2)
 
                 float df0 = fine0 - preL;
                 float df1 = fine1 - preL;
@@ -402,76 +390,95 @@ object PerceptualDepthEngine {
                 float maxFineDiff = max(max(abs(df0), abs(df1)), max(abs(df2), abs(df3)));
                 float maxBroadDiff = max(max(abs(db0), abs(db1)), max(abs(db2), abs(db3)));
                 float edgeGuardFine = 1.0 - smoothstep(0.18, 0.42, maxFineDiff);
-                float edgeGuardBroad = 1.0 - smoothstep(0.28, 0.60, maxBroadDiff);
+                float edgeGuardBroad = 1.0 - smoothstep(0.26, 0.56, maxBroadDiff);
 
                 float mesoRelief = fineAvg - broadAvg;
                 float microTexture = preL - fineAvg;
 
-                // Stage 2: Cornsweet/Stevens perceptual relief + ISO-aware noise-cored micro-texture
-                float midtoneEnv = 0.28 + 0.72 * clamp(4.0 * postL * (1.0 - postL), 0.0, 1.0);
+                // Stage 2: Gentle optical 3D shading relief + ISO-aware noise-cored micro-texture
+                float midtoneEnv = 0.25 + 0.75 * clamp(4.0 * postL * (1.0 - postL), 0.0, 1.0);
                 float shadowQuiet = smoothstep(0.03, 0.16, postL);
-                float noiseQuiet = 1.0 - ng * 0.55;
+                float noiseQuiet = 1.0 - ng * 0.58;
 
-                float reliefDelta = pdrTanhApprox(mesoRelief / 0.085) *
-                    (0.088 * clamp(uPdrReliefGain, 0.0, 1.0)) * midtoneEnv * edgeGuardBroad * str;
+                float reliefDelta = pdrTanhApprox(mesoRelief / 0.110) *
+                    (0.026 * clamp(uPdrReliefGain, 0.0, 1.0)) * midtoneEnv * edgeGuardBroad * str;
 
                 float coredMicro = pdrSoftCore(microTexture, clamp(uPdrNoiseFloor, 0.004, 0.045));
-                float microDelta = pdrTanhApprox(coredMicro / 0.038) *
-                    (0.058 * clamp(uPdrTextureGain, 0.0, 1.0)) * midtoneEnv * shadowQuiet * noiseQuiet * edgeGuardFine * str;
+                float microDelta = pdrTanhApprox(coredMicro / 0.055) *
+                    (0.016 * clamp(uPdrTextureGain, 0.0, 1.0)) * midtoneEnv * shadowQuiet * noiseQuiet * edgeGuardFine * str;
 
-                // Stage 3: Strictly monotonic C1 velvet shadow anchor & delicate highlight character
-                float shT = clamp(postL / 0.36, 0.0, 1.0);
+                // Stage 3: Scene-anchored strictly monotonic C1 luminance poise
+                float shT = clamp(postL / pivot, 0.0, 1.0);
                 float shK = 16.0 * shT * shT * (1.0 - shT) * (1.0 - shT);
-                float shadowDelta = -0.045 * clamp(uPdrShadowAnchor, 0.0, 1.0) * shK * (1.0 - ng * 0.80) * str;
+                float shadowDelta = -0.084 * clamp(uPdrShadowAnchor, 0.0, 1.0) * shK * (1.0 - ng * 0.88) * str;
 
-                float hiU = clamp((postL - 0.64) / 0.36, 0.0, 1.0);
+                float hiU = clamp((postL - pivot) / max(1.0 - pivot, 0.01), 0.0, 1.0);
                 float hiK = 16.0 * hiU * hiU * (1.0 - hiU) * (1.0 - hiU);
-                float hiDelta = 0.032 * clamp(uPdrHighlightChar, 0.0, 1.0) * hiK * str;
+                float hiDelta = 0.070 * clamp(uPdrHighlightChar, 0.0, 1.0) * hiK * str;
 
                 float targetL = clamp(postL + reliefDelta + microDelta + shadowDelta + hiDelta, 0.0, 1.0);
-                vec3 outRgb = (postL > 0.0005) ? (c * (targetL / postL)) : vec3(targetL);
 
-                // Stage 4: Helmholtz-Kohlrausch opponent chromaticity constancy + skin-tone guard
+                // Stage 4: Linear-light constant-purity color separation + skin-tone hue lock
                 float ccGain = clamp(uPdrChromaConstancy, 0.0, 1.0) * str;
-                if (ccGain > 0.004) {
-                    vec3 preCh = p - vec3(preL);
-                    vec3 postCh = c - vec3(postL);
-                    float preChMag = length(preCh);
-                    float postChMag = length(postCh);
-                    float ratioGate = (preChMag > 0.001) ? smoothstep(0.22, 0.38, postChMag / preChMag) : 0.0;
-                    float gate = smoothstep(0.012, 0.050, postChMag) * smoothstep(0.014, 0.058, preChMag) * ratioGate;
-                    if (gate > 0.001 && postChMag > 0.0005 && preChMag > 0.0005) {
-                        float dCb = (preCh.b * 0.564 + 0.075) / 0.095;
-                        float dCr = (preCh.r * 0.713 - 0.115) / 0.115;
-                        float skinW = clamp(exp(-(dCb * dCb + dCr * dCr) * 0.75), 0.0, 1.0);
-
-                        float compLoss = clamp(1.0 - (postChMag / preChMag), 0.0, 0.65);
-                        float richnessMix = (0.86 - 0.14 * skinW) * ccGain * gate;
-                        float maxNatRatio = max(preChMag / postChMag, 1.0);
-                        float boostRatio = min(1.0 + compLoss * richnessMix * 1.45, maxNatRatio);
-
-                        vec3 curCh = outRgb - vec3(targetL);
-                        float curChMag = length(curCh);
-                        if (curChMag > 0.0005) {
-                            vec3 preDir = preCh / preChMag;
-                            vec3 curDir = curCh / curChMag;
-                            float hueStrength = 0.60 + 0.37 * skinW;
-                            float hueAlign = clamp(hueStrength * smoothstep(0.04, 0.22, compLoss) * (0.35 + 0.65 * ccGain) * gate, 0.0, 0.97);
-                            vec3 mixDir = normalize(mix(curDir, preDir, hueAlign));
-                            float safeMag = min(curChMag * boostRatio, preChMag);
-                            safeMag = pdrClampChromaMag(safeMag, targetL, mixDir.r);
-                            safeMag = pdrClampChromaMag(safeMag, targetL, mixDir.g);
-                            safeMag = pdrClampChromaMag(safeMag, targetL, mixDir.b);
-                            outRgb = vec3(targetL) + mixDir * safeMag;
-                        }
-                    }
+                if (ccGain <= 0.004) {
+                    return clamp((postL > 0.0005) ? (c * (targetL / postL)) : vec3(targetL), 0.0, 1.0);
                 }
-                return clamp(outRgb, 0.0, 1.0);
+
+                vec3 lp = csRec709ToLinear(p);
+                vec3 lc = csRec709ToLinear(c);
+                float linPreL = pdrLuma(lp);
+                float linPostL = pdrLuma(lc);
+                float linTargL = csRec709ToLinear(vec3(targetL)).r;
+
+                vec3 pCh = lp - vec3(linPreL);
+                vec3 cCh = lc - vec3(linPostL);
+                float pMag = length(pCh);
+                float cMag = length(cCh);
+
+                float ratioGate = (pMag > 0.0005) ? smoothstep(0.20, 0.36, cMag / pMag) : 0.0;
+                float gate = smoothstep(0.002, 0.010, pMag) * smoothstep(0.001, 0.008, cMag) * ratioGate;
+                if (gate <= 0.001 || cMag <= 0.0005 || pMag <= 0.0005) {
+                    return clamp((postL > 0.0005) ? (c * (targetL / postL)) : vec3(targetL), 0.0, 1.0);
+                }
+
+                float dCb = ((p.b - preL) * 0.564 + 0.075) / 0.095;
+                float dCr = ((p.r - preL) * 0.713 - 0.115) / 0.115;
+                float skinW = clamp(exp(-(dCb * dCb + dCr * dCr) * 0.75), 0.0, 1.0);
+
+                float hueMix = clamp((0.78 + 0.21 * skinW) * smoothstep(0.04, 0.45, ccGain) * gate, 0.0, 0.99);
+                vec3 uDir = normalize(mix(cCh / cMag, pCh / pMag, hueMix));
+
+                float scaleRatio = clamp(linTargL / max(linPreL, 0.015), 0.35, 1.35);
+                float natMag = pMag * scaleRatio;
+                float restoreMix = (0.95 - 0.07 * skinW) * ccGain * gate;
+
+                float preGammaMag = length(p - vec3(preL));
+                float midSat = smoothstep(0.03, 0.12, preGammaMag) *
+                    (1.0 - smoothstep(0.28, 0.45, preGammaMag)) * (1.0 - skinW);
+                float sepBoost = 1.0 + 0.060 * midSat * ccGain * gate;
+
+                float safeMag = mix(cMag, natMag, restoreMix) * sepBoost;
+                safeMag = pdrClampChromaMag(safeMag, linTargL, uDir.r);
+                safeMag = pdrClampChromaMag(safeMag, linTargL, uDir.g);
+                safeMag = pdrClampChromaMag(safeMag, linTargL, uDir.b);
+
+                return csLinearToRec709(vec3(linTargL) + uDir * safeMag);
             }
     """
 
     private fun luma(r: Float, g: Float, b: Float): Float =
         LUMA_R * r + LUMA_G * g + LUMA_B * b
+
+    private fun rec709ToLinear(c: Float): Float {
+        val x = c.coerceIn(0f, 1f)
+        return if (x < 0.081f) x / 4.5f else ((x + 0.099f) / 1.099f).pow(1f / 0.45f)
+    }
+
+    private fun linearToRec709(c: Float): Float {
+        val x = max(c, 0f)
+        val out = if (x < 0.018f) x * 4.5f else 1.099f * x.pow(0.45f) - 0.099f
+        return out.coerceIn(0f, 1f)
+    }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
         val denom = edge1 - edge0
@@ -507,11 +514,11 @@ object PerceptualDepthEngine {
  *
  * Adapts smoothly to:
  * - Measured real-world scene flatness (dynamic range `p90 - p10`, midtone spread `p75 - p25`)
- *   so overcast, hazy, and low-DR scenes retain natural sculptural depth.
- * - Measured tonal midtone-Jacobian compression ratio (black-box input-vs-output dispersion
- *   across the 48-cell scene grid) so when any upstream grading curve flattens tonal separation
- *   (including minimum contrast `-1.0`), PDR smoothly preserves perceived dimensionality without
- *   altering the user's selected setting.
+ *   and scene median pivot (`p50Luma`) so overcast, hazy, and outdoor sunlit scenes retain
+ *   natural dimensionality without fighting bright sky/shadow lighting.
+ * - Measured tonal midtone-Jacobian compression ratio (read-only evaluation of the active curve)
+ *   so when upstream grading flattens tonal separation (including minimum contrast `-1.0`), PDR
+ *   smoothly restores perceptual depth and linear color purity without altering any user setting.
  * - Camera2 ISO / exposure / AE state so micro-texture coring automatically suppresses sensor
  *   noise in dim indoor/night shots.
  * - Asymmetric EMA damping + deadband + rate limiting to eliminate temporal flickering or pumping.
@@ -535,6 +542,7 @@ class PerceptualDepthController(
     private var smoothedShadowAnchor = 0f
     private var smoothedHighlightChar = 0f
     private var smoothedNoiseGuard = 0f
+    private var smoothedScenePivot = 0.50f
     private var initialized = false
 
     fun reset() {
@@ -546,6 +554,7 @@ class PerceptualDepthController(
         smoothedShadowAnchor = 0f
         smoothedHighlightChar = 0f
         smoothedNoiseGuard = 0f
+        smoothedScenePivot = 0.50f
         initialized = false
         lastUpdateMs = -1L
         currentParams = PerceptualDepthParams.NEUTRAL
@@ -560,15 +569,6 @@ class PerceptualDepthController(
     fun shouldSample(nowMs: Long): Boolean =
         lastUpdateMs < 0L || (nowMs - lastUpdateMs) >= minUpdateIntervalMs
 
-    /**
-     * Computes temporally damped [PerceptualDepthParams] from the existing 12-region scene grid.
-     *
-     * @param grid Already-extracted [SpatialSceneGrid] (zero extra YUV plane scan).
-     * @param nowMs Monotonic timestamp in milliseconds.
-     * @param postGradeMidtoneRatio Read-only ratio of post-grade vs pre-grade tonal midtone spread
-     *  in `(0..1.5]`, computed by passing the 48-cell luminance grid through the active tone curve
-     *  (never modifies any user setting). `1.0f` = uncompressed; `0.5f` = 50% midtone collapse.
-     */
     fun update(
         grid: SpatialSceneGrid,
         nowMs: Long,
@@ -597,9 +597,9 @@ class PerceptualDepthController(
             smoothedShadowAnchor = target.shadowAnchor
             smoothedHighlightChar = target.highlightChar
             smoothedNoiseGuard = target.noiseGuard
+            smoothedScenePivot = target.scenePivot
             initialized = true
         } else {
-            // Slower temporal damping during AE hunting or sudden luminance transitions to stop pumping.
             val aeSearching = lastAeState == AdaptiveShadowToneController.AE_STATE_SEARCHING
             val riseRate = if (aeSearching) 0.14f else 0.24f
             val fallRate = if (aeSearching) 0.12f else 0.20f
@@ -613,6 +613,7 @@ class PerceptualDepthController(
             smoothedShadowAnchor = dampWithDeadband(smoothedShadowAnchor, target.shadowAnchor, riseRate, fallRate, dtScale, 0.008f, 0.08f)
             smoothedHighlightChar = dampWithDeadband(smoothedHighlightChar, target.highlightChar, riseRate, fallRate, dtScale, 0.008f, 0.08f)
             smoothedNoiseGuard = dampWithDeadband(smoothedNoiseGuard, target.noiseGuard, 0.26f, 0.18f, dtScale, 0.01f, 0.09f)
+            smoothedScenePivot = dampWithDeadband(smoothedScenePivot, target.scenePivot, 0.18f, 0.18f, dtScale, 0.004f, 0.025f)
         }
 
         val out = PerceptualDepthParams(
@@ -623,7 +624,8 @@ class PerceptualDepthController(
             noiseFloor = smoothedNoiseFloor.coerceIn(0.004f, 0.045f),
             shadowAnchor = smoothedShadowAnchor.coerceIn(0f, 1f),
             highlightChar = smoothedHighlightChar.coerceIn(0f, 1f),
-            noiseGuard = smoothedNoiseGuard.coerceIn(0f, 1f)
+            noiseGuard = smoothedNoiseGuard.coerceIn(0f, 1f),
+            scenePivot = smoothedScenePivot.coerceIn(0.42f, 0.58f)
         )
         currentParams = out
         return out
@@ -633,9 +635,9 @@ class PerceptualDepthController(
         /**
          * Stateless target parameter computation (deterministic for unit tests & benchmarking).
          *
-         * Combines two orthogonal flatness signals:
-         * 1. **Scene flatness**: real-world overcast / misty / low-DR footage (`p90 - p10`, `p75 - p25`).
-         * 2. **Tonal compression**: read-only midtone dispersion loss (`1 - postGradeMidtoneRatio`).
+         * Keeps normal balanced scenes at `contrast = 0.0` virtually transparent, gently rescues
+         * flat/overcast scenes, and activates full perceptual poise + linear color constancy when
+         * upstream grading flattens tonal separation (including minimum contrast `-1.0`).
          */
         fun computeTargetParams(
             grid: SpatialSceneGrid,
@@ -646,70 +648,63 @@ class PerceptualDepthController(
             val dr = (grid.p90Luma - grid.p10Luma).coerceIn(0f, 1f)
             val midSpread = (grid.p75Luma - grid.p25Luma).coerceIn(0f, 1f)
 
-            // Scene natural flatness: strong for foggy/overcast/LOG-like scenes, mild for normal scenes.
             val sceneDrFlatness = 1f - smoothstep(0.28f, 0.68f, dr)
             val sceneMidFlatness = 1f - smoothstep(0.14f, 0.42f, midSpread)
             val sceneFlatness = (sceneDrFlatness * 0.55f + sceneMidFlatness * 0.45f).coerceIn(0f, 1f)
 
-            // Measured midtone Jacobian compression from upstream grading (e.g., contrast = -1.0 -> ratio ~0.52).
+            // Measured midtone Jacobian compression from upstream grading (contrast = -1.0 -> ratio ~0.556 -> comp ~0.89).
             val ratio = if (postGradeMidtoneRatio.isFinite()) postGradeMidtoneRatio.coerceIn(0.25f, 1.50f) else 1f
-            val compression = (1f - ratio).coerceIn(0f, 0.65f) / 0.50f
-            val clampedCompression = compression.coerceIn(0f, 1f)
+            val clampedCompression = ((1f - ratio).coerceIn(0f, 0.65f) / 0.50f).coerceIn(0f, 1f)
 
             // Noise risk from Camera2 ISO + shutter speed + dark ratio.
             val isoNorm = smoothstep(250f, 2400f, iso.toFloat())
             val shutterNorm = smoothstep(16_000_000f, 50_000_000f, exposureTimeNs.toFloat())
             val lowLightNorm = if (grid.isIndoorLowLight) 0.55f else 0f
-            val noiseGuard = max(isoNorm * 0.85f + shutterNorm * 0.25f, max(grid.darkRatio * 0.65f, lowLightNorm)).coerceIn(0f, 1f)
+            val noiseGuard = max(
+                isoNorm * 0.85f + shutterNorm * 0.25f,
+                max(grid.darkRatio * 0.65f, lowLightNorm)
+            ).coerceIn(0f, 1f)
 
-            // Adaptive micro-texture noise coring floor rises cleanly in dim high-ISO scenes.
             val noiseFloor = (0.008f + noiseGuard * 0.028f).coerceIn(0.004f, 0.045f)
 
-            // High-dynamic-range backlit outdoor scenes already have strong macro contrast;
-            // keep relief moderate there unless tonal compression is actively flattening them.
-            val hdrDamp = if (grid.isOutdoorSkyShadow) 0.72f else 1.0f
+            // Scene-adaptive midtone poise pivot anchored smoothly near 0.50
+            val scenePivot = (grid.p50Luma * 0.5f + 0.50f * 0.5f).coerceIn(0.42f, 0.58f)
 
-            // Master strength:
-            //  - Normal balanced scene at default contrast=0 -> unobtrusive subtle depth (0.18..0.28)
-            //  - Overcast/flat scene at contrast=0 -> tasteful perceptual rescue (0.45..0.68)
-            //  - Minimum contrast (-1.0) -> strong natural perceptual depth preservation (0.85..1.00)
-            val baseStrength = (0.14f + sceneFlatness * 0.42f * hdrDamp).coerceIn(0f, 0.62f)
-            val totalStrength = max(baseStrength, clampedCompression * 0.96f + sceneFlatness * 0.14f * hdrDamp)
+            // Balanced sunny/normal scene at contrast=0.0 stays pure (no unnecessary processing);
+            // flat/overcast scenes get subtle natural rescue; compressed/min-contrast gets full PDR v2
+            // (NO hdrDamp choke on outdoor sky+shadow scenes!).
+            val flatStrength = smoothstep(0.16f, 0.85f, sceneFlatness) * 0.48f
+            val totalStrength = max(flatStrength, clampedCompression * 0.98f + sceneFlatness * 0.06f)
                 .coerceIn(0f, 1f)
 
-            // Individual orthogonal channels
-            val reliefGain = (0.28f + clampedCompression * 0.68f + sceneFlatness * 0.26f)
+            val reliefGain = (clampedCompression * 0.92f + sceneFlatness * 0.48f).coerceIn(0f, 1f)
+            val textureGain = ((clampedCompression * 0.84f + sceneFlatness * 0.36f) * (1f - noiseGuard * 0.55f))
                 .coerceIn(0f, 1f)
-            val textureGain = (0.24f + clampedCompression * 0.58f + sceneFlatness * 0.20f) *
-                (1f - noiseGuard * 0.52f)
-            val chromaConstancy = (0.12f + clampedCompression * 0.86f + sceneFlatness * 0.16f)
+            val chromaConstancy = (clampedCompression * 1.00f + sceneFlatness * 0.24f).coerceIn(0f, 1f)
+            val shadowAnchor = ((clampedCompression * 0.98f + sceneFlatness * 0.26f) * (1f - grid.deepShadowRatio * 0.45f))
                 .coerceIn(0f, 1f)
-            val shadowAnchor = (clampedCompression * 0.88f + sceneFlatness * 0.22f) *
-                (1f - grid.deepShadowRatio * 0.65f)
-            val highlightChar = (clampedCompression * 0.84f + sceneFlatness * 0.18f) *
-                (1f - grid.highlightClipRatio * 0.75f)
+            val highlightChar = ((clampedCompression * 0.96f + sceneFlatness * 0.24f) * (1f - grid.highlightClipRatio * 0.60f))
+                .coerceIn(0f, 1f)
 
             return PerceptualDepthParams(
                 strength = totalStrength,
                 reliefGain = reliefGain,
-                textureGain = textureGain.coerceIn(0f, 1f),
+                textureGain = textureGain,
                 chromaConstancy = chromaConstancy,
                 noiseFloor = noiseFloor,
-                shadowAnchor = shadowAnchor.coerceIn(0f, 1f),
-                highlightChar = highlightChar.coerceIn(0f, 1f),
-                noiseGuard = noiseGuard
+                shadowAnchor = shadowAnchor,
+                highlightChar = highlightChar,
+                noiseGuard = noiseGuard,
+                scenePivot = scenePivot
             )
         }
 
         /**
          * Measures read-only post-grade midtone dispersion ratio directly from the current
-         * [VideoEditParams] tone curve on the 48-cell luminance grid (or uniform 16-point
-         * fallback when empty). Never mutates [edit].
+         * [VideoEditParams] tone curve on pure neutral midtone grays `[0.25..0.75]`. Never mutates [edit].
          */
         fun measurePostGradeMidtoneRatio(edit: VideoEditParams): Float {
             if (!edit.isActive) return 1.0f
-            // Evaluate the exact global tonal slope across midtones [0.25..0.75] without changing
-            // any user setting. Pure neutral gray inputs isolate pure luminance compression.
             val lowOut = VideoEditParams.applyToRgb(0.25f, 0.25f, 0.25f, edit)[0]
             val highOut = VideoEditParams.applyToRgb(0.75f, 0.75f, 0.75f, edit)[0]
             val ratio = (highOut - lowOut) / 0.50f
