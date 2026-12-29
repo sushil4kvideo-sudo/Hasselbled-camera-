@@ -296,19 +296,21 @@ class NativeCamera2VideoRecorder(private val context: Context) {
      */
     fun startRecording(
         onStarted: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        displayRotationDegOverride: Int? = null
     ) {
         if (recordingActive.get() || stopping.get()) return
         val h = synchronized(lock) { handler } ?: run {
             onError("Native camera handler unavailable")
             return
         }
-        h.post { startRecordingOnHandler(onStarted, onError) }
+        h.post { startRecordingOnHandler(onStarted, onError, displayRotationDegOverride) }
     }
 
     private fun startRecordingOnHandler(
         onStarted: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        displayRotationDegOverride: Int? = null
     ) {
         if (recordingActive.get() || stopping.get()) return
 
@@ -340,7 +342,7 @@ class NativeCamera2VideoRecorder(private val context: Context) {
             tlIntervalSec = activeTimeLapseIntervalSec
             tlOutFps = activeTimeLapseOutputFps
             sensorOrient = activeSensorOrientation
-            displayRot = activeDisplayRotationDeg
+            displayRot = displayRotationDegOverride ?: activeDisplayRotationDeg
             zoom = activeZoomRatio
             ev = activeEvIndex
             torch = activeTorchOn

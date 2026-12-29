@@ -206,12 +206,14 @@ object YuvAspectCropCalculator {
         previewHeight: Int,
         previewRotationDegrees: Int,
         isFrontCamera: Boolean,
-        mirrorPreview: Boolean
+        mirrorPreview: Boolean,
+        encoderOrientationHintDegrees: Int = previewRotationDegrees
     ): SharedFrameTransforms {
         val normPreviewRot = ((previewRotationDegrees % 360) + 360) % 360
+        val normEncoderHint = ((encoderOrientationHintDegrees % 360) + 360) % 360
         val effectivePreviewMirror = isFrontCamera && mirrorPreview
         val encoderMirrorAxes = if (effectivePreviewMirror) {
-            PreviewTransformMath.encoderMirrorAxesForDisplayHorizontal(normPreviewRot)
+            PreviewTransformMath.encoderMirrorAxesForDisplayHorizontal(normEncoderHint)
         } else {
             false to false
         }

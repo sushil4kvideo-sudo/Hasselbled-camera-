@@ -1911,6 +1911,7 @@ class CustomVideoPipeline(private val context: Context) {
         fps: Int,
         bitrateBps: Int,
         orientationHint: Int,
+        previewRotationDegrees: Int = orientationHint,
         recordAudio: Boolean,
         logProfile: LogProfile = LogProfile.OFF,
         prefer10BitHevc: Boolean = false,
@@ -1955,7 +1956,7 @@ class CustomVideoPipeline(private val context: Context) {
         encoderHeight = (height and -2).coerceAtLeast(16)
         targetFps = fps.coerceIn(24, 60)
         orientationHintDegrees = PreviewTransformMath.normalizeDegrees(orientationHint)
-        previewOutputRotationDegrees = orientationHintDegrees
+        previewOutputRotationDegrees = PreviewTransformMath.normalizeDegrees(previewRotationDegrees)
         enableAudio = recordAudio
         activeLogProfile = logProfile
         activeBakedLutData = bakedLutData
@@ -3254,7 +3255,8 @@ class CustomVideoPipeline(private val context: Context) {
                 // differ after display rotation changes.
                 previewRotationDegrees = previewOutputRotationDegrees,
                 isFrontCamera = activeIsFrontCamera,
-                mirrorPreview = activeMirrorPreview
+                mirrorPreview = activeMirrorPreview,
+                encoderOrientationHintDegrees = orientationHintDegrees
             )
 
             // Upload tightly packed Y + (NV12/NV21 UV OR planar U/V) planes to dedicated GPU units 0..3.

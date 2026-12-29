@@ -416,7 +416,9 @@ fun CameraScreen(
             }
         }
         dm?.registerDisplayListener(listener, null)
+        cameraEngine.setDeviceOrientationTrackingEnabled(true)
         onDispose {
+            cameraEngine.setDeviceOrientationTrackingEnabled(false)
             dm?.unregisterDisplayListener(listener)
         }
     }

@@ -31,6 +31,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Rational
 import android.util.Size
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
 import androidx.annotation.OptIn
@@ -181,6 +182,25 @@ class CameraEngine(private val context: Context) {
         override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
     }
     @Volatile private var tiltListenerRegistered = false
+    @Volatile private var physicalDeviceRotationDegrees: Int = 0
+    @Volatile private var hasPhysicalDeviceRotation: Boolean = false
+    private val deviceOrientationListenerDelegate = lazy {
+        object : OrientationEventListener(
+            context.applicationContext,
+            android.hardware.SensorManager.SENSOR_DELAY_NORMAL
+        ) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val next = DeviceOrientationMath.sensorAngleToDisplayRotationDegrees(
+                    sensorAngleDeg = orientation,
+                    previousDisplayRotDeg = physicalDeviceRotationDegrees
+                )
+                physicalDeviceRotationDegrees = next
+                hasPhysicalDeviceRotation = true
+            }
+        }
+    }
+    @Volatile private var deviceOrientationTrackingEnabled = false
     @Volatile private var aiAeDecisionCallback: ((AiExposureDecision) -> Unit)? = null
     private val yuvAnalyzerExecutorDelegate = lazy {
         Executors.newSingleThreadExecutor { r ->
@@ -5880,6 +5900,12 @@ class CameraEngine(private val context: Context) {
             if (state.settings.shutterSound && audioManager.ringerMode != AudioManager.RINGER_MODE_SILENT) {
                 runCatching { mediaActionSound?.play(MediaActionSound.START_VIDEO_RECORDING) }
             }
+            val fallbackDisplayRotDeg = rotationEnumToDegrees(
+                latestYuvPreviewView?.display?.rotation
+                    ?: latestPreviewView?.display?.rotation
+                    ?: Surface.ROTATION_0
+            )
+            val recordingDisplayRotDeg = resolveRecordingDisplayRotationDegrees(fallbackDisplayRotDeg)
             nativeVideoRecorder.startRecording(
                 onStarted = {
                     scope.launch {
@@ -5892,7 +5918,8 @@ class CameraEngine(private val context: Context) {
                         nativeVideoOnError = null
                         onError(err)
                     }
-                }
+                },
+                displayRotationDegOverride = recordingDisplayRotDeg
             )
             return
         }
@@ -5987,14 +6014,20 @@ class CameraEngine(private val context: Context) {
                 ?: latestPreviewView?.display?.rotation
                 ?: Surface.ROTATION_0
         )
+        val recordingDisplayRotDeg = resolveRecordingDisplayRotationDegrees(displayRotDeg)
         val metaCamId = targetLens?.physicalId ?: targetLens?.cameraId
         val orientationHint = computeOrientationHint(
+            cameraId = metaCamId,
+            isFront = state.isFrontCamera,
+            displayRotDeg = recordingDisplayRotDeg
+        )
+        val previewOrientationHint = computeOrientationHint(
             cameraId = metaCamId,
             isFront = state.isFrontCamera,
             displayRotDeg = displayRotDeg
         )
         latestYuvPreviewDisplayRotation = displayRotDeg
-        latestYuvPreviewOrientationHint = orientationHint
+        latestYuvPreviewOrientationHint = previewOrientationHint
         val probeChars = metaCamId?.let { id ->
             runCatching {
                 (context.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(id)
@@ -6033,7 +6066,9 @@ class CameraEngine(private val context: Context) {
             yuvTag,
             "Requesting YUV recording: lens=${targetLens?.identityKey} route=$activeLensRouteLabel " +
                 "nativeLensRoute=$needNativePhysicalSession yuvInput=${inputW}x${inputH} " +
-                "mp4Output=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate orientationHint=$orientationHint " +
+                "mp4Output=${targetW}x${targetH}@${targetFps}fps bitrate=$bitrate " +
+                "deviceRot=$recordingDisplayRotDeg displayRot=$displayRotDeg " +
+                "orientationHint=$orientationHint previewOrientHint=$previewOrientationHint " +
                 "log=${logProfile.shortLabel} prefer10b=$prefer10BitHevc bakedLut=${bakedLutName ?: "none"} " +
                 "encoder=${matchedConfig.encoderName}"
         )
@@ -6086,6 +6121,7 @@ class CameraEngine(private val context: Context) {
             fps = targetFps,
             bitrateBps = bitrate,
             orientationHint = orientationHint,
+            previewRotationDegrees = previewOrientationHint,
             recordAudio = hasAudioPermission && state.settings.recordAudio,
             logProfile = logProfile,
             prefer10BitHevc = prefer10BitHevc,
@@ -6335,6 +6371,7 @@ class CameraEngine(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener is PowerManager.OnThermalStatusChangedListener) {
             runCatching { powerManager?.removeThermalStatusListener(thermalListener) }
         }
+        setDeviceOrientationTrackingEnabled(false)
         unregisterTiltSensor()
         runCatching { gyroTracker.close() }
         runCatching {
@@ -6421,6 +6458,29 @@ class CameraEngine(private val context: Context) {
             orientationHint = latestYuvPreviewOrientationHint,
             mirrorPreview = state.isFrontCamera && state.settings.mirrorSelfie
         )
+    }
+
+    fun setDeviceOrientationTrackingEnabled(enabled: Boolean) {
+        if (enabled == deviceOrientationTrackingEnabled) return
+        deviceOrientationTrackingEnabled = enabled
+        if (enabled) {
+            runCatching {
+                val listener = deviceOrientationListenerDelegate.value
+                if (listener.canDetectOrientation()) {
+                    listener.enable()
+                }
+            }
+        } else if (deviceOrientationListenerDelegate.isInitialized()) {
+            runCatching { deviceOrientationListenerDelegate.value.disable() }
+        }
+    }
+
+    private fun resolveRecordingDisplayRotationDegrees(fallbackDisplayRotDeg: Int): Int {
+        return if (hasPhysicalDeviceRotation) {
+            physicalDeviceRotationDegrees
+        } else {
+            fallbackDisplayRotDeg
+        }
     }
 
     private fun rotationEnumToDegrees(rotation: Int): Int = when (rotation) {

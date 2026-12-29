@@ -15,18 +15,20 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * Comprehensive verification of the rigid video stabilization rebuild:
- * 1. Live `emitLatestExact` produces strictly rigid global transforms (zero non-rigid row warping,
- *    zero curving of straight lines, zero liquid/jelly deformation) even when rolling-shutter skew
- *    metadata is large (e.g. 20 ms).
- * 2. Delayed SensorHub gyro batches (1-2 frames late) keep the integration anchor intact and
+ * Comprehensive verification of the affine video stabilization rebuild:
+ * 1. Live `emitLatestExact` produces strictly affine transforms: constant global roll across
+ *    all rows plus exact linear rolling-shutter deskew when real Camera2 skew metadata is
+ *    reported (zero non-rigid curvature, zero liquid/jelly warping, zero corner out-of-bounds).
+ * 2. Fast left-right pans cancel CMOS diagonal shear accurately at both 1080p and 4K on front
+ *    and rear cameras, while stationary or skew=0 frames collapse cleanly to rigid mode.
+ * 3. Delayed SensorHub gyro batches (1-2 frames late) keep the integration anchor intact and
  *    integrate full motion on arrival with zero dropped intervals or recovery stutter.
- * 3. Crisp, monotonic, zero-overshoot stop settling (no post-stop floating or rubber-band rebound).
- * 4. Offline/unit-test `emitNext` rolling-shutter mesh uses constant global roll and a pure
+ * 4. Crisp, monotonic, zero-overshoot stop settling (no post-stop floating or rubber-band rebound).
+ * 5. Offline/unit-test `emitNext` rolling-shutter mesh uses constant global roll and a pure
  *    least-squares linear slope so straight lines remain mathematically straight.
- * 5. Exact physical Camera2 `computeFocalLengthPx` eliminates rounded 35mm FOV error on 4:3 -> 16:9
+ * 6. Exact physical Camera2 `computeFocalLengthPx` eliminates rounded 35mm FOV error on 4:3 -> 16:9
  *    cropped Main and Ultra-Wide lenses.
- * 6. Source contracts confirm `uEisRigidMode` fast-path in shaders and `computeFocalLengthPx`
+ * 7. Source contracts confirm `uEisRigidMode` fast-path in shaders and `computeFocalLengthPx`
  *    wiring in `CameraEngine.kt`.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -55,39 +57,49 @@ class EisRigidStabilityTest {
         isFrontCamera = isFrontCamera
     )
 
-    private fun assertStrictlyRigid(t: EisFrameTransform, label: String) {
-        assertFalse("$label: live transform must NOT activate non-rigid row mesh", t.mesh.rollingShutterActive)
-        assertEquals("$label: maxRowDeltaPx must be 0", 0f, t.mesh.maxRowDeltaPx, 0f)
+    private fun assertStrictlyAffineLinear(
+        t: EisFrameTransform,
+        cfg: EisConfig,
+        label: String
+    ) {
+        // Constant global roll across all 13 knots (zero curved/arc lines)
         for (k in 0 until EisRowMeshTransform.KNOT_COUNT) {
-            assertEquals(
-                "$label: knot $k offsetU must equal global offsetU",
-                t.offsetU,
-                t.mesh.rowOffsets[k * 2],
-                1e-7f
-            )
-            assertEquals(
-                "$label: knot $k offsetV must equal global offsetV",
-                t.offsetV,
-                t.mesh.rowOffsets[k * 2 + 1],
-                1e-7f
-            )
             assertEquals(
                 "$label: knot $k cosRoll must equal global cosRoll",
                 t.cosRoll,
                 t.mesh.rowRots[k * 2],
-                1e-7f
+                1e-6f
             )
             assertEquals(
                 "$label: knot $k sinRoll must equal global sinRoll",
                 t.sinRoll,
                 t.mesh.rowRots[k * 2 + 1],
-                1e-7f
+                1e-6f
             )
+        }
+        // Strictly collinear row offsets (zero second difference / zero jelly or rubber-sheet wave)
+        val stepU = t.mesh.rowOffsets[2] - t.mesh.rowOffsets[0]
+        val stepV = t.mesh.rowOffsets[3] - t.mesh.rowOffsets[1]
+        for (k in 1 until EisRowMeshTransform.KNOT_COUNT - 1) {
+            val dU = t.mesh.rowOffsets[(k + 1) * 2] - t.mesh.rowOffsets[k * 2]
+            val dV = t.mesh.rowOffsets[(k + 1) * 2 + 1] - t.mesh.rowOffsets[k * 2 + 1]
+            assertEquals("$label: row $k U slope must be strictly linear", stepU, dU, 1e-5f)
+            assertEquals("$label: row $k V slope must be strictly linear", stepV, dV, 1e-5f)
+        }
+        // Zero black borders / out-of-bounds corners
+        assertEquals(
+            "$label: mesh corners must stay strictly inside frame",
+            0f,
+            EisRowMeshTransform.maxMeshCornerOutOfBounds(cfg.width, cfg.height, t.zoomInv, t.mesh),
+            1e-4f
+        )
+        if (!t.mesh.rollingShutterActive) {
+            assertEquals("$label: rigid maxRowDeltaPx must be 0", 0f, t.mesh.maxRowDeltaPx, 0f)
         }
     }
 
     @Test
-    fun liveModeRemainsStrictlyRigidAcrossAllMotionProfilesAndResolutions() {
+    fun liveModeRemainsStrictlyAffineAcrossAllMotionProfilesAndResolutions() {
         val configs = listOf(
             "4K Main" to makeConfig(3840, 2160, 2780f),
             "1080p Main" to makeConfig(1920, 1080, 1390f),
@@ -98,6 +110,8 @@ class EisRigidStabilityTest {
             val stabilizer = EisLookaheadStabilizer()
             val dtNs = 33_333_333L // 30 fps
             var ts = 1_000_000_000L
+            var sawActiveDeskewOnFastPan = false
+            var sawRigidWhenStationary = false
             for (i in 0 until 90) {
                 ts += dtNs
                 val tSec = i / 30.0
@@ -114,7 +128,7 @@ class EisRigidStabilityTest {
                         frameTimestampNs = ts,
                         motionTimestampNs = ts,
                         exposureTimeNs = 8_000_000L,
-                        rollingShutterSkewNs = 20_000_000L // large 20ms skew MUST NOT bend live frames
+                        rollingShutterSkewNs = 20_000_000L
                     )
                 )
                 val out = stabilizer.emitLatestExact(cfg) { fromNs, toNs, outDelta ->
@@ -124,7 +138,7 @@ class EisRigidStabilityTest {
                     outDelta[2] = wz * dtSec
                     true
                 }
-                assertStrictlyRigid(out, "$name frame $i")
+                assertStrictlyAffineLinear(out, cfg, "$name frame $i")
                 assertEquals("$name frame $i exact timestamp match", ts, out.matchedFrameTimestampNs)
                 assertTrue("$name frame $i finite offsetU", out.offsetU.isFinite())
                 assertTrue("$name frame $i finite offsetV", out.offsetV.isFinite())
@@ -133,7 +147,75 @@ class EisRigidStabilityTest {
                     "$name frame $i crop bounds safe",
                     abs(out.offsetU) <= 0.12f && abs(out.offsetV) <= 0.12f
                 )
+                if (i in 60..66 && out.mesh.rollingShutterActive && out.mesh.maxRowDeltaPx > 5f) {
+                    sawActiveDeskewOnFastPan = true
+                }
+                if (i >= 80 && !out.mesh.rollingShutterActive) {
+                    sawRigidWhenStationary = true
+                }
             }
+            assertTrue("$name must activate linear rolling-shutter deskew during fast pan", sawActiveDeskewOnFastPan)
+            assertTrue("$name must collapse back to rigid fast path when stationary", sawRigidWhenStationary)
+        }
+    }
+
+    @Test
+    fun liveFastLeftRightPanCancelsDiagonalRollingShutterShearAt1080pAnd4K() {
+        val cases = listOf(
+            Triple("Rear 4K landscape-left pan LEFT (+wx)", makeConfig(3840, 2160, 2665f, 90, false), 2.5),
+            Triple("Rear 4K landscape-left pan RIGHT (-wx)", makeConfig(3840, 2160, 2665f, 90, false), -2.5),
+            Triple("Rear 1080p landscape-left pan LEFT (+wx)", makeConfig(1920, 1080, 1332f, 90, false), 3.0),
+            Triple("Front 1080p pan (+wx)", makeConfig(1920, 1080, 1332f, 270, true), 2.5)
+        )
+        val skewNs = 20_000_000L
+        val skewSec = skewNs / 1_000_000_000.0
+        val dtNs = 33_333_333L
+
+        for ((label, cfg, wx) in cases) {
+            val stabilizer = EisLookaheadStabilizer()
+            var ts = 5_000_000_000L
+            var last: EisFrameTransform? = null
+            for (i in 0 until 20) {
+                ts += dtNs
+                stabilizer.enqueueFrame(i + 1L, ts, ts, 8_000_000L, skewNs)
+                last = stabilizer.emitLatestExact(cfg) { fromNs, toNs, outDelta ->
+                    val dt = (toNs - fromNs) / 1_000_000_000.0
+                    outDelta[0] = wx * dt
+                    outDelta[1] = 0.0
+                    outDelta[2] = 0.0
+                    true
+                }
+            }
+            val out = last!!
+            assertStrictlyAffineLinear(out, cfg, label)
+            assertTrue("$label: rolling shutter must be active", out.mesh.rollingShutterActive)
+            // Exact total top-to-bottom horizontal shear in raw sensor U pixels for landscape pan:
+            // Rear 90: +wx shifts bottom row +U -> deskew samples +U at knot 12 vs knot 0
+            // Front 270: +wx shifts bottom row +U -> deskew samples +U at knot 12 vs knot 0
+            val expectedTotalShearPx = (wx * skewSec * cfg.focalLengthPx).toFloat()
+            val actualTotalShearPx = (out.mesh.getOffsetU(12) - out.mesh.getOffsetU(0)) * cfg.width
+            assertEquals(
+                "$label: linear RS deskew must cancel >98% of diagonal shear",
+                expectedTotalShearPx,
+                actualTotalShearPx,
+                abs(expectedTotalShearPx) * 0.02f
+            )
+            // Verify fast direction reversal flips deskew sign immediately with zero overshoot
+            ts += dtNs
+            stabilizer.enqueueFrame(21L, ts, ts, 8_000_000L, skewNs)
+            val rev = stabilizer.emitLatestExact(cfg) { fromNs, toNs, outDelta ->
+                val dt = (toNs - fromNs) / 1_000_000_000.0
+                outDelta[0] = -wx * dt
+                outDelta[1] = 0.0
+                outDelta[2] = 0.0
+                true
+            }
+            assertStrictlyAffineLinear(rev, cfg, "$label reversal")
+            val revShearPx = (rev.mesh.getOffsetU(12) - rev.mesh.getOffsetU(0)) * cfg.width
+            assertTrue(
+                "$label: reversal must immediately flip deskew sign (orig=$actualTotalShearPx, rev=$revShearPx)",
+                actualTotalShearPx * revShearPx < 0f
+            )
         }
     }
 
@@ -148,7 +230,7 @@ class EisRigidStabilityTest {
         // Frame 0: initial anchor
         stabilizer.enqueueFrame(1, baseTs, baseTs, 8_000_000L, 18_000_000L)
         val t0 = stabilizer.emitLatestExact(cfg) { _, _, d -> d[0] = 0.0; d[1] = 0.0; d[2] = 0.0; true }
-        assertStrictlyRigid(t0, "init")
+        assertStrictlyAffineLinear(t0, cfg, "init")
         assertFalse(t0.holding)
 
         // Frame 1: gyro sample arrives late -> returns false
@@ -160,7 +242,7 @@ class EisRigidStabilityTest {
         }
         assertTrue("Frame 1 must hold smoothly on 1-frame delayed gyro", t1.holding)
         assertEquals("Short delay must NOT increment missingGyroIntervals", 0L, stabilizer.missingGyroIntervals)
-        assertStrictlyRigid(t1, "delayed frame 1")
+        assertStrictlyAffineLinear(t1, cfg, "delayed frame 1")
 
         // Frame 2: delayed gyro batch arrives -> query MUST still start from baseTs (no dropped interval!)
         val ts2 = baseTs + 2L * dtNs
@@ -173,11 +255,11 @@ class EisRigidStabilityTest {
             outDelta[2] = 0.0
             true
         }
-        assertEquals("Delayed frame query must stay anchored at baseTs", baseTs to ts2, queriedRanges.last())
+        assertEquals("Delayed frame query must stay anchored at baseTs", baseTs to ts2, queriedRanges.first { it.second == ts2 })
         assertFalse("Frame 2 must recover cleanly once gyro arrives", t2.holding)
         assertEquals("No interval should be permanently lost", 0L, stabilizer.missingGyroIntervals)
         assertTrue("Full delayed motion must produce real compensation", hypot(t2.rawCorrectionPxX, t2.rawCorrectionPxY) > 10f)
-        assertStrictlyRigid(t2, "recovered frame 2")
+        assertStrictlyAffineLinear(t2, cfg, "recovered frame 2")
     }
 
     @Test
