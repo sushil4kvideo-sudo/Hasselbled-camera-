@@ -56,6 +56,7 @@ import java.util.UUID
 @Composable
 fun TopOffZoomPanel(
     settings: CameraSettings,
+    isRecording: Boolean,
     trackedFaces: List<NormalizedFaceRect>,
     gyroFieldOfView: Pair<Float, Float>,
     activeZoom: Float,
@@ -203,7 +204,7 @@ fun TopOffZoomPanel(
             Switch(
                 checked = settings.specialVideoEnabled,
                 onCheckedChange = onSpecialVideoChange,
-                enabled = !settings.instantLensSwitchEnabled && !settings.topOffZoomEnabled
+                enabled = !isRecording && !settings.instantLensSwitchEnabled && !settings.topOffZoomEnabled
             )
         }
 
@@ -214,6 +215,14 @@ fun TopOffZoomPanel(
                     settings.specialVideoEnabled -> "Special Video and Top-Off Zoom run separately because both need the standby camera stream."
                     else -> "Top-Off Zoom and Special Video are mutually exclusive."
                 },
+                color = Color.White.copy(alpha = 0.58f),
+                fontSize = 10.sp
+            )
+        }
+
+        if (isRecording) {
+            Text(
+                "Special Video settings apply to the next recording. Top-Off crop can still be adjusted live.",
                 color = Color.White.copy(alpha = 0.58f),
                 fontSize = 10.sp
             )
