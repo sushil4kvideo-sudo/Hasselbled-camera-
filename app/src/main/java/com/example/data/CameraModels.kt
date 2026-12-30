@@ -137,7 +137,8 @@ enum class ActivePanel {
     MASTER_STYLE_PICKER,
     MASTER_FORMAT_PICKER,
     FACE_BEAUTY_PANEL,
-    PORTRAIT_STYLE_PICKER
+    PORTRAIT_STYLE_PICKER,
+    TOP_OFF_ZOOM
 }
 
 enum class CompositionGrid(val label: String) {
@@ -219,7 +220,13 @@ data class CameraSettings(
     // Experimental on-device ~5 FPS intelligent auto exposure correction
     val aiAutoExposureEnabled: Boolean = false,
     // Real-ESRGAN General-x4v3 4x AI super-resolution for zoomed photos
-    val aiZoomEnhanceEnabled: Boolean = false
+    val aiZoomEnhanceEnabled: Boolean = false,
+    // Camera Pro Top-Off pan/crop controls and imported user presets.
+    val topOffZoomEnabled: Boolean = false,
+    val topOffZoomFactor: Float = 2.0f,
+    val topOffPanPresetsJson: String = "",
+    // Optional dual-camera companion recording; capability checked at runtime.
+    val specialVideoEnabled: Boolean = false
 )
 
 data class RearLensUiOption(
@@ -309,6 +316,9 @@ data class CameraUiState(
     val flashMode: FlashMode = FlashMode.OFF,
     val evValue: Float = 0.0f,
     val zoomRatio: Float = 1.0f,
+    val topOffPanX: Float = 0f,
+    val topOffPanY: Float = 0f,
+    val topOffRollDegrees: Float = 0f,
     val aspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
     val actionModeEnabled: Boolean = false,
     val timerOption: TimerOption = TimerOption.OFF,
