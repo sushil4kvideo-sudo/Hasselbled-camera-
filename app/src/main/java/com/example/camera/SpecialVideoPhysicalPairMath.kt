@@ -1,5 +1,7 @@
 package com.example.camera
 
+import com.example.data.VideoFrameRate
+import com.example.data.VideoResolution
 import kotlin.math.abs
 
 /**
