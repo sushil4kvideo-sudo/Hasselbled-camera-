@@ -75,7 +75,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     loggedFirstSettings = true
                     com.example.camera.StartupProfiler.markMilestone("Settings DataStore loaded")
                 }
-                _uiState.update { it.copy(settings = saved) }
+                _uiState.update { state ->
+                    state.copy(
+                        settings = saved,
+                        topOffActiveZoomFactor = if (
+                            state.settings.topOffZoomFactor != saved.topOffZoomFactor
+                        ) saved.topOffZoomFactor.coerceIn(1f, TopOffPanPreset.MAX_ZOOM_RATIO)
+                        else state.topOffActiveZoomFactor
+                    )
+                }
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
