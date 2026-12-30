@@ -41,6 +41,7 @@ object TopOffZoomMath {
         val zoom = zoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 1f
         val pan = sensorPan(displayPanX, displayPanY, sensorOrientationDegrees, isFrontCamera)
         val availableTravel = (1f - 1f / zoom) * 0.5f
+        if (availableTravel <= 1e-7f) return TopOffCropOffset(0f, 0f)
         return TopOffCropOffset(
             x = pan.x * availableTravel,
             y = pan.y * availableTravel,
