@@ -101,6 +101,20 @@ private data class SpecialVideoPlaybackFiles(
     val ultraWide: java.io.File?
 )
 
+internal data class LensPlaybackHandoff(
+    val targetPositionMs: Long,
+    val shouldResume: Boolean
+)
+
+internal fun resolveLensPlaybackHandoff(
+    sourcePositionMs: Long,
+    sourceIsPlaying: Boolean,
+    sourcePlayWhenReady: Boolean
+): LensPlaybackHandoff = LensPlaybackHandoff(
+    targetPositionMs = sourcePositionMs.coerceAtLeast(0L),
+    shouldResume = sourceIsPlaying || sourcePlayWhenReady
+)
+
 @Composable
 fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
     val context = LocalContext.current
@@ -512,22 +526,29 @@ private fun SpecialVideoDetailScreen(
         }
     }
 
+    var previousLens by remember(item.uri) { mutableStateOf("1x") }
+
     LaunchedEffect(activeLens, playbackFiles) {
-        if (activeLens == "0.5x" && playbackFiles?.ultraWide?.isFile == true) {
-            val wasPlaying = mainPlayer.isPlaying || mainPlayer.playWhenReady
-            val targetPosition = mainPlayer.currentPosition.coerceAtLeast(0L)
-            mainPlayer.pause()
-            widePlayer.seekTo(targetPosition)
-            widePlayer.playWhenReady = wasPlaying
-        } else {
-            val wasPlaying = widePlayer.isPlaying || widePlayer.playWhenReady
-            val targetPosition = widePlayer.currentPosition
-                .takeIf { it > 0L } ?: mainPlayer.currentPosition
-            widePlayer.pause()
-            mainPlayer.seekTo(targetPosition.coerceAtLeast(0L))
-            mainPlayer.playWhenReady = wasPlaying ||
-                mainPlayer.playbackState == Player.STATE_READY
+        val fromLens = previousLens
+        previousLens = activeLens
+        // The initial 1x player is already configured to autoplay. Only hand off when
+        // the user actually changes lenses; do not let the initial effect reset playWhenReady.
+        if (fromLens == activeLens || playbackFiles?.ultraWide?.isFile != true) {
+            return@LaunchedEffect
         }
+
+        val sourcePlayer = if (fromLens == "0.5x") widePlayer else mainPlayer
+        val targetPlayer = if (activeLens == "0.5x") widePlayer else mainPlayer
+        val handoff = resolveLensPlaybackHandoff(
+            sourcePositionMs = sourcePlayer.currentPosition,
+            sourceIsPlaying = sourcePlayer.isPlaying,
+            sourcePlayWhenReady = sourcePlayer.playWhenReady
+        )
+        sourcePlayer.pause()
+        targetPlayer.seekTo(handoff.targetPositionMs)
+        // Preserve paused/buffering/playing state exactly. Never infer playback intent from
+        // STATE_READY, because a paused player is also STATE_READY.
+        targetPlayer.playWhenReady = handoff.shouldResume
     }
 
     val displayedPlayer =
