@@ -22,7 +22,7 @@ import java.nio.ByteBuffer
  * The published 1x MP4 owns the 0.5x and optional telephoto video tracks. Hasselbled Gallery
  * extracts temporary cache clips from the in-file track map after app data is cleared.
  */
-object SpatialVideoStore {
+object SpecialVideoStore {
     private const val TAG = "SpatialVideoStore"
     private const val SPECIAL_TIMELINE_TAG = "SpecialVideoTimeline"
     private const val DIRECTORY_NAME = "spatial_video"
