@@ -768,9 +768,25 @@ class CustomVideoPipeline(private val context: Context) {
         ptsTracker.reset()
     }
 
-    /** Applies Top-Off roll in the same GPU transform used by preview and the video encoder. */
+    /**
+     * Applies Top-Off zoom, pan and roll inside the existing EIS/YUV shader transform.
+     * Preview and MediaCodec therefore receive the same crop without an extra 4K render pass.
+     */
+    fun updateTopOffZoomCrop(
+        zoomRatio: Float,
+        panX: Float,
+        panY: Float,
+        rollDegrees: Float,
+    ) {
+        topOffZoomRatio = zoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 1f
+        topOffPanX = panX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        topOffPanY = panY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        topOffRollDegrees = rollDegrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f
+    }
+
+    /** Backwards-compatible roll-only update for callers that do not own the crop controls. */
     fun updateTopOffRollDegrees(degrees: Float) {
-        topOffRollDegrees = degrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f
+        updateTopOffZoomCrop(topOffZoomRatio, topOffPanX, topOffPanY, degrees)
     }
 
     private val isRecording = AtomicBoolean(false)
@@ -837,8 +853,12 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var eisFocalLengthPx: Float = 0f
     @Volatile private var eisSensorOrientationDeg: Int = 90
     @Volatile private var eisZoomRatio: Float = 1.0f
+    @Volatile private var topOffZoomRatio: Float = 1f
+    @Volatile private var topOffPanX: Float = 0f
+    @Volatile private var topOffPanY: Float = 0f
     @Volatile private var topOffRollDegrees: Float = 0f
     private val topOffRowRotations = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
+    private val topOffRowOffsets = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
     private val eisEngine = EisStabilizerEngine()
     private val eisLookahead = EisLookaheadStabilizer(EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES)
@@ -2196,7 +2216,20 @@ class CustomVideoPipeline(private val context: Context) {
         rigidModeLoc: Int,
         eis: EisFrameTransform
     ) {
-        if (offsetLoc >= 0) GLES20.glUniform2f(offsetLoc, eis.offsetU, eis.offsetV)
+        val topOffOffset = TopOffZoomMath.samplingOffset(
+            zoomRatio = topOffZoomRatio,
+            displayPanX = topOffPanX,
+            displayPanY = topOffPanY,
+            sensorOrientationDegrees = eisSensorOrientationDeg,
+            isFrontCamera = activeIsFrontCamera,
+        )
+        if (offsetLoc >= 0) {
+            GLES20.glUniform2f(
+                offsetLoc,
+                eis.offsetU + topOffOffset.x,
+                eis.offsetV + topOffOffset.y,
+            )
+        }
         val userRollRadians = Math.toRadians(topOffRollDegrees.toDouble()).toFloat()
         val userRollCos = kotlin.math.cos(userRollRadians)
         val userRollSin = kotlin.math.sin(userRollRadians)
@@ -2219,14 +2252,20 @@ class CustomVideoPipeline(private val context: Context) {
         ).coerceAtLeast(1f)
         if (zoomInvLoc >= 0) GLES20.glUniform1f(
             zoomInvLoc,
-            eis.zoomInv / rollCropFactor
+            TopOffZoomMath.combineZoomInverse(eis.zoomInv, topOffZoomRatio) / rollCropFactor
         )
         if (rotLoc >= 0) GLES20.glUniform2f(rotLoc, combinedCos, combinedSin)
         val isRigid = !eis.mesh.rollingShutterActive
         if (rigidModeLoc >= 0) GLES20.glUniform1f(rigidModeLoc, if (isRigid) 1f else 0f)
         if (!isRigid) {
             if (rowOffsetLoc >= 0) {
-                GLES20.glUniform2fv(rowOffsetLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowOffsets, 0)
+                val sourceOffsets = eis.mesh.rowOffsets
+                for (index in 0 until EisRowMeshTransform.KNOT_COUNT) {
+                    val base = index * 2
+                    topOffRowOffsets[base] = sourceOffsets[base] + topOffOffset.x
+                    topOffRowOffsets[base + 1] = sourceOffsets[base + 1] + topOffOffset.y
+                }
+                GLES20.glUniform2fv(rowOffsetLoc, EisRowMeshTransform.KNOT_COUNT, topOffRowOffsets, 0)
             }
             if (rowRotLoc >= 0) {
                 val source = eis.mesh.rowRots
