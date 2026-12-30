@@ -140,6 +140,7 @@ class CameraEngine(private val context: Context) {
     private val specialVideoTimeline = SpecialVideoRecordingTimeline()
     @Volatile private var specialVideoCompanionLensKey: String = ""
     @Volatile private var specialVideoCompanionRequested: Boolean = false
+    @Volatile private var specialVideoCompanionUnavailableCallback: (() -> Unit)? = null
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
     private val highSpeedDetector by lazy {
         HighSpeedCapabilityDetector(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager)
@@ -2985,7 +2986,7 @@ class CameraEngine(private val context: Context) {
                                 if (state.settings.specialVideoEnabled) {
                                     specialVideoCompanionRequested = false
                                     specialVideoTimeline.disableCompanion()
-                                    deliverPrimaryIfCompanionUnavailable()
+                                    specialVideoCompanionUnavailableCallback?.invoke()
                                     if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
                                     lastVideoPipelineStatus = "Special Video ultra-wide companion unavailable; primary recording remains available"
                                 }
@@ -6450,6 +6451,7 @@ class CameraEngine(private val context: Context) {
         var specialSaveFinalizationStarted = false
 
         fun deliverPrimaryIfCompanionUnavailable() {
+            specialVideoCompanionUnavailableCallback = null
             val pending = synchronized(specialSaveLock) {
                 specialCompanionRecordingExpected = false
                 if (pendingSpecialPrimaryUri != null && !specialSaveFinalizationStarted) {
@@ -6468,6 +6470,7 @@ class CameraEngine(private val context: Context) {
         }
 
         fun finalizeSpecialVideoWhenReady() {
+            specialVideoCompanionUnavailableCallback = null
             val ready = synchronized(specialSaveLock) {
                 if (!specialCompanionRecordingExpected || specialSaveFinalizationStarted ||
                     pendingSpecialPrimaryUri == null || pendingSpecialCompanionUri == null
@@ -6519,6 +6522,12 @@ class CameraEngine(private val context: Context) {
                     )
                 }
             }
+        }
+
+        if (specialCompanionRecordingExpected) {
+            specialVideoCompanionUnavailableCallback = { deliverPrimaryIfCompanionUnavailable() }
+        } else {
+            specialVideoCompanionUnavailableCallback = null
         }
 
         val onSavedLambda: (Uri, YuvPipelineStats?) -> Unit = { uri, stats ->
