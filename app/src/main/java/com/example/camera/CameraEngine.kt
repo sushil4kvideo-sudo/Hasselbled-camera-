@@ -2968,8 +2968,11 @@ class CameraEngine(private val context: Context) {
                             standbyYuvHeight = instantStandbyPair?.second?.height,
                             onStandbyReady = {
                                 if (boundLensKey == targetLensKey && specialCapture.isInstantYuvInputReady()) {
-                                    lastVideoPipelineStatus =
+                                    lastVideoPipelineStatus = if (state.settings.specialVideoEnabled) {
+                                        "Special Video ultra-wide standby ready · ${instantStandbyPair?.first?.identityKey}"
+                                    } else {
                                         "Instant lens switching ready · ${instantStandbyPair?.first?.identityKey}"
+                                    }
                                     onCapsDiscovered(enrichCapsForActiveMode(
                                         buildCapsFromLensConfigs(state.hardwareCaps, activeNativeRearLens ?: lens),
                                         activeNativeRearLens ?: lens,
