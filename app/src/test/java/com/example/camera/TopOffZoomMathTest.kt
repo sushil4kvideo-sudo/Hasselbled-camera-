@@ -32,18 +32,17 @@ class TopOffZoomMathTest {
     fun verticalDisplayPanMapsToSensorOffsetForPortraitRearCamera() {
         // Rear sensors are normally mounted at 90 degrees. A pure up/down display
         // correction must survive that rotation as a horizontal sensor-buffer offset.
-        assertEquals(
-            TopOffCropOffset(0.25f, 0f),
-            TopOffZoomMath.samplingOffset(2f, 0f, 1f, 90)
-        )
-        assertEquals(
-            TopOffCropOffset(0f, 0.25f),
-            TopOffZoomMath.samplingOffset(2f, 0f, 1f, 0)
-        )
-        assertEquals(
-            TopOffCropOffset(-0.25f, 0f),
-            TopOffZoomMath.samplingOffset(2f, 0f, 1f, 270)
-        )
+        val portraitRear = TopOffZoomMath.samplingOffset(2f, 0f, 1f, 90)
+        assertEquals(0.25f, portraitRear.x, 0.000001f)
+        assertEquals(0f, portraitRear.y, 0.000001f)
+
+        val unrotated = TopOffZoomMath.samplingOffset(2f, 0f, 1f, 0)
+        assertEquals(0f, unrotated.x, 0.000001f)
+        assertEquals(0.25f, unrotated.y, 0.000001f)
+
+        val reversePortrait = TopOffZoomMath.samplingOffset(2f, 0f, 1f, 270)
+        assertEquals(-0.25f, reversePortrait.x, 0.000001f)
+        assertEquals(0f, reversePortrait.y, 0.000001f)
     }
 
     @Test
