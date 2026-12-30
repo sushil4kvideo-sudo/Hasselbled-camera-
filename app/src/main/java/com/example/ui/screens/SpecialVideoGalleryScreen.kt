@@ -677,10 +677,6 @@ private fun SpecialVideoDetailScreen(
         "3.5x" -> telephotoPlayer
         else -> mainPlayer
     }
-    val canSwitchLens =
-        playbackFiles?.isSpecial == true &&
-            (isWidePlayerReady || isTelephotoPlayerReady)
-
     LaunchedEffect(displayedPlayer, durationMs) {
         while (isActive) {
             if (!isSeeking) {
