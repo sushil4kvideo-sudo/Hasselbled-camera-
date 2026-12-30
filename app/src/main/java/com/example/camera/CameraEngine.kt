@@ -2978,7 +2978,13 @@ class CameraEngine(private val context: Context) {
                                 }
                             },
                             onStandbyError = { detail ->
-                                Log.w(lensTag, "Standby lens stream unavailable; standard lens switching remains available: $detail")
+                                Log.w(lensTag, "Standby lens stream unavailable: $detail")
+                                if (state.settings.specialVideoEnabled) {
+                                    specialVideoCompanionRequested = false
+                                    specialVideoTimeline.disableCompanion()
+                                    if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
+                                    lastVideoPipelineStatus = "Special Video ultra-wide companion unavailable; primary recording remains available"
+                                }
                             },
                             onStandbyYuvImage = if (state.settings.specialVideoEnabled) {
                                 { image, rotation, exposureNs, rollingSkewNs ->
@@ -6547,6 +6553,7 @@ class CameraEngine(private val context: Context) {
                     onError = { companionError ->
                         Log.e(yuvTag, "Special Video companion failed; primary clip remains active: $companionError")
                         specialVideoCompanionRequested = false
+                        specialVideoTimeline.disableCompanion()
                         lastVideoPipelineStatus = "Special Video companion unavailable: $companionError"
                         markCompanionEncoderReady()
                     }
@@ -6554,6 +6561,7 @@ class CameraEngine(private val context: Context) {
             }.onFailure { companionError ->
                 Log.e(yuvTag, "Could not start Special Video companion encoder", companionError)
                 specialVideoCompanionRequested = false
+                specialVideoTimeline.disableCompanion()
                 lastVideoPipelineStatus = "Special Video companion unavailable: ${companionError.localizedMessage}"
                 markCompanionEncoderReady()
             }
@@ -6689,8 +6697,8 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        specialVideoTimeline.requestStop()
         if (specialVideoCompanionPipeline.isBusy) {
-            specialVideoTimeline.requestStop()
             specialVideoCompanionRequested = false
             specialVideoCompanionPipeline.stop(keepPreviewAlive = false) {
                 Log.i(yuvTag, "Special Video companion encoder finalized")
