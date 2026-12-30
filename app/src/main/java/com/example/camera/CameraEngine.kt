@@ -137,6 +137,7 @@ class CameraEngine(private val context: Context) {
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     // Independent encoder for the standby physical lens. Primary 4K/EIS+ stays on yuvVideoPipeline.
     private val specialVideoCompanionPipeline = CustomVideoPipeline(context)
+    private val specialVideoTimeline = SpecialVideoRecordingTimeline()
     @Volatile private var specialVideoCompanionLensKey: String = ""
     @Volatile private var specialVideoCompanionRequested: Boolean = false
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
@@ -6101,6 +6102,20 @@ class CameraEngine(private val context: Context) {
             }
             pair
         } else null
+        if (specialVideoStandbyPair != null) {
+            specialVideoTimeline.reset()
+            yuvVideoPipeline.setSpecialVideoRecordingTimeline(
+                specialVideoTimeline,
+                SpecialVideoRecordingTimeline.Stream.PRIMARY
+            )
+            specialVideoCompanionPipeline.setSpecialVideoRecordingTimeline(
+                specialVideoTimeline,
+                SpecialVideoRecordingTimeline.Stream.COMPANION
+            )
+        } else {
+            yuvVideoPipeline.setSpecialVideoRecordingTimeline(null)
+            specialVideoCompanionPipeline.setSpecialVideoRecordingTimeline(null)
+        }
         val requiresPhysicalIdSession = !state.isFrontCamera &&
             requiresNativeCamera2LensSession(targetLens)
 
@@ -6625,6 +6640,7 @@ class CameraEngine(private val context: Context) {
         }
 
         if (specialVideoCompanionPipeline.isBusy) {
+            specialVideoTimeline.requestStop()
             specialVideoCompanionRequested = false
             specialVideoCompanionPipeline.stop(keepPreviewAlive = false) {
                 Log.i(yuvTag, "Special Video companion encoder finalized")
@@ -6738,6 +6754,8 @@ class CameraEngine(private val context: Context) {
             }
             specialVideoCompanionRequested = false
             specialVideoCompanionLensKey = ""
+            yuvVideoPipeline.setSpecialVideoRecordingTimeline(null)
+            specialVideoCompanionPipeline.setSpecialVideoRecordingTimeline(null)
             if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
             nativeVideoRecorder.release()
         }
