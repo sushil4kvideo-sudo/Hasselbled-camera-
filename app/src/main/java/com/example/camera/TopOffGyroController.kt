@@ -28,6 +28,42 @@ data class TopOffGyroCorrection(
  * Both reference and live rotation matrices are remapped to the current display coordinate
  * frame before their relative rotation is calculated, preventing portrait/landscape axis swaps.
  */
+/**
+ * Camera Pro's display-space axis convention extracted as pure, testable math.
+ * Rotation-vector X is pitch (up/down); Y is yaw (left/right). Keep the axes
+ * independent so one physical movement cannot be accidentally discarded.
+ */
+internal object TopOffGyroMath {
+    fun panFromRotationVector(
+        rotationVector: FloatArray,
+        basePanX: Float,
+        basePanY: Float,
+        horizontalFovDegrees: Float,
+        verticalFovDegrees: Float,
+        zoomRatio: Float
+    ): Pair<Float, Float> {
+        if (rotationVector.size < 3) return 0f to 0f
+        val safeZoom = zoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 1f
+        val panX = basePanX.coerceIn(-1f, 1f) +
+            normalizedPanForAngle(rotationVector[1], horizontalFovDegrees, safeZoom)
+        val panY = basePanY.coerceIn(-1f, 1f) +
+            normalizedPanForAngle(-rotationVector[0], verticalFovDegrees, safeZoom)
+        return panX.coerceIn(-1f, 1f) to panY.coerceIn(-1f, 1f)
+    }
+
+    private fun normalizedPanForAngle(angleRadians: Float, fovDegrees: Float, zoomRatio: Float): Float {
+        if (!angleRadians.isFinite()) return 0f
+        val safeFov = fovDegrees.takeIf { it.isFinite() && it > 0f }?.coerceIn(1f, 179f) ?: return 0f
+        val availableTravel = 1.0 - 1.0 / zoomRatio.coerceIn(1f, 10f).toDouble()
+        if (availableTravel <= 1e-7) return 0f
+        val halfFovTangent = tan(Math.toRadians(safeFov.toDouble() * 0.5))
+        if (!halfFovTangent.isFinite() || halfFovTangent <= 1e-7) return 0f
+        val safeAngle = angleRadians.toDouble().coerceIn(-PI * 0.5 + 1e-5, PI * 0.5 - 1e-5)
+        val pan = tan(safeAngle) / (halfFovTangent * availableTravel)
+        return if (pan.isFinite()) pan.toFloat().coerceIn(-1f, 1f) else 0f
+    }
+}
+
 class TopOffGyroController(
     context: Context,
     private val onCorrection: (TopOffGyroCorrection) -> Unit
@@ -157,19 +193,16 @@ class TopOffGyroController(
             )
             if (!rotationVectorFromMatrix(relativeScreenRotation, relativeRotationVector)) return
 
-            // These signed axes match the physical correction convention used by Camera Pro.
-            val horizontalAngle = relativeRotationVector[1]
-            val verticalAngle = -relativeRotationVector[0]
-            val nextPanX = (
-                basePanX + normalizedPanForAngle(
-                    horizontalAngle, horizontalFovDegrees, zoomRatio
-                )
-            ).coerceIn(-1f, 1f)
-            val nextPanY = (
-                basePanY + normalizedPanForAngle(
-                    verticalAngle, verticalFovDegrees, zoomRatio
-                )
-            ).coerceIn(-1f, 1f)
+            val correction = TopOffGyroMath.panFromRotationVector(
+                rotationVector = relativeRotationVector,
+                basePanX = basePanX,
+                basePanY = basePanY,
+                horizontalFovDegrees = horizontalFovDegrees,
+                verticalFovDegrees = verticalFovDegrees,
+                zoomRatio = zoomRatio
+            )
+            val nextPanX = correction.first
+            val nextPanY = correction.second
 
             if (!lastPanX.isFinite() || !lastPanY.isFinite() ||
                 kotlin.math.abs(nextPanX - lastPanX) >= POSITION_LOCK_UPDATE_EPSILON ||
