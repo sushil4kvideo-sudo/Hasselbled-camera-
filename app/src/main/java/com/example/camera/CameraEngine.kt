@@ -6460,7 +6460,7 @@ class CameraEngine(private val context: Context) {
                 } else null
             }
             val primary = pending?.first ?: return
-            val toast = pending.second
+            val toast = pending?.second.orEmpty()
             scope.launch(Dispatchers.Main.immediate) {
                 specialVideoCompanionRequested = false
                 lastVideoPipelineStatus = "Special Video companion unavailable; main recording saved"
@@ -6470,7 +6470,6 @@ class CameraEngine(private val context: Context) {
         }
 
         fun finalizeSpecialVideoWhenReady() {
-            specialVideoCompanionUnavailableCallback = null
             val ready = synchronized(specialSaveLock) {
                 if (!specialCompanionRecordingExpected || specialSaveFinalizationStarted ||
                     pendingSpecialPrimaryUri == null || pendingSpecialCompanionUri == null
@@ -6480,6 +6479,7 @@ class CameraEngine(private val context: Context) {
                 }
             }
             if (!ready) return
+            specialVideoCompanionUnavailableCallback = null
 
             val primaryUri = synchronized(specialSaveLock) { pendingSpecialPrimaryUri } ?: return
             val companionUri = synchronized(specialSaveLock) { pendingSpecialCompanionUri } ?: return
@@ -6563,6 +6563,7 @@ class CameraEngine(private val context: Context) {
         }
         val onErrorLambda: (String) -> Unit = { err ->
             synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
+            specialVideoCompanionUnavailableCallback = null
             usingYuvVideoRecording = false
             specialVideoCompanionRequested = false
             if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
