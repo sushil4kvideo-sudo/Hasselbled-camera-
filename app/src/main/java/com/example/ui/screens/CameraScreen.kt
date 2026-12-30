@@ -498,6 +498,21 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(
+        hasCameraPermission,
+        state.isRecording,
+        state.settings.topOffZoomEnabled,
+        state.settings.specialVideoEnabled,
+        state.settings.instantLensSwitchEnabled,
+        state.topOffPanX,
+        state.topOffPanY,
+        state.topOffRollDegrees,
+        state.topOffActiveZoomFactor,
+        state.zoomRatio
+    ) {
+        if (hasCameraPermission) cameraEngine.applyTopOffControls(state)
+    }
+
     LaunchedEffect(hasCameraPermission, state.zoomRatio) {
         if (!hasCameraPermission) return@LaunchedEffect
         // Skip duplicate dispatch when the unified zoom timeline or drag handler already sent
