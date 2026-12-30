@@ -2984,8 +2984,8 @@ class CameraEngine(private val context: Context) {
                                 Log.w(lensTag, "Standby lens stream unavailable: $detail")
                                 if (state.settings.specialVideoEnabled) {
                                     specialVideoCompanionRequested = false
-                                    synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
                                     specialVideoTimeline.disableCompanion()
+                                    deliverPrimaryIfCompanionUnavailable()
                                     if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
                                     lastVideoPipelineStatus = "Special Video ultra-wide companion unavailable; primary recording remains available"
                                 }
@@ -6449,6 +6449,24 @@ class CameraEngine(private val context: Context) {
         var pendingSpecialCompanionUri: Uri? = null
         var specialSaveFinalizationStarted = false
 
+        fun deliverPrimaryIfCompanionUnavailable() {
+            val pending = synchronized(specialSaveLock) {
+                specialCompanionRecordingExpected = false
+                if (pendingSpecialPrimaryUri != null && !specialSaveFinalizationStarted) {
+                    specialSaveFinalizationStarted = true
+                    pendingSpecialPrimaryUri to pendingSpecialPrimaryToast
+                } else null
+            }
+            val primary = pending?.first ?: return
+            val toast = pending.second
+            scope.launch(Dispatchers.Main.immediate) {
+                specialVideoCompanionRequested = false
+                lastVideoPipelineStatus = "Special Video companion unavailable; main recording saved"
+                dispatchCapsUpdate()
+                onSaved(primary, "$toast · ultra-wide companion unavailable")
+            }
+        }
+
         fun finalizeSpecialVideoWhenReady() {
             val ready = synchronized(specialSaveLock) {
                 if (!specialCompanionRecordingExpected || specialSaveFinalizationStarted ||
@@ -6629,8 +6647,8 @@ class CameraEngine(private val context: Context) {
                     onError = { companionError ->
                         Log.e(yuvTag, "Special Video companion failed; primary clip remains active: $companionError")
                         specialVideoCompanionRequested = false
-                        synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
                         specialVideoTimeline.disableCompanion()
+                        deliverPrimaryIfCompanionUnavailable()
                         lastVideoPipelineStatus = "Special Video companion unavailable: $companionError"
                         markCompanionEncoderReady()
                     }
@@ -6638,8 +6656,8 @@ class CameraEngine(private val context: Context) {
             }.onFailure { companionError ->
                 Log.e(yuvTag, "Could not start Special Video companion encoder", companionError)
                 specialVideoCompanionRequested = false
-                synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
                 specialVideoTimeline.disableCompanion()
+                deliverPrimaryIfCompanionUnavailable()
                 lastVideoPipelineStatus = "Special Video companion unavailable: ${companionError.localizedMessage}"
                 markCompanionEncoderReady()
             }
