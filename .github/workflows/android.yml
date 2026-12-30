@@ -60,6 +60,7 @@ jobs:
             --tests com.example.camera.TopOffPanPresetTest \
             --tests com.example.camera.TopOffZoomMathTest \
             --tests com.example.camera.TopOffGyroMathTest \
+            --tests com.example.camera.VideoOrientationPipelineTest \
             --tests com.example.camera.SpecialVideoPhysicalPairMathTest \
             --tests com.example.camera.SpecialVideoRecordingTimelineTest \
             --tests com.example.ui.screens.SpecialVideoGalleryPlaybackTest \
