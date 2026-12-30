@@ -698,6 +698,7 @@ class CameraEngine(private val context: Context) {
     private fun isTopOffZoomApplicable(state: CameraUiState): Boolean =
         state.isYuvVideoActive &&
             !state.isFrontCamera &&
+            activeNativeRearLens?.lensType == LensType.WIDE_MAIN &&
             state.settings.topOffZoomEnabled &&
             !state.settings.specialVideoEnabled &&
             !state.settings.instantLensSwitchEnabled
@@ -6623,6 +6624,15 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        if (specialVideoCompanionPipeline.isBusy) {
+            specialVideoCompanionRequested = false
+            specialVideoCompanionPipeline.stop(keepPreviewAlive = false) {
+                Log.i(yuvTag, "Special Video companion encoder finalized")
+            }
+        } else {
+            specialVideoCompanionRequested = false
+        }
+
         if (usingYuvVideoRecording || yuvVideoPipeline.isBusy) {
             yuvImageAnalysis?.clearAnalyzer()
             if (usingNativeCam2Session) {
@@ -6726,6 +6736,9 @@ class CameraEngine(private val context: Context) {
             if (usingYuvVideoRecording || yuvVideoPipeline.isBusy) {
                 yuvVideoPipeline.abort()
             }
+            specialVideoCompanionRequested = false
+            specialVideoCompanionLensKey = ""
+            if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
             nativeVideoRecorder.release()
         }
         synchronized(zoomDispatchLock) {
