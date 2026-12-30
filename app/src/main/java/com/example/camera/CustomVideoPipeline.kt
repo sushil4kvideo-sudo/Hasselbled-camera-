@@ -2699,15 +2699,6 @@ class CustomVideoPipeline(private val context: Context) {
                 }
             }
 
-            val realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos()
-            val timeline = sharedTimelineBinding.takeUnless { previewOnly }
-            val presentationTimestampNs = timeline?.timeline?.mapCameraTimestampToCommonClock(
-                stream = timeline.stream,
-                cameraTimestampNs = image.timestamp,
-                realtimeAtIngestNs = realtimeAtIngestNs,
-                timestampSourceRealtime = activeClockSourceRealtime
-            ) ?: image.timestamp
-
             enqueuePackedPlanes(
                 yBufSrc = yPlane.buffer, yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
                 uBufSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
@@ -2807,6 +2798,15 @@ class CustomVideoPipeline(private val context: Context) {
                     )
                 }
             }
+
+            val realtimeAtIngestNs = SystemClock.elapsedRealtimeNanos()
+            val timeline = sharedTimelineBinding.takeUnless { previewOnly }
+            val presentationTimestampNs = timeline?.timeline?.mapCameraTimestampToCommonClock(
+                stream = timeline.stream,
+                cameraTimestampNs = image.timestamp,
+                realtimeAtIngestNs = realtimeAtIngestNs,
+                timestampSourceRealtime = activeClockSourceRealtime
+            ) ?: image.timestamp
 
             enqueuePackedPlanes(
                 yBufSrc = yPlane.buffer, yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
