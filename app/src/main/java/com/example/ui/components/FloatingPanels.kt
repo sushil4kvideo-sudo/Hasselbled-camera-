@@ -1323,7 +1323,8 @@ fun QuickSettingsPanel(
     onNightTripodToggle: () -> Unit,
     onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier,
-    onSwipeDownDismiss: () -> Unit = {}
+    onSwipeDownDismiss: () -> Unit = {},
+    onSpecialVideoToggle: () -> Unit = {}
 ) {
     FrostedGlassPanel(
         shape = RoundedCornerShape(32.dp),
@@ -1352,7 +1353,8 @@ fun QuickSettingsPanel(
             onNightFramesClick = onNightFramesClick,
             onNightTripodToggle = onNightTripodToggle,
             onSettingsClick = onSettingsClick,
-            onSwipeDownDismiss = onSwipeDownDismiss
+            onSwipeDownDismiss = onSwipeDownDismiss,
+            onSpecialVideoToggle = onSpecialVideoToggle
         )
     }
 }
@@ -1389,7 +1391,8 @@ fun QuickSettingsPanelContent(
     onSelectPortraitBlur: ((Float) -> Unit)? = null,
     onVideoEditParamChange: (com.example.camera.VideoEditParam, Float) -> Unit = { _, _ -> },
     onVideoEditResetParam: (com.example.camera.VideoEditParam) -> Unit = {},
-    onVideoEditResetAll: () -> Unit = {}
+    onVideoEditResetAll: () -> Unit = {},
+    onSpecialVideoToggle: () -> Unit = {}
 ) {
     var expandedItemKey by remember { mutableStateOf<String?>(null) }
     var showVideoEditControls by remember { mutableStateOf(false) }
@@ -1776,6 +1779,21 @@ fun QuickSettingsPanelContent(
         onClick = onSwitchCamera
     ) { tint -> CameraSwitchIcon(color = tint, size = 22.dp) }
 
+    val specialVideoItem = QuickSettingEntry(
+        label = "Special Video",
+        active = state.settings.specialVideoEnabled,
+        enabled = !state.isRecording && !state.isFrontCamera && !state.settings.instantLensSwitchEnabled,
+        testTag = "quick_special_video",
+        onClick = onSpecialVideoToggle
+    ) { tint ->
+        Icon(
+            imageVector = Icons.Rounded.VideoStable,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(24.dp)
+        )
+    }
+
     val videoEditItem = QuickSettingEntry(
         label = stringResource(R.string.video_edit_button),
         active = state.videoEdit.isActive,
@@ -1814,6 +1832,9 @@ fun QuickSettingsPanelContent(
             state.activeMoreSubMode == MoreSubMode.TILT_SHIFT ||
             state.activeMoreSubMode == MoreSubMode.PANO -> listOf(
             aspectItem, gridItem, timerItem, settingsItem
+        )
+        state.primaryMode == PrimaryMode.VIDEO && state.activeMoreSubMode == null -> listOf(
+            stabItem, specialVideoItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.VIDEO -> listOf(
             stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
