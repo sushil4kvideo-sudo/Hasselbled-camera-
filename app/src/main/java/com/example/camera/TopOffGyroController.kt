@@ -76,7 +76,7 @@ class TopOffGyroController(
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-    @Volatile private var physicalDisplayRotationDegrees = Surface.ROTATION_0
+    @Volatile private var physicalCaptureRotationDegrees = Surface.ROTATION_0
     @Volatile private var hasPhysicalOrientationSample = false
     private val orientationEventListener = object : OrientationEventListener(
         appContext,
@@ -84,9 +84,9 @@ class TopOffGyroController(
     ) {
         override fun onOrientationChanged(orientation: Int) {
             if (orientation == ORIENTATION_UNKNOWN) return
-            physicalDisplayRotationDegrees = DeviceOrientationMath.sensorAngleToDisplayRotationDegrees(
+            physicalCaptureRotationDegrees = DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(
                 sensorAngleDeg = orientation,
-                previousDisplayRotDeg = physicalDisplayRotationDegrees
+                previousCaptureRotDeg = physicalCaptureRotationDegrees
             )
             hasPhysicalOrientationSample = true
         }
@@ -245,15 +245,18 @@ class TopOffGyroController(
      * remain 0 while the phone is physically rotated; that silently swaps yaw/pitch axes.
      */
     private fun currentDisplayRotation(): Int {
-        if (hasPhysicalOrientationSample) return physicalDisplayRotationDegrees
+        if (hasPhysicalOrientationSample) return physicalCaptureRotationDegrees
         @Suppress("DEPRECATION")
-        val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
-        return when (rotation) {
+        val displayRotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        val displayDegrees = when (displayRotation) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
         }
+        // WindowManager reports Android Display.rotation (opposite direction to
+        // OrientationEventListener capture rotation). Convert to Camera Pro's capture frame.
+        return DeviceOrientationMath.displayRotationToCaptureRotationDegrees(displayDegrees)
     }
 
     private fun screenAxes(rotation: Int): Pair<Int, Int> = when (rotation) {
