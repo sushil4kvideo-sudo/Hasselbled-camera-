@@ -2197,12 +2197,30 @@ class CustomVideoPipeline(private val context: Context) {
         eis: EisFrameTransform
     ) {
         if (offsetLoc >= 0) GLES20.glUniform2f(offsetLoc, eis.offsetU, eis.offsetV)
-        if (zoomInvLoc >= 0) GLES20.glUniform1f(zoomInvLoc, eis.zoomInv)
         val userRollRadians = Math.toRadians(topOffRollDegrees.toDouble()).toFloat()
         val userRollCos = kotlin.math.cos(userRollRadians)
         val userRollSin = kotlin.math.sin(userRollRadians)
         val combinedCos = eis.cosRoll * userRollCos - eis.sinRoll * userRollSin
         val combinedSin = eis.sinRoll * userRollCos + eis.cosRoll * userRollSin
+        // Add only the crop needed for the user-authored roll; EIS already budgets its own crop.
+        // This keeps rotated corners outside the rendered frame without introducing a second pass.
+        val outputWidth = if (encoderWidth > 0) encoderWidth else previewOutputWidth
+        val outputHeight = if (encoderHeight > 0) encoderHeight else previewOutputHeight
+        val aspect = if (outputWidth > 0 && outputHeight > 0) {
+            outputWidth.toFloat() / outputHeight.toFloat()
+        } else {
+            16f / 9f
+        }
+        val absCos = kotlin.math.abs(userRollCos)
+        val absSin = kotlin.math.abs(userRollSin)
+        val rollCropFactor = maxOf(
+            absCos + (1f / aspect.coerceAtLeast(0.1f)) * absSin,
+            absCos + aspect.coerceAtLeast(0.1f) * absSin
+        ).coerceAtLeast(1f)
+        if (zoomInvLoc >= 0) GLES20.glUniform1f(
+            zoomInvLoc,
+            eis.zoomInv / rollCropFactor
+        )
         if (rotLoc >= 0) GLES20.glUniform2f(rotLoc, combinedCos, combinedSin)
         val isRigid = !eis.mesh.rollingShutterActive
         if (rigidModeLoc >= 0) GLES20.glUniform1f(rigidModeLoc, if (isRigid) 1f else 0f)
