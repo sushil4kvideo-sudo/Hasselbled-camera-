@@ -2051,17 +2051,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
                 aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                val safeTopOffZoom = topOffZoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 1f
-                val cropPanX = topOffPanX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
-                val cropPanY = topOffPanY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
-                applyZoomToRequest(
-                    request = this,
-                    lens = lens,
-                    requestedZoom = zoomRatio * safeTopOffZoom,
-                    panX = cropPanX,
-                    panY = cropPanY,
-                    forceSensorCrop = safeTopOffZoom > 1.0001f || kotlin.math.abs(cropPanX) > 0.0001f || kotlin.math.abs(cropPanY) > 0.0001f
-                )
+                applyZoomToRequest(this, lens, zoomRatio)
                 set(
                     CaptureRequest.CONTROL_AE_MODE,
                     when (flashMode) {
@@ -2353,7 +2343,19 @@ class Camera2SpecialCapture(private val context: Context) {
                             "ois=${VideoStabilizationCoordinator.formatOisMode(stabDecision.oisMode)}"
                     )
                 }
-                applyZoomToRequest(this, lens, zoomRatio)
+                val safeTopOffZoom = topOffZoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 1f
+                val cropPanX = topOffPanX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+                val cropPanY = topOffPanY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+                applyZoomToRequest(
+                    request = this,
+                    lens = lens,
+                    requestedZoom = zoomRatio * safeTopOffZoom,
+                    panX = cropPanX,
+                    panY = cropPanY,
+                    forceSensorCrop = safeTopOffZoom > 1.0001f ||
+                        kotlin.math.abs(cropPanX) > 0.0001f ||
+                        kotlin.math.abs(cropPanY) > 0.0001f
+                )
                 set(
                     CaptureRequest.FLASH_MODE,
                     if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
