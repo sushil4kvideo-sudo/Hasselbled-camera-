@@ -180,6 +180,7 @@ import com.example.ui.components.ShutterDeck
 import com.example.ui.components.SixDotMenuIcon
 import com.example.ui.components.TiltShiftOverlay
 import com.example.ui.components.TopControlBar
+import com.example.ui.components.TopOffZoomPanel
 import com.example.ui.components.VideoQualityPanelContent
 import com.example.ui.components.ZoomArcDialPanel
 import com.example.ui.components.ZoomSelectorRow
@@ -2495,6 +2496,37 @@ private fun CameraMainViewport(
                                                 selectedRearLensIndex = state.selectedRearLensIndex,
                                                 onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
                                             )
+                                        }
+
+                                        if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                                            TextButton(
+                                                onClick = { viewModel.openPanel(ActivePanel.TOP_OFF_ZOOM) },
+                                                modifier = Modifier.align(Alignment.End)
+                                            ) {
+                                                Text("Top-Off Zoom  ·  Special Video", color = Color(0xFFFFC66D), fontSize = 11.sp)
+                                            }
+                                            if (state.activePanel == ActivePanel.TOP_OFF_ZOOM) {
+                                                TopOffZoomPanel(
+                                                    settings = state.settings,
+                                                    activeZoom = state.topOffActiveZoomFactor,
+                                                    panX = state.topOffPanX,
+                                                    panY = state.topOffPanY,
+                                                    rollDegrees = state.topOffRollDegrees,
+                                                    onEnabledChange = { enabled ->
+                                                        viewModel.updateSettings { it.copy(topOffZoomEnabled = enabled) }
+                                                        if (!enabled) viewModel.resetTopOffZoomPose()
+                                                    },
+                                                    onSpecialVideoChange = { enabled ->
+                                                        viewModel.updateSettings { it.copy(specialVideoEnabled = enabled) }
+                                                    },
+                                                    onPoseChange = viewModel::setTopOffZoomPose,
+                                                    onZoomFactorCommit = viewModel::setTopOffZoomFactor,
+                                                    onSavePreset = viewModel::saveTopOffPanPreset,
+                                                    onDeletePreset = viewModel::deleteTopOffPanPreset,
+                                                    onClose = viewModel::closePanel,
+                                                    modifier = Modifier.padding(bottom = 8.dp)
+                                                )
+                                            }
                                         }
 
                                         if (isProVideo) {
