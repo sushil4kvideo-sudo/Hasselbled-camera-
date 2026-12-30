@@ -64,7 +64,6 @@ fun TopOffZoomPanel(
     panY: Float,
     rollDegrees: Float,
     onEnabledChange: (Boolean) -> Unit,
-    onSpecialVideoChange: (Boolean) -> Unit,
     onPoseChange: (Float, Float, Float, Float) -> Unit,
     onZoomFactorCommit: (Float) -> Unit,
     onSavePreset: (TopOffPanPreset) -> Unit,
@@ -135,7 +134,8 @@ fun TopOffZoomPanel(
         onPoseChange(smoothX, smoothY, maxOf(activeZoom, 3f), 0f)
     }
 
-    LaunchedEffect(activePresetId, presets) {
+    LaunchedEffect(activePresetId, presets, settings.topOffZoomEnabled) {
+        if (!settings.topOffZoomEnabled) return@LaunchedEffect
         val preset = presets.firstOrNull { it.id == activePresetId } ?: return@LaunchedEffect
         if (preset.gyroMode != null || preset.aiSubjectTracking) return@LaunchedEffect
         val points = preset.points
@@ -193,28 +193,12 @@ fun TopOffZoomPanel(
             Switch(
                 checked = settings.topOffZoomEnabled,
                 onCheckedChange = onEnabledChange,
-                enabled = !settings.instantLensSwitchEnabled && !settings.specialVideoEnabled
+                enabled = !settings.instantLensSwitchEnabled
             )
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Special Video", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text("Save an ultra-wide companion clip when a second YUV camera stream is available.", color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp)
-            }
-            Switch(
-                checked = settings.specialVideoEnabled,
-                onCheckedChange = onSpecialVideoChange,
-                enabled = !isRecording && !settings.instantLensSwitchEnabled && !settings.topOffZoomEnabled
-            )
-        }
-
-        if (settings.instantLensSwitchEnabled || settings.topOffZoomEnabled || settings.specialVideoEnabled) {
+        if (settings.instantLensSwitchEnabled) {
             Text(
-                text = when {
-                    settings.instantLensSwitchEnabled -> "Disable Instant Lens Switching to use Top-Off Zoom or Special Video."
-                    settings.specialVideoEnabled -> "Special Video and Top-Off Zoom run separately because both need the standby camera stream."
-                    else -> "Top-Off Zoom and Special Video are mutually exclusive."
-                },
+                "Disable Instant Lens Switching before using Top-Off Zoom.",
                 color = Color.White.copy(alpha = 0.58f),
                 fontSize = 10.sp
             )
@@ -222,7 +206,7 @@ fun TopOffZoomPanel(
 
         if (isRecording) {
             Text(
-                "Special Video settings apply to the next recording. Top-Off crop can still be adjusted live.",
+                "Top-Off crop and pan can be adjusted live while recording.",
                 color = Color.White.copy(alpha = 0.58f),
                 fontSize = 10.sp
             )
@@ -250,7 +234,8 @@ fun TopOffZoomPanel(
                 .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                 .pointerInput(activeZoom, rollDegrees) {
                     detectDragGestures(
-                        onDragEnd = { onPoseChange(0f, 0f, activeZoom, rollDegrees) },
+                        // Release only recentres the joystick thumb; the selected camera framing stays put.
+                onDragEnd = { },
                         onDrag = { change, _ ->
                             val x = (change.position.x / size.width * 2f - 1f).coerceIn(-1f, 1f)
                             val y = (change.position.y / size.height * 2f - 1f).coerceIn(-1f, 1f)
