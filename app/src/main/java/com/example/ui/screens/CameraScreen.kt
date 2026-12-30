@@ -3056,17 +3056,8 @@ private fun CameraMainViewport(
                         }
                         if (mainLensIndex < 0) {
                             viewModel.showToast("Special Video needs a verified 1x rear main camera.")
-                        } else {
-                            if (mainLensIndex != state.selectedRearLensIndex) {
-                                viewModel.selectRearLens(mainLensIndex, 1f)
-                            }
-                            viewModel.updateSettings {
-                                it.copy(
-                                    specialVideoEnabled = true,
-                                    topOffZoomEnabled = false
-                                )
-                            }
-                            viewModel.resetTopOffZoomPose()
+                        } else if (!viewModel.enableSpecialVideoOnMainLens(mainLensIndex)) {
+                            viewModel.showToast("Special Video could not switch to the 1x main camera.")
                         }
                     } else {
                         viewModel.updateSettings { it.copy(specialVideoEnabled = false) }
