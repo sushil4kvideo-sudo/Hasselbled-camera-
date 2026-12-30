@@ -2547,6 +2547,7 @@ private fun CameraMainViewport(
                                                         if (!enabled) viewModel.resetTopOffZoomPose()
                                                     },
                                                     onPoseChange = viewModel::setTopOffZoomPose,
+                                                    onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
                                                     onZoomFactorCommit = viewModel::setTopOffZoomFactor,
                                                     onSavePreset = viewModel::saveTopOffPanPreset,
                                                     onDeletePreset = viewModel::deleteTopOffPanPreset,
