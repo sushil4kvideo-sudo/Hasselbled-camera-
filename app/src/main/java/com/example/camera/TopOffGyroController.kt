@@ -252,18 +252,6 @@ class TopOffGyroController(
         else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
     }
 
-    private fun normalizedPanForAngle(angleRadians: Float, fovDegrees: Float, zoomRatio: Float): Float {
-        if (!angleRadians.isFinite()) return 0f
-        val safeFov = fovDegrees.takeIf { it.isFinite() && it > 0f }?.coerceIn(1f, 179f) ?: return 0f
-        val availableTravel = 1.0 - 1.0 / zoomRatio.coerceIn(1f, 10f).toDouble()
-        if (availableTravel <= 1e-7) return 0f
-        val halfFovTangent = tan(Math.toRadians(safeFov.toDouble() * 0.5))
-        if (!halfFovTangent.isFinite() || halfFovTangent <= 1e-7) return 0f
-        val safeAngle = angleRadians.toDouble().coerceIn(-PI * 0.5 + 1e-5, PI * 0.5 - 1e-5)
-        val pan = tan(safeAngle) / (halfFovTangent * availableTravel)
-        return if (pan.isFinite()) pan.toFloat().coerceIn(-1f, 1f) else 0f
-    }
-
     private fun rotationVectorFromMatrix(matrix: FloatArray, output: FloatArray): Boolean {
         if (matrix.size < 9 || output.size < 3 || (0 until 9).any { !matrix[it].isFinite() }) return false
         val trace = matrix[0] + matrix[4] + matrix[8]
