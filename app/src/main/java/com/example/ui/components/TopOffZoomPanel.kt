@@ -26,11 +26,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -38,18 +40,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.camera.TopOffPanPreset
 import com.example.camera.TopOffPanPresetCodec
 import com.example.camera.TopOffPanWaypoint
+import com.example.camera.GyroPanMode
+import com.example.camera.NormalizedFaceRect
+import com.example.camera.TopOffGyroController
 import com.example.data.CameraSettings
 import java.util.UUID
 
 @Composable
 fun TopOffZoomPanel(
     settings: CameraSettings,
+    trackedFaces: List<NormalizedFaceRect>,
     activeZoom: Float,
     panX: Float,
     panY: Float,
@@ -71,6 +78,59 @@ fun TopOffZoomPanel(
     var customName by remember { mutableStateOf("My camera move") }
     val customPoints = remember { mutableStateListOf<TopOffPanWaypoint>() }
     var showCustomEditor by remember { mutableStateOf(false) }
+    var gyroAvailable by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val latestPoseChange by rememberUpdatedState(onPoseChange)
+    val latestZoom by rememberUpdatedState(activeZoom)
+    val latestPanX by rememberUpdatedState(panX)
+    val latestPanY by rememberUpdatedState(panY)
+    val gyroController = remember(context) {
+        TopOffGyroController(context) { correction ->
+            latestPoseChange(correction.panX, correction.panY, latestZoom, correction.rollDegrees)
+        }
+    }
+    val activePreset = remember(activePresetId, presets) {
+        presets.firstOrNull { it.id == activePresetId }
+    }
+
+    DisposableEffect(activePresetId, settings.topOffZoomEnabled) {
+        val gyroMode = activePreset?.gyroMode
+        if (settings.topOffZoomEnabled && gyroMode == GyroPanMode.POSITION_LOCK) {
+            gyroController.updateOptics(
+                basePanX = latestPanX,
+                basePanY = latestPanY,
+                horizontalFovDegrees = 60f,
+                verticalFovDegrees = 45f,
+                zoomRatio = latestZoom
+            )
+            gyroAvailable = gyroController.start()
+        } else {
+            gyroAvailable = false
+            gyroController.stop()
+        }
+        onDispose { gyroController.stop() }
+    }
+
+    LaunchedEffect(activePresetId, activeZoom, panX, panY, settings.topOffZoomEnabled) {
+        if (activePreset?.gyroMode == GyroPanMode.POSITION_LOCK && settings.topOffZoomEnabled) {
+            gyroController.updateOptics(panX, panY, 60f, 45f, activeZoom)
+        }
+    }
+
+    // Camera Pro's Subject Tracking preset is backed by the existing live Camera2 face detector.
+    // Follow the largest stable detected face with a damped pan update instead of animating a fake target.
+    LaunchedEffect(activePresetId, trackedFaces, settings.topOffZoomEnabled) {
+        if (activePreset?.aiSubjectTracking != true || !settings.topOffZoomEnabled) return@LaunchedEffect
+        val face = trackedFaces
+            .filter { it.left.isFinite() && it.top.isFinite() && it.right.isFinite() && it.bottom.isFinite() }
+            .maxByOrNull { it.width * it.height }
+            ?: return@LaunchedEffect
+        val targetX = ((face.centerX - 0.5f) * 2f).coerceIn(-0.85f, 0.85f)
+        val targetY = ((face.centerY - 0.5f) * 2f).coerceIn(-0.85f, 0.85f)
+        val smoothX = panX + (targetX - panX) * 0.32f
+        val smoothY = panY + (targetY - panY) * 0.32f
+        onPoseChange(smoothX, smoothY, maxOf(activeZoom, 3f), 0f)
+    }
 
     LaunchedEffect(activePresetId, presets) {
         val preset = presets.firstOrNull { it.id == activePresetId } ?: return@LaunchedEffect
@@ -195,6 +255,7 @@ fun TopOffZoomPanel(
         }
 
         Text("Imported Camera Pro presets", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+        Text("AI tracking follows the largest detected face; Gyro Position Lock uses the orientation sensor.", color = Color.White.copy(alpha = 0.58f), fontSize = 10.sp)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(presets, key = { it.id }) { preset ->
                 val isActive = activePresetId == preset.id
@@ -212,8 +273,8 @@ fun TopOffZoomPanel(
                 ) {
                     Text(preset.name, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     val subtitle = when {
-                        preset.aiSubjectTracking -> "AI tracking preset"
-                        preset.gyroMode != null -> "Gyro preset"
+                        preset.aiSubjectTracking -> "AI face tracking"
+                        preset.gyroMode != null -> if (gyroAvailable) "Gyro Position Lock · Active" else "Gyro sensor unavailable"
                         else -> "${preset.points.size} waypoints · ${preset.segmentDurationMs} ms"
                     }
                     Text(subtitle, color = Color.White.copy(alpha = 0.58f), fontSize = 9.sp)
