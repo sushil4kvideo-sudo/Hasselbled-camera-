@@ -335,6 +335,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.update { it.copy(topOffZoomFactor = safe) } }
     }
 
+    fun setTopOffJoystickSpeed(speed: Float) {
+        val safe = speed.takeIf { it.isFinite() }?.coerceIn(0.25f, 4f) ?: 1f
+        updateSettings { it.copy(topOffJoystickSpeed = safe) }
+    }
+
     fun saveTopOffPanPreset(preset: TopOffPanPreset) {
         val current = TopOffPanPresetCodec.decode(_uiState.value.settings.topOffPanPresetsJson)
         val updated = (current.filterNot { it.id == preset.id } + preset.normalized()).takeLast(64)
