@@ -135,6 +135,10 @@ class CameraEngine(private val context: Context) {
     @Volatile var isUnifiedZoomAnimating: Boolean = false
     private val lensDetector = CameraLensDetector(context)
     private val yuvVideoPipeline = CustomVideoPipeline(context)
+    // Independent encoder for the standby physical lens. Primary 4K/EIS+ stays on yuvVideoPipeline.
+    private val specialVideoCompanionPipeline = CustomVideoPipeline(context)
+    @Volatile private var specialVideoCompanionLensKey: String = ""
+    @Volatile private var specialVideoCompanionRequested: Boolean = false
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
     private val highSpeedDetector by lazy {
         HighSpeedCapabilityDetector(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager)
@@ -1054,10 +1058,14 @@ class CameraEngine(private val context: Context) {
         state: CameraUiState,
         primaryConfig: SupportedVideoConfig
     ): Pair<DetectedLensInfo, SupportedVideoConfig>? {
-        if (!state.settings.instantLensSwitchEnabled ||
+        val specialVideoNeedsStandby = state.settings.specialVideoEnabled
+        if ((!state.settings.instantLensSwitchEnabled && !specialVideoNeedsStandby) ||
+            (specialVideoNeedsStandby && state.settings.instantLensSwitchEnabled) ||
             state.isFrontCamera ||
             state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO
         ) return null
+        // Special Video always uses the 1x main lens as primary and ultra-wide as companion.
+        if (specialVideoNeedsStandby && selectedLens.lensType != LensType.WIDE_MAIN) return null
         val standbyType = when (selectedLens.lensType) {
             LensType.ULTRA_WIDE -> LensType.WIDE_MAIN
             LensType.WIDE_MAIN -> LensType.ULTRA_WIDE
@@ -2963,6 +2971,24 @@ class CameraEngine(private val context: Context) {
                             onStandbyError = { detail ->
                                 Log.w(lensTag, "Standby lens stream unavailable; standard lens switching remains available: $detail")
                             },
+                            onStandbyYuvImage = if (state.settings.specialVideoEnabled) {
+                                { image, rotation, exposureNs, rollingSkewNs ->
+                                    val expectedKey = specialVideoCompanionLensKey
+                                    if (specialVideoCompanionRequested && specialVideoCompanionPipeline.isBusy &&
+                                        expectedKey.isNotBlank()
+                                    ) {
+                                        specialVideoCompanionPipeline.submitYuvImage(
+                                            image = image,
+                                            rotationDegrees = rotation,
+                                            exposureTimeNs = exposureNs,
+                                            rollingShutterSkewNs = rollingSkewNs,
+                                            sourceLensKey = expectedKey
+                                        )
+                                    } else {
+                                        image.close()
+                                    }
+                                }
+                            } else null,
                             // Prefer the gyro-driven GPU path. Use HAL EIS only if sensor sampling
                             // could not be registered; never stack both crops on the same frame.
                             videoStabilizationEnabled = state.settings.videoStabilization &&
