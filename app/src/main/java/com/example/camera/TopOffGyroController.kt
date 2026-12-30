@@ -25,7 +25,7 @@ data class TopOffGyroCorrection(
 /**
  * Low-latency relative-orientation controller for Top-Off Gyro Position Lock.
  *
- * Both reference and live rotation matrices are remapped to the current display coordinate
+ * Both reference and live rotation matrices are remapped to Camera Pro's capture coordinate
  * frame before their relative rotation is calculated, preventing portrait/landscape axis swaps.
  */
 /**
@@ -171,7 +171,7 @@ class TopOffGyroController(
 
         try {
             SensorManager.getRotationMatrixFromVector(currentDeviceRotation, sample.values)
-            val axes = screenAxes(currentDisplayRotation())
+            val axes = screenAxes(currentCaptureRotationDegrees())
             if (!SensorManager.remapCoordinateSystem(
                     currentDeviceRotation, axes.first, axes.second, currentScreenRotation
                 )
@@ -244,7 +244,7 @@ class TopOffGyroController(
      * Display.rotation. On camera UIs that stay portrait-locked, WindowManager.rotation can
      * remain 0 while the phone is physically rotated; that silently swaps yaw/pitch axes.
      */
-    private fun currentDisplayRotation(): Int {
+    private fun currentCaptureRotationDegrees(): Int {
         if (hasPhysicalOrientationSample) return physicalCaptureRotationDegrees
         @Suppress("DEPRECATION")
         val displayRotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
