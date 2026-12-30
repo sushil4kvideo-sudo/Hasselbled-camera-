@@ -276,7 +276,11 @@ object SpecialVideoStore {
                 isVideoTrack(extractor, trackMap.ultraWide) &&
                 (trackMap.telephoto < 0 || isVideoTrack(extractor, trackMap.telephoto))
             ) return true
-            hasSpecialMediaName(context, primaryVideoUri) && resolveLensTrackMap(extractor) != null
+            // Multi-video-track MP4 is the authoritative signal. MediaStore DISPLAY_NAME
+            // updates can be delayed or rejected by a provider, so playback must not depend on
+            // the optional VID_SPECIAL_ filename marker.
+            val videoTrackCount = (0 until extractor.trackCount).count { isVideoTrack(extractor, it) }
+            videoTrackCount >= 2 && resolveLensTrackMap(extractor) != null
         } catch (error: Exception) {
             Log.w(TAG, "Unable to inspect Special Video metadata", error)
             false
