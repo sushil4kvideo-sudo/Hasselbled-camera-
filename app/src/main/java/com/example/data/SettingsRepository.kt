@@ -64,6 +64,7 @@ class SettingsRepository(private val context: Context) {
         val AI_ZOOM_ENHANCE_ENABLED = booleanPreferencesKey("ai_zoom_enhance_enabled")
         val TOP_OFF_ZOOM_ENABLED = booleanPreferencesKey("top_off_zoom_enabled")
         val TOP_OFF_ZOOM_FACTOR = floatPreferencesKey("top_off_zoom_factor")
+        val TOP_OFF_JOYSTICK_SPEED = floatPreferencesKey("top_off_joystick_speed")
         val TOP_OFF_PAN_PRESETS = stringPreferencesKey("top_off_pan_presets_v1")
         val SPECIAL_VIDEO_ENABLED = booleanPreferencesKey("special_video_enabled")
         val AI_EXPOSURE_PROFILES_V1 = stringPreferencesKey("ai_exposure_profiles_v1")
@@ -149,6 +150,7 @@ class SettingsRepository(private val context: Context) {
             aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false,
             topOffZoomEnabled = prefs[Keys.TOP_OFF_ZOOM_ENABLED] ?: false,
             topOffZoomFactor = (prefs[Keys.TOP_OFF_ZOOM_FACTOR] ?: 2f).coerceIn(1f, 10f),
+            topOffJoystickSpeed = (prefs[Keys.TOP_OFF_JOYSTICK_SPEED] ?: 1f).coerceIn(0.25f, 4f),
             topOffPanPresetsJson = prefs[Keys.TOP_OFF_PAN_PRESETS] ?: "",
             specialVideoEnabled = prefs[Keys.SPECIAL_VIDEO_ENABLED] ?: false
         )
@@ -279,6 +281,7 @@ class SettingsRepository(private val context: Context) {
                 aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false,
             topOffZoomEnabled = prefs[Keys.TOP_OFF_ZOOM_ENABLED] ?: false,
             topOffZoomFactor = (prefs[Keys.TOP_OFF_ZOOM_FACTOR] ?: 2f).coerceIn(1f, 10f),
+            topOffJoystickSpeed = (prefs[Keys.TOP_OFF_JOYSTICK_SPEED] ?: 1f).coerceIn(0.25f, 4f),
             topOffPanPresetsJson = prefs[Keys.TOP_OFF_PAN_PRESETS] ?: "",
             specialVideoEnabled = prefs[Keys.SPECIAL_VIDEO_ENABLED] ?: false
             )
@@ -321,6 +324,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] = next.aiZoomEnhanceEnabled
             prefs[Keys.TOP_OFF_ZOOM_ENABLED] = next.topOffZoomEnabled
             prefs[Keys.TOP_OFF_ZOOM_FACTOR] = next.topOffZoomFactor.coerceIn(1f, 10f)
+            prefs[Keys.TOP_OFF_JOYSTICK_SPEED] = next.topOffJoystickSpeed.coerceIn(0.25f, 4f)
             prefs[Keys.TOP_OFF_PAN_PRESETS] = next.topOffPanPresetsJson.take(64_000)
             prefs[Keys.SPECIAL_VIDEO_ENABLED] = next.specialVideoEnabled
         }
