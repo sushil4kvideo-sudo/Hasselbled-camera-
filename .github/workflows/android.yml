@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feature/camera-pro-special-video-topoff
   pull_request:
     branches:
       - main
@@ -56,6 +57,8 @@ jobs:
             --tests com.example.camera.PortraitAssetsTest \
             --tests com.example.camera.MasterAndPortraitTest \
             --tests com.example.camera.VideoDetailAndStabilizationTest \
+            --tests com.example.camera.TopOffPanPresetTest \
+            --tests com.example.camera.SpecialVideoRecordingTimelineTest \
             --stacktrace
 
       - name: Build Debug APK
