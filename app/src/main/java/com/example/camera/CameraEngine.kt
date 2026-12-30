@@ -696,8 +696,7 @@ class CameraEngine(private val context: Context) {
             !state.isFrontCamera &&
             state.settings.topOffZoomEnabled &&
             !state.settings.specialVideoEnabled &&
-            !state.settings.instantLensSwitchEnabled &&
-            !state.settings.proVideoLutEnabled.not() // keep existing processed YUV route active
+            !state.settings.instantLensSwitchEnabled
 
     /**
      * Coalesces Top-Off pan/roll changes to the display cadence. This only updates the already
