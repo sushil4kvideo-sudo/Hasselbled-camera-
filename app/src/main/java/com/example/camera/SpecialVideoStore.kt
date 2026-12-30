@@ -233,7 +233,7 @@ object SpecialVideoStore {
         }.getOrNull()
         val currentStem = currentName
             ?.substringAfterLast('/')
-            ?.substringBeforeLast('.', missingDelimiterValue = currentName)
+            ?.let { it.substringBeforeLast('.', missingDelimiterValue = it) }
             ?.takeIf { it.isNotBlank() }
             ?: "VID_${System.currentTimeMillis()}"
         val markedStem = if (currentStem.startsWith(SPECIAL_MEDIA_PREFIX, ignoreCase = true)) {
