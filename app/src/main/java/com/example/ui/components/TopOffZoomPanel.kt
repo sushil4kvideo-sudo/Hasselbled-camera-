@@ -86,6 +86,9 @@ fun TopOffZoomPanel(
     // The thumb is transient UI; selected crop position is kept separately in the view model.
     var joystickThumbX by remember { mutableFloatStateOf(0f) }
     var joystickThumbY by remember { mutableFloatStateOf(0f) }
+    var joystickSpeedUi by remember(settings.topOffJoystickSpeed) {
+        mutableFloatStateOf(settings.topOffJoystickSpeed.coerceIn(0.25f, 4f))
+    }
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
     val latestZoom by rememberUpdatedState(activeZoom)
@@ -240,15 +243,16 @@ fun TopOffZoomPanel(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                String.format(java.util.Locale.US, "%.2f×", settings.topOffJoystickSpeed.coerceIn(0.25f, 4f)),
+                String.format(java.util.Locale.US, "%.2f×", joystickSpeedUi),
                 color = Color(0xFFFFC66D),
                 fontWeight = FontWeight.Bold,
                 fontSize = 12.sp
             )
         }
         Slider(
-            value = settings.topOffJoystickSpeed.coerceIn(0.25f, 4f),
-            onValueChange = onJoystickSpeedChange,
+            value = joystickSpeedUi,
+            onValueChange = { joystickSpeedUi = it },
+            onValueChangeFinished = { onJoystickSpeedChange(joystickSpeedUi) },
             valueRange = 0.25f..4f
         )
 
