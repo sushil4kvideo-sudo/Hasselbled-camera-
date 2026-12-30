@@ -213,8 +213,12 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
 private fun GalleryVideoTile(item: GalleryVideoItem, onClick: () -> Unit) {
     val context = LocalContext.current
     var thumbnail by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+    var isSpecialVideo by remember(item.uri) { mutableStateOf(false) }
     LaunchedEffect(item.uri) {
         thumbnail = withContext(Dispatchers.IO) { loadVideoThumbnail(context, item.uri) }
+        isSpecialVideo = withContext(Dispatchers.IO) {
+            SpecialVideoStore.isSpecialVideo(context, item.uri)
+        }
     }
     DisposableEffect(thumbnail) {
         onDispose { thumbnail?.let { if (!it.isRecycled) it.recycle() } }
