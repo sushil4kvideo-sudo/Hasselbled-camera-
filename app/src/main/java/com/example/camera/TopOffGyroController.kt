@@ -107,6 +107,7 @@ class TopOffGyroController(
     @Volatile private var zoomRatio = 2f
     @Volatile private var sensorThread: HandlerThread? = null
     @Volatile private var isRunning = false
+    private val dispatchLock = Any()
     private var hasReference = false
     private var lastSensorTimestampNs = 0L
     private var lastPanX = Float.NaN
@@ -134,7 +135,7 @@ class TopOffGyroController(
         if (orientationEventListener.canDetectOrientation()) orientationEventListener.enable()
         val thread = HandlerThread("TopOffGyroPositionLock").apply { start() }
         val handler = Handler(thread.looper)
-        isRunning = true
+        synchronized(dispatchLock) { isRunning = true }
         val registered = runCatching {
             sensorManager.registerListener(
                 this,
@@ -151,7 +152,7 @@ class TopOffGyroController(
             lastPanX = Float.NaN
             lastPanY = Float.NaN
         } else {
-            isRunning = false
+            synchronized(dispatchLock) { isRunning = false }
             thread.quitSafely()
         }
         return registered
@@ -208,13 +209,18 @@ class TopOffGyroController(
             val nextPanX = correction.first
             val nextPanY = correction.second
 
-            if (!lastPanX.isFinite() || !lastPanY.isFinite() ||
-                kotlin.math.abs(nextPanX - lastPanX) >= POSITION_LOCK_UPDATE_EPSILON ||
-                kotlin.math.abs(nextPanY - lastPanY) >= POSITION_LOCK_UPDATE_EPSILON
-            ) {
-                lastPanX = nextPanX
-                lastPanY = nextPanY
-                onCorrection(TopOffGyroCorrection(nextPanX, nextPanY, 0f))
+            synchronized(dispatchLock) {
+                // stop() takes the same lock before unregistering, so no in-flight sample
+                // can write a stale crop after the renderer has released realtime ownership.
+                if (!isRunning) return
+                if (!lastPanX.isFinite() || !lastPanY.isFinite() ||
+                    kotlin.math.abs(nextPanX - lastPanX) >= POSITION_LOCK_UPDATE_EPSILON ||
+                    kotlin.math.abs(nextPanY - lastPanY) >= POSITION_LOCK_UPDATE_EPSILON
+                ) {
+                    lastPanX = nextPanX
+                    lastPanY = nextPanY
+                    onCorrection(TopOffGyroCorrection(nextPanX, nextPanY, 0f))
+                }
             }
         } catch (_: RuntimeException) {
             // An occasional invalid sensor matrix is ignored; the previous correction remains active.
@@ -224,7 +230,7 @@ class TopOffGyroController(
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     fun stop() {
-        isRunning = false
+        synchronized(dispatchLock) { isRunning = false }
         runCatching { sensorManager.unregisterListener(this) }
         runCatching { orientationEventListener.disable() }
         sensorThread?.quitSafely()
