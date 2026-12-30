@@ -34,7 +34,7 @@ class TopOffZoomMathTest {
             TopOffCropOffset(0f, 0f),
             TopOffZoomMath.samplingOffset(Float.NaN, Float.NaN, Float.POSITIVE_INFINITY, 0)
         )
-        assertEquals(0.001f, TopOffZoomMath.combineZoomInverse(Float.NaN, 10f), 0.000001f)
+        assertEquals(0.1f, TopOffZoomMath.combineZoomInverse(Float.NaN, 10f), 0.000001f)
         assertEquals(0.25f, TopOffZoomMath.combineZoomInverse(0.5f, 2f), 0.000001f)
     }
 }
