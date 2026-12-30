@@ -404,6 +404,57 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Atomically selects the 1x rear main lens and enables Camera Pro-style Special Video.
+     * Doing this in one UI-state update avoids an intermediate ordinary-camera rebind between
+     * selecting 1x and enabling the paired ultra-wide standby stream.
+     */
+    fun enableSpecialVideoOnMainLens(index: Int): Boolean {
+        val current = _uiState.value
+        if (current.isRecording || current.isProcessingCapture) return false
+        val caps = current.hardwareCaps
+        val option = caps.rearLensOptions.getOrNull(index) ?: return false
+        if (option.isUltraWide || option.isTelephoto ||
+            !option.zoomEquivalent.isFinite() ||
+            kotlin.math.abs(option.zoomEquivalent - 1f) > 0.15f
+        ) return false
+
+        val isLogical = option.switchMethodLabel == "LOGICAL_ZOOM_RATIO"
+        val resolvedZoom = if (isLogical) {
+            1f.coerceIn(0.4f, caps.maxZoom.coerceAtLeast(2f))
+        } else {
+            val max = option.maxZoomRatio.coerceAtLeast(1f)
+            1f.coerceIn(1f, max)
+        }
+        _uiState.update { state ->
+            state.copy(
+                isFrontCamera = false,
+                selectedRearLensIndex = index,
+                zoomRatio = resolvedZoom,
+                topOffPanX = 0f,
+                topOffPanY = 0f,
+                topOffRollDegrees = 0f,
+                topOffActiveZoomFactor = state.settings.topOffZoomFactor.coerceIn(
+                    1f,
+                    TopOffPanPreset.MAX_ZOOM_RATIO
+                ),
+                settings = state.settings.copy(
+                    specialVideoEnabled = true,
+                    topOffZoomEnabled = false
+                )
+            )
+        }
+        viewModelScope.launch {
+            settingsRepo.update {
+                it.copy(
+                    specialVideoEnabled = true,
+                    topOffZoomEnabled = false
+                )
+            }
+        }
+        return true
+    }
+
     fun onLensSwitchFallback(fallbackIndex: Int, reason: String, diagnosticReport: String) {
         _uiState.update { state ->
             state.copy(
