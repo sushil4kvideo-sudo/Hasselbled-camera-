@@ -81,6 +81,9 @@ fun TopOffZoomPanel(
     var editingPresetId by remember { mutableStateOf<String?>(null) }
     var showCustomEditor by remember { mutableStateOf(false) }
     var gyroAvailable by remember { mutableStateOf(false) }
+    // The thumb is transient UI; selected crop position is kept separately in the view model.
+    var joystickThumbX by remember { mutableFloatStateOf(0f) }
+    var joystickThumbY by remember { mutableFloatStateOf(0f) }
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
     val latestZoom by rememberUpdatedState(activeZoom)
@@ -234,11 +237,15 @@ fun TopOffZoomPanel(
                 .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                 .pointerInput(activeZoom, rollDegrees) {
                     detectDragGestures(
-                        // Release only recentres the joystick thumb; the selected camera framing stays put.
-                onDragEnd = { },
+                        onDragEnd = {
+                            joystickThumbX = 0f
+                            joystickThumbY = 0f
+                        },
                         onDrag = { change, _ ->
                             val x = (change.position.x / size.width * 2f - 1f).coerceIn(-1f, 1f)
                             val y = (change.position.y / size.height * 2f - 1f).coerceIn(-1f, 1f)
+                            joystickThumbX = x
+                            joystickThumbY = y
                             onPoseChange(x, y, activeZoom, rollDegrees)
                             change.consume()
                         }
@@ -248,6 +255,8 @@ fun TopOffZoomPanel(
                     detectTapGestures { point ->
                         val x = (point.x / size.width * 2f - 1f).coerceIn(-1f, 1f)
                         val y = (point.y / size.height * 2f - 1f).coerceIn(-1f, 1f)
+                        joystickThumbX = x
+                        joystickThumbY = y
                         onPoseChange(x, y, activeZoom, rollDegrees)
                     }
                 },
@@ -257,7 +266,7 @@ fun TopOffZoomPanel(
             Box(Modifier.size(1.dp).background(Color.White.copy(alpha = 0.12f)))
             Box(
                 Modifier
-                    .offset(x = (panX * 36f).dp, y = (panY * 36f).dp)
+                    .offset(x = (joystickThumbX * 36f).dp, y = (joystickThumbY * 36f).dp)
                     .size(22.dp)
                     .clip(CircleShape)
                     .background(Color(0xFFFFC66D))
