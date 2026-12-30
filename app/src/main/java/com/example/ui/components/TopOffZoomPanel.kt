@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,6 +20,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -181,6 +184,8 @@ fun TopOffZoomPanel(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(max = 560.dp)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .clip(RoundedCornerShape(24.dp))
             .background(Color(0xE817191D))
@@ -204,7 +209,8 @@ fun TopOffZoomPanel(
             Switch(
                 checked = settings.topOffZoomEnabled,
                 onCheckedChange = onEnabledChange,
-                enabled = !settings.instantLensSwitchEnabled || settings.topOffZoomEnabled
+                enabled = (!settings.instantLensSwitchEnabled || settings.topOffZoomEnabled) &&
+                    (!settings.specialVideoEnabled || settings.topOffZoomEnabled)
             )
         }
         if (settings.instantLensSwitchEnabled) {
@@ -328,7 +334,7 @@ fun TopOffZoomPanel(
             TextButton(onClick = { onPoseChange(0f, 0f, activeZoom, 0f); activePresetId = null }) { Text("Center", color = Color.White) }
         }
 
-        Text("Imported Camera Pro presets", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+        Text("Camera Pro · 10 built-in presets", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
         Text("AI tracking follows the largest detected face; Gyro Position Lock uses the orientation sensor.", color = Color.White.copy(alpha = 0.58f), fontSize = 10.sp)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(presets, key = { it.id }) { preset ->
