@@ -1782,7 +1782,9 @@ fun QuickSettingsPanelContent(
     val specialVideoItem = QuickSettingEntry(
         label = "Special Video",
         active = state.settings.specialVideoEnabled,
-        enabled = !state.isRecording && !state.isFrontCamera && !state.settings.instantLensSwitchEnabled,
+        enabled = !state.isRecording &&
+            (!state.isFrontCamera || state.settings.specialVideoEnabled) &&
+            (!state.settings.instantLensSwitchEnabled || state.settings.specialVideoEnabled),
         testTag = "quick_special_video",
         onClick = onSpecialVideoToggle
     ) { tint ->
