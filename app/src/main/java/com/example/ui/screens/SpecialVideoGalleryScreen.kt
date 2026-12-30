@@ -10,6 +10,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.text.format.DateUtils
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,8 +31,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -81,6 +82,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 private data class GalleryMediaItem(
@@ -94,6 +99,49 @@ private data class GalleryMediaItem(
     val height: Int,
     val isVideo: Boolean
 )
+
+private sealed interface GalleryGridEntry {
+    data class Header(val key: String, val title: String) : GalleryGridEntry
+    data class Media(val item: GalleryMediaItem) : GalleryGridEntry
+}
+
+private fun buildGalleryGridEntries(
+    context: Context,
+    media: List<GalleryMediaItem>
+): List<GalleryGridEntry> {
+    if (media.isEmpty()) return emptyList()
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    return buildList {
+        media.groupBy { Instant.ofEpochMilli(it.dateAddedMs).atZone(zone).toLocalDate() }
+            .toSortedMap(compareByDescending { it })
+            .forEach { (date, items) ->
+                add(
+                    GalleryGridEntry.Header(
+                        key = "header_$date",
+                        title = when (ChronoUnit.DAYS.between(date, today)) {
+                            0L -> "Today"
+                            1L -> "Yesterday"
+                            else -> {
+                                val target = date.atStartOfDay(zone)
+                                val flags = if (date.year == today.year) {
+                                    DateUtils.FORMAT_SHOW_DATE or
+                                        DateUtils.FORMAT_SHOW_WEEKDAY or
+                                        DateUtils.FORMAT_NO_YEAR
+                                } else {
+                                    DateUtils.FORMAT_SHOW_DATE or
+                                        DateUtils.FORMAT_SHOW_WEEKDAY or
+                                        DateUtils.FORMAT_SHOW_YEAR
+                                }
+                                DateUtils.formatDateTime(context, target.toInstant().toEpochMilli(), flags)
+                            }
+                        }
+                    )
+                )
+                items.forEach { add(GalleryGridEntry.Media(it)) }
+            }
+    }
+}
 
 private data class SpecialVideoPlaybackFiles(
     val isSpecial: Boolean,
@@ -242,6 +290,9 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                         }
                     }
                     else -> {
+                        val groupedEntries = remember(mediaItems) {
+                            buildGalleryGridEntries(context, mediaItems)
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(4),
                             contentPadding = PaddingValues(
@@ -253,14 +304,31 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            items(
-                                items = mediaItems,
-                                key = { item -> "${if (item.isVideo) "video" else "image"}_${item.id}" }
-                            ) { item ->
-                                GalleryMediaTile(
-                                    item = item,
-                                    onClick = { selectedMedia = item }
-                                )
+                            groupedEntries.forEach { entry ->
+                                when (entry) {
+                                    is GalleryGridEntry.Header -> item(
+                                        key = entry.key,
+                                        span = { GridItemSpan(maxLineSpan) }
+                                    ) {
+                                        Text(
+                                            entry.title,
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 6.dp, top = 12.dp, bottom = 4.dp)
+                                        )
+                                    }
+                                    is GalleryGridEntry.Media -> item(
+                                        key = "${if (entry.item.isVideo) "video" else "image"}_${entry.item.id}"
+                                    ) {
+                                        GalleryMediaTile(
+                                            item = entry.item,
+                                            onClick = { selectedMedia = entry.item }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
