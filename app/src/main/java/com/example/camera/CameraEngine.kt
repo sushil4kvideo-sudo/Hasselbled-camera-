@@ -835,9 +835,14 @@ class CameraEngine(private val context: Context) {
             lastAppliedZoomRatio = safeZoom
             lastAppliedZoomLensKey = currentLensKey
             if (isVideo) {
-                val topOffFactor = requestedState?.takeIf(::isTopOffZoomApplicable)
-                    ?.topOffActiveZoomFactor?.coerceIn(1f, 10f) ?: 1f
-                yuvVideoPipeline.updateEisZoomRatio(safeZoom * topOffFactor)
+                val topOffState = requestedState?.takeIf(::isTopOffZoomApplicable)
+                yuvVideoPipeline.updateTopOffZoomCrop(
+                    zoomRatio = topOffState?.topOffActiveZoomFactor?.coerceIn(1f, 10f) ?: 1f,
+                    panX = topOffState?.topOffPanX ?: 0f,
+                    panY = topOffState?.topOffPanY ?: 0f,
+                    rollDegrees = topOffState?.topOffRollDegrees ?: 0f,
+                )
+                yuvVideoPipeline.updateEisZoomRatio(safeZoom)
                 val globalZoom = if (activeRearLens != null &&
                     activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
                 ) safeZoom * activeEq else safeZoom
