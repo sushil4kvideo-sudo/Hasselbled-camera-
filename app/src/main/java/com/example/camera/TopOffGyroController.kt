@@ -7,6 +7,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
 import kotlin.math.PI
@@ -39,6 +40,21 @@ class TopOffGyroController(
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    @Volatile private var physicalDisplayRotationDegrees = Surface.ROTATION_0
+    @Volatile private var hasPhysicalOrientationSample = false
+    private val orientationEventListener = object : OrientationEventListener(
+        appContext,
+        SensorManager.SENSOR_DELAY_NORMAL
+    ) {
+        override fun onOrientationChanged(orientation: Int) {
+            if (orientation == ORIENTATION_UNKNOWN) return
+            physicalDisplayRotationDegrees = DeviceOrientationMath.sensorAngleToDisplayRotationDegrees(
+                sensorAngleDeg = orientation,
+                previousDisplayRotDeg = physicalDisplayRotationDegrees
+            )
+            hasPhysicalOrientationSample = true
+        }
+    }
 
     private val currentDeviceRotation = FloatArray(9)
     private val referenceDeviceRotation = FloatArray(9)
@@ -55,6 +71,7 @@ class TopOffGyroController(
     @Volatile private var zoomRatio = 2f
     @Volatile private var sensorThread: HandlerThread? = null
     private var hasReference = false
+    private var lastSensorTimestampNs = 0L
     private var lastPanX = Float.NaN
     private var lastPanY = Float.NaN
 
@@ -77,6 +94,7 @@ class TopOffGyroController(
     fun start(): Boolean {
         stop()
         val sensor = orientationSensor ?: return false
+        if (orientationEventListener.canDetectOrientation()) orientationEventListener.enable()
         val thread = HandlerThread("TopOffGyroPositionLock").apply { start() }
         val handler = Handler(thread.looper)
         val registered = runCatching {
@@ -91,6 +109,7 @@ class TopOffGyroController(
         if (registered) {
             sensorThread = thread
             hasReference = false
+            lastSensorTimestampNs = 0L
             lastPanX = Float.NaN
             lastPanY = Float.NaN
         } else {
@@ -105,6 +124,9 @@ class TopOffGyroController(
             sample.sensor.type != Sensor.TYPE_ROTATION_VECTOR
         ) return
         if (sample.values.size < 3) return
+        // A stale or repeated event must never pull the crop backward in time.
+        if (sample.timestamp <= lastSensorTimestampNs) return
+        lastSensorTimestampNs = sample.timestamp
 
         try {
             SensorManager.getRotationMatrixFromVector(currentDeviceRotation, sample.values)
@@ -166,12 +188,20 @@ class TopOffGyroController(
 
     fun stop() {
         runCatching { sensorManager.unregisterListener(this) }
+        runCatching { orientationEventListener.disable() }
         sensorThread?.quitSafely()
         sensorThread = null
         hasReference = false
+        lastSensorTimestampNs = 0L
     }
 
+    /**
+     * Camera Pro remaps orientation to the physical capture/display quadrant, not only
+     * Display.rotation. On camera UIs that stay portrait-locked, WindowManager.rotation can
+     * remain 0 while the phone is physically rotated; that silently swaps yaw/pitch axes.
+     */
     private fun currentDisplayRotation(): Int {
+        if (hasPhysicalOrientationSample) return physicalDisplayRotationDegrees
         @Suppress("DEPRECATION")
         val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
         return when (rotation) {
