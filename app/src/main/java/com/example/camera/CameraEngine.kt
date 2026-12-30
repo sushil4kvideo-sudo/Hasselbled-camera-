@@ -1157,15 +1157,24 @@ class CameraEngine(private val context: Context) {
                     }
                 }
             }
-        val standby = standbyCandidates.firstOrNull(::canRunTogether) ?: return null
-        val standbyConfig = resolveVerifiedVideoConfig(standby, primaryConfig.resolution)
-            ?.takeIf { it.verifiedYuvStream } ?: return null
-        // The native TextureViews use independent buffer sizes and transforms. The YUV
-        // ingest keeps each Image's own row stride/dimensions, so the two sensors need not
-        // advertise identical input sizes; both must merely support the active frame rate.
         val chosenFps = primaryConfig.supportedFps.firstOrNull { it.value == state.videoFrameRate.value }
             ?: primaryConfig.supportedFps.firstOrNull() ?: return null
-        if (chosenFps !in standbyConfig.supportedFps) return null
+        val standby = standbyCandidates.firstOrNull(::canRunTogether) ?: return null
+        val standbyConfig = if (specialVideoNeedsStandby) {
+            // The companion sensor may not offer the selected 4K input/FPS combination.
+            // Keep the main 1x output as requested and use the best verified same-FPS YUV
+            // source from the ultra-wide, which is independently muxed as the second track.
+            SpecialVideoPhysicalPairMath.selectCompanionVideoConfig(
+                candidates = standby.supportedVideoConfigs,
+                preferredResolution = primaryConfig.resolution,
+                targetFps = chosenFps.value,
+            )
+        } else {
+            resolveVerifiedVideoConfig(standby, primaryConfig.resolution)
+                ?.takeIf { it.verifiedYuvStream && chosenFps in it.supportedFps }
+        } ?: return null
+        // The native TextureViews use independent buffer sizes and transforms. The YUV
+        // ingest keeps each Image's own row stride/dimensions; both streams share one encoder FPS.
         return standby to standbyConfig
     }
 
