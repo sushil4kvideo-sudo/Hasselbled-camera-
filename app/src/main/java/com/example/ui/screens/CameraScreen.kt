@@ -147,7 +147,6 @@ import com.example.data.PrimaryMode
 import com.example.data.RearLensUiOption
 import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
-import com.example.ui.screens.SpecialVideoGalleryScreen
 import com.example.ui.components.AiExposureTeachingPanel
 import com.example.ui.components.AiExposureViewfinderButton
 import com.example.ui.components.CameraInfoOverlay
