@@ -3046,13 +3046,31 @@ private fun CameraMainViewport(
                 onVideoEditResetAll = viewModel::resetAllVideoEdit,
                 onSpecialVideoToggle = {
                     val enabling = !state.settings.specialVideoEnabled
-                    viewModel.updateSettings {
-                        it.copy(
-                            specialVideoEnabled = enabling,
-                            topOffZoomEnabled = if (enabling) false else it.topOffZoomEnabled
-                        )
+                    if (enabling) {
+                        // Camera Pro always starts Special Video from the 1x main sensor,
+                        // regardless of the lens that was selected before opening the menu.
+                        val mainLensIndex = state.hardwareCaps.rearLensOptions.indexOfFirst { lens ->
+                            !lens.isUltraWide && !lens.isTelephoto &&
+                                lens.zoomEquivalent.isFinite() &&
+                                kotlin.math.abs(lens.zoomEquivalent - 1f) <= 0.15f
+                        }
+                        if (mainLensIndex < 0) {
+                            viewModel.showToast("Special Video needs a verified 1x rear main camera.")
+                        } else {
+                            if (mainLensIndex != state.selectedRearLensIndex) {
+                                viewModel.selectRearLens(mainLensIndex, 1f)
+                            }
+                            viewModel.updateSettings {
+                                it.copy(
+                                    specialVideoEnabled = true,
+                                    topOffZoomEnabled = false
+                                )
+                            }
+                            viewModel.resetTopOffZoomPose()
+                        }
+                    } else {
+                        viewModel.updateSettings { it.copy(specialVideoEnabled = false) }
                     }
-                    if (enabling) viewModel.resetTopOffZoomPose()
                 },
                 topOffZoomPanelContent = { closeTopOffPanel ->
                     TopOffZoomPanel(
