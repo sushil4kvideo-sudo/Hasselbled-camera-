@@ -2516,12 +2516,16 @@ private fun CameraMainViewport(
                                             )
                                         }
 
-                                        if (state.activeMoreSubMode != MoreSubMode.PORTRAIT_VIDEO) {
+                                        if (state.primaryMode == PrimaryMode.VIDEO &&
+                                            state.activeMoreSubMode == null &&
+                                            !state.isFrontCamera &&
+                                            !state.settings.specialVideoEnabled
+                                        ) {
                                             TextButton(
                                                 onClick = { viewModel.openPanel(ActivePanel.TOP_OFF_ZOOM) },
                                                 modifier = Modifier.align(Alignment.End)
                                             ) {
-                                                Text("Top-Off Zoom  ·  Special Video", color = Color(0xFFFFC66D), fontSize = 11.sp)
+                                                Text("Top-Off Zoom", color = Color(0xFFFFC66D), fontSize = 11.sp)
                                             }
                                             if (state.activePanel == ActivePanel.TOP_OFF_ZOOM) {
                                                 TopOffZoomPanel(
@@ -2534,11 +2538,13 @@ private fun CameraMainViewport(
                                                     panY = state.topOffPanY,
                                                     rollDegrees = state.topOffRollDegrees,
                                                     onEnabledChange = { enabled ->
-                                                        viewModel.updateSettings { it.copy(topOffZoomEnabled = enabled) }
+                                                        viewModel.updateSettings {
+                                                            it.copy(
+                                                                topOffZoomEnabled = enabled,
+                                                                specialVideoEnabled = if (enabled) false else it.specialVideoEnabled
+                                                            )
+                                                        }
                                                         if (!enabled) viewModel.resetTopOffZoomPose()
-                                                    },
-                                                    onSpecialVideoChange = { enabled ->
-                                                        viewModel.updateSettings { it.copy(specialVideoEnabled = enabled) }
                                                     },
                                                     onPoseChange = viewModel::setTopOffZoomPose,
                                                     onZoomFactorCommit = viewModel::setTopOffZoomFactor,
@@ -3071,7 +3077,17 @@ private fun CameraMainViewport(
                 onSelectPortraitBlur = viewModel::setPortraitBlurLevel,
                 onVideoEditParamChange = viewModel::setVideoEditParam,
                 onVideoEditResetParam = viewModel::resetVideoEditParam,
-                onVideoEditResetAll = viewModel::resetAllVideoEdit
+                onVideoEditResetAll = viewModel::resetAllVideoEdit,
+                onSpecialVideoToggle = {
+                    val enabling = !state.settings.specialVideoEnabled
+                    viewModel.updateSettings {
+                        it.copy(
+                            specialVideoEnabled = enabling,
+                            topOffZoomEnabled = if (enabling) false else it.topOffZoomEnabled
+                        )
+                    }
+                    if (enabling) viewModel.resetTopOffZoomPose()
+                }
             )
         }
     )
