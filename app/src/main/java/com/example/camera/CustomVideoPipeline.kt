@@ -768,6 +768,11 @@ class CustomVideoPipeline(private val context: Context) {
         ptsTracker.reset()
     }
 
+    /** Applies Top-Off roll in the same GPU transform used by preview and the video encoder. */
+    fun updateTopOffRollDegrees(degrees: Float) {
+        topOffRollDegrees = degrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f
+    }
+
     private val isRecording = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
     private val glReady = AtomicBoolean(false)
@@ -832,6 +837,8 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var eisFocalLengthPx: Float = 0f
     @Volatile private var eisSensorOrientationDeg: Int = 90
     @Volatile private var eisZoomRatio: Float = 1.0f
+    @Volatile private var topOffRollDegrees: Float = 0f
+    private val topOffRowRotations = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
     private val eisEngine = EisStabilizerEngine()
     private val eisLookahead = EisLookaheadStabilizer(EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES)
@@ -2191,7 +2198,12 @@ class CustomVideoPipeline(private val context: Context) {
     ) {
         if (offsetLoc >= 0) GLES20.glUniform2f(offsetLoc, eis.offsetU, eis.offsetV)
         if (zoomInvLoc >= 0) GLES20.glUniform1f(zoomInvLoc, eis.zoomInv)
-        if (rotLoc >= 0) GLES20.glUniform2f(rotLoc, eis.cosRoll, eis.sinRoll)
+        val userRollRadians = Math.toRadians(topOffRollDegrees.toDouble()).toFloat()
+        val userRollCos = kotlin.math.cos(userRollRadians)
+        val userRollSin = kotlin.math.sin(userRollRadians)
+        val combinedCos = eis.cosRoll * userRollCos - eis.sinRoll * userRollSin
+        val combinedSin = eis.sinRoll * userRollCos + eis.cosRoll * userRollSin
+        if (rotLoc >= 0) GLES20.glUniform2f(rotLoc, combinedCos, combinedSin)
         val isRigid = !eis.mesh.rollingShutterActive
         if (rigidModeLoc >= 0) GLES20.glUniform1f(rigidModeLoc, if (isRigid) 1f else 0f)
         if (!isRigid) {
@@ -2199,7 +2211,15 @@ class CustomVideoPipeline(private val context: Context) {
                 GLES20.glUniform2fv(rowOffsetLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowOffsets, 0)
             }
             if (rowRotLoc >= 0) {
-                GLES20.glUniform2fv(rowRotLoc, EisRowMeshTransform.KNOT_COUNT, eis.mesh.rowRots, 0)
+                val source = eis.mesh.rowRots
+                for (index in 0 until EisRowMeshTransform.KNOT_COUNT) {
+                    val base = index * 2
+                    val rowCos = source[base]
+                    val rowSin = source[base + 1]
+                    topOffRowRotations[base] = rowCos * userRollCos - rowSin * userRollSin
+                    topOffRowRotations[base + 1] = rowSin * userRollCos + rowCos * userRollSin
+                }
+                GLES20.glUniform2fv(rowRotLoc, EisRowMeshTransform.KNOT_COUNT, topOffRowRotations, 0)
             }
         }
     }
