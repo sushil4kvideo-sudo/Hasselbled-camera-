@@ -39,6 +39,48 @@ class SpecialVideoPhysicalPairMathTest {
     }
 
     @Test
+    fun companionPrefersRequestedResolutionWhenAvailable() {
+        val requested4k = videoConfig(VideoResolution.RES_4K, 3840, 2160, listOf(VideoFrameRate.FPS_30))
+        val fallback1080 = videoConfig(VideoResolution.RES_1080P, 1920, 1080, listOf(VideoFrameRate.FPS_30))
+        assertEquals(
+            requested4k,
+            SpecialVideoPhysicalPairMath.selectCompanionVideoConfig(
+                listOf(fallback1080, requested4k),
+                VideoResolution.RES_4K,
+                30
+            )
+        )
+    }
+
+    @Test
+    fun companionFallsBackToHighestVerifiedYuvInputAtTheSameFps() {
+        val unsupported4k = videoConfig(VideoResolution.RES_4K, 3840, 2160, listOf(VideoFrameRate.FPS_24))
+        val low1080 = videoConfig(VideoResolution.RES_1080P, 1280, 720, listOf(VideoFrameRate.FPS_30))
+        val high1080 = videoConfig(VideoResolution.RES_1080P, 1920, 1080, listOf(VideoFrameRate.FPS_30))
+        val selected = SpecialVideoPhysicalPairMath.selectCompanionVideoConfig(
+            listOf(unsupported4k, low1080, high1080),
+            VideoResolution.RES_4K,
+            30
+        )
+        assertEquals(high1080, selected)
+    }
+
+    private fun videoConfig(
+        resolution: VideoResolution,
+        width: Int,
+        height: Int,
+        fps: List<VideoFrameRate>
+    ) = SupportedVideoConfig(
+        resolution = resolution,
+        width = width,
+        height = height,
+        supportedFps = fps,
+        maxBitrateBps = 20_000_000,
+        minFrameDurationNs = 33_333_333L,
+        verifiedYuvStream = true
+    )
+
+    @Test
     fun rejectsPairWhenNoSafeUltraWideCandidateExists() {
         assertNull(
             SpecialVideoPhysicalPairMath.selectWidestUltraWideRatio(
