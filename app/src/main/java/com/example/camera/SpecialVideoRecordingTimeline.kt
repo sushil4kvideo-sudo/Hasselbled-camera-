@@ -21,6 +21,7 @@ class SpecialVideoRecordingTimeline {
     private val primaryLatestFrameNs = AtomicLong(0L)
     private val companionLatestFrameNs = AtomicLong(0L)
     private val stopCutoffNs = AtomicLong(0L)
+    private val sharedCameraClockOffsetNs = AtomicLong(Long.MIN_VALUE)
 
     fun reset() {
         primaryFirstFrameNs.set(0L)
@@ -29,6 +30,27 @@ class SpecialVideoRecordingTimeline {
         primaryLatestFrameNs.set(0L)
         companionLatestFrameNs.set(0L)
         stopCutoffNs.set(0L)
+        sharedCameraClockOffsetNs.set(Long.MIN_VALUE)
+    }
+
+    /**
+     * Maps unknown-source sensor timestamps into elapsed-realtime using the first unknown-source
+     * stream's offset, then applies that same offset to the other camera. REALTIME streams already
+     * share the elapsed-realtime domain and are left untouched.
+     */
+    fun mapCameraTimestampToCommonClock(
+        stream: Stream,
+        cameraTimestampNs: Long,
+        realtimeAtIngestNs: Long,
+        timestampSourceRealtime: Boolean
+    ): Long {
+        if (cameraTimestampNs <= 0L || timestampSourceRealtime) return cameraTimestampNs
+        if (realtimeAtIngestNs <= 0L) return cameraTimestampNs
+        val candidateOffsetNs = realtimeAtIngestNs - cameraTimestampNs
+        sharedCameraClockOffsetNs.compareAndSet(Long.MIN_VALUE, candidateOffsetNs)
+        val sharedOffsetNs = sharedCameraClockOffsetNs.get()
+        return if (sharedOffsetNs == Long.MIN_VALUE) cameraTimestampNs
+            else cameraTimestampNs + sharedOffsetNs
     }
 
     /**
