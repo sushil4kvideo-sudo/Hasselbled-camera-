@@ -80,7 +80,7 @@ class TopOffPanPresetTest {
                 TopOffPanWaypoint(-0.04f, -0.68f, 2f),
                 TopOffPanWaypoint(0.52f, -0.42f, 2f),
                 TopOffPanWaypoint(0.34f, -0.12f, 2f, 8f),
-                TopOffPanWaypoint(0f, -0.12f, 2f)
+                TopOffPanWaypoint(0.58f, 0.12f, 2f)
             ),
             presets.map { it.points.last() }
         )
