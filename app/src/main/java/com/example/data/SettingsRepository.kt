@@ -62,6 +62,10 @@ class SettingsRepository(private val context: Context) {
         val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
         val AI_AUTO_EXPOSURE_ENABLED = booleanPreferencesKey("ai_auto_exposure_enabled")
         val AI_ZOOM_ENHANCE_ENABLED = booleanPreferencesKey("ai_zoom_enhance_enabled")
+        val TOP_OFF_ZOOM_ENABLED = booleanPreferencesKey("top_off_zoom_enabled")
+        val TOP_OFF_ZOOM_FACTOR = floatPreferencesKey("top_off_zoom_factor")
+        val TOP_OFF_PAN_PRESETS = stringPreferencesKey("top_off_pan_presets_v1")
+        val SPECIAL_VIDEO_ENABLED = booleanPreferencesKey("special_video_enabled")
         val AI_EXPOSURE_PROFILES_V1 = stringPreferencesKey("ai_exposure_profiles_v1")
         val VIDEO_EDIT_CONTRAST = floatPreferencesKey("video_edit_contrast")
         val VIDEO_EDIT_SHADOW_CONTRAST = floatPreferencesKey("video_edit_shadow_contrast")
@@ -142,7 +146,11 @@ class SettingsRepository(private val context: Context) {
             portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
                 ?: com.example.camera.PortraitBokehStyle.NATURAL.name,
             aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false,
-            aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false
+            aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false,
+            topOffZoomEnabled = prefs[Keys.TOP_OFF_ZOOM_ENABLED] ?: false,
+            topOffZoomFactor = (prefs[Keys.TOP_OFF_ZOOM_FACTOR] ?: 2f).coerceIn(1f, 10f),
+            topOffPanPresetsJson = prefs[Keys.TOP_OFF_PAN_PRESETS] ?: "",
+            specialVideoEnabled = prefs[Keys.SPECIAL_VIDEO_ENABLED] ?: false
         )
     }
 
@@ -268,7 +276,11 @@ class SettingsRepository(private val context: Context) {
                 portraitBokehStyle = prefs[Keys.PORTRAIT_BOKEH_STYLE]
                     ?: com.example.camera.PortraitBokehStyle.NATURAL.name,
                 aiAutoExposureEnabled = prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] ?: false,
-                aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false
+                aiZoomEnhanceEnabled = prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] ?: false,
+            topOffZoomEnabled = prefs[Keys.TOP_OFF_ZOOM_ENABLED] ?: false,
+            topOffZoomFactor = (prefs[Keys.TOP_OFF_ZOOM_FACTOR] ?: 2f).coerceIn(1f, 10f),
+            topOffPanPresetsJson = prefs[Keys.TOP_OFF_PAN_PRESETS] ?: "",
+            specialVideoEnabled = prefs[Keys.SPECIAL_VIDEO_ENABLED] ?: false
             )
             val next = transform(current)
             prefs[Keys.WATERMARK_ENABLED] = next.watermarkEnabled
@@ -307,6 +319,10 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PORTRAIT_BOKEH_STYLE] = next.portraitBokehStyle
             prefs[Keys.AI_AUTO_EXPOSURE_ENABLED] = next.aiAutoExposureEnabled
             prefs[Keys.AI_ZOOM_ENHANCE_ENABLED] = next.aiZoomEnhanceEnabled
+            prefs[Keys.TOP_OFF_ZOOM_ENABLED] = next.topOffZoomEnabled
+            prefs[Keys.TOP_OFF_ZOOM_FACTOR] = next.topOffZoomFactor.coerceIn(1f, 10f)
+            prefs[Keys.TOP_OFF_PAN_PRESETS] = next.topOffPanPresetsJson.take(64_000)
+            prefs[Keys.SPECIAL_VIDEO_ENABLED] = next.specialVideoEnabled
         }
     }
 
