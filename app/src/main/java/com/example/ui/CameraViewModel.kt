@@ -16,6 +16,9 @@ import com.example.camera.MasterFormat
 import com.example.camera.MasterStyleRegistry
 import com.example.camera.NormalizedFaceRect
 import com.example.camera.SceneLightingFeatures
+import com.example.camera.TopOffPanPreset
+import com.example.camera.TopOffPanPresetCodec
+import com.example.camera.TopOffPanWaypoint
 import com.example.data.ActivePanel
 import com.example.data.AspectRatioOption
 import com.example.data.CameraHardwareCaps
