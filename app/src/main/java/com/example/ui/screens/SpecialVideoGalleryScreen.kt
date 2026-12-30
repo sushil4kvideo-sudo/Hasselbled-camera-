@@ -458,8 +458,19 @@ private fun SpecialVideoDetailScreen(
     var restoreError by remember(item.uri) { mutableStateOf<String?>(null) }
     var activeLens by remember(item.uri) { mutableStateOf("1x") }
 
-    val mainPlayer = remember(item.uri) { ExoPlayer.Builder(context).build() }
-    val widePlayer = remember(item.uri) { ExoPlayer.Builder(context).build() }
+    val mainPlayer = remember(item.uri) {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+        }
+    }
+    val widePlayer = remember(item.uri) {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+            volume = 0f // The 1x primary track owns audio for every lens view.
+        }
+    }
+    var isMainReady by remember(item.uri) { mutableStateOf(false) }
+    var isWidePlayerReady by remember(item.uri) { mutableStateOf(false) }
     var isPlaying by remember(item.uri) { mutableStateOf(false) }
     var positionMs by remember(item.uri) { mutableFloatStateOf(0f) }
     var durationMs by remember(item.uri) {
@@ -490,6 +501,8 @@ private fun SpecialVideoDetailScreen(
 
     LaunchedEffect(playbackFiles, item.uri) {
         val files = playbackFiles
+        isMainReady = false
+        isWidePlayerReady = false
         val mainUri = files?.main
             ?.takeIf { it.isFile && it.length() > 0L }
             ?.let(Uri::fromFile) ?: item.uri
@@ -498,29 +511,68 @@ private fun SpecialVideoDetailScreen(
         mainPlayer.prepare()
         mainPlayer.playWhenReady = true
 
-        files?.ultraWide
-            ?.takeIf { it.isFile && it.length() > 0L }
-            ?.let { wide ->
-                widePlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(wide)))
-                widePlayer.prepare()
-            }
+        val wideFile = files?.ultraWide?.takeIf { it.isFile && it.length() > 0L }
+        if (files?.isSpecial == true && wideFile != null) {
+            widePlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(wideFile)))
+            widePlayer.prepare()
+            // Leave the companion paused and muted until the user selects it. The lens handoff
+            // waits for STATE_READY before moving the visible player, avoiding a black decoder
+            // surface when a large 4K sidecar is still preparing.
+            widePlayer.playWhenReady = false
+        } else {
+            widePlayer.stop()
+            widePlayer.clearMediaItems()
+        }
     }
 
     DisposableEffect(mainPlayer, widePlayer) {
-        val listener = object : Player.Listener {
+        val mainListener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (!playing) widePlayer.pause()
+                else if (isWidePlayerReady && activeLens == "0.5x") {
+                    val drift = kotlin.math.abs(mainPlayer.currentPosition - widePlayer.currentPosition)
+                    if (drift > 180L) widePlayer.seekTo(mainPlayer.currentPosition)
+                    widePlayer.play()
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                isMainReady = playbackState == Player.STATE_READY
                 if (playbackState == Player.STATE_READY && mainPlayer.duration > 0L) {
                     durationMs = mainPlayer.duration.toFloat()
                 }
+                if (playbackState == Player.STATE_ENDED) {
+                    widePlayer.pause()
+                    if (widePlayer.mediaItemCount > 0) widePlayer.seekTo(0L)
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                isMainReady = false
+                restoreError = "The 1x Special Video track could not be decoded: ${error.errorCodeName}"
             }
         }
-        mainPlayer.addListener(listener)
+        val wideListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isWidePlayerReady = playbackState == Player.STATE_READY
+                if (playbackState == Player.STATE_READY && mainPlayer.isPlaying && activeLens == "0.5x") {
+                    widePlayer.seekTo(mainPlayer.currentPosition)
+                    widePlayer.play()
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                isWidePlayerReady = false
+                restoreError = "The 0.5x companion track could not be decoded: ${error.errorCodeName}"
+                if (activeLens == "0.5x") activeLens = "1x"
+            }
+        }
+        mainPlayer.addListener(mainListener)
+        widePlayer.addListener(wideListener)
         onDispose {
-            mainPlayer.removeListener(listener)
+            mainPlayer.removeListener(mainListener)
+            widePlayer.removeListener(wideListener)
             mainPlayer.release()
             widePlayer.release()
         }
@@ -539,23 +591,36 @@ private fun SpecialVideoDetailScreen(
 
         val sourcePlayer = if (fromLens == "0.5x") widePlayer else mainPlayer
         val targetPlayer = if (activeLens == "0.5x") widePlayer else mainPlayer
+        if (activeLens == "0.5x" && !isWidePlayerReady) {
+            activeLens = fromLens
+            restoreError = "The 0.5x recording is still preparing. Try switching again when it is ready."
+            return@LaunchedEffect
+        }
         val handoff = resolveLensPlaybackHandoff(
             sourcePositionMs = sourcePlayer.currentPosition,
             sourceIsPlaying = sourcePlayer.isPlaying,
             sourcePlayWhenReady = sourcePlayer.playWhenReady
         )
-        sourcePlayer.pause()
-        targetPlayer.seekTo(handoff.targetPositionMs)
-        // Preserve paused/buffering/playing state exactly. Never infer playback intent from
-        // STATE_READY, because a paused player is also STATE_READY.
-        targetPlayer.playWhenReady = handoff.shouldResume
+        // The 1x player remains the audio/master clock while 0.5x is visible. Keep it playing
+        // in the background; the companion is sought to that exact position and muted.
+        if (fromLens == "0.5x") {
+            sourcePlayer.pause()
+            targetPlayer.seekTo(handoff.targetPositionMs)
+            targetPlayer.playWhenReady = handoff.shouldResume
+        } else {
+            targetPlayer.seekTo(handoff.targetPositionMs)
+            targetPlayer.playWhenReady = handoff.shouldResume
+            if (handoff.shouldResume) targetPlayer.play()
+        }
     }
 
     val displayedPlayer =
         if (activeLens == "0.5x" && playbackFiles?.ultraWide != null) widePlayer
         else mainPlayer
     val canSwitchLens =
-        playbackFiles?.isSpecial == true && playbackFiles?.ultraWide?.isFile == true
+        playbackFiles?.isSpecial == true &&
+            playbackFiles?.ultraWide?.isFile == true &&
+            isWidePlayerReady
 
     LaunchedEffect(displayedPlayer, durationMs) {
         while (isActive) {
@@ -679,10 +744,8 @@ private fun SpecialVideoDetailScreen(
                 },
                 onValueChangeFinished = {
                     displayedPlayer.seekTo(positionMs.toLong())
-                    if (canSwitchLens) {
-                        val other = if (activeLens == "1x") widePlayer else mainPlayer
-                        other.seekTo(positionMs.toLong())
-                    }
+                    mainPlayer.seekTo(positionMs.toLong())
+                    if (canSwitchLens) widePlayer.seekTo(positionMs.toLong())
                     isSeeking = false
                 },
                 valueRange = 0f..durationMs.coerceAtLeast(1f)
@@ -699,11 +762,15 @@ private fun SpecialVideoDetailScreen(
                 )
                 IconButton(
                     onClick = {
-                        val next = !displayedPlayer.isPlaying
-                        displayedPlayer.playWhenReady = next
+                        val next = !mainPlayer.isPlaying
+                        mainPlayer.playWhenReady = next
                         if (canSwitchLens) {
-                            val other = if (activeLens == "1x") widePlayer else mainPlayer
-                            other.playWhenReady = false
+                            if (next && activeLens == "0.5x") {
+                                widePlayer.seekTo(mainPlayer.currentPosition)
+                                widePlayer.playWhenReady = true
+                            } else {
+                                widePlayer.playWhenReady = false
+                            }
                         }
                     },
                     modifier = Modifier.size(48.dp)
