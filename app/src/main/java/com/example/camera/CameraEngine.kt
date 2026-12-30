@@ -705,7 +705,7 @@ class CameraEngine(private val context: Context) {
     fun applyTopOffControls(state: CameraUiState) {
         updateLatestCameraUiState(state)
         if (!usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive() ||
-            !isTopOffZoomApplicable(state)
+            !state.isYuvVideoActive
         ) return
         synchronized(topOffDispatchLock) {
             pendingTopOffState = state
@@ -717,13 +717,18 @@ class CameraEngine(private val context: Context) {
                 topOffDispatchScheduled = false
                 pendingTopOffState.also { pendingTopOffState = null }
             } ?: return@postDelayed
-            if (!usingNativeCam2Session || !isTopOffZoomApplicable(pending)) return@postDelayed
+            if (!usingNativeCam2Session || !pending.isYuvVideoActive) return@postDelayed
             val evStep = pending.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
             val evIdx = (effectiveEvValue(pending) / evStep).roundToInt()
                 .coerceIn(pending.hardwareCaps.evMinIndex, pending.hardwareCaps.evMaxIndex)
             val torchOn = pending.flashMode == FlashMode.ALWAYS_ON ||
                 (pending.isVideoActive && pending.flashMode == FlashMode.ON)
-            val factor = pending.topOffActiveZoomFactor.coerceIn(1f, 10f)
+            // Always send the reset state too: turning Top-Off off or enabling an incompatible
+            // mode must restore the normal centered crop rather than leave a stale sensor crop.
+            val enabled = isTopOffZoomApplicable(pending)
+            val factor = if (enabled) pending.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
+            val panX = if (enabled) pending.topOffPanX else 0f
+            val panY = if (enabled) pending.topOffPanY else 0f
             yuvVideoPipeline.updateEisZoomRatio(pending.zoomRatio * factor)
             specialCapture.applyNativeControls(
                 evIndex = evIdx,
@@ -731,8 +736,8 @@ class CameraEngine(private val context: Context) {
                 zoomRatio = pending.zoomRatio,
                 videoStabilizationEnabled = pending.isVideoActive && pending.settings.videoStabilization,
                 topOffZoomRatio = factor,
-                topOffPanX = pending.topOffPanX,
-                topOffPanY = pending.topOffPanY
+                topOffPanX = panX,
+                topOffPanY = panY
             )
         }, 16L)
     }
