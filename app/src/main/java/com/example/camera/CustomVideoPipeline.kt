@@ -317,9 +317,13 @@ class MonotonicPtsTracker(private val minStepNs: Long = 1_000_000L) {
         lastPtsNs = -1L
     }
 
-    fun nextPtsNs(rawTimestampNs: Long, fallbackNowNs: Long): Long {
+    fun nextPtsNs(
+        rawTimestampNs: Long,
+        fallbackNowNs: Long,
+        sharedAnchorNs: Long? = null
+    ): Long {
         val ts = if (rawTimestampNs > 0L) rawTimestampNs else fallbackNowNs
-        if (anchorNs < 0L) anchorNs = ts
+        if (anchorNs < 0L) anchorNs = sharedAnchorNs?.takeIf { it > 0L } ?: ts
         var rel = (ts - anchorNs).coerceAtLeast(0L)
         if (rel <= lastPtsNs) {
             rel = lastPtsNs + minStepNs
@@ -743,6 +747,25 @@ class CustomVideoPipeline(private val context: Context) {
             width = w
             height = h
         }
+    }
+
+    private data class SharedTimelineBinding(
+        val timeline: SpecialVideoRecordingTimeline,
+        val stream: SpecialVideoRecordingTimeline.Stream
+    )
+
+    @Volatile private var sharedTimelineBinding: SharedTimelineBinding? = null
+
+    /**
+     * Attach a common camera timestamp origin to this encoder. Call before recording starts;
+     * preview-only frames deliberately ignore the binding.
+     */
+    fun setSpecialVideoRecordingTimeline(
+        timeline: SpecialVideoRecordingTimeline?,
+        stream: SpecialVideoRecordingTimeline.Stream = SpecialVideoRecordingTimeline.Stream.PRIMARY
+    ) {
+        sharedTimelineBinding = timeline?.let { SharedTimelineBinding(it, stream) }
+        ptsTracker.reset()
     }
 
     private val isRecording = AtomicBoolean(false)
@@ -3652,7 +3675,20 @@ class CustomVideoPipeline(private val context: Context) {
         val nextFrameIdx = processedFrames.get() + 1L
         val checkErr = shouldCheckGlError(nextFrameIdx)
         try {
-            val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
+            val timeline = sharedTimelineBinding.takeUnless { previewOnly }
+            val timelineTimestampNs = if (timeline != null) {
+                frame.motionTimestampNs.takeIf { it > 0L } ?: frame.timestampNs
+            } else frame.timestampNs
+            val commonOriginNs = timeline?.timeline?.originFor(timeline.stream, timelineTimestampNs)
+            if (timeline != null && commonOriginNs == null) {
+                droppedFrames.incrementAndGet()
+                return
+            }
+            val relativePtsNs = ptsTracker.nextPtsNs(
+                rawTimestampNs = timelineTimestampNs,
+                fallbackNowNs = frameStartNs,
+                sharedAnchorNs = commonOriginNs
+            )
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
             val eis = precomputedEis ?: calculateEisTransform(
                 motionTimestampNs = frame.motionTimestampNs,
