@@ -128,6 +128,7 @@ class CameraEngine(private val context: Context) {
     private var pendingTopOffState: CameraUiState? = null
     private var topOffDispatchScheduled = false
     private var lastAppliedZoomRatio: Float? = null
+    @Volatile private var topOffRealtimePoseActive = false
     @Volatile private var instantSwitchZoomGeneration: Long = 0L
     @Volatile private var lastAppliedZoomLensKey: String = ""
     @Volatile private var bindRequestGeneration: Long = 0L
@@ -716,12 +717,14 @@ class CameraEngine(private val context: Context) {
         updateLatestCameraUiState(state)
         val topOffEnabledNow = isTopOffZoomApplicable(state)
         val topOffFactor = if (topOffEnabledNow) state.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
-        yuvVideoPipeline.updateTopOffZoomCrop(
-            zoomRatio = topOffFactor,
-            panX = if (topOffEnabledNow) state.topOffPanX else 0f,
-            panY = if (topOffEnabledNow) state.topOffPanY else 0f,
-            rollDegrees = if (topOffEnabledNow) state.topOffRollDegrees else 0f,
-        )
+        if (!topOffRealtimePoseActive) {
+            yuvVideoPipeline.updateTopOffZoomCrop(
+                zoomRatio = topOffFactor,
+                panX = if (topOffEnabledNow) state.topOffPanX else 0f,
+                panY = if (topOffEnabledNow) state.topOffPanY else 0f,
+                rollDegrees = if (topOffEnabledNow) state.topOffRollDegrees else 0f,
+            )
+        }
         // Keep EIS calibrated to the actual optical/digital camera zoom. Top-Off has its own
         // software crop and must not consume additional EIS margin as though the sensor zoomed.
         if (state.isYuvVideoActive) yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio)
@@ -747,18 +750,20 @@ class CameraEngine(private val context: Context) {
             // Always send the reset state too: turning Top-Off off or enabling an incompatible
             // mode must restore the normal centered crop rather than leave a stale sensor crop.
             val enabled = isTopOffZoomApplicable(pending)
-            yuvVideoPipeline.updateTopOffRollDegrees(
-                if (enabled) pending.topOffRollDegrees else 0f
-            )
-            val factor = if (enabled) pending.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
-            val panX = if (enabled) pending.topOffPanX else 0f
-            val panY = if (enabled) pending.topOffPanY else 0f
-            yuvVideoPipeline.updateTopOffZoomCrop(
-                zoomRatio = factor,
-                panX = panX,
-                panY = panY,
-                rollDegrees = if (enabled) pending.topOffRollDegrees else 0f,
-            )
+            if (!topOffRealtimePoseActive) {
+                yuvVideoPipeline.updateTopOffRollDegrees(
+                    if (enabled) pending.topOffRollDegrees else 0f
+                )
+                val factor = if (enabled) pending.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
+                val panX = if (enabled) pending.topOffPanX else 0f
+                val panY = if (enabled) pending.topOffPanY else 0f
+                yuvVideoPipeline.updateTopOffZoomCrop(
+                    zoomRatio = factor,
+                    panX = panX,
+                    panY = panY,
+                    rollDegrees = if (enabled) pending.topOffRollDegrees else 0f,
+                )
+            }
             yuvVideoPipeline.updateEisZoomRatio(pending.zoomRatio)
             specialCapture.applyNativeControls(
                 evIndex = evIdx,
@@ -836,12 +841,14 @@ class CameraEngine(private val context: Context) {
             lastAppliedZoomLensKey = currentLensKey
             if (isVideo) {
                 val topOffState = requestedState?.takeIf(::isTopOffZoomApplicable)
-                yuvVideoPipeline.updateTopOffZoomCrop(
-                    zoomRatio = topOffState?.topOffActiveZoomFactor?.coerceIn(1f, 10f) ?: 1f,
-                    panX = topOffState?.topOffPanX ?: 0f,
-                    panY = topOffState?.topOffPanY ?: 0f,
-                    rollDegrees = topOffState?.topOffRollDegrees ?: 0f,
-                )
+                if (!topOffRealtimePoseActive) {
+                    yuvVideoPipeline.updateTopOffZoomCrop(
+                        zoomRatio = topOffState?.topOffActiveZoomFactor?.coerceIn(1f, 10f) ?: 1f,
+                        panX = topOffState?.topOffPanX ?: 0f,
+                        panY = topOffState?.topOffPanY ?: 0f,
+                        rollDegrees = topOffState?.topOffRollDegrees ?: 0f,
+                    )
+                }
                 yuvVideoPipeline.updateEisZoomRatio(safeZoom)
                 val globalZoom = if (activeRearLens != null &&
                     activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
@@ -3966,12 +3973,29 @@ class CameraEngine(private val context: Context) {
         panY: Float,
         rollDegrees: Float
     ) {
+        topOffRealtimePoseActive = true
         yuvVideoPipeline.updateTopOffZoomCrop(
             zoomRatio = zoomRatio,
             panX = panX,
             panY = panY,
             rollDegrees = rollDegrees
         )
+    }
+
+    /** Release sensor-thread ownership and restore the latest Compose/control state. */
+    fun endTopOffZoomCropRealtime(
+        zoomRatio: Float,
+        panX: Float,
+        panY: Float,
+        rollDegrees: Float
+    ) {
+        yuvVideoPipeline.updateTopOffZoomCrop(
+            zoomRatio = zoomRatio,
+            panX = panX,
+            panY = panY,
+            rollDegrees = rollDegrees
+        )
+        topOffRealtimePoseActive = false
     }
 
     fun getTopOffGyroFieldOfView(state: CameraUiState): Pair<Float, Float> {
@@ -4063,12 +4087,14 @@ class CameraEngine(private val context: Context) {
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
             val topOffActive = isTopOffZoomApplicable(state)
             val topOffFactor = if (topOffActive) state.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
-            yuvVideoPipeline.updateTopOffZoomCrop(
-                zoomRatio = topOffFactor,
-                panX = if (topOffActive) state.topOffPanX else 0f,
-                panY = if (topOffActive) state.topOffPanY else 0f,
-                rollDegrees = if (topOffActive) state.topOffRollDegrees else 0f,
-            )
+            if (!topOffRealtimePoseActive) {
+                yuvVideoPipeline.updateTopOffZoomCrop(
+                    zoomRatio = topOffFactor,
+                    panX = if (topOffActive) state.topOffPanX else 0f,
+                    panY = if (topOffActive) state.topOffPanY else 0f,
+                    rollDegrees = if (topOffActive) state.topOffRollDegrees else 0f,
+                )
+            }
             val eisPlusActive = if (state.isVideoActive) {
                 yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio)
                 if (state.settings.videoStabilization) {
