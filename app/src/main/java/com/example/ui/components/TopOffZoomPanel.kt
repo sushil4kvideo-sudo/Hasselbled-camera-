@@ -56,6 +56,9 @@ import com.example.camera.NormalizedFaceRect
 import com.example.camera.TopOffGyroController
 import com.example.data.CameraSettings
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+
+private const val UI_POSE_PUBLISH_INTERVAL_NS = 33_000_000L
 
 @Composable
 fun TopOffZoomPanel(
@@ -69,6 +72,7 @@ fun TopOffZoomPanel(
     rollDegrees: Float,
     onEnabledChange: (Boolean) -> Unit,
     onPoseChange: (Float, Float, Float, Float) -> Unit,
+    onRealtimePoseChange: (Float, Float, Float, Float) -> Unit = { _, _, _, _ -> },
     onJoystickSpeedChange: (Float) -> Unit,
     onZoomFactorCommit: (Float) -> Unit,
     onSavePreset: (TopOffPanPreset) -> Unit,
@@ -79,7 +83,12 @@ fun TopOffZoomPanel(
     val customPresets = remember(settings.topOffPanPresetsJson) {
         TopOffPanPresetCodec.decode(settings.topOffPanPresetsJson)
     }
+    val builtInPresets = remember { TopOffPanPreset.builtInPresets() }
     val presets = remember(customPresets) { TopOffPanPresetCodec.mergeWithBuiltIns(customPresets) }
+    val savedCustomPresets = remember(customPresets) {
+        val builtInIds = builtInPresets.mapTo(HashSet()) { it.id }
+        customPresets.filterNot { it.id in builtInIds }
+    }
     var activePresetId by remember { mutableStateOf<String?>(null) }
     var customName by remember { mutableStateOf("My camera move") }
     val customPoints = remember { mutableStateListOf<TopOffPanWaypoint>() }
@@ -94,13 +103,34 @@ fun TopOffZoomPanel(
     }
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
+    val latestRealtimePoseChange by rememberUpdatedState(onRealtimePoseChange)
     val latestZoom by rememberUpdatedState(activeZoom)
+    val lastUiPosePublishNanos = remember { AtomicLong(0L) }
     val latestPanX by rememberUpdatedState(panX)
     val latestPanY by rememberUpdatedState(panY)
     val latestJoystickSpeed by rememberUpdatedState(settings.topOffJoystickSpeed.coerceIn(0.25f, 4f))
     val gyroController = remember(context) {
         TopOffGyroController(context) { correction ->
-            latestPoseChange(correction.panX, correction.panY, latestZoom, correction.rollDegrees)
+            // First update the renderer directly on the sensor thread. Compose state is only
+            // a readout/control surface and must not sit in the live stabilization loop.
+            latestRealtimePoseChange(
+                latestZoom,
+                correction.panX,
+                correction.panY,
+                correction.rollDegrees
+            )
+            val nowNs = System.nanoTime()
+            val previousNs = lastUiPosePublishNanos.get()
+            if (nowNs - previousNs >= UI_POSE_PUBLISH_INTERVAL_NS &&
+                lastUiPosePublishNanos.compareAndSet(previousNs, nowNs)
+            ) {
+                latestPoseChange(
+                    correction.panX,
+                    correction.panY,
+                    latestZoom,
+                    correction.rollDegrees
+                )
+            }
         }
     }
     val activePreset = remember(activePresetId, presets) {
@@ -186,11 +216,7 @@ fun TopOffZoomPanel(
             .fillMaxWidth()
             .heightIn(max = 560.dp)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(24.dp))
-            .background(Color(0xE817191D))
-            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(24.dp))
-            .padding(16.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
@@ -337,7 +363,7 @@ fun TopOffZoomPanel(
         Text("Camera Pro · 10 built-in presets", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
         Text("AI tracking follows the largest detected face; Gyro Position Lock uses the orientation sensor.", color = Color.White.copy(alpha = 0.58f), fontSize = 10.sp)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(presets, key = { it.id }) { preset ->
+            items(builtInPresets, key = { it.id }) { preset ->
                 val isActive = activePresetId == preset.id
                 Column(
                     modifier = Modifier
@@ -404,9 +430,13 @@ fun TopOffZoomPanel(
                 ) { Text(if (editingPresetId == null) "Save path" else "Update preset") }
             }
             Text("${customPoints.size}/${TopOffPanPreset.MAX_POINTS} waypoints saved in draft", color = Color.White.copy(alpha = 0.58f), fontSize = 10.sp)
-            customPresets.forEach { preset ->
+            savedCustomPresets.forEach { preset ->
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(preset.name, color = Color.White, modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    TextButton(onClick = {
+                        activePresetId = preset.id
+                        showCustomEditor = false
+                    }) { Text("Run", color = Color.White) }
                     TextButton(onClick = {
                         customName = preset.name
                         customPoints.clear()
