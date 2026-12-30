@@ -710,6 +710,10 @@ class CameraEngine(private val context: Context) {
      */
     fun applyTopOffControls(state: CameraUiState) {
         updateLatestCameraUiState(state)
+        val topOffEnabledNow = isTopOffZoomApplicable(state)
+        yuvVideoPipeline.updateTopOffRollDegrees(
+            if (topOffEnabledNow) state.topOffRollDegrees else 0f
+        )
         if (!usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive() ||
             !state.isYuvVideoActive
         ) return
@@ -732,6 +736,9 @@ class CameraEngine(private val context: Context) {
             // Always send the reset state too: turning Top-Off off or enabling an incompatible
             // mode must restore the normal centered crop rather than leave a stale sensor crop.
             val enabled = isTopOffZoomApplicable(pending)
+            yuvVideoPipeline.updateTopOffRollDegrees(
+                if (enabled) pending.topOffRollDegrees else 0f
+            )
             val factor = if (enabled) pending.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
             val panX = if (enabled) pending.topOffPanX else 0f
             val panY = if (enabled) pending.topOffPanY else 0f
