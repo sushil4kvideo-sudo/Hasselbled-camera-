@@ -2525,6 +2525,7 @@ private fun CameraMainViewport(
                                             if (state.activePanel == ActivePanel.TOP_OFF_ZOOM) {
                                                 TopOffZoomPanel(
                                                     settings = state.settings,
+                                                    isRecording = state.videoRecordingState.isRecording,
                                                     trackedFaces = state.trackedFaces,
                                                     gyroFieldOfView = cameraEngine.getTopOffGyroFieldOfView(state),
                                                     activeZoom = state.topOffActiveZoomFactor,
