@@ -66,6 +66,7 @@ fun TopOffZoomPanel(
     rollDegrees: Float,
     onEnabledChange: (Boolean) -> Unit,
     onPoseChange: (Float, Float, Float, Float) -> Unit,
+    onJoystickSpeedChange: (Float) -> Unit,
     onZoomFactorCommit: (Float) -> Unit,
     onSavePreset: (TopOffPanPreset) -> Unit,
     onDeletePreset: (String) -> Unit,
@@ -88,6 +89,7 @@ fun TopOffZoomPanel(
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
     val latestZoom by rememberUpdatedState(activeZoom)
+    val latestJoystickSpeed by rememberUpdatedState(settings.topOffJoystickSpeed.coerceIn(0.25f, 4f))
     val gyroController = remember(context) {
         TopOffGyroController(context) { correction ->
             latestPoseChange(correction.panX, correction.panY, latestZoom, correction.rollDegrees)
@@ -228,7 +230,27 @@ fun TopOffZoomPanel(
             steps = 17
         )
 
-        Text("Pan joystick", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Joystick speed",
+                color = Color.White.copy(alpha = 0.76f),
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                String.format(java.util.Locale.US, "%.2f×", settings.topOffJoystickSpeed.coerceIn(0.25f, 4f)),
+                color = Color(0xFFFFC66D),
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+            )
+        }
+        Slider(
+            value = settings.topOffJoystickSpeed.coerceIn(0.25f, 4f),
+            onValueChange = onJoystickSpeedChange,
+            valueRange = 0.25f..4f
+        )
+
+        Text("Pan joystick · hold direction to move", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
         Box(
             modifier = Modifier
                 .align(Alignment.CenterHorizontally)
@@ -237,17 +259,37 @@ fun TopOffZoomPanel(
                 .background(Color(0xFF24282D))
                 .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                 .pointerInput(activeZoom, rollDegrees) {
+                    var dragPanX = panX
+                    var dragPanY = panY
+                    var lastUptimeMillis = 0L
                     detectDragGestures(
+                        onDragStart = {
+                            dragPanX = panX
+                            dragPanY = panY
+                            lastUptimeMillis = 0L
+                        },
                         onDragEnd = {
+                            joystickThumbX = 0f
+                            joystickThumbY = 0f
+                        },
+                        onDragCancel = {
                             joystickThumbX = 0f
                             joystickThumbY = 0f
                         },
                         onDrag = { change, _ ->
                             val x = (change.position.x / size.width * 2f - 1f).coerceIn(-1f, 1f)
                             val y = (change.position.y / size.height * 2f - 1f).coerceIn(-1f, 1f)
+                            val now = change.uptimeMillis
+                            val elapsedMs = if (lastUptimeMillis == 0L) 16L
+                                else (now - lastUptimeMillis).coerceIn(1L, 50L)
+                            lastUptimeMillis = now
+                            val travel = elapsedMs.toFloat() / 1_000f *
+                                latestJoystickSpeed * 0.70f
+                            dragPanX = (dragPanX + x * travel).coerceIn(-1f, 1f)
+                            dragPanY = (dragPanY + y * travel).coerceIn(-1f, 1f)
                             joystickThumbX = x
                             joystickThumbY = y
-                            onPoseChange(x, y, activeZoom, rollDegrees)
+                            onPoseChange(dragPanX, dragPanY, activeZoom, rollDegrees)
                             change.consume()
                         }
                     )
