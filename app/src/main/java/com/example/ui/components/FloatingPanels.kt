@@ -1324,7 +1324,8 @@ fun QuickSettingsPanel(
     onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier,
     onSwipeDownDismiss: () -> Unit = {},
-    onSpecialVideoToggle: () -> Unit = {}
+    onSpecialVideoToggle: () -> Unit = {},
+    topOffZoomPanelContent: @Composable (onClose: () -> Unit) -> Unit = {}
 ) {
     FrostedGlassPanel(
         shape = RoundedCornerShape(32.dp),
@@ -1354,7 +1355,8 @@ fun QuickSettingsPanel(
             onNightTripodToggle = onNightTripodToggle,
             onSettingsClick = onSettingsClick,
             onSwipeDownDismiss = onSwipeDownDismiss,
-            onSpecialVideoToggle = onSpecialVideoToggle
+            onSpecialVideoToggle = onSpecialVideoToggle,
+            topOffZoomPanelContent = topOffZoomPanelContent
         )
     }
 }
@@ -1392,18 +1394,23 @@ fun QuickSettingsPanelContent(
     onVideoEditParamChange: (com.example.camera.VideoEditParam, Float) -> Unit = { _, _ -> },
     onVideoEditResetParam: (com.example.camera.VideoEditParam) -> Unit = {},
     onVideoEditResetAll: () -> Unit = {},
-    onSpecialVideoToggle: () -> Unit = {}
+    onSpecialVideoToggle: () -> Unit = {},
+    topOffZoomPanelContent: @Composable (onClose: () -> Unit) -> Unit = {}
 ) {
     var expandedItemKey by remember { mutableStateOf<String?>(null) }
     var showVideoEditControls by remember { mutableStateOf(false) }
+    var showTopOffZoomControls by remember { mutableStateOf(false) }
 
     LaunchedEffect(inlinePickerResetKey, state.primaryMode, state.activeMoreSubMode) {
         expandedItemKey = null
         showVideoEditControls = false
+        showTopOffZoomControls = false
     }
 
-    LaunchedEffect(expandedItemKey, showVideoEditControls) {
-        onInlinePickerExpandedChanged?.invoke(expandedItemKey != null || showVideoEditControls)
+    LaunchedEffect(expandedItemKey, showVideoEditControls, showTopOffZoomControls) {
+        onInlinePickerExpandedChanged?.invoke(
+            expandedItemKey != null || showVideoEditControls || showTopOffZoomControls
+        )
     }
 
     val aspectLabel = stringResource(R.string.quick_aspect_ratio)
@@ -1796,12 +1803,34 @@ fun QuickSettingsPanelContent(
         )
     }
 
+    val topOffZoomItem = QuickSettingEntry(
+        label = "Top-Off Zoom",
+        active = state.settings.topOffZoomEnabled,
+        enabled = !state.isRecording &&
+            (!state.settings.instantLensSwitchEnabled || state.settings.topOffZoomEnabled) &&
+            (!state.settings.specialVideoEnabled || state.settings.topOffZoomEnabled),
+        testTag = "quick_top_off_zoom",
+        onClick = {
+            expandedItemKey = null
+            showVideoEditControls = false
+            showTopOffZoomControls = true
+        }
+    ) { tint ->
+        Icon(
+            imageVector = Icons.Rounded.Tune,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(24.dp)
+        )
+    }
+
     val videoEditItem = QuickSettingEntry(
         label = stringResource(R.string.video_edit_button),
         active = state.videoEdit.isActive,
         testTag = "quick_video_edit",
         onClick = {
             expandedItemKey = null
+            showTopOffZoomControls = false
             showVideoEditControls = true
         }
     ) { tint ->
@@ -1836,7 +1865,7 @@ fun QuickSettingsPanelContent(
             aspectItem, gridItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.VIDEO && state.activeMoreSubMode == null -> listOf(
-            stabItem, specialVideoItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
+            stabItem, specialVideoItem, topOffZoomItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
         )
         state.primaryMode == PrimaryMode.VIDEO -> listOf(
             stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
@@ -1853,7 +1882,7 @@ fun QuickSettingsPanelContent(
     }
 
     AnimatedContent(
-        targetState = showVideoEditControls && state.isYuvVideoActive,
+        targetState = showTopOffZoomControls || (showVideoEditControls && state.isYuvVideoActive),
         transitionSpec = {
             fadeIn(tween(180)) togetherWith fadeOut(tween(130))
         },
@@ -1865,9 +1894,18 @@ fun QuickSettingsPanelContent(
                     stiffness = Spring.StiffnessMediumLow
                 )
             ),
-        label = "quick_settings_video_edit_morph"
-    ) { showingEdit ->
-        if (showingEdit) {
+        label = "quick_settings_tools_morph"
+    ) { showingControls ->
+        if (showingControls && showTopOffZoomControls) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .testTag("quick_top_off_zoom_controls")
+            ) {
+                topOffZoomPanelContent { showTopOffZoomControls = false }
+            }
+        } else if (showingControls) {
             VideoEditControlsContent(
                 params = state.videoEdit,
                 onParamChange = onVideoEditParamChange,
