@@ -334,7 +334,7 @@ fun TopOffZoomPanel(
                     enabled = customPoints.size >= 2 && customName.isNotBlank(),
                     onClick = {
                         val preset = TopOffPanPreset(
-                            id = "custom-${UUID.randomUUID()}",
+                            id = editingPresetId ?: "custom-${UUID.randomUUID()}",
                             name = customName,
                             points = customPoints.toList(),
                             segmentDurationMs = 1_500L
