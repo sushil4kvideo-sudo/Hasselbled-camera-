@@ -319,6 +319,7 @@ data class CameraUiState(
     val topOffPanX: Float = 0f,
     val topOffPanY: Float = 0f,
     val topOffRollDegrees: Float = 0f,
+    val topOffActiveZoomFactor: Float = 2f,
     val aspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
     val actionModeEnabled: Boolean = false,
     val timerOption: TimerOption = TimerOption.OFF,
