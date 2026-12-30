@@ -6441,6 +6441,67 @@ class CameraEngine(private val context: Context) {
                 }
             }
         }
+        val specialSaveLock = Any()
+        var specialCompanionRecordingExpected = specialVideoStandbyPair != null
+        var pendingSpecialPrimaryUri: Uri? = null
+        var pendingSpecialPrimaryToast: String = ""
+        var pendingSpecialCompanionUri: Uri? = null
+        var specialSaveFinalizationStarted = false
+
+        fun finalizeSpecialVideoWhenReady() {
+            val ready = synchronized(specialSaveLock) {
+                if (!specialCompanionRecordingExpected || specialSaveFinalizationStarted ||
+                    pendingSpecialPrimaryUri == null || pendingSpecialCompanionUri == null
+                ) false else {
+                    specialSaveFinalizationStarted = true
+                    true
+                }
+            }
+            if (!ready) return
+
+            val primaryUri = synchronized(specialSaveLock) { pendingSpecialPrimaryUri } ?: return
+            val companionUri = synchronized(specialSaveLock) { pendingSpecialCompanionUri } ?: return
+            val primaryToast = synchronized(specialSaveLock) { pendingSpecialPrimaryToast }
+            scope.launch(Dispatchers.IO) {
+                val companionFile = SpecialVideoStore.copyCompanionUriToCache(context, companionUri)
+                val muxed = companionFile?.let {
+                    runCatching {
+                        SpecialVideoStore.muxSpecialVideoIntoPrimary(
+                            context = context,
+                            primaryVideoUri = primaryUri,
+                            ultraWideFile = it,
+                            telephotoFile = null
+                        )
+                    }.onFailure { error ->
+                        Log.e(yuvTag, "Special Video multi-track mux failed; source clips are retained", error)
+                    }.getOrDefault(false)
+                } ?: false
+
+                if (muxed) {
+                    runCatching { context.contentResolver.delete(companionUri, null, null) }
+                    Log.i(yuvTag, "Special Video finalized as one multi-track MP4: $primaryUri")
+                } else {
+                    Log.w(yuvTag, "Special Video mux unavailable; retaining the primary and companion clips")
+                }
+                companionFile?.let { runCatching { it.delete() } }
+
+                withContext(Dispatchers.Main) {
+                    specialVideoCompanionRequested = false
+                    lastVideoPipelineStatus = if (muxed) {
+                        "Special Video saved · 1x + 0.5x in one MP4"
+                    } else {
+                        "Special Video saved · main clip and ultra-wide companion kept separately"
+                    }
+                    dispatchCapsUpdate()
+                    onSaved(
+                        primaryUri,
+                        if (muxed) "Saved Special Video · switch between 1x and 0.5x in Gallery"
+                        else "$primaryToast · companion kept as a separate video"
+                    )
+                }
+            }
+        }
+
         val onSavedLambda: (Uri, YuvPipelineStats?) -> Unit = { uri, stats ->
             usingYuvVideoRecording = false
             if (stats != null) {
@@ -6461,9 +6522,19 @@ class CameraEngine(private val context: Context) {
             } else {
                 "YUV video saved"
             }
-            onSaved(uri, toast)
+            val deliverImmediately = synchronized(specialSaveLock) {
+                if (!specialCompanionRecordingExpected) {
+                    true
+                } else {
+                    pendingSpecialPrimaryUri = uri
+                    pendingSpecialPrimaryToast = toast
+                    false
+                }
+            }
+            if (deliverImmediately) onSaved(uri, toast) else finalizeSpecialVideoWhenReady()
         }
         val onErrorLambda: (String) -> Unit = { err ->
+            synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
             usingYuvVideoRecording = false
             specialVideoCompanionRequested = false
             if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
@@ -6548,14 +6619,16 @@ class CameraEngine(private val context: Context) {
                         val sizeLabel = companionStats?.let {
                             "${it.finalMp4Width}x${it.finalMp4Height}"
                         } ?: "${companionConfig.outputWidth}x${companionConfig.outputHeight}"
-                        // Keep the primary clip as the recording result; the companion is
-                        // independently visible in the gallery and must not overwrite the primary URI.
-                        lastVideoPipelineStatus = "Special Video saved · main + ultra-wide companion ($sizeLabel)"
+                        synchronized(specialSaveLock) {
+                            pendingSpecialCompanionUri = companionUri
+                        }
                         Log.i(yuvTag, "Special Video companion saved: $companionUri size=$sizeLabel")
+                        finalizeSpecialVideoWhenReady()
                     },
                     onError = { companionError ->
                         Log.e(yuvTag, "Special Video companion failed; primary clip remains active: $companionError")
                         specialVideoCompanionRequested = false
+                        synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
                         specialVideoTimeline.disableCompanion()
                         lastVideoPipelineStatus = "Special Video companion unavailable: $companionError"
                         markCompanionEncoderReady()
@@ -6564,6 +6637,7 @@ class CameraEngine(private val context: Context) {
             }.onFailure { companionError ->
                 Log.e(yuvTag, "Could not start Special Video companion encoder", companionError)
                 specialVideoCompanionRequested = false
+                synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
                 specialVideoTimeline.disableCompanion()
                 lastVideoPipelineStatus = "Special Video companion unavailable: ${companionError.localizedMessage}"
                 markCompanionEncoderReady()
