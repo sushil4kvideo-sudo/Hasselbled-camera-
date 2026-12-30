@@ -78,6 +78,7 @@ fun TopOffZoomPanel(
     var activePresetId by remember { mutableStateOf<String?>(null) }
     var customName by remember { mutableStateOf("My camera move") }
     val customPoints = remember { mutableStateListOf<TopOffPanWaypoint>() }
+    var editingPresetId by remember { mutableStateOf<String?>(null) }
     var showCustomEditor by remember { mutableStateOf(false) }
     var gyroAvailable by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -326,6 +327,10 @@ fun TopOffZoomPanel(
                     }
                 }) { Text("Add waypoint") }
                 Button(
+                    enabled = customPoints.isNotEmpty(),
+                    onClick = { customPoints.removeAt(customPoints.lastIndex) }
+                ) { Text("Undo point") }
+                Button(
                     enabled = customPoints.size >= 2 && customName.isNotBlank(),
                     onClick = {
                         val preset = TopOffPanPreset(
@@ -336,14 +341,29 @@ fun TopOffZoomPanel(
                         ).normalized()
                         onSavePreset(preset)
                         customPoints.clear()
+                        editingPresetId = null
                     }
-                ) { Text("Save path") }
+                ) { Text(if (editingPresetId == null) "Save path" else "Update preset") }
             }
             Text("${customPoints.size}/${TopOffPanPreset.MAX_POINTS} waypoints saved in draft", color = Color.White.copy(alpha = 0.58f), fontSize = 10.sp)
             customPresets.forEach { preset ->
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(preset.name, color = Color.White, modifier = Modifier.weight(1f), fontSize = 11.sp)
-                    TextButton(onClick = { onDeletePreset(preset.id) }) { Text("Delete", color = Color(0xFFFF9C7A)) }
+                    TextButton(onClick = {
+                        customName = preset.name
+                        customPoints.clear()
+                        customPoints.addAll(preset.points)
+                        editingPresetId = preset.id
+                        showCustomEditor = true
+                        activePresetId = null
+                    }) { Text("Edit", color = Color(0xFFFFC66D)) }
+                    TextButton(onClick = {
+                        if (editingPresetId == preset.id) {
+                            editingPresetId = null
+                            customPoints.clear()
+                        }
+                        onDeletePreset(preset.id)
+                    }) { Text("Delete", color = Color(0xFFFF9C7A)) }
                 }
             }
         }
