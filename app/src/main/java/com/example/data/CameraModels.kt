@@ -224,6 +224,7 @@ data class CameraSettings(
     // Camera Pro Top-Off pan/crop controls and imported user presets.
     val topOffZoomEnabled: Boolean = false,
     val topOffZoomFactor: Float = 2.0f,
+    val topOffJoystickSpeed: Float = 1.0f,
     val topOffPanPresetsJson: String = "",
     // Optional dual-camera companion recording; capability checked at runtime.
     val specialVideoEnabled: Boolean = false
