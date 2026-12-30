@@ -20,6 +20,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -59,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +75,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
 import com.example.camera.SpecialVideoStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -133,16 +136,24 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
     LaunchedEffect(reloadKey) {
         loading = true
         mediaItems = withContext(Dispatchers.IO) { queryGalleryMedia(context) }
-        loading = false
         hasMediaAccess = hasGalleryMediaPermission(context)
+        loading = false
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF08090B)) {
-        if (selectedVideo != null) {
-            SpecialVideoDetailScreen(
-                item = selectedVideo!!,
-                onBack = { selectedVideo = null }
-            )
+        val selected = selectedMedia
+        if (selected != null) {
+            if (selected.isVideo) {
+                SpecialVideoDetailScreen(
+                    item = selected,
+                    onBack = { selectedMedia = null }
+                )
+            } else {
+                GalleryImageDetailScreen(
+                    item = selected,
+                    onBack = { selectedMedia = null }
+                )
+            }
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
@@ -152,12 +163,21 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = onClose) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "Close gallery", tint = Color.White)
+                        Icon(
+                            Icons.Filled.ArrowBack,
+                            contentDescription = "Close gallery",
+                            tint = Color.White
+                        )
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Gallery", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            if (hasVideoAccess) "${videos.size} videos" else "Your captured videos",
+                            "Gallery",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            if (hasMediaAccess) "${mediaItems.size} items" else "Your captures",
                             color = Color(0xFF9CA3AA),
                             fontSize = 12.sp
                         )
@@ -170,12 +190,14 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                 when {
                     loading -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("Loading videos…", color = Color(0xFFB7BBC1))
+                            Text("Loading gallery…", color = Color(0xFFB7BBC1))
                         }
                     }
-                    videos.isEmpty() -> {
+                    mediaItems.isEmpty() -> {
                         Column(
-                            modifier = Modifier.fillMaxSize().padding(28.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(28.dp),
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
@@ -186,28 +208,44 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                                 modifier = Modifier.size(52.dp)
                             )
                             Spacer(Modifier.height(16.dp))
-                            Text("No videos found", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                             Text(
-                                "Allow video access to browse recordings on this device. Hasselbled recordings remain available without granting access to other apps' media.",
+                                "No media found",
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Allow media access to browse photos and videos on this device.",
                                 color = Color(0xFF9299A1),
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp
                             )
                             Spacer(Modifier.height(16.dp))
-                            Button(onClick = ::requestGalleryAccess) { Text("Allow video access") }
+                            Button(onClick = ::requestGalleryAccess) {
+                                Text("Allow gallery access")
+                            }
                         }
                     }
                     else -> {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(3),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                                start = 3.dp, end = 3.dp, top = 2.dp, bottom = 24.dp
+                            contentPadding = PaddingValues(
+                                start = 3.dp,
+                                end = 3.dp,
+                                top = 2.dp,
+                                bottom = 24.dp
                             ),
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            items(videos, key = { it.id }) { item ->
-                                GalleryVideoTile(item = item, onClick = { selectedVideo = item })
+                            items(
+                                items = mediaItems,
+                                key = { item -> "${if (item.isVideo) "video" else "image"}_${item.id}" }
+                            ) { item ->
+                                GalleryMediaTile(
+                                    item = item,
+                                    onClick = { selectedMedia = item }
+                                )
                             }
                         }
                     }
@@ -218,18 +256,29 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
 }
 
 @Composable
-private fun GalleryVideoTile(item: GalleryVideoItem, onClick: () -> Unit) {
+private fun GalleryMediaTile(
+    item: GalleryMediaItem,
+    onClick: () -> Unit
+) {
     val context = LocalContext.current
     var thumbnail by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var isSpecialVideo by remember(item.uri) { mutableStateOf(false) }
-    LaunchedEffect(item.uri) {
-        thumbnail = withContext(Dispatchers.IO) { loadVideoThumbnail(context, item.uri) }
-        isSpecialVideo = withContext(Dispatchers.IO) {
+
+    LaunchedEffect(item.uri, item.isVideo) {
+        thumbnail = withContext(Dispatchers.IO) {
+            loadMediaThumbnail(context, item.uri, item.isVideo, Size(420, 560))
+        }
+        isSpecialVideo = item.isVideo && withContext(Dispatchers.IO) {
             SpecialVideoStore.isSpecialVideo(context, item.uri)
         }
     }
-    DisposableEffect(thumbnail) {
-        onDispose { thumbnail?.let { if (!it.isRecycled) it.recycle() } }
+
+    DisposableEffect(item.uri) {
+        onDispose {
+            thumbnail?.let { bitmap ->
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+        }
     }
 
     Box(
@@ -247,6 +296,25 @@ private fun GalleryVideoTile(item: GalleryVideoItem, onClick: () -> Unit) {
                 modifier = Modifier.fillMaxSize()
             )
         }
+
+        if (isSpecialVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(0xD92B8E68))
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    "SPECIAL",
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -255,27 +323,124 @@ private fun GalleryVideoTile(item: GalleryVideoItem, onClick: () -> Unit) {
                 .background(Color(0xB8000000))
                 .padding(horizontal = 6.dp, vertical = 3.dp)
         ) {
-            Text(formatDuration(item.durationMs), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+            Text(
+                if (item.isVideo) formatDuration(item.durationMs) else "PHOTO",
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium
+            )
         }
+
+        if (item.isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x80000000)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = "Play video",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryImageDetailScreen(
+    item: GalleryMediaItem,
+    onBack: () -> Unit
+) {
+    var scale by remember(item.uri) { mutableFloatStateOf(1f) }
+    var offsetX by remember(item.uri) { mutableFloatStateOf(0f) }
+    var offsetY by remember(item.uri) { mutableFloatStateOf(0f) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.Filled.ArrowBack,
+                    contentDescription = "Back to gallery",
+                    tint = Color.White
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    item.displayName,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${item.width}×${item.height}",
+                    color = Color(0xFF9CA3AA),
+                    fontSize = 11.sp
+                )
+            }
+            TextButton(onClick = {
+                scale = 1f
+                offsetX = 0f
+                offsetY = 0f
+            }) {
+                Text("Reset", color = Color(0xFFFFC36C))
+            }
+        }
+
         Box(
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(6.dp)
-                .size(22.dp)
-                .clip(CircleShape)
-                .background(Color(0x90000000)),
+                .fillMaxSize()
+                .pointerInput(item.uri) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 6f)
+                        offsetX += pan.x
+                        offsetY += pan.y
+                    }
+                },
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Filled.PlayArrow, contentDescription = "Play video", tint = Color.White, modifier = Modifier.size(17.dp))
+            AsyncImage(
+                model = item.uri,
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offsetX
+                        translationY = offsetY
+                    }
+            )
         }
     }
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit) {
+private fun SpecialVideoDetailScreen(
+    item: GalleryMediaItem,
+    onBack: () -> Unit
+) {
     val context = LocalContext.current
-    var playbackFiles by remember(item.uri) { mutableStateOf<SpecialVideoPlaybackFiles?>(null) }
+    var playbackFiles by remember(item.uri) {
+        mutableStateOf<SpecialVideoPlaybackFiles?>(null)
+    }
     var restoreError by remember(item.uri) { mutableStateOf<String?>(null) }
     var activeLens by remember(item.uri) { mutableStateOf("1x") }
 
@@ -283,7 +448,9 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
     val widePlayer = remember(item.uri) { ExoPlayer.Builder(context).build() }
     var isPlaying by remember(item.uri) { mutableStateOf(false) }
     var positionMs by remember(item.uri) { mutableFloatStateOf(0f) }
-    var durationMs by remember(item.uri) { mutableFloatStateOf(item.durationMs.toFloat().coerceAtLeast(1f)) }
+    var durationMs by remember(item.uri) {
+        mutableFloatStateOf(item.durationMs.toFloat().coerceAtLeast(1f))
+    }
     var isSeeking by remember(item.uri) { mutableStateOf(false) }
 
     LaunchedEffect(item.uri) {
@@ -309,14 +476,20 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
 
     LaunchedEffect(playbackFiles, item.uri) {
         val files = playbackFiles
-        val mainUri = files?.main?.takeIf { it.isFile && it.length() > 0L }?.let(Uri::fromFile) ?: item.uri
+        val mainUri = files?.main
+            ?.takeIf { it.isFile && it.length() > 0L }
+            ?.let(Uri::fromFile) ?: item.uri
+
         mainPlayer.setMediaItem(MediaItem.fromUri(mainUri))
         mainPlayer.prepare()
         mainPlayer.playWhenReady = true
-        files?.ultraWide?.takeIf { it.isFile && it.length() > 0L }?.let { wide ->
-            widePlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(wide)))
-            widePlayer.prepare()
-        }
+
+        files?.ultraWide
+            ?.takeIf { it.isFile && it.length() > 0L }
+            ?.let { wide ->
+                widePlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(wide)))
+                widePlayer.prepare()
+            }
     }
 
     DisposableEffect(mainPlayer, widePlayer) {
@@ -348,15 +521,20 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
             widePlayer.playWhenReady = wasPlaying
         } else {
             val wasPlaying = widePlayer.isPlaying || widePlayer.playWhenReady
-            val targetPosition = widePlayer.currentPosition.takeIf { it > 0L } ?: mainPlayer.currentPosition
+            val targetPosition = widePlayer.currentPosition
+                .takeIf { it > 0L } ?: mainPlayer.currentPosition
             widePlayer.pause()
             mainPlayer.seekTo(targetPosition.coerceAtLeast(0L))
-            mainPlayer.playWhenReady = wasPlaying || mainPlayer.playbackState == Player.STATE_READY
+            mainPlayer.playWhenReady = wasPlaying ||
+                mainPlayer.playbackState == Player.STATE_READY
         }
     }
 
-    val displayedPlayer = if (activeLens == "0.5x" && playbackFiles?.ultraWide != null) widePlayer else mainPlayer
-    val canSwitchLens = playbackFiles?.isSpecial == true && playbackFiles?.ultraWide?.isFile == true
+    val displayedPlayer =
+        if (activeLens == "0.5x" && playbackFiles?.ultraWide != null) widePlayer
+        else mainPlayer
+    val canSwitchLens =
+        playbackFiles?.isSpecial == true && playbackFiles?.ultraWide?.isFile == true
 
     LaunchedEffect(displayedPlayer, durationMs) {
         while (isActive) {
@@ -370,16 +548,33 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF08090B))) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF08090B))
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "Back to gallery", tint = Color.White)
+                Icon(
+                    Icons.Filled.ArrowBack,
+                    contentDescription = "Back to gallery",
+                    tint = Color.White
+                )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(item.displayName, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    item.displayName,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Text(
                     if (playbackFiles?.isSpecial == true) "Special Video · multi-lens" else "Video",
                     color = Color(0xFF9CA3AA),
@@ -388,8 +583,18 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
             }
             if (playbackFiles?.isSpecial == true) {
                 Box(
-                    modifier = Modifier.clip(RoundedCornerShape(7.dp)).background(Color(0x332E9B70)).padding(horizontal = 8.dp, vertical = 5.dp)
-                ) { Text("SPECIAL", color = Color(0xFF73D4A8), fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(Color(0x332E9B70))
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        "SPECIAL",
+                        color = Color(0xFF73D4A8),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -420,7 +625,9 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
         }
 
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (canSwitchLens) {
@@ -464,7 +671,11 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(formatDuration(positionMs.toLong()), color = Color(0xFFB7BBC1), fontSize = 11.sp)
+                Text(
+                    formatDuration(positionMs.toLong()),
+                    color = Color(0xFFB7BBC1),
+                    fontSize = 11.sp
+                )
                 IconButton(
                     onClick = {
                         val next = !displayedPlayer.isPlaying
@@ -489,13 +700,19 @@ private fun SpecialVideoDetailScreen(item: GalleryVideoItem, onBack: () -> Unit)
                     fontSize = 11.sp
                 )
             }
-            restoreError?.let { Text(it, color = Color(0xFFFFC36C), fontSize = 11.sp) }
+            restoreError?.let {
+                Text(it, color = Color(0xFFFFC36C), fontSize = 11.sp)
+            }
         }
     }
 }
 
 @Composable
-private fun LensPlaybackButton(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun LensPlaybackButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
     Surface(
         onClick = onClick,
         shape = CircleShape,
@@ -511,13 +728,17 @@ private fun LensPlaybackButton(label: String, selected: Boolean, onClick: () -> 
     }
 }
 
-private fun hasGalleryVideoPermission(context: Context): Boolean {
+private fun hasGalleryMediaPermission(context: Context): Boolean {
     val permissions = when {
         Build.VERSION.SDK_INT >= 34 -> listOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
         )
-        Build.VERSION.SDK_INT >= 33 -> listOf(Manifest.permission.READ_MEDIA_VIDEO)
+        Build.VERSION.SDK_INT >= 33 -> listOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
         else -> listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
     return permissions.any {
@@ -525,7 +746,13 @@ private fun hasGalleryVideoPermission(context: Context): Boolean {
     }
 }
 
-private fun queryGalleryVideos(context: Context): List<GalleryVideoItem> {
+private fun queryGalleryMedia(context: Context): List<GalleryMediaItem> {
+    return (queryVideoItems(context) + queryImageItems(context))
+        .sortedByDescending { it.dateAddedMs }
+        .take(200)
+}
+
+private fun queryVideoItems(context: Context): List<GalleryMediaItem> {
     val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
     val projection = arrayOf(
         MediaStore.Video.Media._ID,
@@ -536,7 +763,7 @@ private fun queryGalleryVideos(context: Context): List<GalleryVideoItem> {
         MediaStore.Video.Media.WIDTH,
         MediaStore.Video.Media.HEIGHT
     )
-    val items = mutableListOf<GalleryVideoItem>()
+    val items = mutableListOf<GalleryMediaItem>()
     runCatching {
         context.contentResolver.query(
             collection,
@@ -552,9 +779,9 @@ private fun queryGalleryVideos(context: Context): List<GalleryVideoItem> {
             val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
             val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
             val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
-            while (cursor.moveToNext() && items.size < 150) {
+            while (cursor.moveToNext() && items.size < 120) {
                 val id = cursor.getLong(idCol)
-                items += GalleryVideoItem(
+                items += GalleryMediaItem(
                     id = id,
                     uri = ContentUris.withAppendedId(collection, id),
                     displayName = cursor.getString(nameCol) ?: "Video",
@@ -562,21 +789,96 @@ private fun queryGalleryVideos(context: Context): List<GalleryVideoItem> {
                     sizeBytes = cursor.getLong(sizeCol),
                     durationMs = cursor.getLong(durationCol),
                     width = cursor.getInt(widthCol),
-                    height = cursor.getInt(heightCol)
+                    height = cursor.getInt(heightCol),
+                    isVideo = true
                 )
             }
         }
-    }.onFailure { android.util.Log.e("SpecialVideoGallery", "Unable to query MediaStore videos", it) }
+    }.onFailure {
+        android.util.Log.e("SpecialVideoGallery", "Unable to query MediaStore videos", it)
+    }
     return items
 }
 
-private fun loadVideoThumbnail(context: Context, uri: Uri): Bitmap? = runCatching {
-    val retriever = MediaMetadataRetriever()
-    try {
-        retriever.setDataSource(context, uri)
-        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-    } finally {
-        retriever.release()
+private fun queryImageItems(context: Context): List<GalleryMediaItem> {
+    val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    val projection = arrayOf(
+        MediaStore.Images.Media._ID,
+        MediaStore.Images.Media.DISPLAY_NAME,
+        MediaStore.Images.Media.DATE_ADDED,
+        MediaStore.Images.Media.SIZE,
+        MediaStore.Images.Media.WIDTH,
+        MediaStore.Images.Media.HEIGHT
+    )
+    val items = mutableListOf<GalleryMediaItem>()
+    runCatching {
+        context.contentResolver.query(
+            collection,
+            projection,
+            null,
+            null,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+            val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+            val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+            while (cursor.moveToNext() && items.size < 120) {
+                val id = cursor.getLong(idCol)
+                items += GalleryMediaItem(
+                    id = id,
+                    uri = ContentUris.withAppendedId(collection, id),
+                    displayName = cursor.getString(nameCol) ?: "Photo",
+                    dateAddedMs = cursor.getLong(dateCol) * 1_000L,
+                    sizeBytes = cursor.getLong(sizeCol),
+                    durationMs = 0L,
+                    width = cursor.getInt(widthCol),
+                    height = cursor.getInt(heightCol),
+                    isVideo = false
+                )
+            }
+        }
+    }.onFailure {
+        android.util.Log.e("SpecialVideoGallery", "Unable to query MediaStore images", it)
+    }
+    return items
+}
+
+private fun loadMediaThumbnail(
+    context: Context,
+    uri: Uri,
+    isVideo: Boolean,
+    size: Size
+): Bitmap? = runCatching {
+    if (Build.VERSION.SDK_INT >= 29) {
+        return@runCatching context.contentResolver.loadThumbnail(uri, size, null)
+    }
+    if (isVideo) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } finally {
+            retriever.release()
+        }
+    } else {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        val sample = maxOf(
+            1,
+            maxOf(
+                bounds.outWidth / size.width.coerceAtLeast(1),
+                bounds.outHeight / size.height.coerceAtLeast(1)
+            )
+        )
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        }
     }
 }.getOrNull()
 
