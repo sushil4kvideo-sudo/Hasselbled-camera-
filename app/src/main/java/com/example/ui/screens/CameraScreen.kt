@@ -2525,6 +2525,7 @@ private fun CameraMainViewport(
                                                 TopOffZoomPanel(
                                                     settings = state.settings,
                                                     trackedFaces = state.trackedFaces,
+                                                    gyroFieldOfView = cameraEngine.getTopOffGyroFieldOfView(state),
                                                     activeZoom = state.topOffActiveZoomFactor,
                                                     panX = state.topOffPanX,
                                                     panY = state.topOffPanY,
