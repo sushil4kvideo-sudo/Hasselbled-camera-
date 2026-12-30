@@ -124,6 +124,9 @@ class CameraEngine(private val context: Context) {
     private var pendingNativeZoomLensKey: String = ""
     private var pendingNativeZoomGen: Long = 0L
     private var nativeZoomScheduled = false
+    private val topOffDispatchLock = Any()
+    private var pendingTopOffState: CameraUiState? = null
+    private var topOffDispatchScheduled = false
     private var lastAppliedZoomRatio: Float? = null
     @Volatile private var instantSwitchZoomGeneration: Long = 0L
     @Volatile private var lastAppliedZoomLensKey: String = ""
@@ -672,11 +675,67 @@ class CameraEngine(private val context: Context) {
                 pendingNativeZoomRatio = null
             }
             if (z == null || key != boundLensKey || gen != instantSwitchZoomGeneration) return@post
-            val accepted = runCatching { specialCapture.applyNativeZoom(z) }.getOrDefault(false)
+            val activeState = latestCameraUiState
+            val topOffActive = activeState?.let(::isTopOffZoomApplicable) == true
+            val accepted = runCatching {
+                specialCapture.applyNativeZoom(
+                    zoomRatio = z,
+                    topOffZoomRatio = if (topOffActive) activeState!!.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f,
+                    topOffPanX = if (topOffActive) activeState!!.topOffPanX else 0f,
+                    topOffPanY = if (topOffActive) activeState!!.topOffPanY else 0f
+                )
+            }.getOrDefault(false)
             if (!accepted && gen == instantSwitchZoomGeneration && lastAppliedZoomLensKey == key) {
                 Log.w(lensTag, "Native off-main zoom dispatch rejected for $key zoom=$z")
             }
         }
+    }
+
+    private fun isTopOffZoomApplicable(state: CameraUiState): Boolean =
+        state.isYuvVideoActive &&
+            !state.isFrontCamera &&
+            state.settings.topOffZoomEnabled &&
+            !state.settings.specialVideoEnabled &&
+            !state.settings.instantLensSwitchEnabled &&
+            !state.settings.proVideoLutEnabled.not() // keep existing processed YUV route active
+
+    /**
+     * Coalesces Top-Off pan/roll changes to the display cadence. This only updates the already
+     * configured repeating request; it never reopens Camera2 or tears down the YUV/EIS+ session.
+     */
+    fun applyTopOffControls(state: CameraUiState) {
+        updateLatestCameraUiState(state)
+        if (!usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive() ||
+            !isTopOffZoomApplicable(state)
+        ) return
+        synchronized(topOffDispatchLock) {
+            pendingTopOffState = state
+            if (topOffDispatchScheduled) return
+            topOffDispatchScheduled = true
+        }
+        nativeZoomHandler.postDelayed({
+            val pending = synchronized(topOffDispatchLock) {
+                topOffDispatchScheduled = false
+                pendingTopOffState.also { pendingTopOffState = null }
+            } ?: return@postDelayed
+            if (!usingNativeCam2Session || !isTopOffZoomApplicable(pending)) return@postDelayed
+            val evStep = pending.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+            val evIdx = (effectiveEvValue(pending) / evStep).roundToInt()
+                .coerceIn(pending.hardwareCaps.evMinIndex, pending.hardwareCaps.evMaxIndex)
+            val torchOn = pending.flashMode == FlashMode.ALWAYS_ON ||
+                (pending.isVideoActive && pending.flashMode == FlashMode.ON)
+            val factor = pending.topOffActiveZoomFactor.coerceIn(1f, 10f)
+            yuvVideoPipeline.updateEisZoomRatio(pending.zoomRatio * factor)
+            specialCapture.applyNativeControls(
+                evIndex = evIdx,
+                torchOn = torchOn,
+                zoomRatio = pending.zoomRatio,
+                videoStabilizationEnabled = pending.isVideoActive && pending.settings.videoStabilization,
+                topOffZoomRatio = factor,
+                topOffPanX = pending.topOffPanX,
+                topOffPanY = pending.topOffPanY
+            )
+        }, 16L)
     }
 
     private fun dispatchLiveZoom(requestedZoom: Float, forceSubmit: Boolean = false) {
@@ -742,7 +801,9 @@ class CameraEngine(private val context: Context) {
             lastAppliedZoomRatio = safeZoom
             lastAppliedZoomLensKey = currentLensKey
             if (isVideo) {
-                yuvVideoPipeline.updateEisZoomRatio(safeZoom)
+                val topOffFactor = requestedState?.takeIf(::isTopOffZoomApplicable)
+                    ?.topOffActiveZoomFactor?.coerceIn(1f, 10f) ?: 1f
+                yuvVideoPipeline.updateEisZoomRatio(safeZoom * topOffFactor)
                 val globalZoom = if (activeRearLens != null &&
                     activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
                 ) safeZoom * activeEq else safeZoom
@@ -3843,8 +3904,10 @@ class CameraEngine(private val context: Context) {
             lastAppliedEvIdx = evIdx
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
+            val topOffActive = isTopOffZoomApplicable(state)
+            val topOffFactor = if (topOffActive) state.topOffActiveZoomFactor.coerceIn(1f, 10f) else 1f
             val eisPlusActive = if (state.isVideoActive) {
-                yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio)
+                yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio * topOffFactor)
                 if (state.settings.videoStabilization) {
                     val active = gyroTracker.start()
                     yuvVideoPipeline.updateEisEnabled(active, gyroTracker)
@@ -3871,7 +3934,10 @@ class CameraEngine(private val context: Context) {
                     torchOn = torchOn,
                     zoomRatio = effectiveZoomRatio,
                     videoStabilizationEnabled = state.isVideoActive && state.settings.videoStabilization,
-                    eisPlusActive = eisPlusActive
+                    eisPlusActive = eisPlusActive,
+                    topOffZoomRatio = topOffFactor,
+                    topOffPanX = if (topOffActive) state.topOffPanX else 0f,
+                    topOffPanY = if (topOffActive) state.topOffPanY else 0f
                 )
             ) {
                 lastAppliedZoomRatio = effectiveZoomRatio
