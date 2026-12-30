@@ -316,7 +316,12 @@ fun CameraScreen(
             state = s,
             hasAudioPermission = audioGranted,
             onStarted = viewModel::onRecordingStarted,
-            onSaved = viewModel::onMediaSaved,
+            onSaved = { uri, message ->
+                // Keep the Camera2/YUV session bound until primary + Special Video companion
+                // encoders have both finalized and the combined MP4 has been published.
+                viewModel.onRecordingStopped()
+                viewModel.onMediaSaved(uri, message)
+            },
             onError = { err ->
                 viewModel.onRecordingStopped()
                 viewModel.showToast(err)
@@ -631,8 +636,9 @@ fun CameraScreen(
             viewModel.cancelCountdown()
         } else if (s.isVideoActive) {
             if (s.isRecording) {
-                cameraEngine.stopVideoRecording(playSound = s.settings.shutterSound)
-                viewModel.onRecordingStopped()
+                // Recording UI state is cleared by the final onSaved callback. Clearing it here
+                // rebinds Camera2 while Special Video's companion encoder and MP4 muxer are still
+                // finalizing, which can destroy the in-flight output.
             } else if (s.settings.recordAudio && !hasAudioPermission && !requestedAudioThisSession) {
                 requestedAudioThisSession = true
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
