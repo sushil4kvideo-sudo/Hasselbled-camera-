@@ -43,6 +43,19 @@ class VideoOrientationPipelineTest {
     }
 
     @Test
+    fun gyroCaptureRotationMatchesCameraProRawSensorBuckets() {
+        assertEquals(0, DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(0, 0))
+        assertEquals(90, DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(90, 0))
+        assertEquals(180, DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(180, 0))
+        assertEquals(270, DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(270, 0))
+        assertEquals(90, DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(95, 90))
+        assertEquals(90, DeviceOrientationMath.sensorAngleToCaptureRotationDegrees(-1, 90))
+        // The WindowManager fallback is intentionally inverse to capture-frame orientation.
+        assertEquals(270, DeviceOrientationMath.displayRotationToCaptureRotationDegrees(90))
+        assertEquals(90, DeviceOrientationMath.displayRotationToCaptureRotationDegrees(270))
+    }
+
+    @Test
     fun portraitAndLandscapeExportsProduceCorrectMetadataAndDecoupledPreviewTransforms() {
         data class Case(
             val label: String,
