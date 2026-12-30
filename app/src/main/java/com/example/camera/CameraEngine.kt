@@ -3886,6 +3886,47 @@ class CameraEngine(private val context: Context) {
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
+    /**
+     * Resolve the active lens' real 16:9 display field of view for gyro crop compensation.
+     * If physical sensor dimensions are missing, use a conservative fallback rather than
+     * inventing sensor geometry.
+     */
+    fun getTopOffGyroFieldOfView(state: CameraUiState): Pair<Float, Float> {
+        if (state.isFrontCamera) return 60f to 45f
+        val lens = activeNativeRearLens ?: resolveActiveRearLens(state.selectedRearLensIndex)
+            ?: return 60f to 45f
+        val widthMm = lens.sensorWidthMm?.takeIf { it.isFinite() && it > 0f } ?: return 60f to 45f
+        val heightMm = lens.sensorHeightMm?.takeIf { it.isFinite() && it > 0f } ?: return 60f to 45f
+        val focalMm = lens.focalLengthMm?.takeIf { it.isFinite() && it > 0f } ?: return 60f to 45f
+        val displayAspect = state.effectiveAspectRatio.ratio.coerceIn(0.2f, 2.5f)
+        val sensorAspect = if (Math.floorMod(lens.sensorOrientation, 180) == 90) {
+            1f / displayAspect
+        } else {
+            displayAspect
+        }
+        val cropWidth: Float
+        val cropHeight: Float
+        if (widthMm / heightMm > sensorAspect) {
+            cropHeight = heightMm
+            cropWidth = heightMm * sensorAspect
+        } else {
+            cropWidth = widthMm
+            cropHeight = widthMm / sensorAspect
+        }
+        val sensorHorizontalFov = Math.toDegrees(
+            2.0 * kotlin.math.atan(cropWidth.toDouble() / (2.0 * focalMm.toDouble()))
+        ).toFloat()
+        val sensorVerticalFov = Math.toDegrees(
+            2.0 * kotlin.math.atan(cropHeight.toDouble() / (2.0 * focalMm.toDouble()))
+        ).toFloat()
+        if (!sensorHorizontalFov.isFinite() || !sensorVerticalFov.isFinite()) return 60f to 45f
+        return if (Math.floorMod(lens.sensorOrientation, 180) == 90) {
+            sensorVerticalFov to sensorHorizontalFov
+        } else {
+            sensorHorizontalFov to sensorVerticalFov
+        }
+    }
+
     fun applyLiveControls(state: CameraUiState) {
         // Compose can publish the new lens selection a frame before the previous camera is
         // released. Never apply the destination lens's local zoom/controls to the old sensor.
