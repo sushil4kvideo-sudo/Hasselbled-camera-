@@ -6016,6 +6016,12 @@ class CameraEngine(private val context: Context) {
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
+        if (state.settings.specialVideoEnabled &&
+            (state.isNativeSurfaceVideoActive || state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO)
+        ) {
+            onError("Special Video is available in standard rear video mode, not Slow-Motion, Time-Lapse or Portrait Video")
+            return
+        }
         // Strict native Camera2 Surface -> MediaRecorder path for Slow Motion & Time-Lapse
         if (state.isNativeSurfaceVideoActive || nativeVideoRecorder.isPreviewing) {
             if (nativeVideoRecorder.isRecording || isCapturingHiRes) return
@@ -6244,6 +6250,28 @@ class CameraEngine(private val context: Context) {
         yuvVideoPipeline.onAutoMeteringRegionsChanged = null
         yuvVideoPipeline.maxAeRegionsForAutoMetering = 0
 
+        val specialVideoStartGate = Any()
+        var primaryEncoderReady = false
+        var companionEncoderReady = specialVideoStandbyPair == null
+        var startCallbackSent = false
+        fun notifyRecordingStartedWhenReady() {
+            val notify = synchronized(specialVideoStartGate) {
+                if (primaryEncoderReady && companionEncoderReady && !startCallbackSent) {
+                    startCallbackSent = true
+                    true
+                } else false
+            }
+            if (notify) onStarted()
+        }
+        fun markPrimaryEncoderReady() {
+            synchronized(specialVideoStartGate) { primaryEncoderReady = true }
+            notifyRecordingStartedWhenReady()
+        }
+        fun markCompanionEncoderReady() {
+            synchronized(specialVideoStartGate) { companionEncoderReady = true }
+            notifyRecordingStartedWhenReady()
+        }
+
         val onStageChangedLambda: (YuvPipelineStage, String) -> Unit = { stage, _ ->
             lastYuvStageLabel = "${stage.stepNumber}/6: ${stage.label}"
             dispatchCapsUpdate()
@@ -6264,7 +6292,7 @@ class CameraEngine(private val context: Context) {
                     )
                     usingNativeCam2Session = true
                     activeNativeRearLens = targetLens
-                    onStarted()
+                    markPrimaryEncoderReady()
                 } else if (needNativePhysicalSession && targetLens != null) {
                     specialCapture.stopNativeYuvVideoSession()
                     releaseTempNativeSurface()
@@ -6305,7 +6333,7 @@ class CameraEngine(private val context: Context) {
                                 usingNativeCam2Session = true
                                 activeNativeRearLens = targetLens
                                 yuvVideoPipeline.maxAeRegionsForAutoMetering = specialCapture.getActiveMaxAeRegions()
-                                onStarted()
+                                markPrimaryEncoderReady()
                             },
                             onError = { err ->
                                 Log.e(yuvTag, "Native physical YUV session failed: $err")
@@ -6336,7 +6364,7 @@ class CameraEngine(private val context: Context) {
                         // Guarantees imageProxy.close() inside finally
                         yuvVideoPipeline.submitYuvFrame(imageProxy)
                     }
-                    onStarted()
+                    markPrimaryEncoderReady()
                 }
             }
         }
@@ -6364,10 +6392,105 @@ class CameraEngine(private val context: Context) {
         }
         val onErrorLambda: (String) -> Unit = { err ->
             usingYuvVideoRecording = false
+            specialVideoCompanionRequested = false
+            if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
             lastVideoPipelineStatus = "ERROR: $err"
             Log.e(yuvTag, "YUV video recording failed: $err")
             dispatchCapsUpdate()
             onError(err)
+        }
+
+        if (specialVideoStandbyPair != null) {
+            val (companionLens, companionConfig) = specialVideoStandbyPair
+            if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
+            specialVideoCompanionRequested = true
+            specialVideoCompanionLensKey = PortraitMaskMath.videoLensKey(
+                companionLens.cameraId,
+                companionLens.physicalId,
+                false
+            )
+            val companionCameraId = companionLens.physicalId ?: companionLens.cameraId
+            val companionOrientationHint = computeOrientationHint(
+                cameraId = companionCameraId,
+                isFront = false,
+                displayRotDeg = recordingDisplayRotDeg
+            )
+            val companionPreviewOrientation = computeOrientationHint(
+                cameraId = companionCameraId,
+                isFront = false,
+                displayRotDeg = displayRotDeg
+            )
+            val companionCharacteristics = runCatching {
+                (context.getSystemService(Context.CAMERA_SERVICE) as CameraManager)
+                    .getCameraCharacteristics(companionCameraId)
+            }.getOrNull()
+            Log.i(
+                yuvTag,
+                "Starting Special Video companion: lens=${companionLens.identityKey} " +
+                    "input=${companionConfig.width}x${companionConfig.height} " +
+                    "output=${companionConfig.outputWidth}x${companionConfig.outputHeight} fps=$targetFps"
+            )
+            runCatching {
+                specialVideoCompanionPipeline.prepareAndStart(
+                    width = companionConfig.outputWidth,
+                    height = companionConfig.outputHeight,
+                    fps = targetFps,
+                    bitrateBps = companionConfig.maxBitrateBps,
+                    orientationHint = companionOrientationHint,
+                    previewRotationDegrees = companionPreviewOrientation,
+                    recordAudio = false,
+                    logProfile = logProfile,
+                    prefer10BitHevc = prefer10BitHevc,
+                    bakedLutData = bakedLutData,
+                    bakedLutName = bakedLutName,
+                    bakedLutIntensity = state.settings.proVideoLutIntensity,
+                    beautyLevel = 0f,
+                    bokehLevel = 0f,
+                    cameraId = companionLens.cameraId,
+                    physicalId = companionLens.physicalId,
+                    requestedResolutionLabel = "Special Video companion · ${companionConfig.outputWidth}x${companionConfig.outputHeight}",
+                    cameraCharacteristics = companionCharacteristics,
+                    previewSurface = null,
+                    previewWidth = 0,
+                    previewHeight = 0,
+                    isFrontCamera = false,
+                    gyroTracker = null,
+                    enableGyroEis = false,
+                    focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
+                        companionLens,
+                        companionConfig.width,
+                        companionConfig.height
+                    ),
+                    sensorOrientationDegrees = companionLens.sensorOrientation,
+                    isTimestampSourceRealtime = companionLens.isTimestampSourceRealtime,
+                    initialZoomRatio = 1f,
+                    portraitEngine = null,
+                    mirrorPreview = false,
+                    videoEdit = state.videoEdit,
+                    onReady = {
+                        Log.i(yuvTag, "Special Video companion encoder ready: ${companionLens.identityKey}")
+                        markCompanionEncoderReady()
+                    },
+                    onSaved = { companionUri, companionStats ->
+                        val sizeLabel = companionStats?.let {
+                            "${it.finalMp4Width}x${it.finalMp4Height}"
+                        } ?: "${companionConfig.outputWidth}x${companionConfig.outputHeight}"
+                        Log.i(yuvTag, "Special Video companion saved: $companionUri size=$sizeLabel")
+                        onSaved(companionUri, "Special Video companion saved · $sizeLabel")
+                    },
+                    onError = { companionError ->
+                        Log.e(yuvTag, "Special Video companion failed; primary clip remains active: $companionError")
+                        specialVideoCompanionRequested = false
+                        lastVideoPipelineStatus = "Special Video companion unavailable: $companionError"
+                        markCompanionEncoderReady()
+                    }
+                )
+            }.onFailure { companionError ->
+                Log.e(yuvTag, "Could not start Special Video companion encoder", companionError)
+                specialVideoCompanionRequested = false
+                lastVideoPipelineStatus = "Special Video companion unavailable: ${companionError.localizedMessage}"
+                markCompanionEncoderReady()
+            }
         }
 
         yuvVideoPipeline.updateAdaptiveLensOptics(
@@ -6421,6 +6544,8 @@ class CameraEngine(private val context: Context) {
             }
             // Rare fallback if live preview EGL context was not yet ready
             usingYuvVideoRecording = false
+            specialVideoCompanionRequested = false
+            if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
             isSwitchingYuvPreviewToRecord = true
             yuvVideoPipeline.stopPreview {
                 scope.launch {
