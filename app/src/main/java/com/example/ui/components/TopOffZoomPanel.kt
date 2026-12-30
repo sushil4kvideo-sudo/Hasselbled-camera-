@@ -57,6 +57,7 @@ import java.util.UUID
 fun TopOffZoomPanel(
     settings: CameraSettings,
     trackedFaces: List<NormalizedFaceRect>,
+    gyroFieldOfView: Pair<Float, Float>,
     activeZoom: Float,
     panX: Float,
     panY: Float,
@@ -99,8 +100,8 @@ fun TopOffZoomPanel(
             gyroController.updateOptics(
                 basePanX = latestPanX,
                 basePanY = latestPanY,
-                horizontalFovDegrees = 60f,
-                verticalFovDegrees = 45f,
+                horizontalFovDegrees = gyroFieldOfView.first,
+                verticalFovDegrees = gyroFieldOfView.second,
                 zoomRatio = latestZoom
             )
             gyroAvailable = gyroController.start()
@@ -113,7 +114,7 @@ fun TopOffZoomPanel(
 
     LaunchedEffect(activePresetId, activeZoom, panX, panY, settings.topOffZoomEnabled) {
         if (activePreset?.gyroMode == GyroPanMode.POSITION_LOCK && settings.topOffZoomEnabled) {
-            gyroController.updateOptics(panX, panY, 60f, 45f, activeZoom)
+            gyroController.updateOptics(panX, panY, gyroFieldOfView.first, gyroFieldOfView.second, activeZoom)
         }
     }
 
