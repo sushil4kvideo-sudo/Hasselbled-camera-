@@ -67,6 +67,31 @@ class SpecialVideoRecordingTimelineTest {
     }
 
     @Test
+    fun disablingFailedCompanionAllowsPrimaryFramesToContinue() {
+        val timeline = SpecialVideoRecordingTimeline()
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 100L))
+        timeline.disableCompanion()
+        assertEquals(
+            100L,
+            timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 110L)
+        )
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 120L))
+    }
+
+    @Test
+    fun disablingCompanionAfterCommonOriginDoesNotResetPrimaryTimeline() {
+        val timeline = SpecialVideoRecordingTimeline()
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 100L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 105L)
+        assertEquals(105L, timeline.commonOriginNs())
+        timeline.disableCompanion()
+        assertEquals(
+            105L,
+            timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 120L)
+        )
+    }
+
+    @Test
     fun resetClearsOriginOffsetAndStopCutoff() {
         val timeline = SpecialVideoRecordingTimeline()
         timeline.mapCameraTimestampToCommonClock(
