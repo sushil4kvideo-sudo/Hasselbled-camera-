@@ -85,8 +85,6 @@ fun TopOffZoomPanel(
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
     val latestZoom by rememberUpdatedState(activeZoom)
-    val latestPanX by rememberUpdatedState(panX)
-    val latestPanY by rememberUpdatedState(panY)
     val gyroController = remember(context) {
         TopOffGyroController(context) { correction ->
             latestPoseChange(correction.panX, correction.panY, latestZoom, correction.rollDegrees)
@@ -100,8 +98,10 @@ fun TopOffZoomPanel(
         val gyroMode = activePreset?.gyroMode
         if (settings.topOffZoomEnabled && gyroMode == GyroPanMode.POSITION_LOCK) {
             gyroController.updateOptics(
-                basePanX = latestPanX,
-                basePanY = latestPanY,
+                // The Gyro Position Lock preset starts centered. Keep this anchor fixed;
+                // feeding each gyro correction back as a new base would accumulate drift.
+                basePanX = 0f,
+                basePanY = 0f,
                 horizontalFovDegrees = gyroFieldOfView.first,
                 verticalFovDegrees = gyroFieldOfView.second,
                 zoomRatio = latestZoom
@@ -114,9 +114,9 @@ fun TopOffZoomPanel(
         onDispose { gyroController.stop() }
     }
 
-    LaunchedEffect(activePresetId, activeZoom, panX, panY, settings.topOffZoomEnabled) {
+    LaunchedEffect(activePresetId, activeZoom, gyroFieldOfView, settings.topOffZoomEnabled) {
         if (activePreset?.gyroMode == GyroPanMode.POSITION_LOCK && settings.topOffZoomEnabled) {
-            gyroController.updateOptics(panX, panY, gyroFieldOfView.first, gyroFieldOfView.second, activeZoom)
+            gyroController.updateOptics(0f, 0f, gyroFieldOfView.first, gyroFieldOfView.second, activeZoom)
         }
     }
 
