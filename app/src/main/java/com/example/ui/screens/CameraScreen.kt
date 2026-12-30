@@ -2516,47 +2516,6 @@ private fun CameraMainViewport(
                                             )
                                         }
 
-                                        if (state.primaryMode == PrimaryMode.VIDEO &&
-                                            state.activeMoreSubMode == null &&
-                                            !state.isFrontCamera &&
-                                            !state.settings.specialVideoEnabled
-                                        ) {
-                                            TextButton(
-                                                onClick = { viewModel.openPanel(ActivePanel.TOP_OFF_ZOOM) },
-                                                modifier = Modifier.align(Alignment.End)
-                                            ) {
-                                                Text("Top-Off Zoom", color = Color(0xFFFFC66D), fontSize = 11.sp)
-                                            }
-                                            if (state.activePanel == ActivePanel.TOP_OFF_ZOOM) {
-                                                TopOffZoomPanel(
-                                                    settings = state.settings,
-                                                    isRecording = state.isRecording,
-                                                    trackedFaces = state.trackedFaces,
-                                                    gyroFieldOfView = cameraEngine.getTopOffGyroFieldOfView(state),
-                                                    activeZoom = state.topOffActiveZoomFactor,
-                                                    panX = state.topOffPanX,
-                                                    panY = state.topOffPanY,
-                                                    rollDegrees = state.topOffRollDegrees,
-                                                    onEnabledChange = { enabled ->
-                                                        viewModel.updateSettings {
-                                                            it.copy(
-                                                                topOffZoomEnabled = enabled,
-                                                                specialVideoEnabled = if (enabled) false else it.specialVideoEnabled
-                                                            )
-                                                        }
-                                                        if (!enabled) viewModel.resetTopOffZoomPose()
-                                                    },
-                                                    onPoseChange = viewModel::setTopOffZoomPose,
-                                                    onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
-                                                    onZoomFactorCommit = viewModel::setTopOffZoomFactor,
-                                                    onSavePreset = viewModel::saveTopOffPanPreset,
-                                                    onDeletePreset = viewModel::deleteTopOffPanPreset,
-                                                    onClose = viewModel::closePanel,
-                                                    modifier = Modifier.padding(bottom = 8.dp)
-                                                )
-                                            }
-                                        }
-
                                         if (isProVideo) {
                                             androidx.compose.animation.AnimatedVisibility(
                                                 visible = state.activePanel == ActivePanel.PRO_SLIDER,
@@ -3088,6 +3047,34 @@ private fun CameraMainViewport(
                         )
                     }
                     if (enabling) viewModel.resetTopOffZoomPose()
+                },
+                topOffZoomPanelContent = { closeTopOffPanel ->
+                    TopOffZoomPanel(
+                        settings = state.settings,
+                        isRecording = state.isRecording,
+                        trackedFaces = state.trackedFaces,
+                        gyroFieldOfView = cameraEngine.getTopOffGyroFieldOfView(state),
+                        activeZoom = state.topOffActiveZoomFactor,
+                        panX = state.topOffPanX,
+                        panY = state.topOffPanY,
+                        rollDegrees = state.topOffRollDegrees,
+                        onEnabledChange = { enabled ->
+                            viewModel.updateSettings {
+                                it.copy(
+                                    topOffZoomEnabled = enabled,
+                                    specialVideoEnabled = if (enabled) false else it.specialVideoEnabled
+                                )
+                            }
+                            if (!enabled) viewModel.resetTopOffZoomPose()
+                        },
+                        onPoseChange = viewModel::setTopOffZoomPose,
+                        onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
+                        onZoomFactorCommit = viewModel::setTopOffZoomFactor,
+                        onSavePreset = viewModel::saveTopOffPanPreset,
+                        onDeletePreset = viewModel::deleteTopOffPanPreset,
+                        onClose = closeTopOffPanel,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
                 }
             )
         }
