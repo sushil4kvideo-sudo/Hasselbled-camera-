@@ -306,6 +306,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(zoomRatio = clamped) }
     }
 
+    fun setTopOffZoomPose(panX: Float, panY: Float, zoomRatio: Float, rollDegrees: Float = 0f) {
+        val safeZoom = zoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, TopOffPanPreset.MAX_ZOOM_RATIO) ?: 2f
+        _uiState.update { state ->
+            state.copy(
+                topOffPanX = panX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f,
+                topOffPanY = panY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f,
+                topOffRollDegrees = rollDegrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f,
+                topOffActiveZoomFactor = safeZoom
+            )
+        }
+    }
+
+    fun setTopOffZoomFactor(factor: Float) {
+        val safe = factor.takeIf { it.isFinite() }?.coerceIn(1f, TopOffPanPreset.MAX_ZOOM_RATIO) ?: 2f
+        _uiState.update { state -> state.copy(topOffActiveZoomFactor = safe, settings = state.settings.copy(topOffZoomFactor = safe)) }
+        viewModelScope.launch { settingsRepo.update { it.copy(topOffZoomFactor = safe) } }
+    }
+
+    fun saveTopOffPanPreset(preset: TopOffPanPreset) {
+        val current = TopOffPanPresetCodec.decode(_uiState.value.settings.topOffPanPresetsJson)
+        val updated = (current.filterNot { it.id == preset.id } + preset.normalized()).takeLast(64)
+        val encoded = TopOffPanPresetCodec.encode(updated)
+        updateSettings { it.copy(topOffPanPresetsJson = encoded) }
+    }
+
+    fun deleteTopOffPanPreset(id: String) {
+        val current = TopOffPanPresetCodec.decode(_uiState.value.settings.topOffPanPresetsJson)
+        updateSettings { it.copy(topOffPanPresetsJson = TopOffPanPresetCodec.encode(current.filterNot { p -> p.id == id })) }
+    }
+
+    fun resetTopOffZoomPose() {
+        _uiState.update { state ->
+            state.copy(topOffPanX = 0f, topOffPanY = 0f, topOffRollDegrees = 0f,
+                topOffActiveZoomFactor = state.settings.topOffZoomFactor.coerceIn(1f, TopOffPanPreset.MAX_ZOOM_RATIO))
+        }
+    }
+
     fun selectRearLens(
         index: Int,
         targetZoom: Float,
