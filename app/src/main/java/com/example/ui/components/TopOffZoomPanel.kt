@@ -73,6 +73,7 @@ fun TopOffZoomPanel(
     onEnabledChange: (Boolean) -> Unit,
     onPoseChange: (Float, Float, Float, Float) -> Unit,
     onRealtimePoseChange: (Float, Float, Float, Float) -> Unit = { _, _, _, _ -> },
+    onRealtimePoseEnd: (Float, Float, Float, Float) -> Unit = { _, _, _, _ -> },
     onJoystickSpeedChange: (Float) -> Unit,
     onZoomFactorCommit: (Float) -> Unit,
     onSavePreset: (TopOffPanPreset) -> Unit,
@@ -104,7 +105,9 @@ fun TopOffZoomPanel(
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
     val latestRealtimePoseChange by rememberUpdatedState(onRealtimePoseChange)
+    val latestRealtimePoseEnd by rememberUpdatedState(onRealtimePoseEnd)
     val latestZoom by rememberUpdatedState(activeZoom)
+    val latestRoll by rememberUpdatedState(rollDegrees)
     val lastUiPosePublishNanos = remember { AtomicLong(0L) }
     val latestPanX by rememberUpdatedState(panX)
     val latestPanY by rememberUpdatedState(panY)
@@ -154,7 +157,12 @@ fun TopOffZoomPanel(
             gyroAvailable = false
             gyroController.stop()
         }
-        onDispose { gyroController.stop() }
+        onDispose {
+            gyroController.stop()
+            if (gyroMode == GyroPanMode.POSITION_LOCK) {
+                latestRealtimePoseEnd(latestZoom, latestPanX, latestPanY, latestRoll)
+            }
+        }
     }
 
     LaunchedEffect(activePresetId, activeZoom, gyroFieldOfView, settings.topOffZoomEnabled) {
