@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -15,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -77,7 +80,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-private data class GalleryVideoItem(
+private data class GalleryMediaItem(
     val id: Long,
     val uri: Uri,
     val displayName: String,
@@ -85,7 +88,8 @@ private data class GalleryVideoItem(
     val sizeBytes: Long,
     val durationMs: Long,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val isVideo: Boolean
 )
 
 private data class SpecialVideoPlaybackFiles(
@@ -97,26 +101,30 @@ private data class SpecialVideoPlaybackFiles(
 @Composable
 fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
     val context = LocalContext.current
-    var videos by remember { mutableStateOf<List<GalleryVideoItem>>(emptyList()) }
-    var selectedVideo by remember { mutableStateOf<GalleryVideoItem?>(null) }
+    var mediaItems by remember { mutableStateOf<List<GalleryMediaItem>>(emptyList()) }
+    var selectedMedia by remember { mutableStateOf<GalleryMediaItem?>(null) }
     var loading by remember { mutableStateOf(true) }
-    var hasVideoAccess by remember { mutableStateOf(hasGalleryVideoPermission(context)) }
+    var hasMediaAccess by remember { mutableStateOf(hasGalleryMediaPermission(context)) }
     var reloadKey by remember { mutableStateOf(0) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        hasVideoAccess = result.values.any { it } || hasGalleryVideoPermission(context)
+        hasMediaAccess = result.values.any { it } || hasGalleryMediaPermission(context)
         reloadKey++
     }
 
     fun requestGalleryAccess() {
         val permissions = when {
             Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
             )
-            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_VIDEO)
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO
+            )
             else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         permissionLauncher.launch(permissions)
@@ -124,9 +132,9 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
 
     LaunchedEffect(reloadKey) {
         loading = true
-        videos = withContext(Dispatchers.IO) { queryGalleryVideos(context) }
+        mediaItems = withContext(Dispatchers.IO) { queryGalleryMedia(context) }
         loading = false
-        hasVideoAccess = hasGalleryVideoPermission(context)
+        hasMediaAccess = hasGalleryMediaPermission(context)
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF08090B)) {
