@@ -1132,17 +1132,32 @@ class CameraEngine(private val context: Context) {
                 (candidate.physicalId == null || candidate.isStandalonePublic)
         }
 
-        val standby = discoveryReport.rearLenses
+        val standbyCandidates = discoveryReport.rearLenses
             .filter { it.lensType == standbyType && it.identityKey != selectedLens.identityKey }
-            .sortedByDescending { candidate ->
-                when {
-                    candidate.cameraId == selectedLens.cameraId && candidate.physicalId != null -> 4
-                    candidate.physicalId != null -> 3
-                    candidate.isStandalonePublic -> 2
-                    else -> 1
+            .let { candidates ->
+                if (specialVideoNeedsStandby) {
+                    // Mirror Camera Pro: resolve the 1x + widest physically meaningful UW pair
+                    // by calibrated video magnification, not by the current UI zoom or list order.
+                    candidates
+                        .filter {
+                            SpecialVideoPhysicalPairMath.isUltraWideCandidate(
+                                selectedLens.videoZoomEquivalent,
+                                it.videoZoomEquivalent,
+                            )
+                        }
+                        .sortedBy { it.videoZoomEquivalent }
+                } else {
+                    candidates.sortedByDescending { candidate ->
+                        when {
+                            candidate.cameraId == selectedLens.cameraId && candidate.physicalId != null -> 4
+                            candidate.physicalId != null -> 3
+                            candidate.isStandalonePublic -> 2
+                            else -> 1
+                        }
+                    }
                 }
             }
-            .firstOrNull(::canRunTogether) ?: return null
+        val standby = standbyCandidates.firstOrNull(::canRunTogether) ?: return null
         val standbyConfig = resolveVerifiedVideoConfig(standby, primaryConfig.resolution)
             ?.takeIf { it.verifiedYuvStream } ?: return null
         // The native TextureViews use independent buffer sizes and transforms. The YUV
