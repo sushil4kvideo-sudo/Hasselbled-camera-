@@ -188,14 +188,34 @@ fun TopOffZoomPanel(
                 Text("Enable Top-Off Zoom", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text("Adds a software crop on top of the selected lens zoom.", color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp)
             }
-            Switch(checked = settings.topOffZoomEnabled, onCheckedChange = onEnabledChange)
+            Switch(
+                checked = settings.topOffZoomEnabled,
+                onCheckedChange = onEnabledChange,
+                enabled = !settings.instantLensSwitchEnabled && !settings.specialVideoEnabled
+            )
         }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Special Video", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text("Save an ultra-wide companion clip when a second YUV camera stream is available.", color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp)
             }
-            Switch(checked = settings.specialVideoEnabled, onCheckedChange = onSpecialVideoChange)
+            Switch(
+                checked = settings.specialVideoEnabled,
+                onCheckedChange = onSpecialVideoChange,
+                enabled = !settings.instantLensSwitchEnabled && !settings.topOffZoomEnabled
+            )
+        }
+
+        if (settings.instantLensSwitchEnabled || settings.topOffZoomEnabled || settings.specialVideoEnabled) {
+            Text(
+                text = when {
+                    settings.instantLensSwitchEnabled -> "Disable Instant Lens Switching to use Top-Off Zoom or Special Video."
+                    settings.specialVideoEnabled -> "Special Video and Top-Off Zoom run separately because both need the standby camera stream."
+                    else -> "Top-Off Zoom and Special Video are mutually exclusive."
+                },
+                color = Color.White.copy(alpha = 0.58f),
+                fontSize = 10.sp
+            )
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
