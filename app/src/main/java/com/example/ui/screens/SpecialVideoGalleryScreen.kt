@@ -98,7 +98,8 @@ private data class GalleryMediaItem(
 private data class SpecialVideoPlaybackFiles(
     val isSpecial: Boolean,
     val main: java.io.File?,
-    val ultraWide: java.io.File?
+    val ultraWide: java.io.File?,
+    val telephoto: java.io.File?
 )
 
 internal data class LensPlaybackHandoff(
@@ -469,8 +470,15 @@ private fun SpecialVideoDetailScreen(
             volume = 0f // The 1x primary track owns audio for every lens view.
         }
     }
+    val telephotoPlayer = remember(item.uri) {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+            volume = 0f
+        }
+    }
     var isMainReady by remember(item.uri) { mutableStateOf(false) }
     var isWidePlayerReady by remember(item.uri) { mutableStateOf(false) }
+    var isTelephotoPlayerReady by remember(item.uri) { mutableStateOf(false) }
     var isPlaying by remember(item.uri) { mutableStateOf(false) }
     var positionMs by remember(item.uri) { mutableFloatStateOf(0f) }
     var durationMs by remember(item.uri) {
@@ -482,14 +490,15 @@ private fun SpecialVideoDetailScreen(
         val files = withContext(Dispatchers.IO) {
             val special = SpecialVideoStore.isSpecialVideo(context, item.uri)
             if (!special) {
-                SpecialVideoPlaybackFiles(false, null, null)
+                SpecialVideoPlaybackFiles(false, null, null, null)
             } else {
                 val main = SpecialVideoStore.restoreMainPlaybackFile(context, item.uri)
                 val companions = SpecialVideoStore.restoreCompanionFiles(context, item.uri)
                 SpecialVideoPlaybackFiles(
                     isSpecial = true,
                     main = main,
-                    ultraWide = companions.ultraWide
+                    ultraWide = companions.ultraWide,
+                    telephoto = companions.telephoto
                 )
             }
         }
@@ -503,6 +512,7 @@ private fun SpecialVideoDetailScreen(
         val files = playbackFiles
         isMainReady = false
         isWidePlayerReady = false
+        isTelephotoPlayerReady = false
         val mainUri = files?.main
             ?.takeIf { it.isFile && it.length() > 0L }
             ?.let(Uri::fromFile) ?: item.uri
@@ -523,17 +533,33 @@ private fun SpecialVideoDetailScreen(
             widePlayer.stop()
             widePlayer.clearMediaItems()
         }
+
+        val telephotoFile = files?.telephoto?.takeIf { it.isFile && it.length() > 0L }
+        if (files?.isSpecial == true && telephotoFile != null) {
+            telephotoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(telephotoFile)))
+            telephotoPlayer.prepare()
+            telephotoPlayer.playWhenReady = false
+        } else {
+            telephotoPlayer.stop()
+            telephotoPlayer.clearMediaItems()
+        }
     }
 
-    DisposableEffect(mainPlayer, widePlayer) {
+    DisposableEffect(mainPlayer, widePlayer, telephotoPlayer) {
         val mainListener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (!playing) widePlayer.pause()
-                else if (isWidePlayerReady && activeLens == "0.5x") {
+                if (!playing) {
+                    widePlayer.pause()
+                    telephotoPlayer.pause()
+                } else if (isWidePlayerReady && activeLens == "0.5x") {
                     val drift = kotlin.math.abs(mainPlayer.currentPosition - widePlayer.currentPosition)
                     if (drift > 180L) widePlayer.seekTo(mainPlayer.currentPosition)
                     widePlayer.play()
+                } else if (isTelephotoPlayerReady && activeLens == "3.5x") {
+                    val drift = kotlin.math.abs(mainPlayer.currentPosition - telephotoPlayer.currentPosition)
+                    if (drift > 180L) telephotoPlayer.seekTo(mainPlayer.currentPosition)
+                    telephotoPlayer.play()
                 }
             }
 
@@ -544,7 +570,9 @@ private fun SpecialVideoDetailScreen(
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     widePlayer.pause()
+                    telephotoPlayer.pause()
                     if (widePlayer.mediaItemCount > 0) widePlayer.seekTo(0L)
+                    if (telephotoPlayer.mediaItemCount > 0) telephotoPlayer.seekTo(0L)
                 }
             }
 
@@ -568,13 +596,31 @@ private fun SpecialVideoDetailScreen(
                 if (activeLens == "0.5x") activeLens = "1x"
             }
         }
+        val telephotoListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isTelephotoPlayerReady = playbackState == Player.STATE_READY
+                if (playbackState == Player.STATE_READY && mainPlayer.isPlaying && activeLens == "3.5x") {
+                    telephotoPlayer.seekTo(mainPlayer.currentPosition)
+                    telephotoPlayer.play()
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                isTelephotoPlayerReady = false
+                restoreError = "The 3.5x companion track could not be decoded: ${error.errorCodeName}"
+                if (activeLens == "3.5x") activeLens = "1x"
+            }
+        }
         mainPlayer.addListener(mainListener)
         widePlayer.addListener(wideListener)
+        telephotoPlayer.addListener(telephotoListener)
         onDispose {
             mainPlayer.removeListener(mainListener)
             widePlayer.removeListener(wideListener)
+            telephotoPlayer.removeListener(telephotoListener)
             mainPlayer.release()
             widePlayer.release()
+            telephotoPlayer.release()
         }
     }
 
@@ -585,15 +631,28 @@ private fun SpecialVideoDetailScreen(
         previousLens = activeLens
         // The initial 1x player is already configured to autoplay. Only hand off when
         // the user actually changes lenses; do not let the initial effect reset playWhenReady.
-        if (fromLens == activeLens || playbackFiles?.ultraWide?.isFile != true) {
-            return@LaunchedEffect
-        }
+        if (fromLens == activeLens) return@LaunchedEffect
 
-        val sourcePlayer = if (fromLens == "0.5x") widePlayer else mainPlayer
-        val targetPlayer = if (activeLens == "0.5x") widePlayer else mainPlayer
-        if (activeLens == "0.5x" && !isWidePlayerReady) {
+        fun playerForLens(lens: String): ExoPlayer = when (lens) {
+            "0.5x" -> widePlayer
+            "3.5x" -> telephotoPlayer
+            else -> mainPlayer
+        }
+        val sourcePlayer = playerForLens(fromLens)
+        val targetPlayer = playerForLens(activeLens)
+        val targetReady = when (activeLens) {
+            "0.5x" -> isWidePlayerReady
+            "3.5x" -> isTelephotoPlayerReady
+            else -> isMainReady
+        }
+        val targetFileExists = when (activeLens) {
+            "0.5x" -> playbackFiles?.ultraWide?.isFile == true
+            "3.5x" -> playbackFiles?.telephoto?.isFile == true
+            else -> true
+        }
+        if (!targetReady || !targetFileExists) {
             activeLens = fromLens
-            restoreError = "The 0.5x recording is still preparing. Try switching again when it is ready."
+            restoreError = "${activeLens} track is not ready yet. The current lens remains selected."
             return@LaunchedEffect
         }
         val handoff = resolveLensPlaybackHandoff(
@@ -603,24 +662,20 @@ private fun SpecialVideoDetailScreen(
         )
         // The 1x player remains the audio/master clock while 0.5x is visible. Keep it playing
         // in the background; the companion is sought to that exact position and muted.
-        if (fromLens == "0.5x") {
-            sourcePlayer.pause()
-            targetPlayer.seekTo(handoff.targetPositionMs)
-            targetPlayer.playWhenReady = handoff.shouldResume
-        } else {
-            targetPlayer.seekTo(handoff.targetPositionMs)
-            targetPlayer.playWhenReady = handoff.shouldResume
-            if (handoff.shouldResume) targetPlayer.play()
-        }
+        sourcePlayer.pause()
+        targetPlayer.seekTo(handoff.targetPositionMs)
+        targetPlayer.playWhenReady = handoff.shouldResume
+        if (handoff.shouldResume) targetPlayer.play()
     }
 
-    val displayedPlayer =
-        if (activeLens == "0.5x" && playbackFiles?.ultraWide != null) widePlayer
-        else mainPlayer
+    val displayedPlayer = when (activeLens) {
+        "0.5x" -> widePlayer
+        "3.5x" -> telephotoPlayer
+        else -> mainPlayer
+    }
     val canSwitchLens =
         playbackFiles?.isSpecial == true &&
-            playbackFiles?.ultraWide?.isFile == true &&
-            isWidePlayerReady
+            (isWidePlayerReady || isTelephotoPlayerReady)
 
     LaunchedEffect(displayedPlayer, durationMs) {
         while (isActive) {
@@ -716,7 +771,7 @@ private fun SpecialVideoDetailScreen(
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (canSwitchLens) {
+            if (canSwitchLens || playbackFiles?.isSpecial == true) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
@@ -725,14 +780,22 @@ private fun SpecialVideoDetailScreen(
                     LensPlaybackButton(
                         label = "0.5x",
                         selected = activeLens == "0.5x",
-                        onClick = { activeLens = "0.5x" }
+                        onClick = { if (isWidePlayerReady) activeLens = "0.5x" }
                     )
-                    Spacer(Modifier.size(10.dp))
+                    Spacer(Modifier.size(6.dp))
                     LensPlaybackButton(
                         label = "1x",
                         selected = activeLens == "1x",
                         onClick = { activeLens = "1x" }
                     )
+                    if (playbackFiles?.telephoto?.isFile == true) {
+                        Spacer(Modifier.size(6.dp))
+                        LensPlaybackButton(
+                            label = "3.5x",
+                            selected = activeLens == "3.5x",
+                            onClick = { if (isTelephotoPlayerReady) activeLens = "3.5x" }
+                        )
+                    }
                 }
             }
 
@@ -745,7 +808,8 @@ private fun SpecialVideoDetailScreen(
                 onValueChangeFinished = {
                     displayedPlayer.seekTo(positionMs.toLong())
                     mainPlayer.seekTo(positionMs.toLong())
-                    if (canSwitchLens) widePlayer.seekTo(positionMs.toLong())
+                    if (playbackFiles?.ultraWide?.isFile == true) widePlayer.seekTo(positionMs.toLong())
+                    if (playbackFiles?.telephoto?.isFile == true) telephotoPlayer.seekTo(positionMs.toLong())
                     isSeeking = false
                 },
                 valueRange = 0f..durationMs.coerceAtLeast(1f)
@@ -764,12 +828,20 @@ private fun SpecialVideoDetailScreen(
                     onClick = {
                         val next = !mainPlayer.isPlaying
                         mainPlayer.playWhenReady = next
-                        if (canSwitchLens) {
+                        if (playbackFiles?.ultraWide?.isFile == true) {
                             if (next && activeLens == "0.5x") {
                                 widePlayer.seekTo(mainPlayer.currentPosition)
                                 widePlayer.playWhenReady = true
                             } else {
                                 widePlayer.playWhenReady = false
+                            }
+                        }
+                        if (playbackFiles?.telephoto?.isFile == true) {
+                            if (next && activeLens == "3.5x") {
+                                telephotoPlayer.seekTo(mainPlayer.currentPosition)
+                                telephotoPlayer.playWhenReady = true
+                            } else {
+                                telephotoPlayer.playWhenReady = false
                             }
                         }
                     },
