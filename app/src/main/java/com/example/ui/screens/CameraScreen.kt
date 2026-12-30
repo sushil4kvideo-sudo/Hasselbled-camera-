@@ -444,6 +444,7 @@ fun CameraScreen(
         state.videoFrameRate,
         state.settings.videoStabilization,
         state.settings.instantLensSwitchEnabled,
+        state.settings.specialVideoEnabled,
         state.activeLogProfile,
         state.activeLutPreset?.id,
         state.settings.proVideoLutEnabled,
