@@ -113,6 +113,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -145,6 +147,7 @@ import com.example.data.PrimaryMode
 import com.example.data.RearLensUiOption
 import com.example.data.QuickMenuSource
 import com.example.ui.CameraViewModel
+import com.example.ui.screens.SpecialVideoGalleryScreen
 import com.example.ui.components.AiExposureTeachingPanel
 import com.example.ui.components.AiExposureViewfinderButton
 import com.example.ui.components.CameraInfoOverlay
@@ -246,6 +249,7 @@ fun CameraScreen(
     }
     var cameraReadyEpoch by remember { mutableStateOf(0) }
     var panoStripBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var showSpecialVideoGallery by remember { mutableStateOf(false) }
     val latestState by rememberUpdatedState(state)
 
     LaunchedEffect(state.settings.aiZoomEnhanceEnabled, cameraReadyEpoch) {
@@ -782,27 +786,25 @@ fun CameraScreen(
                     },
                     onShutterClick = triggerCapture,
                     onGalleryClick = {
-                        val uri = state.lastCapturedUri
-                        if (uri != null) {
-                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, if (uri.toString().contains("video")) "video/*" else "image/*")
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            runCatching { context.startActivity(viewIntent) }.onFailure {
-                                galleryPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                )
-                            }
-                        } else {
-                            galleryPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                            )
-                        }
+                        showSpecialVideoGallery = true
                     },
                     quickInlinePickerResetToken = quickInlinePickerResetToken,
                     onQuickInlinePickerExpandedChanged = { isQuickInlinePickerOpen = it }
                 )
             }
+        }
+    }
+    if (showSpecialVideoGallery) {
+        Dialog(
+            onDismissRequest = { showSpecialVideoGallery = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            SpecialVideoGalleryScreen(
+                onClose = { showSpecialVideoGallery = false }
+            )
         }
     }
 }
