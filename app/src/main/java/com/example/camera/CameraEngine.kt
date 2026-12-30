@@ -6473,7 +6473,7 @@ class CameraEngine(private val context: Context) {
                 companionLens.physicalId,
                 false
             )
-            val companionCameraId = companionLens.physicalId ?: companionLens.cameraId
+            val companionCameraId = companionLens.cameraId
             val companionOrientationHint = computeOrientationHint(
                 cameraId = companionCameraId,
                 isFront = false,
