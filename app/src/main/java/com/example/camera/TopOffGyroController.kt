@@ -106,6 +106,7 @@ class TopOffGyroController(
     @Volatile private var verticalFovDegrees = DEFAULT_VERTICAL_FOV_DEGREES
     @Volatile private var zoomRatio = 2f
     @Volatile private var sensorThread: HandlerThread? = null
+    @Volatile private var isRunning = false
     private var hasReference = false
     private var lastSensorTimestampNs = 0L
     private var lastPanX = Float.NaN
@@ -133,6 +134,7 @@ class TopOffGyroController(
         if (orientationEventListener.canDetectOrientation()) orientationEventListener.enable()
         val thread = HandlerThread("TopOffGyroPositionLock").apply { start() }
         val handler = Handler(thread.looper)
+        isRunning = true
         val registered = runCatching {
             sensorManager.registerListener(
                 this,
@@ -149,12 +151,14 @@ class TopOffGyroController(
             lastPanX = Float.NaN
             lastPanY = Float.NaN
         } else {
+            isRunning = false
             thread.quitSafely()
         }
         return registered
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
+        if (!isRunning) return
         val sample = event ?: return
         if (sample.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR &&
             sample.sensor.type != Sensor.TYPE_ROTATION_VECTOR
@@ -220,6 +224,7 @@ class TopOffGyroController(
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     fun stop() {
+        isRunning = false
         runCatching { sensorManager.unregisterListener(this) }
         runCatching { orientationEventListener.disable() }
         sensorThread?.quitSafely()
