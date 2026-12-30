@@ -2524,6 +2524,7 @@ private fun CameraMainViewport(
                                             if (state.activePanel == ActivePanel.TOP_OFF_ZOOM) {
                                                 TopOffZoomPanel(
                                                     settings = state.settings,
+                                                    trackedFaces = state.trackedFaces,
                                                     activeZoom = state.topOffActiveZoomFactor,
                                                     panX = state.topOffPanX,
                                                     panY = state.topOffPanY,
