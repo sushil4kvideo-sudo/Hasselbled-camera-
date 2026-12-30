@@ -1444,6 +1444,9 @@ class Camera2SpecialCapture(private val context: Context) {
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: (() -> Unit)? = null,
         onYuvImage: ((Image, Int) -> Unit)? = null,
+        // Optional independent consumer for every standby camera frame. The callback owns
+        // and must close the Image (CustomVideoPipeline.submitYuvImage does so in finally).
+        onStandbyYuvImage: ((Image, Int, Long, Long) -> Unit)? = null,
         onStarted: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1691,13 +1694,22 @@ class Camera2SpecialCapture(private val context: Context) {
             }
             val selected = effectiveStandby?.let { activeYuvInputIdentity == it.identityKey } == true
             val pipe = activeYuvPipeline
-            if (selected && pipe != null) {
-                val imgTs = img.timestamp
+            val imgTs = img.timestamp
+            val exposureNs = lookupExposureTimeNs(imgTs, isStandby = true)
+            val rollingSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true)
+            if (onStandbyYuvImage != null) {
+                runCatching {
+                    onStandbyYuvImage.invoke(img, standbyRotation, exposureNs, rollingSkewNs)
+                }.onFailure {
+                    runCatching { img.close() }
+                    Log.e(yuvTag, "Standby YUV consumer failed", it)
+                }
+            } else if (selected && pipe != null) {
                 pipe.submitYuvImage(
                     img,
                     standbyRotation,
-                    exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = true),
-                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true),
+                    exposureTimeNs = exposureNs,
+                    rollingShutterSkewNs = rollingSkewNs,
                     sourceLensKey = standbyLensVideoKey
                 )
             } else {
