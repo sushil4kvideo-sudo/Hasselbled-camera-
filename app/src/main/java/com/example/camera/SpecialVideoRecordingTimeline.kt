@@ -21,6 +21,7 @@ class SpecialVideoRecordingTimeline {
     private val primaryLatestFrameNs = AtomicLong(0L)
     private val companionLatestFrameNs = AtomicLong(0L)
     private val stopCutoffNs = AtomicLong(0L)
+    private val companionDisabled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val sharedCameraClockOffsetNs = AtomicLong(Long.MIN_VALUE)
 
     fun reset() {
@@ -30,6 +31,7 @@ class SpecialVideoRecordingTimeline {
         primaryLatestFrameNs.set(0L)
         companionLatestFrameNs.set(0L)
         stopCutoffNs.set(0L)
+        companionDisabled.set(false)
         sharedCameraClockOffsetNs.set(Long.MIN_VALUE)
     }
 
@@ -62,6 +64,7 @@ class SpecialVideoRecordingTimeline {
         val stopAt = stopCutoffNs.get()
         if (stopAt > 0L && timestampNs > stopAt) return null
 
+        if (stream == Stream.COMPANION && companionDisabled.get()) return null
         val streamFirst = when (stream) {
             Stream.PRIMARY -> primaryFirstFrameNs
             Stream.COMPANION -> companionFirstFrameNs
@@ -77,8 +80,9 @@ class SpecialVideoRecordingTimeline {
         if (origin <= 0L) {
             val primary = primaryFirstFrameNs.get()
             val companion = companionFirstFrameNs.get()
-            if (primary > 0L && companion > 0L) {
-                commonOriginNs.compareAndSet(0L, maxOf(primary, companion))
+            if (primary > 0L && (companion > 0L || companionDisabled.get())) {
+                val selectedOrigin = if (companionDisabled.get()) primary else maxOf(primary, companion)
+                commonOriginNs.compareAndSet(0L, selectedOrigin)
                 origin = commonOriginNs.get()
             }
         }
@@ -90,11 +94,24 @@ class SpecialVideoRecordingTimeline {
         if (timestampNs > 0L) stopCutoffNs.compareAndSet(0L, timestampNs)
     }
 
+    /**
+     * Keep the primary recording usable if the optional ultra-wide companion cannot start or
+     * disconnects. If the common origin has not been selected yet, fall back to the main stream's
+     * first accepted frame; an already-selected common origin is left untouched.
+     */
+    fun disableCompanion() {
+        companionDisabled.set(true)
+        val primary = primaryFirstFrameNs.get()
+        if (primary > 0L) commonOriginNs.compareAndSet(0L, primary)
+    }
+
     /** Selects the latest common observed frame time before asynchronous encoder shutdown. */
     fun requestStop() {
         val primary = primaryLatestFrameNs.get()
         val companion = companionLatestFrameNs.get()
-        if (primary > 0L && companion > 0L) {
+        if (companionDisabled.get()) {
+            if (primary > 0L) stopCutoffNs.compareAndSet(0L, primary)
+        } else if (primary > 0L && companion > 0L) {
             stopCutoffNs.compareAndSet(0L, minOf(primary, companion))
         } else {
             val latest = maxOf(primary, companion)
