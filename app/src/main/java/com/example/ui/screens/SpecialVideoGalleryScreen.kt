@@ -155,7 +155,7 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
         loading = false
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF08090B)) {
+    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF151515)) {
         val selected = selectedMedia
         if (selected != null) {
             if (selected.isVideo) {
@@ -174,7 +174,7 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
+                        .padding(start = 8.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = onClose) {
@@ -188,7 +188,7 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                         Text(
                             "Gallery",
                             color = Color.White,
-                            fontSize = 22.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
@@ -243,15 +243,15 @@ fun SpecialVideoGalleryScreen(onClose: () -> Unit) {
                     }
                     else -> {
                         LazyVerticalGrid(
-                            columns = GridCells.Fixed(3),
+                            columns = GridCells.Fixed(4),
                             contentPadding = PaddingValues(
-                                start = 3.dp,
-                                end = 3.dp,
+                                start = 2.dp,
+                                end = 2.dp,
                                 top = 2.dp,
                                 bottom = 24.dp
                             ),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             items(
                                 items = mediaItems,
