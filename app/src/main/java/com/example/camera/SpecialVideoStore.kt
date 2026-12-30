@@ -225,7 +225,13 @@ object SpecialVideoStore {
         val extractor = MediaExtractor()
         return try {
             setExtractorDataSource(context, extractor, primaryVideoUri)
-            resolveLensTrackMap(extractor) != null
+            // Do not classify arbitrary multi-video MP4 files as Hasselbled Special Video.
+            // The app-defined lens-map metadata sample is the durable marker that survives
+            // clearing app data and distinguishes this format from unrelated multi-track media.
+            val trackMap = readLensTrackMap(extractor) ?: return false
+            isVideoTrack(extractor, trackMap.main) &&
+                isVideoTrack(extractor, trackMap.ultraWide) &&
+                (trackMap.telephoto < 0 || isVideoTrack(extractor, trackMap.telephoto))
         } catch (error: Exception) {
             Log.w(TAG, "Unable to inspect Special Video metadata", error)
             false
@@ -557,7 +563,9 @@ object SpecialVideoStore {
             val videoTracks = (0 until extractor.trackCount).filter { index ->
                 extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             }
-            val map = resolveLensTrackMap(extractor)
+            // Validation must confirm the app's marker track exists. A generic MP4 can
+            // legally contain multiple video tracks and must not pass as a Hasselbled recording.
+            val map = readLensTrackMap(extractor)
             val allVideoTracksPlayable = videoTracks.isNotEmpty() &&
                 videoTracks.all { probeVideoTrack(extractor, it) != null }
             allVideoTracksPlayable &&
@@ -706,6 +714,9 @@ object SpecialVideoStore {
         try {
             extractor.selectTrack(trackIndex)
             selected = true
+            // The previous track probe may have advanced this shared extractor to EOS.
+            // Rewind after selecting each track so every video stream is validated from frame 0.
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             var sampleCount = 0
             var firstPtsUs = Long.MAX_VALUE
             var lastPtsUs = Long.MIN_VALUE
