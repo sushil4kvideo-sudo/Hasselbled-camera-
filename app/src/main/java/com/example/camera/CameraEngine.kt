@@ -6075,6 +6075,25 @@ class CameraEngine(private val context: Context) {
         }
 
         val alreadyNativeYuvSession = usingNativeCam2Session && specialCapture.isNativePhysicalSessionActive()
+        val specialVideoStandbyPair = if (state.settings.specialVideoEnabled) {
+            if (state.isFrontCamera || targetLens?.lensType != LensType.WIDE_MAIN) {
+                onError("Special Video requires the rear 1x main camera as the primary lens")
+                return
+            }
+            if (state.settings.instantLensSwitchEnabled) {
+                onError("Disable Instant Lens Switching before starting Special Video")
+                return
+            }
+            val pair = resolveInstantStandbyPair(targetLens, state, matchedConfig)
+            if (pair?.first?.lensType != LensType.ULTRA_WIDE ||
+                !alreadyNativeYuvSession ||
+                !specialCapture.isInstantYuvInputReady()
+            ) {
+                onError("Special Video needs a ready, verified ultra-wide YUV standby stream. Switch to 1x and wait for the standby camera to become ready.")
+                return
+            }
+            pair
+        } else null
         val requiresPhysicalIdSession = !state.isFrontCamera &&
             requiresNativeCamera2LensSession(targetLens)
 
@@ -6090,7 +6109,8 @@ class CameraEngine(private val context: Context) {
 
         // If CameraX cannot deliver the exact YUV dimensions, reopen the rear sensor through
         // Camera2 ImageReader at the exact verified stream size instead of exporting 1080p/4:3.
-        val needNativePhysicalSession = alreadyNativeYuvSession || requiresPhysicalIdSession ||
+        val needNativePhysicalSession = specialVideoStandbyPair != null ||
+            alreadyNativeYuvSession || requiresPhysicalIdSession ||
             (!state.isFrontCamera && targetLens != null && !cameraXMatchesRequested)
 
         if (state.isFrontCamera && !alreadyNativeYuvSession && !cameraXMatchesRequested) {
