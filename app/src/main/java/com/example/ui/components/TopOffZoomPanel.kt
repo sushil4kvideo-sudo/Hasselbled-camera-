@@ -89,6 +89,8 @@ fun TopOffZoomPanel(
     val context = LocalContext.current
     val latestPoseChange by rememberUpdatedState(onPoseChange)
     val latestZoom by rememberUpdatedState(activeZoom)
+    val latestPanX by rememberUpdatedState(panX)
+    val latestPanY by rememberUpdatedState(panY)
     val latestJoystickSpeed by rememberUpdatedState(settings.topOffJoystickSpeed.coerceIn(0.25f, 4f))
     val gyroController = remember(context) {
         TopOffGyroController(context) { correction ->
@@ -264,8 +266,8 @@ fun TopOffZoomPanel(
                     var lastUptimeMillis = 0L
                     detectDragGestures(
                         onDragStart = {
-                            dragPanX = panX
-                            dragPanY = panY
+                            dragPanX = latestPanX
+                            dragPanY = latestPanY
                             lastUptimeMillis = 0L
                         },
                         onDragEnd = {
@@ -289,7 +291,7 @@ fun TopOffZoomPanel(
                             dragPanY = (dragPanY + y * travel).coerceIn(-1f, 1f)
                             joystickThumbX = x
                             joystickThumbY = y
-                            onPoseChange(dragPanX, dragPanY, activeZoom, rollDegrees)
+                            latestPoseChange(dragPanX, dragPanY, latestZoom, rollDegrees)
                             change.consume()
                         }
                     )
