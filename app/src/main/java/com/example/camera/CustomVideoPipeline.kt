@@ -2214,15 +2214,23 @@ class CustomVideoPipeline(private val context: Context) {
         rowOffsetLoc: Int,
         rowRotLoc: Int,
         rigidModeLoc: Int,
-        eis: EisFrameTransform
+        eis: EisFrameTransform,
+        applyTopOffCrop: Boolean = true,
     ) {
-        val topOffOffset = TopOffZoomMath.samplingOffset(
-            zoomRatio = topOffZoomRatio,
-            displayPanX = topOffPanX,
-            displayPanY = topOffPanY,
-            sensorOrientationDegrees = eisSensorOrientationDeg,
-            isFrontCamera = activeIsFrontCamera,
-        )
+        // Multi-pass rendering keeps the source FBO un-cropped and applies the user crop only
+        // in the final output pass. Direct/fused rendering applies it in its single sampling pass.
+        val safeTopOffZoom = if (applyTopOffCrop) topOffZoomRatio else 1f
+        val topOffOffset = if (applyTopOffCrop) {
+            TopOffZoomMath.samplingOffset(
+                zoomRatio = safeTopOffZoom,
+                displayPanX = topOffPanX,
+                displayPanY = topOffPanY,
+                sensorOrientationDegrees = eisSensorOrientationDeg,
+                isFrontCamera = activeIsFrontCamera,
+            )
+        } else {
+            TopOffCropOffset(0f, 0f)
+        }
         if (offsetLoc >= 0) {
             GLES20.glUniform2f(
                 offsetLoc,
@@ -2230,7 +2238,8 @@ class CustomVideoPipeline(private val context: Context) {
                 eis.offsetV + topOffOffset.y,
             )
         }
-        val userRollRadians = Math.toRadians(topOffRollDegrees.toDouble()).toFloat()
+        val userRollDegrees = if (applyTopOffCrop) topOffRollDegrees else 0f
+        val userRollRadians = Math.toRadians(userRollDegrees.toDouble()).toFloat()
         val userRollCos = kotlin.math.cos(userRollRadians)
         val userRollSin = kotlin.math.sin(userRollRadians)
         val combinedCos = eis.cosRoll * userRollCos - eis.sinRoll * userRollSin
@@ -2252,7 +2261,7 @@ class CustomVideoPipeline(private val context: Context) {
         ).coerceAtLeast(1f)
         if (zoomInvLoc >= 0) GLES20.glUniform1f(
             zoomInvLoc,
-            TopOffZoomMath.combineZoomInverse(eis.zoomInv, topOffZoomRatio) / rollCropFactor
+            TopOffZoomMath.combineZoomInverse(eis.zoomInv, safeTopOffZoom) / rollCropFactor
         )
         if (rotLoc >= 0) GLES20.glUniform2f(rotLoc, combinedCos, combinedSin)
         val isRigid = !eis.mesh.rollingShutterActive
@@ -3361,7 +3370,8 @@ class CustomVideoPipeline(private val context: Context) {
             rowOffsetLoc = bhEisRowOffsetUniform,
             rowRotLoc = bhEisRowRotUniform,
             rigidModeLoc = bhEisRigidUniform,
-            eis = eis
+            eis = eis,
+            applyTopOffCrop = false,
         )
         if (bhFrameSizeUniform >= 0) GLES20.glUniform2f(bhFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -3439,7 +3449,8 @@ class CustomVideoPipeline(private val context: Context) {
             rowOffsetLoc = bvEisRowOffsetUniform,
             rowRotLoc = bvEisRowRotUniform,
             rigidModeLoc = bvEisRigidUniform,
-            eis = eis
+            eis = eis,
+            applyTopOffCrop = false,
         )
         if (bvFrameSizeUniform >= 0) GLES20.glUniform2f(bvFrameSizeUniform, fboWidth.toFloat(), fboHeight.toFloat())
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -4142,7 +4153,8 @@ class CustomVideoPipeline(private val context: Context) {
                     rowOffsetLoc = pEisRowOffsetUniform,
                     rowRotLoc = pEisRowRotUniform,
                     rigidModeLoc = pEisRigidUniform,
-                    eis = eis
+                    eis = eis,
+                    applyTopOffCrop = false,
                 )
                 if (pFrameSizeUniform >= 0) {
                     GLES20.glUniform2f(pFrameSizeUniform, frame.width.toFloat(), frame.height.toFloat())
