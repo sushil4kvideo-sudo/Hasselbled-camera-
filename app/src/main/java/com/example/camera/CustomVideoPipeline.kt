@@ -3676,9 +3676,10 @@ class CustomVideoPipeline(private val context: Context) {
         val checkErr = shouldCheckGlError(nextFrameIdx)
         try {
             val timeline = sharedTimelineBinding.takeUnless { previewOnly }
-            val timelineTimestampNs = if (timeline != null) {
-                frame.motionTimestampNs.takeIf { it > 0L } ?: frame.timestampNs
-            } else frame.timestampNs
+            // Compare the original Camera2 sensor timestamps across both physical outputs.
+            // Motion timestamps remain pipeline-local EIS clock conversions and must not be used
+            // as the shared cross-camera timeline.
+            val timelineTimestampNs = frame.timestampNs
             val commonOriginNs = timeline?.timeline?.originFor(timeline.stream, timelineTimestampNs)
             if (timeline != null && commonOriginNs == null) {
                 droppedFrames.incrementAndGet()
