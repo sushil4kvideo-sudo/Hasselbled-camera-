@@ -3953,6 +3953,27 @@ class CameraEngine(private val context: Context) {
      * If physical sensor dimensions are missing, use a conservative fallback rather than
      * inventing sensor geometry.
      */
+    /**
+     * Sensor-thread fast path for Top-Off Position Lock.
+     *
+     * Do not send every orientation sample through Compose/StateFlow and the normal 16 ms
+     * Camera2 control dispatcher. The crop values are read as volatile uniforms by the next
+     * preview/encoder render, so this path adds no UI frame or Camera2 request round-trip.
+     */
+    fun updateTopOffZoomCropRealtime(
+        zoomRatio: Float,
+        panX: Float,
+        panY: Float,
+        rollDegrees: Float
+    ) {
+        yuvVideoPipeline.updateTopOffZoomCrop(
+            zoomRatio = zoomRatio,
+            panX = panX,
+            panY = panY,
+            rollDegrees = rollDegrees
+        )
+    }
+
     fun getTopOffGyroFieldOfView(state: CameraUiState): Pair<Float, Float> {
         if (state.isFrontCamera) return 60f to 45f
         val lens = activeNativeRearLens ?: resolveActiveRearLens(state.selectedRearLensIndex)
