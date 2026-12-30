@@ -3892,7 +3892,6 @@ class CameraEngine(private val context: Context) {
         ).let { enrichCapsForActiveMode(it, activeRear, latestCameraUiState) }
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
     /**
      * Resolve the active lens' real 16:9 display field of view for gyro crop compensation.
      * If physical sensor dimensions are missing, use a conservative fallback rather than
@@ -3934,6 +3933,7 @@ class CameraEngine(private val context: Context) {
         }
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
     fun applyLiveControls(state: CameraUiState) {
         // Compose can publish the new lens selection a frame before the previous camera is
         // released. Never apply the destination lens's local zoom/controls to the old sensor.
