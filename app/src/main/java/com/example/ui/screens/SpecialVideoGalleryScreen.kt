@@ -545,21 +545,25 @@ private fun SpecialVideoDetailScreen(
         }
     }
 
-    DisposableEffect(mainPlayer, widePlayer, telephotoPlayer) {
+    DisposableEffect(mainPlayer, widePlayer, telephotoPlayer, activeLens) {
         val mainListener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (!playing) {
-                    widePlayer.pause()
-                    telephotoPlayer.pause()
-                } else if (isWidePlayerReady && activeLens == "0.5x") {
-                    val drift = kotlin.math.abs(mainPlayer.currentPosition - widePlayer.currentPosition)
-                    if (drift > 180L) widePlayer.seekTo(mainPlayer.currentPosition)
-                    widePlayer.play()
-                } else if (isTelephotoPlayerReady && activeLens == "3.5x") {
-                    val drift = kotlin.math.abs(mainPlayer.currentPosition - telephotoPlayer.currentPosition)
-                    if (drift > 180L) telephotoPlayer.seekTo(mainPlayer.currentPosition)
-                    telephotoPlayer.play()
+                when {
+                    !playing || activeLens == "1x" -> {
+                        widePlayer.pause()
+                        telephotoPlayer.pause()
+                    }
+                    activeLens == "0.5x" && isWidePlayerReady -> {
+                        widePlayer.seekTo(mainPlayer.currentPosition)
+                        widePlayer.play()
+                        telephotoPlayer.pause()
+                    }
+                    activeLens == "3.5x" && isTelephotoPlayerReady -> {
+                        telephotoPlayer.seekTo(mainPlayer.currentPosition)
+                        telephotoPlayer.play()
+                        widePlayer.pause()
+                    }
                 }
             }
 
@@ -638,7 +642,6 @@ private fun SpecialVideoDetailScreen(
             "3.5x" -> telephotoPlayer
             else -> mainPlayer
         }
-        val sourcePlayer = playerForLens(fromLens)
         val targetPlayer = playerForLens(activeLens)
         val targetReady = when (activeLens) {
             "0.5x" -> isWidePlayerReady
@@ -651,21 +654,22 @@ private fun SpecialVideoDetailScreen(
             else -> true
         }
         if (!targetReady || !targetFileExists) {
-            activeLens = fromLens
             restoreError = "${activeLens} track is not ready yet. The current lens remains selected."
+            activeLens = fromLens
             return@LaunchedEffect
         }
-        val handoff = resolveLensPlaybackHandoff(
-            sourcePositionMs = sourcePlayer.currentPosition,
-            sourceIsPlaying = sourcePlayer.isPlaying,
-            sourcePlayWhenReady = sourcePlayer.playWhenReady
-        )
-        // The 1x player remains the audio/master clock while 0.5x is visible. Keep it playing
-        // in the background; the companion is sought to that exact position and muted.
-        sourcePlayer.pause()
-        targetPlayer.seekTo(handoff.targetPositionMs)
-        targetPlayer.playWhenReady = handoff.shouldResume
-        if (handoff.shouldResume) targetPlayer.play()
+        if (activeLens == "1x") {
+            widePlayer.pause()
+            telephotoPlayer.pause()
+            return@LaunchedEffect
+        }
+        // Keep 1x as the master clock/audio track. Each companion is muted and follows
+        // the exact primary position; switching among 0.5x/1x/3.5x never resets playback.
+        val shouldResume = mainPlayer.isPlaying || mainPlayer.playWhenReady
+        targetPlayer.seekTo(mainPlayer.currentPosition.coerceAtLeast(0L))
+        targetPlayer.playWhenReady = shouldResume
+        if (shouldResume) targetPlayer.play()
+        if (activeLens == "0.5x") telephotoPlayer.pause() else widePlayer.pause()
     }
 
     val displayedPlayer = when (activeLens) {
@@ -771,31 +775,41 @@ private fun SpecialVideoDetailScreen(
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (canSwitchLens || playbackFiles?.isSpecial == true) {
+            if (playbackFiles?.isSpecial == true) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LensPlaybackButton(
-                        label = "0.5x",
-                        selected = activeLens == "0.5x",
-                        onClick = { if (isWidePlayerReady) activeLens = "0.5x" }
-                    )
-                    Spacer(Modifier.size(6.dp))
+                    if (isWidePlayerReady) {
+                        LensPlaybackButton(
+                            label = "0.5x",
+                            selected = activeLens == "0.5x",
+                            onClick = { activeLens = "0.5x" }
+                        )
+                    }
                     LensPlaybackButton(
                         label = "1x",
                         selected = activeLens == "1x",
                         onClick = { activeLens = "1x" }
                     )
-                    if (playbackFiles?.telephoto?.isFile == true) {
-                        Spacer(Modifier.size(6.dp))
+                    if (isTelephotoPlayerReady) {
                         LensPlaybackButton(
                             label = "3.5x",
                             selected = activeLens == "3.5x",
-                            onClick = { if (isTelephotoPlayerReady) activeLens = "3.5x" }
+                            onClick = { activeLens = "3.5x" }
                         )
                     }
+                }
+                if ((playbackFiles?.ultraWide != null && !isWidePlayerReady) ||
+                    (playbackFiles?.telephoto != null && !isTelephotoPlayerReady)
+                ) {
+                    Text(
+                        "Preparing alternate lens tracks…",
+                        color = Color(0xFF9CA3AA),
+                        fontSize = 10.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
                 }
             }
 
@@ -826,23 +840,28 @@ private fun SpecialVideoDetailScreen(
                 )
                 IconButton(
                     onClick = {
-                        val next = !mainPlayer.isPlaying
+                        val next = !(mainPlayer.isPlaying || mainPlayer.playWhenReady)
                         mainPlayer.playWhenReady = next
-                        if (playbackFiles?.ultraWide?.isFile == true) {
-                            if (next && activeLens == "0.5x") {
-                                widePlayer.seekTo(mainPlayer.currentPosition)
-                                widePlayer.playWhenReady = true
-                            } else {
-                                widePlayer.playWhenReady = false
+                        if (next) {
+                            when (activeLens) {
+                                "0.5x" -> {
+                                    widePlayer.seekTo(mainPlayer.currentPosition)
+                                    widePlayer.playWhenReady = true
+                                    telephotoPlayer.pause()
+                                }
+                                "3.5x" -> {
+                                    telephotoPlayer.seekTo(mainPlayer.currentPosition)
+                                    telephotoPlayer.playWhenReady = true
+                                    widePlayer.pause()
+                                }
+                                else -> {
+                                    widePlayer.pause()
+                                    telephotoPlayer.pause()
+                                }
                             }
-                        }
-                        if (playbackFiles?.telephoto?.isFile == true) {
-                            if (next && activeLens == "3.5x") {
-                                telephotoPlayer.seekTo(mainPlayer.currentPosition)
-                                telephotoPlayer.playWhenReady = true
-                            } else {
-                                telephotoPlayer.playWhenReady = false
-                            }
+                        } else {
+                            widePlayer.pause()
+                            telephotoPlayer.pause()
                         }
                     },
                     modifier = Modifier.size(48.dp)
