@@ -30,6 +30,7 @@ object SpecialVideoStore {
     private const val SUFFIX = "_0_5x.mp4"
     private const val TELEPHOTO_SUFFIX = "_4x.mp4"
     private const val MAIN_PLAYBACK_SUFFIX = "_main_1x.mp4"
+    private const val SPECIAL_MEDIA_PREFIX = "VID_SPECIAL_"
     private const val FALLBACK_BUFFER_SIZE = 4 * 1024 * 1024
     private const val MEDIASTORE_REPLACE_BUFFER_SIZE = 1024 * 1024
     private const val MIN_PLAYABLE_VIDEO_DURATION_US = 100_000L
@@ -202,6 +203,47 @@ object SpecialVideoStore {
     }
 
 
+    private fun hasSpecialMediaName(context: Context, uri: Uri): Boolean {
+        val displayName = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+        val name = displayName ?: uri.lastPathSegment?.substringAfterLast('/')
+        return name?.startsWith(SPECIAL_MEDIA_PREFIX, ignoreCase = true) == true
+    }
+
+    private fun specialMediaDisplayName(context: Context, uri: Uri): String {
+        val currentName = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+        val currentStem = currentName
+            ?.substringAfterLast('/')
+            ?.substringBeforeLast('.', missingDelimiterValue = currentName)
+            ?.takeIf { it.isNotBlank() }
+            ?: "VID_${System.currentTimeMillis()}"
+        val markedStem = if (currentStem.startsWith(SPECIAL_MEDIA_PREFIX, ignoreCase = true)) {
+            currentStem
+        } else {
+            SPECIAL_MEDIA_PREFIX + currentStem.removePrefix("VID_")
+        }
+        return "$markedStem.mp4"
+    }
+
     /** Copies a saved companion MediaStore item into a private, regenerable mux input file. */
     fun copyCompanionUriToCache(context: Context, companionUri: Uri): File? {
         val destination = File(
@@ -225,13 +267,16 @@ object SpecialVideoStore {
         val extractor = MediaExtractor()
         return try {
             setExtractorDataSource(context, extractor, primaryVideoUri)
-            // Do not classify arbitrary multi-video MP4 files as Hasselbled Special Video.
-            // The app-defined lens-map metadata sample is the durable marker that survives
-            // clearing app data and distinguishes this format from unrelated multi-track media.
-            val trackMap = readLensTrackMap(extractor) ?: return false
-            isVideoTrack(extractor, trackMap.main) &&
+            // Prefer the in-container metadata map. Some Android extractors do not expose
+            // application-defined MP4 tracks; for recordings created by this app, the stable
+            // MediaStore filename marker allows deterministic track-order recovery in that case.
+            val trackMap = readLensTrackMap(extractor)
+            if (trackMap != null &&
+                isVideoTrack(extractor, trackMap.main) &&
                 isVideoTrack(extractor, trackMap.ultraWide) &&
                 (trackMap.telephoto < 0 || isVideoTrack(extractor, trackMap.telephoto))
+            ) return true
+            hasSpecialMediaName(context, primaryVideoUri) && resolveLensTrackMap(extractor) != null
         } catch (error: Exception) {
             Log.w(TAG, "Unable to inspect Special Video metadata", error)
             false
@@ -408,6 +453,9 @@ object SpecialVideoStore {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.SIZE, temporaryOutput.length())
                     put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
+                    specialMediaDisplayName(context, primaryVideoUri)?.let {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, it)
+                    }
                 }
                 context.contentResolver.update(primaryVideoUri, values, null, null)
             }
@@ -563,9 +611,9 @@ object SpecialVideoStore {
             val videoTracks = (0 until extractor.trackCount).filter { index ->
                 extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             }
-            // Validation must confirm the app's marker track exists. A generic MP4 can
-            // legally contain multiple video tracks and must not pass as a Hasselbled recording.
-            val map = readLensTrackMap(extractor)
+            // The temporary file was just produced by our muxer. Allow deterministic
+            // track-order recovery when this Android extractor hides the app-defined map track.
+            val map = resolveLensTrackMap(extractor)
             val allVideoTracksPlayable = videoTracks.isNotEmpty() &&
                 videoTracks.all { probeVideoTrack(extractor, it) != null }
             allVideoTracksPlayable &&
