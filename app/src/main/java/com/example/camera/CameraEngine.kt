@@ -6539,8 +6539,10 @@ class CameraEngine(private val context: Context) {
                         val sizeLabel = companionStats?.let {
                             "${it.finalMp4Width}x${it.finalMp4Height}"
                         } ?: "${companionConfig.outputWidth}x${companionConfig.outputHeight}"
+                        // Keep the primary clip as the recording result; the companion is
+                        // independently visible in the gallery and must not overwrite the primary URI.
+                        lastVideoPipelineStatus = "Special Video saved · main + ultra-wide companion ($sizeLabel)"
                         Log.i(yuvTag, "Special Video companion saved: $companionUri size=$sizeLabel")
-                        onSaved(companionUri, "Special Video companion saved · $sizeLabel")
                     },
                     onError = { companionError ->
                         Log.e(yuvTag, "Special Video companion failed; primary clip remains active: $companionError")
