@@ -33,6 +33,62 @@ class TopOffPanPresetTest {
     }
 
     @Test
+    fun builtInPresetTrajectoriesMatchCameraProDefinitions() {
+        val presets = TopOffPanPreset.builtInPresets()
+        assertEquals(
+            listOf(
+                "Left ↔ Right",
+                "Up ↕ Down",
+                "Gyro Position Lock",
+                "AI Subject Tracking",
+                "Inception · 360° Roll",
+                "Cinematic Slow Pan",
+                "Slow Tilt Reveal",
+                "Diagonal Hero Reveal",
+                "Dutch Angle Sweep",
+                "Cinematic Drift"
+            ),
+            presets.map { it.name }
+        )
+        assertEquals(
+            listOf(1_500L, 1_500L, 0L, 0L, 7_000L, 7_000L, 6_500L, 8_000L, 7_500L, 3_500L),
+            presets.map { it.segmentDurationMs }
+        )
+        assertEquals(
+            listOf(
+                TopOffPanWaypoint(-0.85f, 0f, 2f),
+                TopOffPanWaypoint(0f, -0.85f, 2f),
+                TopOffPanWaypoint(0f, 0f, 2f),
+                TopOffPanWaypoint(0f, 0f, 3f),
+                TopOffPanWaypoint(0f, 0f, 2f, 0f),
+                TopOffPanWaypoint(-0.72f, 0.08f, 2f),
+                TopOffPanWaypoint(0.05f, 0.72f, 2f),
+                TopOffPanWaypoint(-0.55f, 0.48f, 2f),
+                TopOffPanWaypoint(-0.34f, 0.14f, 2f, -8f),
+                TopOffPanWaypoint(-0.58f, 0.16f, 2f)
+            ),
+            presets.map { it.points.first() }
+        )
+        assertEquals(
+            listOf(
+                TopOffPanWaypoint(0.85f, 0f, 2f),
+                TopOffPanWaypoint(0f, 0.85f, 2f),
+                TopOffPanWaypoint(0f, 0f, 2f),
+                TopOffPanWaypoint(0f, 0f, 3f),
+                TopOffPanWaypoint(0f, 0f, 2f, 360f),
+                TopOffPanWaypoint(0.72f, -0.04f, 2f),
+                TopOffPanWaypoint(-0.04f, -0.68f, 2f),
+                TopOffPanWaypoint(0.52f, -0.42f, 2f),
+                TopOffPanWaypoint(0.34f, -0.12f, 2f, 8f),
+                TopOffPanWaypoint(0f, -0.12f, 2f)
+            ),
+            presets.map { it.points.last() }
+        )
+        assertEquals(GyroPanMode.POSITION_LOCK, presets[2].gyroMode)
+        assertTrue(presets[3].aiSubjectTracking)
+    }
+
+    @Test
     fun roundTripsCustomWaypointsAndGyroMetadata() {
         val preset = TopOffPanPreset(
             id = "custom-orbit",
