@@ -204,7 +204,7 @@ fun TopOffZoomPanel(
             Switch(
                 checked = settings.topOffZoomEnabled,
                 onCheckedChange = onEnabledChange,
-                enabled = !settings.instantLensSwitchEnabled
+                enabled = !settings.instantLensSwitchEnabled || settings.topOffZoomEnabled
             )
         }
         if (settings.instantLensSwitchEnabled) {
