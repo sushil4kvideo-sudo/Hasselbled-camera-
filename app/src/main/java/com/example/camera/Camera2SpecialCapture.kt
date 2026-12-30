@@ -2039,7 +2039,17 @@ class Camera2SpecialCapture(private val context: Context) {
                 afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
                 aeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                applyZoomToRequest(this, lens, zoomRatio)
+                val safeTopOffZoom = topOffZoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 1f
+                val cropPanX = topOffPanX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+                val cropPanY = topOffPanY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+                applyZoomToRequest(
+                    request = this,
+                    lens = lens,
+                    requestedZoom = zoomRatio * safeTopOffZoom,
+                    panX = cropPanX,
+                    panY = cropPanY,
+                    forceSensorCrop = safeTopOffZoom > 1.0001f || kotlin.math.abs(cropPanX) > 0.0001f || kotlin.math.abs(cropPanY) > 0.0001f
+                )
                 set(
                     CaptureRequest.CONTROL_AE_MODE,
                     when (flashMode) {
@@ -2218,7 +2228,10 @@ class Camera2SpecialCapture(private val context: Context) {
         zoomRatio: Float = 1.0f,
         videoStabilizationEnabled: Boolean? = null,
         eisPlusActive: Boolean? = null,
-        awbLock: Boolean? = null
+        awbLock: Boolean? = null,
+        topOffZoomRatio: Float = 1f,
+        topOffPanX: Float = 0f,
+        topOffPanY: Float = 0f
     ): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
@@ -2391,12 +2404,22 @@ class Camera2SpecialCapture(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    fun applyNativeZoom(zoomRatio: Float): Boolean {
+    fun applyNativeZoom(
+        zoomRatio: Float,
+        topOffZoomRatio: Float = 1f,
+        topOffPanX: Float = 0f,
+        topOffPanY: Float = 0f
+    ): Boolean {
         val controls = synchronized(sessionLock) {
             if (yuvActiveDevice == null || yuvSession == null) return false
             lastNativeEvIndex to lastNativeTorchOn
         }
-        return applyNativeControls(controls.first, controls.second, zoomRatio)
+        return applyNativeControls(
+            controls.first, controls.second, zoomRatio,
+            topOffZoomRatio = topOffZoomRatio,
+            topOffPanX = topOffPanX,
+            topOffPanY = topOffPanY
+        )
     }
 
     /** Updates the user's HDR video preference for safe Camera2 dynamic-range tonemap selection. */
@@ -2505,7 +2528,10 @@ class Camera2SpecialCapture(private val context: Context) {
     private fun applyZoomToRequest(
         request: CaptureRequest.Builder,
         lens: DetectedLensInfo,
-        requestedZoom: Float
+        requestedZoom: Float,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        forceSensorCrop: Boolean = false
     ) {
         val rawZoom = requestedZoom.takeIf { it.isFinite() && it > 0f } ?: 1.0f
         val chars = getCharacteristicsForLens(lens)
@@ -2521,8 +2547,43 @@ class Camera2SpecialCapture(private val context: Context) {
         val zoom = if (isPhysicalUltraWide) {
             rawZoom.coerceIn(1.0f, ultraWideMaxLocalZoom(lensEq, hwMax, mainEq))
         } else {
-            rawZoom
+            rawZoom.coerceIn(1.0f, hwMax)
         }
+
+        // Top-Off needs a genuine off-centre sensor crop shared by preview and YUV recording.
+        // Use SCALER_CROP_REGION directly instead of CONTROL_ZOOM_RATIO so the HAL cannot
+        // discard the user's pan offsets on Android 11+.
+        if (forceSensorCrop || kotlin.math.abs(panX) > 0.0001f || kotlin.math.abs(panY) > 0.0001f) {
+            val activeArray = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val centered = OpticalCalibrationMath.computeEvenScalerCropRect(
+                activeArray = activeArray,
+                zoomRatio = zoom,
+                maxDigitalZoom = hwMax
+            )
+            val displayPanX = panX.coerceIn(-1f, 1f)
+            val displayPanY = panY.coerceIn(-1f, 1f)
+            val sensorPan = when (Math.floorMod(lens.sensorOrientation, 360)) {
+                90 -> displayPanY to -displayPanX
+                180 -> -displayPanX to -displayPanY
+                270 -> -displayPanY to displayPanX
+                else -> displayPanX to displayPanY
+            }
+            val panSensorX = if (lens.isFront) -sensorPan.first else sensorPan.first
+            val maxOffsetX = ((activeArray.width() - centered.width()).coerceAtLeast(0)) / 2f
+            val maxOffsetY = ((activeArray.height() - centered.height()).coerceAtLeast(0)) / 2f
+            val desiredLeft = (centered.left + panSensorX * maxOffsetX).toInt()
+            val desiredTop = (centered.top + sensorPan.second * maxOffsetY).toInt()
+            val maxLeft = activeArray.right - centered.width()
+            val maxTop = activeArray.bottom - centered.height()
+            val evenLeft = (desiredLeft / 2 * 2).coerceIn(activeArray.left, maxLeft)
+            val evenTop = (desiredTop / 2 * 2).coerceIn(activeArray.top, maxTop)
+            request.set(
+                CaptureRequest.SCALER_CROP_REGION,
+                Rect(evenLeft, evenTop, evenLeft + centered.width(), evenTop + centered.height())
+            )
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val range = if (isPhysicalUltraWide) {
                 chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
