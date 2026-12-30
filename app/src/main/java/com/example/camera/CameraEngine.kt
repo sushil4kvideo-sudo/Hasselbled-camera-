@@ -2984,6 +2984,7 @@ class CameraEngine(private val context: Context) {
                                 Log.w(lensTag, "Standby lens stream unavailable: $detail")
                                 if (state.settings.specialVideoEnabled) {
                                     specialVideoCompanionRequested = false
+                                    synchronized(specialSaveLock) { specialCompanionRecordingExpected = false }
                                     specialVideoTimeline.disableCompanion()
                                     if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
                                     lastVideoPipelineStatus = "Special Video ultra-wide companion unavailable; primary recording remains available"
