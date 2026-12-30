@@ -18,12 +18,16 @@ class SpecialVideoRecordingTimeline {
     private val primaryFirstFrameNs = AtomicLong(0L)
     private val companionFirstFrameNs = AtomicLong(0L)
     private val commonOriginNs = AtomicLong(0L)
+    private val primaryLatestFrameNs = AtomicLong(0L)
+    private val companionLatestFrameNs = AtomicLong(0L)
     private val stopCutoffNs = AtomicLong(0L)
 
     fun reset() {
         primaryFirstFrameNs.set(0L)
         companionFirstFrameNs.set(0L)
         commonOriginNs.set(0L)
+        primaryLatestFrameNs.set(0L)
+        companionLatestFrameNs.set(0L)
         stopCutoffNs.set(0L)
     }
 
@@ -40,7 +44,12 @@ class SpecialVideoRecordingTimeline {
             Stream.PRIMARY -> primaryFirstFrameNs
             Stream.COMPANION -> companionFirstFrameNs
         }
+        val streamLatest = when (stream) {
+            Stream.PRIMARY -> primaryLatestFrameNs
+            Stream.COMPANION -> companionLatestFrameNs
+        }
         streamFirst.compareAndSet(0L, timestampNs)
+        streamLatest.updateMaximum(timestampNs)
 
         var origin = commonOriginNs.get()
         if (origin <= 0L) {
@@ -57,6 +66,25 @@ class SpecialVideoRecordingTimeline {
     /** Select one monotonic cutoff before both encoders begin asynchronous shutdown. */
     fun requestStopAt(timestampNs: Long) {
         if (timestampNs > 0L) stopCutoffNs.compareAndSet(0L, timestampNs)
+    }
+
+    /** Selects the latest common observed frame time before asynchronous encoder shutdown. */
+    fun requestStop() {
+        val primary = primaryLatestFrameNs.get()
+        val companion = companionLatestFrameNs.get()
+        if (primary > 0L && companion > 0L) {
+            stopCutoffNs.compareAndSet(0L, minOf(primary, companion))
+        } else {
+            val latest = maxOf(primary, companion)
+            if (latest > 0L) stopCutoffNs.compareAndSet(0L, latest)
+        }
+    }
+
+    private fun AtomicLong.updateMaximum(value: Long) {
+        while (true) {
+            val prior = get()
+            if (value <= prior || compareAndSet(prior, value)) return
+        }
     }
 
     fun commonOriginNs(): Long? = commonOriginNs.get().takeIf { it > 0L }
