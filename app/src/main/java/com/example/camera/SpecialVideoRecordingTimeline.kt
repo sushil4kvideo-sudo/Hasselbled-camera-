@@ -1,0 +1,65 @@
+package com.example.camera
+
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Shared timestamp origin and stop cutoff for the primary and companion Special Video streams.
+ *
+ * Camera2 timestamps are converted to the pipeline's monotonic motion clock before reaching this
+ * coordinator. The first frame from each stream is collected, then both encoders use the later
+ * first-frame timestamp as their common zero point. Frames before that point are discarded.
+ */
+class SpecialVideoRecordingTimeline {
+    enum class Stream {
+        PRIMARY,
+        COMPANION
+    }
+
+    private val primaryFirstFrameNs = AtomicLong(0L)
+    private val companionFirstFrameNs = AtomicLong(0L)
+    private val commonOriginNs = AtomicLong(0L)
+    private val stopCutoffNs = AtomicLong(0L)
+
+    fun reset() {
+        primaryFirstFrameNs.set(0L)
+        companionFirstFrameNs.set(0L)
+        commonOriginNs.set(0L)
+        stopCutoffNs.set(0L)
+    }
+
+    /**
+     * Returns the common origin when both streams have supplied their first valid frame and
+     * [timestampNs] is at or after it. A null result means the frame must not be encoded yet.
+     */
+    fun originFor(stream: Stream, timestampNs: Long): Long? {
+        if (timestampNs <= 0L) return null
+        val stopAt = stopCutoffNs.get()
+        if (stopAt > 0L && timestampNs > stopAt) return null
+
+        val streamFirst = when (stream) {
+            Stream.PRIMARY -> primaryFirstFrameNs
+            Stream.COMPANION -> companionFirstFrameNs
+        }
+        streamFirst.compareAndSet(0L, timestampNs)
+
+        var origin = commonOriginNs.get()
+        if (origin <= 0L) {
+            val primary = primaryFirstFrameNs.get()
+            val companion = companionFirstFrameNs.get()
+            if (primary > 0L && companion > 0L) {
+                commonOriginNs.compareAndSet(0L, maxOf(primary, companion))
+                origin = commonOriginNs.get()
+            }
+        }
+        return origin.takeIf { it > 0L && timestampNs >= it }
+    }
+
+    /** Select one monotonic cutoff before both encoders begin asynchronous shutdown. */
+    fun requestStopAt(timestampNs: Long) {
+        if (timestampNs > 0L) stopCutoffNs.compareAndSet(0L, timestampNs)
+    }
+
+    fun commonOriginNs(): Long? = commonOriginNs.get().takeIf { it > 0L }
+
+    fun stopCutoffNs(): Long? = stopCutoffNs.get().takeIf { it > 0L }
+}
