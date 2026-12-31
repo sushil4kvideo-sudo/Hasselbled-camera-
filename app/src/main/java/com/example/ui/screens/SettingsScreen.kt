@@ -355,10 +355,16 @@ fun SettingsScreen(
                         SettingsDivider()
                         SettingsRowToggle(
                             title = "Instant lens switching",
-                            subtitle = "Keep the main and ultra-wide cameras ready in Photo and Video when supported.",
+                            subtitle = "Keep main and ultra-wide cameras ready. Top-Off presets and Special Video require this off.",
                             checked = settings.instantLensSwitchEnabled,
                             onCheckedChange = { v ->
-                                onUpdateSettings { it.copy(instantLensSwitchEnabled = v) }
+                                onUpdateSettings {
+                                    it.copy(
+                                        instantLensSwitchEnabled = v,
+                                        topOffZoomEnabled = if (v) false else it.topOffZoomEnabled,
+                                        specialVideoEnabled = if (v) false else it.specialVideoEnabled
+                                    )
+                                }
                             },
                             testTag = "setting_instant_lens_switch"
                         )

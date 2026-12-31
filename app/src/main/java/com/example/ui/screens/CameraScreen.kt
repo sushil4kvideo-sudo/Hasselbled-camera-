@@ -3058,6 +3058,8 @@ private fun CameraMainViewport(
                             viewModel.showToast("Special Video needs a verified 1x rear main camera.")
                         } else if (!viewModel.enableSpecialVideoOnMainLens(mainLensIndex)) {
                             viewModel.showToast("Special Video could not switch to the 1x main camera.")
+                        } else if (state.settings.instantLensSwitchEnabled) {
+                            viewModel.showToast("Instant lens switching was turned off for Special Video.")
                         }
                     } else {
                         viewModel.updateSettings { it.copy(specialVideoEnabled = false) }
@@ -3077,8 +3079,14 @@ private fun CameraMainViewport(
                             viewModel.updateSettings {
                                 it.copy(
                                     topOffZoomEnabled = enabled,
-                                    specialVideoEnabled = if (enabled) false else it.specialVideoEnabled
+                                    specialVideoEnabled = if (enabled) false else it.specialVideoEnabled,
+                                    // Top-Off uses the main sensor's encoded crop; the dual-camera
+                                    // instant session owns both sensors and is not compatible.
+                                    instantLensSwitchEnabled = if (enabled) false else it.instantLensSwitchEnabled
                                 )
+                            }
+                            if (enabled && state.settings.instantLensSwitchEnabled) {
+                                viewModel.showToast("Instant lens switching was turned off for Top-Off presets.")
                             }
                             if (!enabled) viewModel.resetTopOffZoomPose()
                         },

@@ -440,7 +440,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ),
                 settings = state.settings.copy(
                     specialVideoEnabled = true,
-                    topOffZoomEnabled = false
+                    topOffZoomEnabled = false,
+                    instantLensSwitchEnabled = false
                 )
             )
         }
@@ -448,7 +449,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             settingsRepo.update {
                 it.copy(
                     specialVideoEnabled = true,
-                    topOffZoomEnabled = false
+                    topOffZoomEnabled = false,
+                    instantLensSwitchEnabled = false
                 )
             }
         }
