@@ -845,31 +845,41 @@ private fun SpecialVideoDetailScreen(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isWidePlayerReady) {
-                        LensPlaybackButton(
-                            label = "0.5x",
-                            selected = activeLens == "0.5x",
-                            onClick = { activeLens = "0.5x" }
-                        )
-                    }
+                    LensPlaybackButton(
+                        label = "0.5x",
+                        selected = activeLens == "0.5x",
+                        enabled = isWidePlayerReady,
+                        onClick = { activeLens = "0.5x" }
+                    )
                     LensPlaybackButton(
                         label = "1x",
                         selected = activeLens == "1x",
                         onClick = { activeLens = "1x" }
                     )
-                    if (isTelephotoPlayerReady) {
-                        LensPlaybackButton(
-                            label = "3.5x",
-                            selected = activeLens == "3.5x",
-                            onClick = { activeLens = "3.5x" }
-                        )
-                    }
+                    LensPlaybackButton(
+                        label = "3.5x",
+                        selected = activeLens == "3.5x",
+                        enabled = isTelephotoPlayerReady,
+                        onClick = { activeLens = "3.5x" }
+                    )
                 }
-                if ((playbackFiles?.ultraWide != null && !isWidePlayerReady) ||
-                    (playbackFiles?.telephoto != null && !isTelephotoPlayerReady)
-                ) {
+                val waitingForAlternateTrack =
+                    (playbackFiles?.ultraWide != null && !isWidePlayerReady) ||
+                        (playbackFiles?.telephoto != null && !isTelephotoPlayerReady)
+                if (waitingForAlternateTrack) {
                     Text(
                         "Preparing alternate lens tracks…",
+                        color = Color(0xFF9CA3AA),
+                        fontSize = 10.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
+                } else if (playbackFiles?.ultraWide == null || playbackFiles.telephoto == null) {
+                    val unavailable = buildList {
+                        if (playbackFiles?.ultraWide == null) add("0.5x")
+                        if (playbackFiles?.telephoto == null) add("3.5x")
+                    }
+                    Text(
+                        "${unavailable.joinToString(" / ")} track not recorded in this clip",
                         color = Color(0xFF9CA3AA),
                         fontSize = 10.sp,
                         modifier = Modifier.align(Alignment.CenterHorizontally)
@@ -954,13 +964,19 @@ private fun SpecialVideoDetailScreen(
 private fun LensPlaybackButton(
     label: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = CircleShape,
-        color = if (selected) Color(0xFFFFC36C) else Color(0xFF252A30),
-        contentColor = if (selected) Color(0xFF17191D) else Color.White
+        color = when {
+            !enabled -> Color(0xFF1B1F24)
+            selected -> Color(0xFFFFC36C)
+            else -> Color(0xFF252A30)
+        },
+        contentColor = if (selected) Color(0xFF17191D) else Color.White.copy(alpha = if (enabled) 1f else 0.38f)
     ) {
         Text(
             label,
