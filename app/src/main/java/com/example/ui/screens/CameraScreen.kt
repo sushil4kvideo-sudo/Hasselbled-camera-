@@ -636,9 +636,9 @@ fun CameraScreen(
             viewModel.cancelCountdown()
         } else if (s.isVideoActive) {
             if (s.isRecording) {
-                // Recording UI state is cleared by the final onSaved callback. Clearing it here
-                // rebinds Camera2 while Special Video's companion encoder and MP4 muxer are still
-                // finalizing, which can destroy the in-flight output.
+                // Request a real encoder/muxer stop. Keep the UI in the recording state until
+                // the existing onSaved/onError callback confirms that finalization is complete.
+                cameraEngine.stopVideoRecording(playSound = true)
             } else if (s.settings.recordAudio && !hasAudioPermission && !requestedAudioThisSession) {
                 requestedAudioThisSession = true
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
