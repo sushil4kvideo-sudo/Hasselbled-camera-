@@ -136,6 +136,20 @@ class SpecialVideoRecordingTimelineTest {
     }
 
     @Test
+    fun stopDisablesOptionalTelephotoThatNeverDeliveredAFrame() {
+        val timeline = SpecialVideoRecordingTimeline()
+        timeline.reset(includeTelephoto = true)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 100L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 105L)
+
+        // No TELEPHOTO frame ever arrives. Stop must still allow the two valid tracks to close.
+        timeline.requestStop()
+
+        assertEquals(105L, timeline.commonOriginNs())
+        assertEquals(100L, timeline.stopCutoffNs())
+    }
+
+    @Test
     fun resetClearsOriginOffsetAndStopCutoff() {
         val timeline = SpecialVideoRecordingTimeline()
         timeline.mapCameraTimestampToCommonClock(

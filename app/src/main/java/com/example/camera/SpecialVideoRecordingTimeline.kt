@@ -115,8 +115,20 @@ class SpecialVideoRecordingTimeline {
         updateCommonOrigin()
     }
 
-    /** Select the latest timestamp common to every enabled stream. */
+    /**
+     * Select the latest timestamp common to every enabled stream.
+     *
+     * An optional stream that never delivered even one frame is not allowed to hold back
+     * finalization of otherwise valid main/ultra-wide footage.
+     */
     fun requestStop() {
+        if (!companionDisabled.get() && companionFirstFrameNs.get() <= 0L) {
+            companionDisabled.set(true)
+        }
+        if (!telephotoDisabled.get() && telephotoFirstFrameNs.get() <= 0L) {
+            telephotoDisabled.set(true)
+        }
+        updateCommonOrigin()
         val latest = ArrayList<Long>(3)
         primaryLatestFrameNs.get().takeIf { it > 0L }?.let { latest.add(it) }
         if (!companionDisabled.get()) {
