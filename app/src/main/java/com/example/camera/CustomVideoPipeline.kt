@@ -789,6 +789,11 @@ class CustomVideoPipeline(private val context: Context) {
         specialVideoWatermarkEnabled = enabled
     }
 
+    /** Optional same-sensor frame fan-out for Special Video's virtual 3.5x track. */
+    fun setSpecialVideoFrameMirror(target: CustomVideoPipeline?) {
+        specialVideoFrameMirror = target
+    }
+
     /** Backwards-compatible roll-only update for callers that do not own the crop controls. */
     fun updateTopOffRollDegrees(degrees: Float) {
         updateTopOffZoomCrop(topOffZoomRatio, topOffPanX, topOffPanY, degrees)
@@ -864,6 +869,7 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var topOffRollDegrees: Float = 0f
     @Volatile private var specialVideoWatermarkEnabled: Boolean = false
     private var specialVideoWatermarkOverlay: SpecialVideoWatermarkOverlay? = null
+    @Volatile private var specialVideoFrameMirror: CustomVideoPipeline? = null
     private val topOffRowRotations = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
     private val topOffRowOffsets = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
@@ -2863,10 +2869,41 @@ class CustomVideoPipeline(private val context: Context) {
                 timestampSourceRealtime = activeClockSourceRealtime
             ) ?: image.timestamp
 
+            val mirror = specialVideoFrameMirror
+            if (mirror != null && mirror.isRecording.get() && !mirror.isStopping.get() && mirror.glReady.get()) {
+                // Both encoders pack synchronously before the Image is closed.
+                mirror.enqueuePackedPlanes(
+                    yBufSrc = yPlane.buffer.duplicate(),
+                    yRowStride = yPlane.rowStride,
+                    yPixStride = yPlane.pixelStride,
+                    uBufSrc = uPlane.buffer.duplicate(),
+                    uRowStride = uPlane.rowStride,
+                    uPixStride = uPlane.pixelStride,
+                    vBufSrc = vPlane.buffer.duplicate(),
+                    vRowStride = vPlane.rowStride,
+                    vPixStride = vPlane.pixelStride,
+                    rawW = rawW,
+                    rawH = rawH,
+                    cropL = evenCrop.left,
+                    cropT = evenCrop.top,
+                    cropW = evenCrop.width,
+                    cropH = evenCrop.height,
+                    timestampNs = presentationTimestampNs,
+                    rotationDegrees = rotationDegrees,
+                    realtimeAtIngestNs = realtimeAtIngestNs,
+                    exposureTimeNs = exposureTimeNs,
+                    rollingShutterSkewNs = rollingShutterSkewNs,
+                    colorMatrixMode = frameColorMatrixMode,
+                    colorRangeLimited = frameColorRangeLimited,
+                    sourceLensKey = mirror.currentLensKey(),
+                    sourceLensGeneration = mirror.activeLensGeneration.get()
+                )
+            }
+
             enqueuePackedPlanes(
-                yBufSrc = yPlane.buffer, yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
-                uBufSrc = uPlane.buffer, uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
-                vBufSrc = vPlane.buffer, vRowStride = vPlane.rowStride, vPixStride = vPlane.pixelStride,
+                yBufSrc = yPlane.buffer.duplicate(), yRowStride = yPlane.rowStride, yPixStride = yPlane.pixelStride,
+                uBufSrc = uPlane.buffer.duplicate(), uRowStride = uPlane.rowStride, uPixStride = uPlane.pixelStride,
+                vBufSrc = vPlane.buffer.duplicate(), vRowStride = vPlane.rowStride, vPixStride = vPlane.pixelStride,
                 rawW = rawW, rawH = rawH,
                 cropL = evenCrop.left, cropT = evenCrop.top, cropW = evenCrop.width, cropH = evenCrop.height,
                 timestampNs = presentationTimestampNs,

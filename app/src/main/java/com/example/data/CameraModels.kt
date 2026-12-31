@@ -226,8 +226,10 @@ data class CameraSettings(
     val topOffZoomFactor: Float = 2.0f,
     val topOffJoystickSpeed: Float = 1.0f,
     val topOffPanPresetsJson: String = "",
-    // Optional dual-camera companion recording; capability checked at runtime.
-    val specialVideoEnabled: Boolean = false
+    // Optional dual-camera Special Video; capability checked at runtime.
+    val specialVideoEnabled: Boolean = false,
+    // Adds a synchronized main-sensor 3.5x crop track; disable to reduce encoder load.
+    val specialVideoTelephotoEnabled: Boolean = true
 )
 
 data class RearLensUiOption(

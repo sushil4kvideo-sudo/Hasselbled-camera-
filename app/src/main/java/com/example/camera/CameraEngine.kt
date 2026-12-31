@@ -138,9 +138,12 @@ class CameraEngine(private val context: Context) {
     private val yuvVideoPipeline = CustomVideoPipeline(context)
     // Independent encoder for the standby physical lens. Primary 4K/EIS+ stays on yuvVideoPipeline.
     private val specialVideoCompanionPipeline = CustomVideoPipeline(context)
+    // Optional 3.5x crop encoder fed from the same primary Camera2 YUV frames.
+    private val specialVideoTelephotoPipeline = CustomVideoPipeline(context)
     private val specialVideoTimeline = SpecialVideoRecordingTimeline()
     @Volatile private var specialVideoCompanionLensKey: String = ""
     @Volatile private var specialVideoCompanionRequested: Boolean = false
+    @Volatile private var specialVideoTelephotoRequested: Boolean = false
     @Volatile private var specialVideoCompanionUnavailableCallback: (() -> Unit)? = null
     private val nativeVideoRecorder = NativeCamera2VideoRecorder(context)
     private val highSpeedDetector by lazy {
@@ -6260,11 +6263,17 @@ class CameraEngine(private val context: Context) {
             pair
         } else null
         val specialVideoWatermarkActive = specialVideoStandbyPair != null
+        val specialVideoTelephotoExpected =
+            specialVideoStandbyPair != null && state.settings.specialVideoTelephotoEnabled
         yuvVideoPipeline.setSpecialVideoWatermarkEnabled(specialVideoWatermarkActive)
         specialVideoCompanionPipeline.setSpecialVideoWatermarkEnabled(specialVideoWatermarkActive)
+        specialVideoTelephotoPipeline.setSpecialVideoWatermarkEnabled(specialVideoTelephotoExpected)
+        yuvVideoPipeline.setSpecialVideoFrameMirror(
+            specialVideoTelephotoPipeline.takeIf { specialVideoTelephotoExpected }
+        )
 
         if (specialVideoStandbyPair != null) {
-            specialVideoTimeline.reset()
+            specialVideoTimeline.reset(includeTelephoto = specialVideoTelephotoExpected)
             yuvVideoPipeline.setSpecialVideoRecordingTimeline(
                 specialVideoTimeline,
                 SpecialVideoRecordingTimeline.Stream.PRIMARY
@@ -6273,9 +6282,19 @@ class CameraEngine(private val context: Context) {
                 specialVideoTimeline,
                 SpecialVideoRecordingTimeline.Stream.COMPANION
             )
+            if (specialVideoTelephotoExpected) {
+                specialVideoTelephotoPipeline.setSpecialVideoRecordingTimeline(
+                    specialVideoTimeline,
+                    SpecialVideoRecordingTimeline.Stream.TELEPHOTO
+                )
+            } else {
+                specialVideoTelephotoPipeline.setSpecialVideoRecordingTimeline(null)
+            }
         } else {
             yuvVideoPipeline.setSpecialVideoRecordingTimeline(null)
             specialVideoCompanionPipeline.setSpecialVideoRecordingTimeline(null)
+            specialVideoTelephotoPipeline.setSpecialVideoRecordingTimeline(null)
+            yuvVideoPipeline.setSpecialVideoFrameMirror(null)
         }
         val requiresPhysicalIdSession = !state.isFrontCamera &&
             requiresNativeCamera2LensSession(targetLens)
@@ -6547,13 +6566,20 @@ class CameraEngine(private val context: Context) {
         }
         val specialSaveLock = Any()
         var specialCompanionRecordingExpected = specialVideoStandbyPair != null
+        var specialTelephotoRecordingExpected = specialVideoTelephotoExpected
         var pendingSpecialPrimaryUri: Uri? = null
         var pendingSpecialPrimaryToast: String = ""
         var pendingSpecialCompanionUri: Uri? = null
+        var pendingSpecialTelephotoUri: Uri? = null
         var specialSaveFinalizationStarted = false
 
         fun deliverPrimaryIfCompanionUnavailable() {
             specialVideoCompanionUnavailableCallback = null
+            specialVideoTelephotoRequested = false
+            specialTelephotoRecordingExpected = false
+            specialVideoTimeline.disableTelephoto()
+            yuvVideoPipeline.setSpecialVideoFrameMirror(null)
+            if (specialVideoTelephotoPipeline.isBusy) specialVideoTelephotoPipeline.abort()
             val pending = synchronized(specialSaveLock) {
                 specialCompanionRecordingExpected = false
                 if (pendingSpecialPrimaryUri != null && !specialSaveFinalizationStarted) {
@@ -6574,7 +6600,8 @@ class CameraEngine(private val context: Context) {
         fun finalizeSpecialVideoWhenReady() {
             val ready = synchronized(specialSaveLock) {
                 if (!specialCompanionRecordingExpected || specialSaveFinalizationStarted ||
-                    pendingSpecialPrimaryUri == null || pendingSpecialCompanionUri == null
+                    pendingSpecialPrimaryUri == null || pendingSpecialCompanionUri == null ||
+                    (specialTelephotoRecordingExpected && pendingSpecialTelephotoUri == null)
                 ) false else {
                     specialSaveFinalizationStarted = true
                     true
@@ -6585,16 +6612,20 @@ class CameraEngine(private val context: Context) {
 
             val primaryUri = synchronized(specialSaveLock) { pendingSpecialPrimaryUri } ?: return
             val companionUri = synchronized(specialSaveLock) { pendingSpecialCompanionUri } ?: return
+            val telephotoUri = synchronized(specialSaveLock) { pendingSpecialTelephotoUri }
             val primaryToast = synchronized(specialSaveLock) { pendingSpecialPrimaryToast }
             scope.launch(Dispatchers.IO) {
                 val companionFile = SpecialVideoStore.copyCompanionUriToCache(context, companionUri)
-                val muxed = companionFile?.let {
+                val telephotoFile = telephotoUri?.let {
+                    SpecialVideoStore.copyCompanionUriToCache(context, it)
+                }?.takeIf { it.isFile && it.length() > 0L }
+                val muxed = companionFile?.let { wideFile ->
                     runCatching {
                         SpecialVideoStore.muxSpecialVideoIntoPrimary(
                             context = context,
                             primaryVideoUri = primaryUri,
-                            ultraWideFile = it,
-                            telephotoFile = null
+                            ultraWideFile = wideFile,
+                            telephotoFile = telephotoFile
                         )
                     }.onFailure { error ->
                         Log.e(yuvTag, "Special Video multi-track mux failed; source clips are retained", error)
@@ -6603,24 +6634,42 @@ class CameraEngine(private val context: Context) {
 
                 if (muxed) {
                     runCatching { context.contentResolver.delete(companionUri, null, null) }
-                    Log.i(yuvTag, "Special Video finalized as one multi-track MP4: $primaryUri")
+                    if (telephotoFile != null && telephotoUri != null) {
+                        runCatching { context.contentResolver.delete(telephotoUri, null, null) }
+                    }
+                    Log.i(
+                        yuvTag,
+                        "Special Video finalized as one multi-track MP4: $primaryUri " +
+                            "telephoto=${telephotoFile != null}"
+                    )
                 } else {
                     Log.w(yuvTag, "Special Video mux unavailable; retaining the primary and companion clips")
                 }
                 companionFile?.let { runCatching { it.delete() } }
+                telephotoFile?.let { runCatching { it.delete() } }
 
                 withContext(Dispatchers.Main) {
                     specialVideoCompanionRequested = false
-                    lastVideoPipelineStatus = if (muxed) {
-                        "Special Video saved · 1x + 0.5x in one MP4"
-                    } else {
-                        "Special Video saved · main clip and ultra-wide companion kept separately"
+                    specialVideoTelephotoRequested = false
+                    yuvVideoPipeline.setSpecialVideoFrameMirror(null)
+                    lastVideoPipelineStatus = when {
+                        muxed && telephotoFile != null ->
+                            "Special Video saved · 1x + 0.5x + 3.5x in one MP4"
+                        muxed ->
+                            "Special Video saved · 1x + 0.5x in one MP4"
+                        else ->
+                            "Special Video saved · main and companion clips retained separately"
                     }
                     dispatchCapsUpdate()
                     onSaved(
                         primaryUri,
-                        if (muxed) "Saved Special Video · switch between 1x and 0.5x in Gallery"
-                        else "$primaryToast · companion kept as a separate video"
+                        when {
+                            muxed && telephotoFile != null ->
+                                "Saved Special Video · switch between 0.5x, 1x and 3.5x in Gallery"
+                            muxed ->
+                                "Saved Special Video · switch between 0.5x and 1x in Gallery"
+                            else -> "$primaryToast · companion kept as a separate video"
+                        }
                     )
                 }
             }
@@ -6668,7 +6717,12 @@ class CameraEngine(private val context: Context) {
             specialVideoCompanionUnavailableCallback = null
             usingYuvVideoRecording = false
             specialVideoCompanionRequested = false
+            specialVideoTelephotoRequested = false
+            specialTelephotoRecordingExpected = false
+            specialVideoTimeline.disableTelephoto()
+            yuvVideoPipeline.setSpecialVideoFrameMirror(null)
             if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
+            if (specialVideoTelephotoPipeline.isBusy) specialVideoTelephotoPipeline.abort()
             lastVideoPipelineStatus = "ERROR: $err"
             Log.e(yuvTag, "YUV video recording failed: $err")
             dispatchCapsUpdate()
@@ -6775,6 +6829,89 @@ class CameraEngine(private val context: Context) {
             }
         }
 
+        if (specialTelephotoRecordingExpected && specialVideoStandbyPair != null && targetLens != null) {
+            if (specialVideoTelephotoPipeline.isBusy) specialVideoTelephotoPipeline.abort()
+            specialVideoTelephotoRequested = true
+            specialVideoTelephotoPipeline.setSpecialVideoRecordingTimeline(
+                specialVideoTimeline,
+                SpecialVideoRecordingTimeline.Stream.TELEPHOTO
+            )
+            specialVideoTelephotoPipeline.setSpecialVideoWatermarkEnabled(true)
+            specialVideoTelephotoPipeline.updateTopOffZoomCrop(
+                zoomRatio = 3.5f,
+                panX = 0f,
+                panY = 0f,
+                rollDegrees = 0f
+            )
+            yuvVideoPipeline.setSpecialVideoFrameMirror(specialVideoTelephotoPipeline)
+            runCatching {
+                specialVideoTelephotoPipeline.prepareAndStart(
+                    width = targetW,
+                    height = targetH,
+                    fps = targetFps,
+                    bitrateBps = bitrate,
+                    orientationHint = orientationHint,
+                    previewRotationDegrees = previewOrientationHint,
+                    recordAudio = false,
+                    logProfile = logProfile,
+                    prefer10BitHevc = prefer10BitHevc,
+                    bakedLutData = bakedLutData,
+                    bakedLutName = bakedLutName,
+                    bakedLutIntensity = state.settings.proVideoLutIntensity,
+                    beautyLevel = 0f,
+                    bokehLevel = 0f,
+                    cameraId = targetLens.cameraId,
+                    physicalId = targetLens.physicalId,
+                    requestedResolutionLabel = "Special Video 3.5x virtual telephoto · ${targetW}x${targetH}",
+                    cameraCharacteristics = probeChars,
+                    previewSurface = null,
+                    previewWidth = 0,
+                    previewHeight = 0,
+                    isFrontCamera = false,
+                    gyroTracker = null,
+                    enableGyroEis = false,
+                    focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(targetLens, inputW, inputH),
+                    sensorOrientationDegrees = targetLens.sensorOrientation,
+                    isTimestampSourceRealtime = targetLens.isTimestampSourceRealtime,
+                    initialZoomRatio = 1f,
+                    portraitEngine = null,
+                    mirrorPreview = false,
+                    videoEdit = state.videoEdit,
+                    onReady = {
+                        Log.i(yuvTag, "Special Video 3.5x virtual telephoto encoder ready")
+                    },
+                    onSaved = { telephotoUri, telephotoStats ->
+                        specialVideoTelephotoRequested = false
+                        synchronized(specialSaveLock) {
+                            pendingSpecialTelephotoUri = telephotoUri
+                        }
+                        val sizeLabel = telephotoStats?.let {
+                            "${it.finalMp4Width}x${it.finalMp4Height}"
+                        } ?: "${targetW}x${targetH}"
+                        Log.i(yuvTag, "Special Video 3.5x telephoto track saved: $telephotoUri size=$sizeLabel")
+                        finalizeSpecialVideoWhenReady()
+                    },
+                    onError = { telephotoError ->
+                        Log.e(yuvTag, "Optional Special Video 3.5x track unavailable: $telephotoError")
+                        specialVideoTelephotoRequested = false
+                        specialTelephotoRecordingExpected = false
+                        specialVideoTimeline.disableTelephoto()
+                        yuvVideoPipeline.setSpecialVideoFrameMirror(null)
+                        lastVideoPipelineStatus = "Special Video 3.5x track unavailable: $telephotoError"
+                        finalizeSpecialVideoWhenReady()
+                    }
+                )
+            }.onFailure { telephotoError ->
+                Log.e(yuvTag, "Could not start optional Special Video 3.5x encoder", telephotoError)
+                specialVideoTelephotoRequested = false
+                specialTelephotoRecordingExpected = false
+                specialVideoTimeline.disableTelephoto()
+                yuvVideoPipeline.setSpecialVideoFrameMirror(null)
+                lastVideoPipelineStatus = "Special Video 3.5x track unavailable: ${telephotoError.localizedMessage}"
+                finalizeSpecialVideoWhenReady()
+            }
+        }
+
         yuvVideoPipeline.updateAdaptiveLensOptics(
             AdaptiveLensOptics.fromFocalLength(
                 eqFocalLength35mm = targetLens?.focalLength35mmEquiv,
@@ -6827,7 +6964,10 @@ class CameraEngine(private val context: Context) {
             // Rare fallback if live preview EGL context was not yet ready
             usingYuvVideoRecording = false
             specialVideoCompanionRequested = false
+            specialVideoTelephotoRequested = false
+            yuvVideoPipeline.setSpecialVideoFrameMirror(null)
             if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
+            if (specialVideoTelephotoPipeline.isBusy) specialVideoTelephotoPipeline.abort()
             isSwitchingYuvPreviewToRecord = true
             yuvVideoPipeline.stopPreview {
                 scope.launch {
@@ -6906,6 +7046,15 @@ class CameraEngine(private val context: Context) {
         }
 
         specialVideoTimeline.requestStop()
+        yuvVideoPipeline.setSpecialVideoFrameMirror(null)
+        if (specialVideoTelephotoPipeline.isBusy) {
+            specialVideoTelephotoRequested = false
+            specialVideoTelephotoPipeline.stop(keepPreviewAlive = false) {
+                Log.i(yuvTag, "Special Video 3.5x telephoto encoder finalized")
+            }
+        } else {
+            specialVideoTelephotoRequested = false
+        }
         if (specialVideoCompanionPipeline.isBusy) {
             specialVideoCompanionRequested = false
             specialVideoCompanionPipeline.stop(keepPreviewAlive = false) {
@@ -7019,10 +7168,14 @@ class CameraEngine(private val context: Context) {
                 yuvVideoPipeline.abort()
             }
             specialVideoCompanionRequested = false
+            specialVideoTelephotoRequested = false
             specialVideoCompanionLensKey = ""
+            yuvVideoPipeline.setSpecialVideoFrameMirror(null)
             yuvVideoPipeline.setSpecialVideoRecordingTimeline(null)
             specialVideoCompanionPipeline.setSpecialVideoRecordingTimeline(null)
+            specialVideoTelephotoPipeline.setSpecialVideoRecordingTimeline(null)
             if (specialVideoCompanionPipeline.isBusy) specialVideoCompanionPipeline.abort()
+            if (specialVideoTelephotoPipeline.isBusy) specialVideoTelephotoPipeline.abort()
             nativeVideoRecorder.release()
         }
         synchronized(zoomDispatchLock) {

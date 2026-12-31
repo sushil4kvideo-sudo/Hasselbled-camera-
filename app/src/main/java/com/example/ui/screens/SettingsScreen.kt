@@ -369,6 +369,16 @@ fun SettingsScreen(
                             testTag = "setting_instant_lens_switch"
                         )
                         SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Special Video 3.5x virtual telephoto",
+                            subtitle = "Record an extra synchronized 3.5x main-sensor crop track. Adds encoder load while Special Video is active.",
+                            checked = settings.specialVideoTelephotoEnabled,
+                            onCheckedChange = { v ->
+                                onUpdateSettings { it.copy(specialVideoTelephotoEnabled = v) }
+                            },
+                            testTag = "setting_special_video_telephoto"
+                        )
+                        SettingsDivider()
                         SettingsVideoLevelRow(
                             title = stringResource(R.string.settings_video_sharpness),
                             subtitle = stringResource(R.string.settings_video_sharpness_desc),

@@ -92,6 +92,50 @@ class SpecialVideoRecordingTimelineTest {
     }
 
     @Test
+    fun waitsForAllThreeStreamsAndUsesLatestFirstFrameAsCommonOrigin() {
+        val timeline = SpecialVideoRecordingTimeline()
+        timeline.reset(includeTelephoto = true)
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 1_000L))
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 1_015L))
+        assertEquals(
+            1_030L,
+            timeline.originFor(SpecialVideoRecordingTimeline.Stream.TELEPHOTO, 1_030L)
+        )
+        assertEquals(
+            1_030L,
+            timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 1_040L)
+        )
+    }
+
+    @Test
+    fun disablingMissingTelephotoLetsPrimaryAndUltraWideContinue() {
+        val timeline = SpecialVideoRecordingTimeline()
+        timeline.reset(includeTelephoto = true)
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 100L))
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 105L))
+        timeline.disableTelephoto()
+        assertEquals(
+            105L,
+            timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 110L)
+        )
+        assertNull(timeline.originFor(SpecialVideoRecordingTimeline.Stream.TELEPHOTO, 120L))
+    }
+
+    @Test
+    fun stopUsesEarliestLatestTimestampAcrossAllEnabledStreams() {
+        val timeline = SpecialVideoRecordingTimeline()
+        timeline.reset(includeTelephoto = true)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 100L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 110L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.TELEPHOTO, 115L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.PRIMARY, 150L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.COMPANION, 140L)
+        timeline.originFor(SpecialVideoRecordingTimeline.Stream.TELEPHOTO, 135L)
+        timeline.requestStop()
+        assertEquals(135L, timeline.stopCutoffNs())
+    }
+
+    @Test
     fun resetClearsOriginOffsetAndStopCutoff() {
         val timeline = SpecialVideoRecordingTimeline()
         timeline.mapCameraTimestampToCommonClock(
