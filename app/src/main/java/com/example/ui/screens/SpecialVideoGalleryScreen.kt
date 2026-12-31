@@ -873,7 +873,7 @@ private fun SpecialVideoDetailScreen(
                         fontSize = 10.sp,
                         modifier = Modifier.align(Alignment.CenterHorizontally)
                     )
-                } else if (playbackFiles?.ultraWide == null || playbackFiles.telephoto == null) {
+                } else if (playbackFiles?.ultraWide == null || playbackFiles?.telephoto == null) {
                     val unavailable = buildList {
                         if (playbackFiles?.ultraWide == null) add("0.5x")
                         if (playbackFiles?.telephoto == null) add("3.5x")
