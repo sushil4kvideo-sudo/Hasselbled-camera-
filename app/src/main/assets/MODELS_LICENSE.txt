@@ -1,0 +1,53 @@
+Bundled Pretrained Machine Learning Models — Third-Party License Notice
+=====================================================================
+
+The following model files bundled inside app/src/main/assets/ are redistributed
+verbatim under the Apache License, Version 2.0 (offline, no runtime download):
+
+1. selfie_segmenter.tflite (FP16, 256x256, 249,537 bytes)
+   Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
+   MD5: 3b2e3e1cfc7d31538caf00ff4e0fba8c
+   Copyright: The MediaPipe Authors (Google MediaPipe)
+   Usage: Front Camera Portrait preview & Portrait Video segmentation
+   License: Apache License, Version 2.0
+
+2. selfie_multiclass_256x256.tflite (optional, FP32, 256x256, 6 classes, 16,371,837 bytes)
+   Classes: 0=background, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=others
+   Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
+   MD5: 6ca6a40d84bcb910420a1a43a295100a
+   Copyright: The MediaPipe Authors (Google MediaPipe)
+   License: Apache License, Version 2.0
+
+3. models/depth_anything_v2_small_wi8.tflite (weight-only INT8 / FP32 I/O, 27,678,560 bytes)
+   Base Model: Depth Anything V2 Small (DINOv2 Small backbone + DPT decoder, ~24.8M params)
+   Upstream Checkpoint: https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf
+   Upstream Revision: 5426e4f0f36572d16453bbda7a8389317b1bef99
+   LiteRT Conversion Source: https://huggingface.co/Luken58/depth-anything-v2-small-litert
+   SHA256: 1aacd3b5ce1bcc31a4327df4785166f883e8a5b506d20774c61b0d47a69c1f62
+   Input Tensor:  [1, 392, 518, 3] FLOAT32 RGB in [0.0, 1.0] (ImageNet norm inside graph)
+   Output Tensor: [1, 392, 518] FLOAT32 relative disparity (larger value = closer to camera)
+   Authors: Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao (Depth Anything V2, 2024)
+   Usage: Back Camera on-device monocular depth estimation for Portrait Mode preview & capture
+   License: Apache License, Version 2.0 (Note: Base/Large/Giant variants are CC-BY-NC-4.0 and are NOT used here.)
+
+Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0):
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+these files except in compliance with the License. You may obtain a copy of the
+License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by
+applicable law or agreed to in writing, software distributed under the License
+is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied. See the License for the specific language
+governing permissions and limitations under the License.
+
+4. models/realesr_general_x4v3.tflite (FP16 weights / FP32 I/O, ~2.34 MB, 1,213,296 params)
+   Architecture: SRVGGNetCompact (num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=32, upscale=4, PReLU)
+   Official Repository: https://github.com/xinntao/Real-ESRGAN
+   Official Weights: https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth
+   Source PTH SHA256: 8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292
+   Converted TFLite SHA256: e7f69f9fd0b7444a97d094f61a1e87cf24688be5376649ee7bd72933815880a2
+   Input Tensor:  [1, 256, 256, 3] FLOAT32 RGB in [0.0, 1.0]
+   Output Tensor: [1, 1024, 1024, 3] FLOAT32 RGB (4x spatial upscale, 16x pixel count)
+   Authors: Xintao Wang, Liangbin Xie, Chao Dong, Ying Shan (Real-ESRGAN, 2021)
+   Usage: On-device offline AI Zoom Enhance super-resolution (LiteRT GPU / CPU fallback)
+   License: BSD 3-Clause License (https://github.com/xinntao/Real-ESRGAN/blob/master/LICENSE)
+
