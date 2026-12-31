@@ -6259,6 +6259,10 @@ class CameraEngine(private val context: Context) {
             }
             pair
         } else null
+        val specialVideoWatermarkActive = specialVideoStandbyPair != null
+        yuvVideoPipeline.setSpecialVideoWatermarkEnabled(specialVideoWatermarkActive)
+        specialVideoCompanionPipeline.setSpecialVideoWatermarkEnabled(specialVideoWatermarkActive)
+
         if (specialVideoStandbyPair != null) {
             specialVideoTimeline.reset()
             yuvVideoPipeline.setSpecialVideoRecordingTimeline(

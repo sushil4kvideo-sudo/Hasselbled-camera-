@@ -784,6 +784,11 @@ class CustomVideoPipeline(private val context: Context) {
         topOffRollDegrees = rollDegrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f
     }
 
+    /** Adds the Camera Pro style badge only to the encoded frames of Special Video sessions. */
+    fun setSpecialVideoWatermarkEnabled(enabled: Boolean) {
+        specialVideoWatermarkEnabled = enabled
+    }
+
     /** Backwards-compatible roll-only update for callers that do not own the crop controls. */
     fun updateTopOffRollDegrees(degrees: Float) {
         updateTopOffZoomCrop(topOffZoomRatio, topOffPanX, topOffPanY, degrees)
@@ -857,6 +862,8 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var topOffPanX: Float = 0f
     @Volatile private var topOffPanY: Float = 0f
     @Volatile private var topOffRollDegrees: Float = 0f
+    @Volatile private var specialVideoWatermarkEnabled: Boolean = false
+    private var specialVideoWatermarkOverlay: SpecialVideoWatermarkOverlay? = null
     private val topOffRowRotations = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
     private val topOffRowOffsets = FloatArray(EisRowMeshTransform.KNOT_COUNT * 2)
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
@@ -3761,6 +3768,18 @@ class CustomVideoPipeline(private val context: Context) {
         if (nrTextureGuardLoc >= 0) GLES20.glUniform1f(nrTextureGuardLoc, p.nrTextureGuard)
     }
 
+    private fun drawSpecialVideoWatermark() {
+        if (!specialVideoWatermarkEnabled || videoEncoder == null) return
+        runCatching {
+            val overlay = specialVideoWatermarkOverlay ?: SpecialVideoWatermarkOverlay().also {
+                specialVideoWatermarkOverlay = it
+            }
+            overlay.draw(encoderWidth, encoderHeight, orientationHintDegrees)
+        }.onFailure { error ->
+            Log.w(tag, "Special Video watermark overlay unavailable", error)
+        }
+    }
+
     private fun renderAndEncodeFrame(
         frame: YuvFrameSlot,
         precomputedEis: EisFrameTransform? = null
@@ -4089,6 +4108,7 @@ class CustomVideoPipeline(private val context: Context) {
                     } else {
                         drawFusedYuvPass(frame, transforms.encoder, eis = eis, checkErr = checkErr)
                     }
+                    drawSpecialVideoWatermark()
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -4178,6 +4198,7 @@ class CustomVideoPipeline(private val context: Context) {
                 // Pass 2: Independent target crop/orientation/mirror directly from the uncropped sensor FBO.
                 if (videoEncoder != null) {
                     drawBlitPass(transforms.encoder, eis = eis, checkErr = checkErr)
+                    drawSpecialVideoWatermark()
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, relativePtsNs)
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     if (!swapped) {
@@ -5521,6 +5542,8 @@ class CustomVideoPipeline(private val context: Context) {
                 portraitDiagFrames = 0L
                 loggedFirstPortraitMask = false
                 activePortraitEngineLabel = "none"
+                specialVideoWatermarkOverlay?.release()
+                specialVideoWatermarkOverlay = null
                 GLES20.glDeleteFramebuffers(1, fboIds, 0)
                 if (processProgram != 0) GLES20.glDeleteProgram(processProgram)
                 if (bokehBlurHProgram != 0) GLES20.glDeleteProgram(bokehBlurHProgram)
