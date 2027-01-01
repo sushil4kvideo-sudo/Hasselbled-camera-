@@ -235,4 +235,27 @@ class PositionLockAndSpecialVideoTest {
         val commonEnd = kotlinx.coroutines.runBlocking { timeline.awaitCommonVideoEndUs() }
         assertNull(commonEnd)
     }
+
+    @Test
+    fun specialVideoTimelineForceOriginUnblocksStalledSecondaryStream() {
+        val timeline = SpecialVideoRecordingTimeline()
+        timeline.reset(includeTelephoto = false)
+        assertNull(timeline.currentOriginUs())
+
+        // Only 1x main reports frames; ultra-wide is stalled.
+        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.MAIN, 1_250_000L)
+        assertNull(timeline.currentOriginUs())
+
+        val forced = timeline.forceOriginWithAvailableStreams()
+        assertEquals(1_250_000L, forced)
+        assertEquals(1_250_000L, timeline.currentOriginUs())
+
+        // Subsequent late wide frame must not overwrite the locked origin.
+        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, 2_000_000L)
+        assertEquals(1_250_000L, timeline.currentOriginUs())
+
+        assertEquals(false, timeline.isCameraDrainCompleted())
+        timeline.completeCameraDrain()
+        assertEquals(true, timeline.isCameraDrainCompleted())
+    }
 }

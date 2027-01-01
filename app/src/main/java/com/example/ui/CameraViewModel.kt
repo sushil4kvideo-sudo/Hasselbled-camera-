@@ -1255,7 +1255,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     topOffPanY = 0f,
                     topOffRollDegrees = 0f,
                     topOffZoomLockedRatio = Float.NaN,
-                    specialVideoStatus = "Starting Special Video…",
+                    specialVideoStatus = null,
                 )
             } else {
                 val restoredRes = it.resolutionBeforeSpecialVideo ?: it.videoResolution

@@ -551,9 +551,11 @@ private fun rememberGalleryPlayerView(context: Context): PlayerView {
             useController = false
             controllerAutoShow = false
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setKeepContentOnPlayerReset(true)
             setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+            findViewById<android.view.View>(androidx.media3.ui.R.id.exo_shutter)?.visibility = android.view.View.GONE
             isClickable = false
         }
     }
@@ -731,11 +733,13 @@ private fun GalleryVideoPlayerPage(
         }
         if (item.isSpecialVideo || (resolvedMain != item.uri && (foundWide != null || foundTele != null))) {
             val resumePos = mainPlayer.currentPosition.coerceAtLeast(0L)
-            mainUri = resolvedMain
-            mainPlayer.setMediaItem(MediaItem.fromUri(resolvedMain))
-            mainPlayer.prepare()
-            if (resumePos > 0L) mainPlayer.seekTo(resumePos)
-            mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            if (mainUri != resolvedMain) {
+                mainUri = resolvedMain
+                mainPlayer.setMediaItem(MediaItem.fromUri(resolvedMain))
+                mainPlayer.prepare()
+                if (resumePos > 0L) mainPlayer.seekTo(resumePos)
+                mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
         }
     }
 
@@ -922,8 +926,9 @@ private fun GalleryVideoPlayerPage(
     val teleScale = 1f
 
     fun applyLayerTransform(view: PlayerView, alpha: Float, scale: Float, aspect: Float) {
+        view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_shutter)?.visibility = android.view.View.GONE
         view.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)?.let { frame ->
-            frame.alpha = alpha
+            frame.alpha = alpha.coerceIn(0f, 1f)
             frame.scaleX = scale
             frame.scaleY = scale
             if (view.width > 0 && view.height > 0) {
@@ -1024,11 +1029,11 @@ private fun GalleryVideoPlayerPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // Original Hasselbled circular glass lens bar (0.5 / 1× / 3.5)
-                if (wideUri != null || teleUri != null) {
+                if (hasWideTrack || hasTeleTrack || wideUri != null || teleUri != null) {
                     HasselbladSpecialLensBar(
                         activeLensZoom = activeLensZoom,
-                        showWide = wideUri != null,
-                        showTelephoto = teleUri != null,
+                        showWide = hasWideTrack || wideUri != null,
+                        showTelephoto = hasTeleTrack || teleUri != null,
                         onSelectLensZoom = onLensZoomSelected,
                         testTag = "gallery_special_lens_switcher",
                         modifier = Modifier.align(Alignment.CenterHorizontally),

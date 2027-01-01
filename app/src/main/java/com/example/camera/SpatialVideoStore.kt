@@ -269,22 +269,34 @@ object SpatialVideoStore {
             if (map != null) {
                 val audioTrack = firstTrack(extractor, "audio/")
                 if (!wideReady && isVideoTrack(extractor, map.ultraWide)) {
-                    wideReady = extractVideoTrackWithAudio(
+                    wideReady = (extractVideoTrackWithAudio(
                         context = context,
                         primaryVideoUri = primaryVideoUri,
                         videoTrackIndex = map.ultraWide,
                         audioTrackIndex = audioTrack,
                         destination = wideDest,
-                    ) && isUsableVideoFile(wideDest)
+                    ) || (audioTrack != null && extractVideoTrackWithAudio(
+                        context = context,
+                        primaryVideoUri = primaryVideoUri,
+                        videoTrackIndex = map.ultraWide,
+                        audioTrackIndex = null,
+                        destination = wideDest,
+                    ))) && isUsableVideoFile(wideDest)
                 }
                 if (!teleReady && map.telephoto >= 0 && isVideoTrack(extractor, map.telephoto)) {
-                    teleReady = extractVideoTrackWithAudio(
+                    teleReady = (extractVideoTrackWithAudio(
                         context = context,
                         primaryVideoUri = primaryVideoUri,
                         videoTrackIndex = map.telephoto,
                         audioTrackIndex = audioTrack,
                         destination = teleDest,
-                    ) && isUsableVideoFile(teleDest)
+                    ) || (audioTrack != null && extractVideoTrackWithAudio(
+                        context = context,
+                        primaryVideoUri = primaryVideoUri,
+                        videoTrackIndex = map.telephoto,
+                        audioTrackIndex = null,
+                        destination = teleDest,
+                    ))) && isUsableVideoFile(teleDest)
                 }
             }
         } catch (error: Exception) {
@@ -300,26 +312,54 @@ object SpatialVideoStore {
     }
 
     /**
-     * Muxes primary 1× MP4, ultra-wide 0.5× MP4, optional 3.5× telephoto MP4, audio,
-     * and the `PHOTON_SPECIAL_VIDEO_V1` lens-map metadata track into one self-contained
-     * MP4 and replaces the published MediaStore primary video cleanly.
+     * Muxes local 1× main, 0.5× ultra-wide, optional 3.5× telephoto, and audio into a single
+     * self-contained MP4 file BEFORE publishing to MediaStore (avoids Android 10–15 IS_PENDING/"rwt"
+     * corruption). Retries cleanly without the custom metadata track if an OEM MediaMuxer rejects it.
      */
-    fun muxSpecialVideoIntoPrimary(
-        context: Context,
-        primaryVideoUri: Uri,
+    fun muxSpecialVideoToFile(
+        primaryFile: File,
         ultraWideFile: File,
         telephotoFile: File? = null,
+        outputFile: File,
         maxEndPtsUs: Long? = null,
     ): Boolean {
-        val tempFile = File.createTempFile("special_mux_", ".mp4", context.cacheDir)
+        val withMeta = muxSpecialVideoToFileInternal(
+            primaryFile = primaryFile,
+            ultraWideFile = ultraWideFile,
+            telephotoFile = telephotoFile,
+            outputFile = outputFile,
+            maxEndPtsUs = maxEndPtsUs,
+            includeLensMapTrack = true,
+        )
+        if (withMeta) return true
+        Log.w(TAG, "Retrying Special Video mux without custom lens-map track for OEM compatibility")
+        return muxSpecialVideoToFileInternal(
+            primaryFile = primaryFile,
+            ultraWideFile = ultraWideFile,
+            telephotoFile = telephotoFile,
+            outputFile = outputFile,
+            maxEndPtsUs = maxEndPtsUs,
+            includeLensMapTrack = false,
+        )
+    }
+
+    private fun muxSpecialVideoToFileInternal(
+        primaryFile: File,
+        ultraWideFile: File,
+        telephotoFile: File?,
+        outputFile: File,
+        maxEndPtsUs: Long?,
+        includeLensMapTrack: Boolean,
+    ): Boolean {
+        if (!isUsableVideoFile(primaryFile) || !isUsableVideoFile(ultraWideFile)) return false
         val primaryExtractor = MediaExtractor()
         val wideExtractor = MediaExtractor()
         var teleExtractor: MediaExtractor? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
-        try {
-            setExtractorDataSource(context, primaryExtractor, primaryVideoUri)
+        return try {
+            primaryExtractor.setDataSource(primaryFile.absolutePath)
             wideExtractor.setDataSource(ultraWideFile.absolutePath)
 
             val mainVideoTrack = firstTrack(primaryExtractor, "video/") ?: return false
@@ -332,8 +372,10 @@ object SpatialVideoStore {
                 firstTrack(teleExtractor, "video/")
             } else null
 
-            val rotationDeg = readRotationDegrees(context, primaryVideoUri)
-            val muxerInstance = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val rotationDeg = readRotationDegreesFromFile(primaryFile)
+            outputFile.parentFile?.mkdirs()
+            if (outputFile.exists()) outputFile.delete()
+            val muxerInstance = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = muxerInstance
             if (rotationDeg != 0) muxerInstance.setOrientationHint(rotationDeg)
 
@@ -346,10 +388,12 @@ object SpatialVideoStore {
                 muxerInstance.addTrack(primaryExtractor.getTrackFormat(audioTrack))
             } else -1
 
-            val metadataFormat = MediaFormat().apply {
-                setString(MediaFormat.KEY_MIME, LENS_MAP_MIME)
-            }
-            val metadataOut = runCatching { muxerInstance.addTrack(metadataFormat) }.getOrDefault(-1)
+            val metadataOut = if (includeLensMapTrack) {
+                val metadataFormat = MediaFormat().apply {
+                    setString(MediaFormat.KEY_MIME, LENS_MAP_MIME)
+                }
+                runCatching { muxerInstance.addTrack(metadataFormat) }.getOrDefault(-1)
+            } else -1
 
             muxerInstance.start()
             muxerStarted = true
@@ -370,13 +414,19 @@ object SpatialVideoStore {
                     ByteBuffer.allocateDirect(maxBufferSize(teleExtractor.getTrackFormat(teleVideoTrack))),
                 )
             }
+            var audioExtractor: MediaExtractor? = null
             if (audioTrack != null && audioOut >= 0) {
+                audioExtractor = MediaExtractor().apply { setDataSource(primaryFile.absolutePath) }
                 sources += TrackCopySource(
-                    primaryExtractor, audioTrack, audioOut,
-                    ByteBuffer.allocateDirect(maxBufferSize(primaryExtractor.getTrackFormat(audioTrack))),
+                    audioExtractor, audioTrack, audioOut,
+                    ByteBuffer.allocateDirect(maxBufferSize(audioExtractor.getTrackFormat(audioTrack))),
                 )
             }
-            copyTracksInTimestampOrder(muxerInstance, sources, maxEndPtsUs)
+            try {
+                copyTracksInTimestampOrder(muxerInstance, sources, maxEndPtsUs)
+            } finally {
+                runCatching { audioExtractor?.release() }
+            }
 
             if (metadataOut >= 0) {
                 val mapText = buildString {
@@ -400,24 +450,16 @@ object SpatialVideoStore {
             muxer = null
 
             val expectedVideoCount = if (teleOut >= 0) 3 else 2
-            if (!validateMuxedOutput(tempFile, expectedVideoCount)) {
-                Log.e(TAG, "Muxed Special Video failed validation (expected $expectedVideoCount video tracks)")
-                return false
+            val valid = validateMuxedOutput(outputFile, expectedVideoCount)
+            if (!valid) {
+                Log.e(TAG, "Muxed Special Video failed validation (expected $expectedVideoCount video tracks, includeMeta=$includeLensMapTrack)")
+                if (outputFile.exists()) outputFile.delete()
             }
-
-            // Overwrite the primary MediaStore entry with the validated multi-track MP4.
-            val replaced = replaceMediaStoreContent(context, primaryVideoUri, tempFile)
-            if (!replaced) {
-                Log.e(TAG, "Failed to replace MediaStore primary video with muxed Special Video")
-                return false
-            }
-            // Clear stale cached tracks for this URI so Gallery extracts fresh ones.
-            clearCacheForUri(context, primaryVideoUri)
-            Log.i(TAG, "Special Video muxed successfully ($expectedVideoCount video tracks): $primaryVideoUri")
-            return true
+            valid
         } catch (error: Exception) {
-            Log.e(TAG, "muxSpecialVideoIntoPrimary failed: ${error.message}", error)
-            return false
+            Log.e(TAG, "muxSpecialVideoToFileInternal failed (includeMeta=$includeLensMapTrack): ${error.message}", error)
+            if (outputFile.exists()) outputFile.delete()
+            false
         } finally {
             if (muxer != null) {
                 runCatching { if (muxerStarted) muxer.stop() }
@@ -426,6 +468,42 @@ object SpatialVideoStore {
             runCatching { primaryExtractor.release() }
             runCatching { wideExtractor.release() }
             runCatching { teleExtractor?.release() }
+        }
+    }
+
+    /**
+     * Legacy helper that copies an existing MediaStore primary video to cache, muxes with
+     * companion tracks, and writes back cleanly.
+     */
+    fun muxSpecialVideoIntoPrimary(
+        context: Context,
+        primaryVideoUri: Uri,
+        ultraWideFile: File,
+        telephotoFile: File? = null,
+        maxEndPtsUs: Long? = null,
+    ): Boolean {
+        val primaryCopy = File.createTempFile("special_src_", ".mp4", context.cacheDir)
+        val tempFile = File.createTempFile("special_mux_", ".mp4", context.cacheDir)
+        return try {
+            context.contentResolver.openInputStream(primaryVideoUri)?.use { input ->
+                primaryCopy.outputStream().use { out -> input.copyTo(out, COPY_BUFFER_SIZE) }
+            } ?: return false
+            val muxed = muxSpecialVideoToFile(
+                primaryFile = primaryCopy,
+                ultraWideFile = ultraWideFile,
+                telephotoFile = telephotoFile,
+                outputFile = tempFile,
+                maxEndPtsUs = maxEndPtsUs,
+            )
+            if (!muxed) return false
+            val replaced = replaceMediaStoreContent(context, primaryVideoUri, tempFile)
+            if (replaced) clearCacheForUri(context, primaryVideoUri)
+            replaced
+        } catch (error: Exception) {
+            Log.e(TAG, "muxSpecialVideoIntoPrimary failed: ${error.message}", error)
+            false
+        } finally {
+            if (primaryCopy.exists()) primaryCopy.delete()
             if (tempFile.exists()) tempFile.delete()
         }
     }
@@ -577,7 +655,7 @@ object SpatialVideoStore {
         }
     }
 
-    /** Copies a local recorded temp MP4 into a MediaStore URI and clears IS_PENDING. */
+    /** Copies a local recorded temp MP4 into a MediaStore URI, fills SIZE/DURATION, and clears IS_PENDING. */
     fun publishFileToMediaStore(context: Context, file: File, uri: Uri): Boolean {
         return try {
             context.contentResolver.openOutputStream(uri, "w")?.use { out ->
@@ -591,11 +669,45 @@ object SpatialVideoStore {
                     out.flush()
                 }
             } ?: return false
-            markVideoReady(context, uri)
+            val durationMs = readDurationMsFromFile(file)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                    put(MediaStore.MediaColumns.SIZE, file.length())
+                    if (durationMs > 0L) {
+                        put(MediaStore.Video.VideoColumns.DURATION, durationMs)
+                    }
+                }
+                runCatching { context.contentResolver.update(uri, values, null, null) }
+            }
             true
         } catch (error: Exception) {
             Log.e(TAG, "publishFileToMediaStore failed: ${error.message}", error)
             false
+        }
+    }
+
+    private fun readDurationMsFromFile(file: File): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun readRotationDegreesFromFile(file: File): Int {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        } catch (_: Exception) {
+            0
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

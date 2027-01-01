@@ -77,6 +77,25 @@ class SpecialVideoRecordingTimeline {
     @Synchronized
     fun currentOriginUs(): Long? = originUs.takeIf { it != UNSET }
 
+    /**
+     * Safety escape hatch when one physical stream never delivers its first frame after startup:
+     * selects the earliest available accepted frame timestamp as origin so the primary recording
+     * is never dropped down to 0 bytes.
+     */
+    @Synchronized
+    fun forceOriginWithAvailableStreams(): Long? {
+        if (originUs != UNSET) return originUs
+        val candidates = buildList {
+            if (firstMainFramePtsUs != UNSET) add(firstMainFramePtsUs)
+            if (firstSecondaryFramePtsUs != UNSET) add(firstSecondaryFramePtsUs)
+            if (firstTelephotoFramePtsUs != UNSET) add(firstTelephotoFramePtsUs)
+        }
+        val chosen = candidates.maxOrNull() ?: return null
+        originUs = chosen
+        Log.w(TAG, "Forced shared origin from available streams: origin=$originUs (main=$firstMainFramePtsUs, wide=$firstSecondaryFramePtsUs, tele=$firstTelephotoFramePtsUs)")
+        return originUs
+    }
+
     @Synchronized
     fun resolveCameraTimestampOffsetNs(candidateOffsetNs: Long): Long {
         if (sharedCameraTimestampOffsetNs == UNSET) {

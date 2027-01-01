@@ -13,24 +13,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PictureInPictureAlt
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -38,8 +30,6 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -52,21 +42,17 @@ import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.PrimaryWhite
 
 /**
- * Full-screen live dual-camera preview container for Special Video mode.
+ * Clean full-screen live dual-camera preview container for Special Video mode.
  *
- * Hosts both the 1× main TextureView and 0.5× ultra-wide TextureView simultaneously
- * so switching lenses during preview OR recording happens with zero session rebuild
- * and smooth crossfade + zoom scale easing matching Camera Pro.
+ * Hosts both full-size 1× main and 0.5× ultra-wide TextureViews simultaneously (no PiP window,
+ * no extra status text, no extra controls) so switching lenses during preview or recording
+ * crossfades instantaneously with zero session rebuild.
  */
 @Composable
 fun SpecialVideoPreviewLayer(
     mainTextureView: TextureView,
     wideTextureView: TextureView,
     activeLensZoom: Float,
-    showUltraWidePip: Boolean,
-    isFinalizing: Boolean,
-    statusMessage: String?,
-    onToggleMainWide: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val showWideFullScreen = activeLensZoom < 0.9f
@@ -96,7 +82,19 @@ fun SpecialVideoPreviewLayer(
             .background(Color.Black)
             .testTag("special_video_preview_layer"),
     ) {
-        // Main 1x TextureView (scaled smoothly when viewing 3.5x virtual telephoto; sensor stream stays 1x)
+        // Ultra-wide 0.5× TextureView always stays full-size behind main so its SurfaceTexture
+        // remains reliably allocated on every device without showing any extra PiP window.
+        AndroidView(
+            factory = {
+                (wideTextureView.parent as? android.view.ViewGroup)?.removeView(wideTextureView)
+                wideTextureView
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer(alpha = wideFullAlpha),
+        )
+
+        // Main 1× TextureView (scaled smoothly when viewing 3.5× virtual telephoto; sensor stream stays 1×)
         AndroidView(
             factory = {
                 (mainTextureView.parent as? android.view.ViewGroup)?.removeView(mainTextureView)
@@ -110,76 +108,6 @@ fun SpecialVideoPreviewLayer(
                     scaleY = if (!showWideFullScreen) animatedScale else 1f,
                 ),
         )
-
-        // Ultra-wide 0.5x TextureView (full screen when active, PiP thumbnail when visible, 1dp hidden otherwise to keep SurfaceTexture alive)
-        AndroidView(
-            factory = {
-                (wideTextureView.parent as? android.view.ViewGroup)?.removeView(wideTextureView)
-                wideTextureView
-            },
-            modifier = when {
-                showWideFullScreen -> Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(alpha = wideFullAlpha)
-                showUltraWidePip -> Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 112.dp, end = 16.dp)
-                    .size(width = 86.dp, height = 114.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .border(1.25.dp, Color.White.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                    .clickable(onClick = onToggleMainWide)
-                    .testTag("special_video_pip_preview")
-                else -> Modifier
-                    .align(Alignment.TopEnd)
-                    .size(1.dp)
-                    .alpha(0f)
-            },
-        )
-
-        // Status chip
-        if (!statusMessage.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 112.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xCC121216))
-                    .border(0.75.dp, AccentOrange.copy(alpha = 0.5f), CircleShape)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    text = statusMessage,
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 11.sp,
-                    color = AccentOrange,
-                )
-            }
-        }
-
-        // Finalizing multi-track mux overlay
-        if (isFinalizing) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    CircularProgressIndicator(color = AccentOrange)
-                    Text(
-                        text = "Muxing Special Video tracks…",
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        color = PrimaryWhite,
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -284,64 +212,21 @@ fun HasselbladSpecialLensBar(
 
 /**
  * Live Camera Special Video lens bar preserving the original Hasselbled `ZoomSelectorRow`
- * appearance, with an optional matching circular glass PiP toggle beside it.
+ * appearance with no extra buttons, text, or PiP controls.
  */
 @Composable
 fun SpecialVideoLensSwitcher(
     activeLensZoom: Float,
     virtualTelephotoEnabled: Boolean,
-    showUltraWidePip: Boolean,
     onSelectLensZoom: (Float) -> Unit,
-    onToggleUltraWidePip: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    HasselbladSpecialLensBar(
+        activeLensZoom = activeLensZoom,
+        showWide = true,
+        showTelephoto = virtualTelephotoEnabled,
+        onSelectLensZoom = onSelectLensZoom,
+        testTag = "special_video_lens_switcher",
         modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        HasselbladSpecialLensBar(
-            activeLensZoom = activeLensZoom,
-            showWide = true,
-            showTelephoto = virtualTelephotoEnabled,
-            onSelectLensZoom = onSelectLensZoom,
-            testTag = "special_video_lens_switcher",
-        )
-        // Compact circular Hasselbled-matched PiP toggle button beside the lens bar
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    role = Role.Button,
-                    onClick = onToggleUltraWidePip,
-                )
-                .semantics {
-                    contentDescription = if (showUltraWidePip) "Hide 0.5x preview" else "Show 0.5x preview"
-                }
-                .testTag("special_video_pip_toggle"),
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(if (showUltraWidePip) Color(0xB8565A62) else Color.Black.copy(alpha = 0.28f))
-                    .border(
-                        width = 0.5.dp,
-                        color = if (showUltraWidePip) Color(0x40FFFFFF) else Color(0x20FFFFFF),
-                        shape = CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.PictureInPictureAlt,
-                    contentDescription = null,
-                    tint = if (showUltraWidePip) AccentOrange else PrimaryWhite.copy(alpha = 0.85f),
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-        }
-    }
+    )
 }

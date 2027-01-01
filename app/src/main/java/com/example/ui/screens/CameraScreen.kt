@@ -570,7 +570,9 @@ fun CameraScreen(
         specialVideoEngine.updateVirtualTelephoto(state.settings.specialVideoVirtualTelephoto)
     }
 
-    // Bind Special Video multi-lens Camera2 session exclusively when enabled
+    // Bind Special Video multi-lens Camera2 session exclusively when enabled.
+    // IMPORTANT: Never include state.isRecording or state.specialVideoFinalizing as keys here,
+    // otherwise starting recording immediately restarts startPreview() and kills the encoders!
     LaunchedEffect(
         hasCameraPermission,
         state.specialVideoEnabled,
@@ -578,8 +580,6 @@ fun CameraScreen(
         state.isFrontCamera,
         state.videoResolution,
         state.videoFrameRate,
-        state.isRecording,
-        state.specialVideoFinalizing,
         specialSurfaceReady,
         state.isGalleryOpen,
         state.isSettingsOpen
@@ -591,6 +591,9 @@ fun CameraScreen(
             !state.isGalleryOpen &&
             !state.isSettingsOpen
         if (wantSpecial) {
+            if (specialVideoEngine.isRecording || specialVideoEngine.isFinalizing) {
+                return@LaunchedEffect
+            }
             if (!specialSurfaceReady || !specialMainTextureView.isAvailable) {
                 return@LaunchedEffect
             }
@@ -618,9 +621,9 @@ fun CameraScreen(
                 fps = fps,
                 virtualTelephoto = state.settings.specialVideoVirtualTelephoto,
                 stateListener = { sessionState ->
-                    viewModel.setSpecialVideoStatus(sessionState.statusMessage)
+                    viewModel.setSpecialVideoStatus(null)
                     viewModel.setSpecialVideoActiveLensZoom(sessionState.activeLens.zoomRatio)
-                    viewModel.setSpecialVideoFinalizing(sessionState.isFinalizing, sessionState.statusMessage)
+                    viewModel.setSpecialVideoFinalizing(sessionState.isFinalizing, null)
                 },
                 errorListener = { err ->
                     viewModel.showToast(err)
@@ -822,7 +825,7 @@ fun CameraScreen(
             if (s.isRecording) {
                 if (s.specialVideoEnabled) {
                     viewModel.onRecordingStopped()
-                    viewModel.setSpecialVideoFinalizing(true, "Muxing Special Video…")
+                    viewModel.setSpecialVideoFinalizing(true, null)
                     specialVideoEngine.stopRecording(
                         onSaved = { uri, _ ->
                             viewModel.setSpecialVideoFinalizing(false, null)
@@ -2311,18 +2314,6 @@ private fun CameraMainViewport(
                             mainTextureView = specialMainTextureView,
                             wideTextureView = specialWideTextureView,
                             activeLensZoom = state.specialVideoActiveLensZoom,
-                            showUltraWidePip = state.specialVideoShowUltraWidePreview,
-                            isFinalizing = state.specialVideoFinalizing,
-                            statusMessage = state.specialVideoStatus,
-                            onToggleMainWide = {
-                                val nextLens = if (state.specialVideoActiveLensZoom < 0.9f) {
-                                    SpecialVideoSessionEngine.ActiveLens.MAIN
-                                } else {
-                                    SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
-                                }
-                                specialVideoEngine.setActiveLens(nextLens)
-                                viewModel.setSpecialVideoActiveLensZoom(nextLens.zoomRatio)
-                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     } else if ((state.isVideoActive || instantPhotoPreviewActive) && yuvPreviewView != null) {
@@ -2876,7 +2867,6 @@ private fun CameraMainViewport(
                                             SpecialVideoLensSwitcher(
                                                 activeLensZoom = state.specialVideoActiveLensZoom,
                                                 virtualTelephotoEnabled = state.settings.specialVideoVirtualTelephoto,
-                                                showUltraWidePip = state.specialVideoShowUltraWidePreview,
                                                 onSelectLensZoom = { zoom ->
                                                     val lens = when {
                                                         zoom < 0.9f -> SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
@@ -2886,7 +2876,6 @@ private fun CameraMainViewport(
                                                     specialVideoEngine.setActiveLens(lens)
                                                     viewModel.setSpecialVideoActiveLensZoom(lens.zoomRatio)
                                                 },
-                                                onToggleUltraWidePip = viewModel::toggleSpecialVideoShowUltraWidePreview,
                                                 modifier = Modifier.padding(bottom = 10.dp)
                                             )
                                         } else {

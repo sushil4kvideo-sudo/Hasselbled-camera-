@@ -162,6 +162,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private val isFinalizingFlag = AtomicBoolean(false)
     private val isStartedFlag = AtomicBoolean(false)
     private val sessionEpoch = AtomicLong(0L)
+    private val firstAcceptedFrameWallMs = AtomicLong(0L)
     private val lastWideBlitTimeMs = AtomicLong(0L)
     private var wideBlitBitmap: Bitmap? = null
     private var wideBlitPixels: IntArray? = null
@@ -217,6 +218,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
         h.post {
             if (epoch != sessionEpoch.get()) return@post
+            if (isRecordingFlag.get() || isFinalizingFlag.get()) {
+                Log.w(TAG, "Ignoring startPreview while recording or finalizing")
+                return@post
+            }
             try {
                 closeDevicesAndSessions()
                 val availableIds = runCatching { cameraManager.cameraIdList.toSet() }.getOrDefault(emptySet())
@@ -776,6 +781,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
             recordAudioEnabled = recordAudio && hasAudioPermission
             timeline.reset(includeTelephoto = virtualTeleEnabled)
+            firstAcceptedFrameWallMs.set(0L)
             currentOrientationHint = computeOrientationHint(pair.mainPhysicalId ?: pair.mainCameraId)
             usingThreeStreamLogicalFallback = false
 
@@ -789,9 +795,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
             teleTempFile = tFile
 
             try {
-                // Start synchronized AAC audio pipeline (shares timeline origin & cutoff with 1x Main video)
+                // Start synchronized AAC audio pipeline (shares timeline origin & cutoff with 1x Main video).
+                // Never let an audio init failure abort Special Video recording.
                 val audio = if (recordAudioEnabled) {
-                    SyncedAudioPipeline(timeline = timeline).also { it.start() }
+                    runCatching {
+                        SyncedAudioPipeline(timeline = timeline).also { it.start() }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Audio pipeline unavailable; continuing video-only: ${err.message}")
+                    }.getOrNull()
                 } else null
                 audioPipeline = audio
 
@@ -948,7 +959,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
             timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, ptsUs)
         }
 
-        val originUs = timeline.currentOriginUs() ?: return
+        val originUs = resolveOrUnlockOriginUs(isMainFrame = true) ?: return
         if (ptsUs < originUs) return
 
         val i420 = packImageToI420(image)
@@ -974,7 +985,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
         timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, ptsUs)
 
-        val originUs = timeline.currentOriginUs() ?: return
+        val originUs = resolveOrUnlockOriginUs(isMainFrame = false) ?: return
         if (ptsUs < originUs) return
 
         val i420 = packImageToI420(image)
@@ -983,7 +994,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
         )
 
         // When hardware dropped widePreviewSurface (3-stream logical fallback), still render a live
-        // ~15fps scaled preview frame onto wideTextureView so PiP and 0.5× toggle stay alive!
+        // ~15fps scaled preview frame onto wideTextureView so the 0.5× angle stays live.
         if (usingThreeStreamLogicalFallback) {
             val nowMs = SystemClock.elapsedRealtime()
             val prevMs = lastWideBlitTimeMs.get()
@@ -994,6 +1005,29 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * Returns the shared BOOTTIME origin once all active streams report their first frame,
+     * or forces origin from available streams after [ORIGIN_WAIT_TIMEOUT_MS] so a stalled
+     * secondary sensor can never cause 100% of frames to be dropped (0-byte output).
+     */
+    private fun resolveOrUnlockOriginUs(isMainFrame: Boolean): Long? {
+        timeline.currentOriginUs()?.let { return it }
+        val nowMs = SystemClock.elapsedRealtime()
+        firstAcceptedFrameWallMs.compareAndSet(0L, nowMs)
+        val firstMs = firstAcceptedFrameWallMs.get()
+        if (firstMs > 0L && nowMs - firstMs >= ORIGIN_WAIT_TIMEOUT_MS) {
+            val forced = timeline.forceOriginWithAvailableStreams()
+            if (forced != null && isMainFrame && !isMainOnlyFallback) {
+                val wideHasFrames = (wideEncoder?.encodedFrameCount ?: 0) > 0
+                if (!wideHasFrames) {
+                    isMainOnlyFallback = true
+                }
+            }
+            return forced
+        }
+        return null
     }
 
     /**
@@ -1253,11 +1287,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
             return
         }
         h.post {
-            if (!isRecordingFlag.getAndSet(false)) return@post
+            if (!isRecordingFlag.getAndSet(false)) {
+                mainHandler.post { onError("Special Video recording was not active.") }
+                return@post
+            }
             isFinalizingFlag.set(true)
             timeline.requestStop()
             audioPipeline?.stopAt(timeline.currentStopTimeUs())
-            emitState("Saving Special Video…")
+            emitState(null)
 
             val mFile = mainTempFile
             val wFile = wideTempFile
@@ -1302,6 +1339,13 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 val mainOk = mEnc?.stopAndRelease() == true
                 val wideOk = wEnc?.stopAndRelease() == true
                 val teleOk = tEnc?.stopAndRelease() == true
+                Log.i(
+                    TAG,
+                    "Special Video encode finished: 1x=${mEnc?.encodedFrameCount ?: 0} ($mainOk), " +
+                        "0.5x=${wEnc?.encodedFrameCount ?: 0} ($wideOk), " +
+                        "3.5x=${tEnc?.encodedFrameCount ?: 0} ($teleOk), " +
+                        "singleFallback=$singleFallback"
+                )
 
                 if (singleFallback || wEnc == null) {
                     val mainEnd = mEnc?.lastNormalizedPtsUs
@@ -1324,47 +1368,66 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     }
                 }
 
-                val savedUri = if (mainOk && mFile != null && SpatialVideoStore.isUsableVideoFile(mFile)) {
-                    val entry = SpatialVideoStore.createPrimaryVideoEntry(context, "VID_SP")
-                    if (entry != null) {
-                        val published = SpatialVideoStore.publishFileToMediaStore(context, mFile, entry)
-                        if (published) {
-                            val wideUsable = wideOk && wFile != null && SpatialVideoStore.isUsableVideoFile(wFile)
-                            val teleUsable = teleOk && tFile != null && SpatialVideoStore.isUsableVideoFile(tFile)
-                            if (wideUsable && wFile != null) {
-                                val muxed = SpatialVideoStore.muxSpecialVideoIntoPrimary(
-                                    context = context,
-                                    primaryVideoUri = entry,
-                                    ultraWideFile = wFile,
-                                    telephotoFile = tFile?.takeIf { teleUsable },
-                                    maxEndPtsUs = commonEndUs,
-                                )
-                                if (!muxed) {
-                                    SpatialVideoStore.saveFallbackCompanion(context, entry, wFile, isTelephoto = false)
+                // Mux local temp files FIRST into a single validated MP4, then publish ONCE to MediaStore.
+                // This avoids Android 10-15 double-write IS_PENDING/"rwt" corruption.
+                var muxedFile: File? = null
+                val savedUri = try {
+                    if (mainOk && mFile != null && SpatialVideoStore.isUsableVideoFile(mFile)) {
+                        val wideUsable = wideOk && wFile != null && SpatialVideoStore.isUsableVideoFile(wFile)
+                        val teleUsable = teleOk && tFile != null && SpatialVideoStore.isUsableVideoFile(tFile)
+
+                        var fileToPublish: File = mFile
+                        var muxSucceeded = false
+                        if (wideUsable && wFile != null) {
+                            val candidate = File(mFile.parentFile, "sp_mux_${System.currentTimeMillis()}.mp4")
+                            muxedFile = candidate
+                            muxSucceeded = SpatialVideoStore.muxSpecialVideoToFile(
+                                primaryFile = mFile,
+                                ultraWideFile = wFile,
+                                telephotoFile = tFile?.takeIf { teleUsable },
+                                outputFile = candidate,
+                                maxEndPtsUs = commonEndUs,
+                            )
+                            if (muxSucceeded && SpatialVideoStore.isUsableVideoFile(candidate)) {
+                                fileToPublish = candidate
+                            } else {
+                                Log.w(TAG, "Local multi-track mux failed; publishing 1x main with companion fallbacks")
+                            }
+                        }
+
+                        val entry = SpatialVideoStore.createPrimaryVideoEntry(context, "VID_SP")
+                        if (entry != null) {
+                            val published = SpatialVideoStore.publishFileToMediaStore(context, fileToPublish, entry)
+                            if (published) {
+                                if (!muxSucceeded) {
+                                    if (wideUsable && wFile != null) {
+                                        SpatialVideoStore.saveFallbackCompanion(context, entry, wFile, isTelephoto = false)
+                                    }
                                     if (teleUsable && tFile != null) {
                                         SpatialVideoStore.saveFallbackCompanion(context, entry, tFile, isTelephoto = true)
                                     }
                                 }
-                            } else if (teleUsable && tFile != null) {
-                                // Main + Telephoto fallback when ultra-wide was absent on single-sensor fallback
-                                SpatialVideoStore.saveFallbackCompanion(context, entry, tFile, isTelephoto = true)
+                                entry
+                            } else {
+                                runCatching { context.contentResolver.delete(entry, null, null) }
+                                null
                             }
-                            entry
                         } else null
                     } else null
-                } else null
-
-                runCatching { mFile?.delete() }
-                runCatching { wFile?.delete() }
-                runCatching { tFile?.delete() }
+                } finally {
+                    runCatching { mFile?.delete() }
+                    runCatching { wFile?.delete() }
+                    runCatching { tFile?.delete() }
+                    runCatching { muxedFile?.delete() }
+                }
 
                 isFinalizingFlag.set(false)
                 withContext(Dispatchers.Main) {
                     if (savedUri != null) {
-                        emitState("Special Video ready")
+                        emitState(null)
                         onSaved(savedUri, "Special Video saved")
                     } else {
-                        emitState("Save failed")
+                        emitState(null)
                         onError("Could not finalize Special Video recording.")
                     }
                 }
@@ -1820,6 +1883,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
         private var audioFormat: MediaFormat? = null
         private var muxerStarted = false
         private var useSemiPlanarNv12 = false
+        private var useFlexibleInputImage = false
 
         private val pendingVideoSamples = ArrayDeque<Pair<ByteArray, MediaCodec.BufferInfo>>()
         private var packScratch = ByteArray(dstW * dstH * 3 / 2)
@@ -1829,6 +1893,9 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
         @Volatile var lastNormalizedPtsUs: Long? = null
             private set
+        @Volatile var encodedFrameCount: Int = 0
+            private set
+        private var muxedVideoSampleCount: Int = 0
         private var lastVideoMuxPtsUs = -1L
 
         // Precomputed lookup tables for fast center-crop scaling (1× pass-through OR 3.5× telephoto)
@@ -1865,19 +1932,30 @@ class SpecialVideoSessionEngine(private val context: Context) {
             encThread = t
             encHandler = Handler(t.looper)
 
-            val chosenColorFormat = pickAvcColorFormat()
+            // Create the actual AVC encoder FIRST so color-format selection matches this exact codec.
+            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val chosenColorFormat = pickColorFormatForCodec(c)
+            useFlexibleInputImage = (chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             useSemiPlanarNv12 = (chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
 
+            // Do NOT force KEY_STRIDE / KEY_SLICE_HEIGHT — let the hardware encoder choose native
+            // alignment and respect Image.Plane strides (or codec.inputFormat strides on fallback).
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, dstW, dstH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_STRIDE, dstW)
-                setInteger(MediaFormat.KEY_SLICE_HEIGHT, dstH)
             }
-            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                Log.w(TAG, "Encoder configure failed with colorFormat=$chosenColorFormat (${streamId.logName}), retrying fallback: ${e.message}")
+                val fallbackFmt = pickFallbackColorFormat(c, chosenColorFormat)
+                useFlexibleInputImage = (fallbackFmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                useSemiPlanarNv12 = (fallbackFmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, fallbackFmt)
+                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             c.start()
 
             val m = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -1910,21 +1988,33 @@ class SpecialVideoSessionEngine(private val context: Context) {
             )
         }
 
-        private fun pickAvcColorFormat(): Int {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            for (info in list.codecInfos) {
-                if (!info.isEncoder) continue
-                if (MediaFormat.MIMETYPE_VIDEO_AVC !in info.supportedTypes) continue
-                val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull()
-                    ?: continue
-                if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar in caps.colorFormats) {
-                    return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                }
-                if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar in caps.colorFormats) {
-                    return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-                }
+        private fun pickColorFormatForCodec(c: MediaCodec): Int {
+            val formats = runCatching {
+                c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
+            }.getOrNull() ?: return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible in formats) {
+                return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            }
+            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar in formats) {
+                return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+            }
+            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar in formats) {
+                return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
             }
             return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        }
+
+        private fun pickFallbackColorFormat(c: MediaCodec, rejected: Int): Int {
+            val formats = runCatching {
+                c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
+            }.getOrNull() ?: IntArray(0)
+            val candidates = intArrayOf(
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+            )
+            return candidates.firstOrNull { it != rejected && it in formats }
+                ?: MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
         }
 
         fun markCutoffReached() {
@@ -1954,88 +2044,183 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     relPtsUs = lastVideoMuxPtsUs + (1_000_000L / fps.coerceAtLeast(1))
                 }
 
-                val inputIndex = runCatching { c.dequeueInputBuffer(5_000L) }.getOrDefault(-1)
+                var inputIndex = runCatching { c.dequeueInputBuffer(5_000L) }.getOrDefault(-1)
                 if (inputIndex < 0) {
                     drainOutputLocked(c, endOfStream = false)
-                    return
+                    inputIndex = runCatching { c.dequeueInputBuffer(15_000L) }.getOrDefault(-1)
+                    if (inputIndex < 0) return
                 }
 
                 val bytesToPut = prepareInputBuffer(c, inputIndex, frame)
-                if (bytesToPut <= 0) return
+                if (bytesToPut <= 0) {
+                    Log.w(TAG, "Skipping empty encoder input buffer (${streamId.logName})")
+                    return
+                }
 
                 lastVideoMuxPtsUs = relPtsUs
                 lastNormalizedPtsUs = relPtsUs
-                c.queueInputBuffer(inputIndex, 0, bytesToPut, relPtsUs, 0)
+                encodedFrameCount++
+                runCatching {
+                    c.queueInputBuffer(inputIndex, 0, bytesToPut, relPtsUs, 0)
+                }.onFailure { err ->
+                    Log.w(TAG, "queueInputBuffer failed (${streamId.logName}): ${err.message}")
+                }
                 drainOutputLocked(c, endOfStream = false)
             }
         }
 
         private fun prepareInputBuffer(c: MediaCodec, inputIndex: Int, frame: CopiedYuvFrame): Int {
-            val required = dstW * dstH * 3 / 2
-            if (packScratch.size < required) packScratch = ByteArray(required)
-
             val ySrcSize = frame.width * frame.height
             val cSrcSize = (frame.width / 2) * (frame.height / 2)
             val src = frame.i420
+            val directCopy = cropZoom == 1.0f && frame.width == dstW && frame.height == dstH
+            val activeXLut = if (directCopy) null else xLut
+            val activeYLut = if (directCopy) null else yLut
+            val activeCXLut = if (directCopy) null else cxLut
+            val activeCYLut = if (directCopy) null else cyLut
+
+            if (useFlexibleInputImage) {
+                val inputImage = runCatching { c.getInputImage(inputIndex) }.getOrNull()
+                if (inputImage != null && inputImage.planes.size >= 3) {
+                    val srcCW = frame.width / 2
+                    writePlaneFromI420(inputImage.planes[0], src, 0, frame.width, dstW, dstH, activeXLut, activeYLut)
+                    writePlaneFromI420(inputImage.planes[1], src, ySrcSize, srcCW, dstW / 2, dstH / 2, activeCXLut, activeCYLut)
+                    writePlaneFromI420(inputImage.planes[2], src, ySrcSize + cSrcSize, srcCW, dstW / 2, dstH / 2, activeCXLut, activeCYLut)
+                    return dstW * dstH * 3 / 2
+                }
+            }
+
+            // Fallback: ByteBuffer input respecting the encoder's actual KEY_STRIDE / KEY_SLICE_HEIGHT.
+            val inBuf = runCatching { c.getInputBuffer(inputIndex) }.getOrNull() ?: return 0
+            inBuf.clear()
+            val inFmt = runCatching { c.inputFormat }.getOrNull()
+            val stride = (inFmt?.takeIf { it.containsKey(MediaFormat.KEY_STRIDE) }?.getInteger(MediaFormat.KEY_STRIDE) ?: dstW)
+                .coerceAtLeast(dstW)
+            val sliceHeight = (inFmt?.takeIf { it.containsKey(MediaFormat.KEY_SLICE_HEIGHT) }?.getInteger(MediaFormat.KEY_SLICE_HEIGHT) ?: dstH)
+                .coerceAtLeast(dstH)
+            val fmtColor = inFmt?.takeIf { it.containsKey(MediaFormat.KEY_COLOR_FORMAT) }?.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+            val semiPlanar = when (fmtColor) {
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar -> true
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar -> false
+                else -> useSemiPlanarNv12
+            }
+
+            val yPlaneBytes = stride * sliceHeight
+            val chromaHeight = dstH / 2
+            val required = yPlaneBytes + (stride * (sliceHeight / 2)).coerceAtLeast(dstW * chromaHeight)
+            if (packScratch.size < required) packScratch = ByteArray(required)
             val dst = packScratch
 
-            val directCopy = cropZoom == 1.0f && frame.width == dstW && frame.height == dstH
-            if (directCopy) {
-                System.arraycopy(src, 0, dst, 0, ySrcSize)
-                if (useSemiPlanarNv12) {
-                    // Interleave U and V into NV12
-                    val uOff = ySrcSize
-                    val vOff = ySrcSize + cSrcSize
-                    var out = ySrcSize
-                    for (i in 0 until cSrcSize) {
-                        dst[out++] = src[uOff + i]
-                        dst[out++] = src[vOff + i]
-                    }
+            // Y plane
+            for (dy in 0 until dstH) {
+                val sRow = (activeYLut?.get(dy) ?: dy) * frame.width
+                val dRow = dy * stride
+                if (activeXLut == null) {
+                    System.arraycopy(src, sRow, dst, dRow, dstW)
                 } else {
-                    System.arraycopy(src, ySrcSize, dst, ySrcSize, cSrcSize * 2)
+                    for (dx in 0 until dstW) {
+                        dst[dRow + dx] = src[sRow + activeXLut[dx]]
+                    }
+                }
+            }
+
+            val srcCW = frame.width / 2
+            val uOff = ySrcSize
+            val vOff = ySrcSize + cSrcSize
+            if (semiPlanar) {
+                // NV12 interleaved UV with row stride = stride
+                for (cy in 0 until chromaHeight) {
+                    val cRow = (activeCYLut?.get(cy) ?: cy) * srcCW
+                    var dIdx = yPlaneBytes + cy * stride
+                    for (cx in 0 until dstW / 2) {
+                        val sx = activeCXLut?.get(cx) ?: cx
+                        val idx = cRow + sx
+                        dst[dIdx++] = src[uOff + idx]
+                        dst[dIdx++] = src[vOff + idx]
+                    }
                 }
             } else {
-                // Fast LUT-based center crop & scale (for 3.5× virtual telephoto OR resolution mismatch)
-                var out = 0
-                for (dy in 0 until dstH) {
-                    val sRow = yLut[dy] * frame.width
-                    for (dx in 0 until dstW) {
-                        dst[out++] = src[sRow + xLut[dx]]
-                    }
-                }
-                val srcCW = frame.width / 2
-                val uOff = ySrcSize
-                val vOff = ySrcSize + cSrcSize
-                if (useSemiPlanarNv12) {
-                    for (cy in 0 until dstH / 2) {
-                        val cRow = cyLut[cy] * srcCW
+                // I420 planar U then V with row stride = stride / 2
+                val cStride = (stride / 2).coerceAtLeast(dstW / 2)
+                val vPlaneStart = yPlaneBytes + cStride * (sliceHeight / 2)
+                for (cy in 0 until chromaHeight) {
+                    val cRow = (activeCYLut?.get(cy) ?: cy) * srcCW
+                    val uRow = yPlaneBytes + cy * cStride
+                    val vRow = vPlaneStart + cy * cStride
+                    if (activeCXLut == null) {
+                        System.arraycopy(src, uOff + cRow, dst, uRow, dstW / 2)
+                        System.arraycopy(src, vOff + cRow, dst, vRow, dstW / 2)
+                    } else {
                         for (cx in 0 until dstW / 2) {
-                            val idx = cRow + cxLut[cx]
-                            dst[out++] = src[uOff + idx]
-                            dst[out++] = src[vOff + idx]
-                        }
-                    }
-                } else {
-                    for (cy in 0 until dstH / 2) {
-                        val cRow = cyLut[cy] * srcCW
-                        for (cx in 0 until dstW / 2) {
-                            dst[out++] = src[uOff + cRow + cxLut[cx]]
-                        }
-                    }
-                    for (cy in 0 until dstH / 2) {
-                        val cRow = cyLut[cy] * srcCW
-                        for (cx in 0 until dstW / 2) {
-                            dst[out++] = src[vOff + cRow + cxLut[cx]]
+                            val sx = activeCXLut[cx]
+                            dst[uRow + cx] = src[uOff + cRow + sx]
+                            dst[vRow + cx] = src[vOff + cRow + sx]
                         }
                     }
                 }
             }
 
-            val inBuf = runCatching { c.getInputBuffer(inputIndex) }.getOrNull() ?: return 0
-            inBuf.clear()
             val count = minOf(required, inBuf.remaining())
             inBuf.put(dst, 0, count)
             return count
+        }
+
+        private fun writePlaneFromI420(
+            plane: Image.Plane,
+            src: ByteArray,
+            srcOffset: Int,
+            srcRowWidth: Int,
+            width: Int,
+            height: Int,
+            xLut: IntArray?,
+            yLut: IntArray?,
+        ) {
+            val dst = plane.buffer
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val limit = dst.limit()
+            if (pixelStride == 1 && xLut == null && yLut == null && rowStride == width && srcRowWidth == width) {
+                val bytes = width * height
+                if (limit >= bytes && srcOffset + bytes <= src.size) {
+                    dst.position(0)
+                    dst.put(src, srcOffset, bytes)
+                    return
+                }
+            }
+            if (pixelStride == 1) {
+                for (dy in 0 until height) {
+                    val dstRow = dy * rowStride
+                    if (dstRow >= limit) break
+                    val sy = yLut?.get(dy) ?: dy
+                    val srcRow = srcOffset + sy * srcRowWidth
+                    if (xLut == null) {
+                        val count = minOf(width, limit - dstRow, src.size - srcRow)
+                        if (count > 0) {
+                            dst.position(dstRow)
+                            dst.put(src, srcRow, count)
+                        }
+                    } else {
+                        val maxCol = minOf(width, limit - dstRow)
+                        dst.position(dstRow)
+                        for (dx in 0 until maxCol) {
+                            dst.put(src[srcRow + xLut[dx]])
+                        }
+                    }
+                }
+                return
+            }
+            for (dy in 0 until height) {
+                val dstRow = dy * rowStride
+                if (dstRow >= limit) break
+                val sy = yLut?.get(dy) ?: dy
+                val srcRow = srcOffset + sy * srcRowWidth
+                for (dx in 0 until width) {
+                    val dstPos = dstRow + dx * pixelStride
+                    if (dstPos >= limit) break
+                    val sx = xLut?.get(dx) ?: dx
+                    dst.put(dstPos, src[srcRow + sx])
+                }
+            }
         }
 
         private fun maybeStartMuxerLocked() {
@@ -2055,7 +2240,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
             while (pendingVideoSamples.isNotEmpty()) {
                 val (bytes, origInfo) = pendingVideoSamples.removeFirst()
                 vInfo.set(0, bytes.size, origInfo.presentationTimeUs, origInfo.flags)
-                runCatching { m.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), vInfo) }
+                val ok = runCatching { m.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), vInfo) }.isSuccess
+                if (ok) muxedVideoSampleCount++
             }
         }
 
@@ -2080,7 +2266,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             if (muxerStarted && videoTrackIndex >= 0) {
                                 outBuf.position(info.offset)
                                 outBuf.limit(info.offset + info.size)
-                                runCatching { muxer?.writeSampleData(videoTrackIndex, outBuf, info) }
+                                val ok = runCatching { muxer?.writeSampleData(videoTrackIndex, outBuf, info) }.isSuccess
+                                if (ok) muxedVideoSampleCount++
                             } else {
                                 val copy = ByteArray(info.size)
                                 outBuf.position(info.offset)
@@ -2141,13 +2328,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             while (pendingVideoSamples.isNotEmpty()) {
                                 val (bytes, origInfo) = pendingVideoSamples.removeFirst()
                                 vInfo.set(0, bytes.size, origInfo.presentationTimeUs, origInfo.flags)
-                                runCatching { m.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), vInfo) }
+                                val ok = runCatching { m.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), vInfo) }.isSuccess
+                                if (ok) muxedVideoSampleCount++
                             }
                         }
                         if (muxerStarted) {
                             m?.stop()
                         }
-                        lastNormalizedPtsUs != null
+                        encodedFrameCount > 0 && muxedVideoSampleCount > 0 && lastNormalizedPtsUs != null
                     } catch (e: Exception) {
                         Log.w(TAG, "SyncedTrackEncoder stop error (${streamId.logName}): ${e.message}")
                         false
@@ -2178,6 +2366,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "SpecialVideoEngine"
+        private const val ORIGIN_WAIT_TIMEOUT_MS = 600L
 
         /**
          * Fast bulk row copy from any Android Camera2 `YUV_420_888` Image into tightly packed I420.
