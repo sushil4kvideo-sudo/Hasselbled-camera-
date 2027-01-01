@@ -111,4 +111,29 @@ class TopOffZoomMathTest {
         assertEquals((Math.PI / 2.0).toFloat(), out[1], 0.001f)
         assertEquals(0f, out[2], 0.001f)
     }
+
+    @Test
+    fun computeJoystickStepMatchesDisplayDirectionAndCurve() {
+        // Dead-zone suppresses micro jitter
+        val dead = TopOffZoomMath.computeJoystickStep(0.02f, -0.02f, dtSeconds = 0.016f, speedMultiplier = 1f)
+        assertEquals(0f, dead.first, 0.0001f)
+        assertEquals(0f, dead.second, 0.0001f)
+
+        // Thumb UP (negative Compose Y) must decrease panY so crop.top moves toward 0 (TOP of frame)
+        val up = TopOffZoomMath.computeJoystickStep(0f, -0.8f, dtSeconds = 0.016f, speedMultiplier = 1f)
+        assertEquals(0f, up.first, 0.0001f)
+        assertTrue(up.second < 0f)
+        val cropCenter = TopOffZoomMath.resolveCropRect(zoomRatio = 2f, panX = 0f, panY = 0f)
+        val cropAfterUp = TopOffZoomMath.resolveCropRect(zoomRatio = 2f, panX = 0f, panY = up.second)
+        assertTrue(cropAfterUp.top < cropCenter.top)
+
+        // Thumb DOWN (positive Compose Y) must increase panY toward bottom of frame
+        val down = TopOffZoomMath.computeJoystickStep(0f, 0.8f, dtSeconds = 0.016f, speedMultiplier = 1f)
+        assertEquals(-up.second, down.second, 0.0001f)
+
+        // Progressive curve: half deflection is much slower than half of full deflection for fine control
+        val half = TopOffZoomMath.computeJoystickStep(0.5f, 0f, dtSeconds = 0.016f, speedMultiplier = 1f)
+        val full = TopOffZoomMath.computeJoystickStep(1f, 0f, dtSeconds = 0.016f, speedMultiplier = 1f)
+        assertTrue(half.first > 0f && half.first < full.first * 0.5f)
+    }
 }

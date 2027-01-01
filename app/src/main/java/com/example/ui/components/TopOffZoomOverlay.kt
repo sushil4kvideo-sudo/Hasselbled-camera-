@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,7 +61,7 @@ import java.util.Locale
  * - Right side beside shutter: Camera Pro's `ZoomPanJoystick` (`76.dp` glass trackpad)
  *   with live latency readout & active preset name underneath
  * - Long-press joystick (or tap preset label) opens Camera Pro's "Select pan preset" dialog
- *   with checkmark selection, descriptions, and direct link to the custom preset editor.
+ *   with checkmark selection and descriptions. Custom presets are managed in Settings → Video.
  */
 @Composable
 fun TopOffZoomOverlay(
@@ -72,22 +71,17 @@ fun TopOffZoomOverlay(
     showLatency: Boolean,
     latencyMs: Float,
     presets: List<TopOffPanPreset>,
-    customPresets: List<TopOffPanPreset>,
     activePresetId: String?,
     onPanBy: (deltaX: Float, deltaY: Float) -> Unit,
+    onJoystickDragStateChanged: (Boolean) -> Unit = {},
     onCenterReset: () -> Unit,
     onStartPreset: (TopOffPanPreset) -> Unit,
     onStopPreset: () -> Unit,
     onDisableTopOff: () -> Unit,
-    onJoystickSpeedChange: (Float) -> Unit,
-    onShowLatencyChange: (Boolean) -> Unit,
-    onSavePreset: (TopOffPanPreset) -> Unit,
-    onDeletePreset: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var selectedPresetId by rememberSaveable { mutableStateOf(TopOffPanPreset.BUILTIN_LEFT_RIGHT_ID) }
     var showPresetPicker by remember { mutableStateOf(false) }
-    var showPresetEditor by remember { mutableStateOf(false) }
 
     val selectedPreset = remember(presets, selectedPresetId) {
         presets.firstOrNull { it.id == selectedPresetId } ?: presets.firstOrNull()
@@ -144,17 +138,13 @@ fun TopOffZoomOverlay(
                             }
                         }
                     }
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showPresetPicker = false
-                        showPresetEditor = true
-                    },
-                    modifier = Modifier.testTag("top_off_open_editor_from_picker"),
-                ) {
-                    Text("Custom presets", color = AccentOrange)
+                    Text(
+                        text = "Manage custom presets in Settings → Video.",
+                        fontSize = 11.sp,
+                        color = SubtleWhite,
+                        fontFamily = InterFontFamily,
+                        modifier = Modifier.padding(top = 10.dp, start = 12.dp, end = 12.dp),
+                    )
                 }
             },
             confirmButton = {
@@ -162,20 +152,6 @@ fun TopOffZoomOverlay(
                     Text("Done", color = PrimaryWhite)
                 }
             },
-        )
-    }
-
-    if (showPresetEditor) {
-        TopOffPanPresetEditorDialog(
-            joystickSpeed = joystickSpeed,
-            showLatency = showLatency,
-            latencyMs = latencyMs,
-            savedPresets = customPresets,
-            onJoystickSpeedChange = onJoystickSpeedChange,
-            onShowLatencyChange = onShowLatencyChange,
-            onSavePreset = onSavePreset,
-            onDeletePreset = onDeletePreset,
-            onDismiss = { showPresetEditor = false },
         )
     }
 
@@ -245,25 +221,6 @@ fun TopOffZoomOverlay(
                     }
                 }
                 IconButton(
-                    onClick = { showPresetEditor = true },
-                    modifier = Modifier.testTag("top_off_editor_button"),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xCC1A1A20)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Tune,
-                            contentDescription = "Edit pan presets",
-                            tint = AccentOrange,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-                IconButton(
                     onClick = onDisableTopOff,
                     modifier = Modifier.testTag("top_off_close_button"),
                 ) {
@@ -323,6 +280,7 @@ fun TopOffZoomOverlay(
             ZoomPanJoystick(
                 onPanBy = onPanBy,
                 speedMultiplier = joystickSpeed,
+                onDragStateChanged = onJoystickDragStateChanged,
                 onLongPress = { showPresetPicker = true },
                 onDoubleTap = onCenterReset,
             )

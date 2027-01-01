@@ -1031,7 +1031,6 @@ fun VideoQualityPanelContent(
     onTopOffZoomFactorChange: ((Float) -> Unit)? = null,
     onTopOffJoystickSpeedChange: ((Float) -> Unit)? = null,
     onToggleTopOffLatency: (() -> Unit)? = null,
-    onOpenTopOffPresetEditor: (() -> Unit)? = null,
     onSwipeUpDismiss: () -> Unit = {}
 ) {
     Column(
@@ -1451,34 +1450,6 @@ fun VideoQualityPanelContent(
                                         uncheckedThumbColor = PrimaryWhite.copy(alpha = 0.8f),
                                         uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
                                     )
-                                )
-                            }
-                        }
-                        if (onOpenTopOffPresetEditor != null) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color.White.copy(alpha = 0.08f))
-                                    .clickable(onClick = onOpenTopOffPresetEditor)
-                                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                                    .testTag("video_panel_edit_top_off_presets"),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Custom pan presets & path editor",
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = FontWeight.Medium,
-                                    fontSize = 12.sp,
-                                    color = PrimaryWhite
-                                )
-                                Text(
-                                    text = "Edit ›",
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 12.sp,
-                                    color = AccentOrange
                                 )
                             }
                         }

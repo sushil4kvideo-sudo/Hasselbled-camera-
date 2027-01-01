@@ -92,13 +92,21 @@ fun TopOffPanPresetEditorDialog(
     activeArrayWidth: Int = 4000,
     activeArrayHeight: Int = 3000,
     sensorOrientationDegrees: Int = 90,
+    initialEditingPresetId: String? = null,
 ) {
+    val initialPreset = remember(initialEditingPresetId, savedPresets) {
+        initialEditingPresetId?.let { id -> savedPresets.firstOrNull { it.id == id } }
+    }
     var speedUi by remember(joystickSpeed) { mutableFloatStateOf(joystickSpeed.coerceIn(0.25f, 4f)) }
-    var presetName by remember { mutableStateOf("") }
-    var points by remember { mutableStateOf<List<TopOffPanWaypoint>>(emptyList()) }
-    var selectedPointIndex by remember { mutableIntStateOf(-1) }
-    var segmentDurationMs by remember { mutableFloatStateOf(1_500f) }
-    var editingPresetId by remember { mutableStateOf<String?>(null) }
+    var presetName by remember(initialPreset?.id) { mutableStateOf(initialPreset?.name.orEmpty()) }
+    var points by remember(initialPreset?.id) { mutableStateOf(initialPreset?.points.orEmpty()) }
+    var selectedPointIndex by remember(initialPreset?.id) {
+        mutableIntStateOf(if (initialPreset?.points?.isNotEmpty() == true) 0 else -1)
+    }
+    var segmentDurationMs by remember(initialPreset?.id) {
+        mutableFloatStateOf(initialPreset?.segmentDurationMs?.toFloat() ?: 1_500f)
+    }
+    var editingPresetId by remember(initialPreset?.id) { mutableStateOf(initialPreset?.id) }
 
     val sensorWidth = activeArrayWidth.takeIf { it > 0 } ?: 4_000
     val sensorHeight = activeArrayHeight.takeIf { it > 0 } ?: 3_000

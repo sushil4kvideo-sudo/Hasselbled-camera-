@@ -394,6 +394,7 @@ data class CameraUiState(
     val topOffPanLatencyMs: Float = 0.0f,
     val topOffActivePresetId: String? = null,
     val topOffPositionLockActive: Boolean = false,
+    val topOffImplicitFromPositionLock: Boolean = false,
     // In-app Gallery overlay state
     val isGalleryOpen: Boolean = false,
     val primaryModeOrder: List<PrimaryMode> = listOf(

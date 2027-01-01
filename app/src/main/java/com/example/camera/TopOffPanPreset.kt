@@ -367,4 +367,32 @@ object TopOffZoomMath {
         val ny = (currentPanY + sy * rate * safeDt).coerceIn(-1f, 1f)
         return nx to ny
     }
+
+    /**
+     * Converts raw Compose joystick deflection [-1..1] (where Y < 0 is thumb UP) into a smooth
+     * frame-rate-independent pan delta in Top-Off crop coordinates (where panY = -1 is TOP of frame).
+     * Applies radial dead-zone remapping and a progressive curve for fine center control and
+     * fluid high-speed panning toward the rim.
+     */
+    fun computeJoystickStep(
+        rawStickX: Float,
+        rawStickY: Float,
+        dtSeconds: Float,
+        speedMultiplier: Float,
+        deadZone: Float = 0.04f,
+    ): Pair<Float, Float> {
+        val sx = rawStickX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        val sy = rawStickY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        val mag = kotlin.math.hypot(sx.toDouble(), sy.toDouble()).toFloat()
+        if (mag <= deadZone || mag <= 1e-5f) return 0f to 0f
+        val safeDt = dtSeconds.takeIf { it.isFinite() }?.coerceIn(0f, 0.05f) ?: 0f
+        val safeSpeed = speedMultiplier.takeIf { it.isFinite() }?.coerceIn(0.25f, 4f) ?: 1f
+        val remapped = ((mag.coerceAtMost(1f) - deadZone) / (1f - deadZone)).coerceIn(0f, 1f)
+        // Blend linear precision with quadratic acceleration for silky control at every deflection.
+        val curved = 0.30f * remapped + 0.70f * remapped * remapped
+        val maxPanPerSec = 0.72f * safeSpeed
+        val scale = (curved * maxPanPerSec * safeDt) / mag
+        // Do NOT invert Y: in TopOffZoomMath.resolveCropRect & GL YUV quads, panY = -1 is TOP (outputUv.y = 0).
+        return (sx * scale) to (sy * scale)
+    }
 }

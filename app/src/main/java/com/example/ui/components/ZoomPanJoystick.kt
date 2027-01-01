@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -10,12 +14,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,21 +36,24 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
-import kotlin.math.abs
+import com.example.camera.TopOffZoomMath
+import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Exact Camera Pro four-direction crop trackpad (`ZoomPanJoystick`).
- * Its thumb returns to centre on release while the selected camera framing stays put.
- * Holding off-centre continuously pans; long-press opens the pan preset picker.
+ * Exact Camera Pro four-direction crop trackpad (`ZoomPanJoystick`) with:
+ * - vsync-aligned `withFrameNanos` delta-time integration for silky-smooth 60/120Hz panning
+ * - progressive radial response curve (fine micro-control near center, smooth glide at rim)
+ * - natural display Y direction (pushing thumb UP moves the crop window UP)
+ * - spring return-to-center thumb animation on release.
  */
 @Composable
 fun ZoomPanJoystick(
     modifier: Modifier = Modifier,
     onPanBy: (Float, Float) -> Unit,
     speedMultiplier: Float = 1f,
+    onDragStateChanged: ((Boolean) -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
     onDoubleTap: (() -> Unit)? = null,
 ) {
@@ -52,23 +62,59 @@ fun ZoomPanJoystick(
     val cornerRadiusPx = with(density) { 17.dp.toPx() }
     val dotSpacingPx = with(density) { 8.5.dp.toPx() }
     val dotRadiusPx = with(density) { 0.75.dp.toPx() }
-    var knobOffset by remember { mutableStateOf(Offset.Zero) }
+    val knobAnimatable = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val scope = rememberCoroutineScope()
     var isDragging by remember { mutableStateOf(false) }
     val currentOnPanBy by rememberUpdatedState(onPanBy)
     val currentSpeedMultiplier by rememberUpdatedState(speedMultiplier.coerceIn(0.25f, 4f))
+    val currentOnDragStateChanged by rememberUpdatedState(onDragStateChanged)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
     val currentOnDoubleTap by rememberUpdatedState(onDoubleTap)
 
-    // Keep panning while the thumb is held off-centre, rather than only while the finger moves.
-    LaunchedEffect(isDragging) {
-        while (isDragging) {
-            val x = (knobOffset.x / maxTravelPx).coerceIn(-1f, 1f)
-            val y = (knobOffset.y / maxTravelPx).coerceIn(-1f, 1f)
-            if (abs(x) > 0.04f || abs(y) > 0.04f) {
-                // Compose pointer Y grows downward; invert it so thumb-up moves the preview up.
-                currentOnPanBy(x * 0.006f * currentSpeedMultiplier, -y * 0.006f * currentSpeedMultiplier)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging) {
+                currentOnDragStateChanged?.invoke(false)
             }
-            delay(16L)
+        }
+    }
+
+    // Frame-locked vsync loop so panning stays silky smooth with zero timer drift or stutter.
+    LaunchedEffect(isDragging, maxTravelPx) {
+        if (!isDragging) return@LaunchedEffect
+        var lastFrameNs = 0L
+        while (isDragging) {
+            val frameNs = withFrameNanos { it }
+            if (lastFrameNs != 0L) {
+                val dtSeconds = ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                val offset = knobAnimatable.value
+                val rawX = if (maxTravelPx > 0f) (offset.x / maxTravelPx).coerceIn(-1f, 1f) else 0f
+                val rawY = if (maxTravelPx > 0f) (offset.y / maxTravelPx).coerceIn(-1f, 1f) else 0f
+                val (dx, dy) = TopOffZoomMath.computeJoystickStep(
+                    rawStickX = rawX,
+                    rawStickY = rawY,
+                    dtSeconds = dtSeconds,
+                    speedMultiplier = currentSpeedMultiplier,
+                )
+                if (dx != 0f || dy != 0f) {
+                    currentOnPanBy(dx, dy)
+                }
+            }
+            lastFrameNs = frameNs
+        }
+    }
+
+    fun springBackToCenter() {
+        isDragging = false
+        currentOnDragStateChanged?.invoke(false)
+        scope.launch {
+            knobAnimatable.animateTo(
+                targetValue = Offset.Zero,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+            )
         }
     }
 
@@ -146,28 +192,27 @@ fun ZoomPanJoystick(
                     return Offset(offset.x * scale, offset.y * scale)
                 }
 
+                var dragOffset = Offset.Zero
                 detectDragGestures(
                     onDragStart = { start ->
-                        knobOffset = clampOffset(start - Offset(size.width / 2f, size.height / 2f))
+                        dragOffset = clampOffset(start - Offset(size.width / 2f, size.height / 2f))
                         isDragging = true
+                        currentOnDragStateChanged?.invoke(true)
+                        scope.launch { knobAnimatable.snapTo(dragOffset) }
                     },
-                    onDragEnd = {
-                        isDragging = false
-                        knobOffset = Offset.Zero
-                    },
-                    onDragCancel = {
-                        isDragging = false
-                        knobOffset = Offset.Zero
-                    },
+                    onDragEnd = { springBackToCenter() },
+                    onDragCancel = { springBackToCenter() },
                 ) { change, dragAmount ->
                     change.consume()
-                    knobOffset = clampOffset(knobOffset + dragAmount)
+                    dragOffset = clampOffset(dragOffset + dragAmount)
+                    scope.launch { knobAnimatable.snapTo(dragOffset) }
                 }
             }
             .testTag("top_off_joystick"),
         contentAlignment = Alignment.Center,
     ) {
         // Layered translucent rings matching Camera Pro's glass/metal thumbstick.
+        val knobOffset = knobAnimatable.value
         Box(
             modifier = Modifier
                 .size(35.dp)

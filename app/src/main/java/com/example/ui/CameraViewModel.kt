@@ -1225,6 +1225,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     topOffZoomEnabled = false,
                     topOffActivePresetId = null,
                     topOffPositionLockActive = false,
+                    topOffImplicitFromPositionLock = false,
                     topOffPanX = 0f,
                     topOffPanY = 0f,
                     topOffRollDegrees = 0f,
@@ -1312,6 +1313,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 topOffRollDegrees = if (enabled) it.topOffRollDegrees else 0f,
                 topOffActivePresetId = if (enabled) it.topOffActivePresetId else null,
                 topOffPositionLockActive = if (enabled) it.topOffPositionLockActive else false,
+                topOffImplicitFromPositionLock = false,
             )
         }
     }
@@ -1324,27 +1326,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (!enabled) {
             _uiState.update {
+                val restoreTopOff = it.topOffImplicitFromPositionLock
                 it.copy(
                     topOffPositionLockActive = false,
+                    topOffImplicitFromPositionLock = false,
                     topOffActivePresetId = if (it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID) null else it.topOffActivePresetId,
                     topOffPanX = 0f,
                     topOffPanY = 0f,
                     topOffRollDegrees = 0f,
-                    // If Top-Off was only turned on implicitly by the shortcut button, restore cleanly.
-                    topOffZoomEnabled = if (it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID && it.topOffZoomEnabled) {
-                        false
-                    } else {
-                        it.topOffZoomEnabled
-                    },
-                    topOffZoomLockedRatio = if (it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID && it.topOffZoomEnabled) {
-                        Float.NaN
-                    } else {
-                        it.topOffZoomLockedRatio
-                    },
+                    // If Top-Off was only turned on implicitly by the shortcut button, restore cleanly without UI flash.
+                    topOffZoomEnabled = if (restoreTopOff) false else it.topOffZoomEnabled,
+                    topOffZoomLockedRatio = if (restoreTopOff) Float.NaN else it.topOffZoomLockedRatio,
                 )
             }
             return true
         }
+        val wasExplicitlyEnabled = current.topOffZoomEnabled && !current.topOffImplicitFromPositionLock
         val targetCropZoom = (cropZoom ?: current.topOffZoomFactor)
             .takeIf { it.isFinite() && it >= 1.35f }
             ?.coerceIn(1.35f, 10f)
@@ -1354,6 +1351,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 topOffZoomEnabled = true,
                 topOffPositionLockActive = true,
+                topOffImplicitFromPositionLock = !wasExplicitlyEnabled,
                 topOffZoomFactor = targetCropZoom,
                 topOffZoomLockedRatio = lockedRatio,
                 topOffPanX = 0f,

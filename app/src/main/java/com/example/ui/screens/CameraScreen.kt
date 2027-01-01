@@ -195,7 +195,6 @@ import com.example.data.VideoResolution
 import com.example.ui.components.PositionLockShortcutButton
 import com.example.ui.components.SpecialVideoLensSwitcher
 import com.example.ui.components.SpecialVideoPreviewLayer
-import com.example.ui.components.TopOffPanPresetEditorDialog
 import com.example.ui.components.TopOffZoomOverlay
 import com.example.ui.gallery.GalleryScreen
 import com.example.ui.gallery.GalleryViewModel
@@ -525,6 +524,9 @@ fun CameraScreen(
         }
     }
 
+    // Track active joystick drag so Compose state echoes never fight the live vsync pan loop.
+    var isTopOffJoystickDragging by remember { mutableStateOf(false) }
+
     // Live Top-Off Zoom GPU uniforms (lock-free update for both preview and recorded MP4)
     LaunchedEffect(
         state.topOffZoomEnabled,
@@ -533,15 +535,16 @@ fun CameraScreen(
         state.topOffPanY,
         state.topOffRollDegrees,
         state.isVideoActive,
-        state.specialVideoEnabled
+        state.specialVideoEnabled,
+        isTopOffJoystickDragging
     ) {
         val active = state.topOffZoomEnabled && state.isVideoActive && !state.specialVideoEnabled
         if (!active) {
             topOffController.stop()
         }
-        // When Position Lock is active, the 200Hz sensor thread writes panX/panY directly to the
-        // GPU pipeline; skip re-pushing throttled Compose values so frames never jitter backward.
-        if (!active || !state.topOffPositionLockActive) {
+        // When Position Lock or manual joystick drag is active, high-frequency loops write panX/panY
+        // directly to the GPU pipeline; skip re-pushing throttled Compose values to avoid jitter.
+        if (!active || (!state.topOffPositionLockActive && !isTopOffJoystickDragging)) {
             cameraEngine.updateTopOffZoom(
                 enabled = active,
                 zoomRatio = state.topOffZoomFactor,
@@ -951,7 +954,10 @@ fun CameraScreen(
                     eisDiagnostics = eisDiagnostics,
                     onWarmUpAiZoom = cameraEngine::warmUpAiZoomEnhance,
                     videoEdit = state.videoEdit,
-                    onVideoEditParamChange = viewModel::setVideoEditParam
+                    onVideoEditParamChange = viewModel::setVideoEditParam,
+                    topOffPanLatencyMs = state.topOffPanLatencyMs,
+                    onSaveTopOffPanPreset = viewModel::saveTopOffPanPreset,
+                    onDeleteTopOffPanPreset = viewModel::deleteTopOffPanPreset
                 )
             } else {
                 CameraMainViewport(
@@ -999,7 +1005,8 @@ fun CameraScreen(
                         }
                     },
                     quickInlinePickerResetToken = quickInlinePickerResetToken,
-                    onQuickInlinePickerExpandedChanged = { isQuickInlinePickerOpen = it }
+                    onQuickInlinePickerExpandedChanged = { isQuickInlinePickerOpen = it },
+                    onTopOffJoystickDragStateChanged = { isTopOffJoystickDragging = it }
                 )
             }
         }
@@ -1042,7 +1049,8 @@ private fun CameraMainViewport(
     onShutterClick: () -> Unit,
     onGalleryClick: () -> Unit,
     quickInlinePickerResetToken: Int = 0,
-    onQuickInlinePickerExpandedChanged: (Boolean) -> Unit = {}
+    onQuickInlinePickerExpandedChanged: (Boolean) -> Unit = {},
+    onTopOffJoystickDragStateChanged: (Boolean) -> Unit = {}
 ) {
     val isVideo = state.isVideoActive
     val isPano = state.activeMoreSubMode == MoreSubMode.PANO
@@ -1059,8 +1067,9 @@ private fun CameraMainViewport(
     val mainZoomLens = rearZoomOptions.firstOrNull { !it.isUltraWide && !it.isTelephoto }
 
     // Camera Pro Top-Off Zoom live state for frame-accurate withFrameNanos preset playback
-    var showTopOffPresetEditorDialog by remember { mutableStateOf(false) }
     var runningTopOffPreset by remember { mutableStateOf<TopOffPanPreset?>(null) }
+    val liveJoystickPanRef = remember { FloatArray(2) }
+    val liveJoystickUiPushRef = remember { LongArray(1) }
     val latestTopOffZoomFactor by rememberUpdatedState(state.topOffZoomFactor)
     val latestTopOffJoystickSpeed by rememberUpdatedState(state.settings.topOffJoystickSpeed)
 
@@ -2874,7 +2883,12 @@ private fun CameraMainViewport(
                                                 modifier = Modifier.padding(bottom = 10.dp)
                                             )
                                         } else {
-                                            if (state.topOffZoomEnabled && isVideo && state.activePanel == ActivePanel.NONE) {
+                                            if (
+                                                state.topOffZoomEnabled &&
+                                                !state.topOffImplicitFromPositionLock &&
+                                                isVideo &&
+                                                state.activePanel == ActivePanel.NONE
+                                            ) {
                                                 val customPresets = remember(state.settings.topOffCustomPresetsJson) {
                                                     TopOffPanPresetCodec.decode(state.settings.topOffCustomPresetsJson)
                                                 }
@@ -2888,8 +2902,22 @@ private fun CameraMainViewport(
                                                     showLatency = state.settings.topOffShowLatency,
                                                     latencyMs = state.topOffPanLatencyMs,
                                                     presets = allPresets,
-                                                    customPresets = customPresets,
                                                     activePresetId = state.topOffActivePresetId,
+                                                    onJoystickDragStateChanged = { dragging ->
+                                                        onTopOffJoystickDragStateChanged(dragging)
+                                                        if (dragging) {
+                                                            val cur = viewModel.uiState.value
+                                                            liveJoystickPanRef[0] = cur.topOffPanX
+                                                            liveJoystickPanRef[1] = cur.topOffPanY
+                                                            liveJoystickUiPushRef[0] = 0L
+                                                        } else {
+                                                            viewModel.setTopOffPan(
+                                                                liveJoystickPanRef[0],
+                                                                liveJoystickPanRef[1],
+                                                                null,
+                                                            )
+                                                        }
+                                                    },
                                                     onPanBy = { dx, dy ->
                                                         if (runningTopOffPreset != null || state.topOffPositionLockActive) {
                                                             runningTopOffPreset = null
@@ -2899,10 +2927,11 @@ private fun CameraMainViewport(
                                                                 viewModel.setTopOffPositionLockActive(false)
                                                             }
                                                         }
-                                                        val cur = viewModel.uiState.value
-                                                        val nextX = (cur.topOffPanX + dx).coerceIn(-1f, 1f)
-                                                        val nextY = (cur.topOffPanY + dy).coerceIn(-1f, 1f)
-                                                        val z = cur.topOffZoomFactor.coerceIn(1f, 10f)
+                                                        val nextX = (liveJoystickPanRef[0] + dx).coerceIn(-1f, 1f)
+                                                        val nextY = (liveJoystickPanRef[1] + dy).coerceIn(-1f, 1f)
+                                                        liveJoystickPanRef[0] = nextX
+                                                        liveJoystickPanRef[1] = nextY
+                                                        val z = latestTopOffZoomFactor.coerceIn(1f, 10f)
                                                         val requestedAtNs = System.nanoTime()
                                                         cameraEngine.updateTopOffZoom(
                                                             enabled = true,
@@ -2911,12 +2940,18 @@ private fun CameraMainViewport(
                                                             panY = nextY,
                                                             rollDegrees = 0f,
                                                         )
-                                                        val latency = ((System.nanoTime() - requestedAtNs) / 1_000_000f).coerceAtLeast(0.1f)
-                                                        viewModel.setTopOffPan(nextX, nextY, latency)
+                                                        val nowNs = System.nanoTime()
+                                                        if (nowNs - liveJoystickUiPushRef[0] >= 33_000_000L) {
+                                                            liveJoystickUiPushRef[0] = nowNs
+                                                            val latency = ((nowNs - requestedAtNs) / 1_000_000f).coerceAtLeast(0.1f)
+                                                            viewModel.setTopOffPan(nextX, nextY, latency)
+                                                        }
                                                     },
                                                     onCenterReset = {
                                                         runningTopOffPreset = null
                                                         topOffController.stop()
+                                                        liveJoystickPanRef[0] = 0f
+                                                        liveJoystickPanRef[1] = 0f
                                                         viewModel.setTopOffActivePresetId(null)
                                                         if (state.topOffPositionLockActive) {
                                                             viewModel.setTopOffPositionLockActive(false)
@@ -2951,12 +2986,9 @@ private fun CameraMainViewport(
                                                     onDisableTopOff = {
                                                         runningTopOffPreset = null
                                                         topOffController.stop()
+                                                        onTopOffJoystickDragStateChanged(false)
                                                         viewModel.setTopOffZoomEnabled(false)
                                                     },
-                                                    onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
-                                                    onShowLatencyChange = viewModel::setTopOffShowLatency,
-                                                    onSavePreset = viewModel::saveTopOffPanPreset,
-                                                    onDeletePreset = viewModel::deleteTopOffPanPreset,
                                                     modifier = Modifier.padding(bottom = 8.dp)
                                                 )
                                             }
@@ -3651,31 +3683,10 @@ private fun CameraMainViewport(
                 onTopOffZoomFactorChange = viewModel::setTopOffZoomFactor,
                 onTopOffJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
                 onToggleTopOffLatency = viewModel::toggleTopOffShowLatency,
-                onOpenTopOffPresetEditor = {
-                    viewModel.closePanel()
-                    showTopOffPresetEditorDialog = true
-                },
                 onSwipeUpDismiss = viewModel::closePanel
             )
         }
     )
-
-    if (showTopOffPresetEditorDialog) {
-        val customPresets = remember(state.settings.topOffCustomPresetsJson) {
-            TopOffPanPresetCodec.decode(state.settings.topOffCustomPresetsJson)
-        }
-        TopOffPanPresetEditorDialog(
-            joystickSpeed = state.settings.topOffJoystickSpeed,
-            showLatency = state.settings.topOffShowLatency,
-            latencyMs = state.topOffPanLatencyMs,
-            savedPresets = customPresets,
-            onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
-            onShowLatencyChange = viewModel::setTopOffShowLatency,
-            onSavePreset = viewModel::saveTopOffPanPreset,
-            onDeletePreset = viewModel::deleteTopOffPanPreset,
-            onDismiss = { showTopOffPresetEditorDialog = false },
-        )
-    }
     }
 }
 

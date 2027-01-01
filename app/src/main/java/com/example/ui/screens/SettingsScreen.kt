@@ -70,6 +70,8 @@ import com.example.R
 import com.example.camera.AiZoomDiagnostics
 import com.example.camera.AiZoomModelStatus
 import com.example.camera.EisDiagnosticsSnapshot
+import com.example.camera.TopOffPanPreset
+import com.example.camera.TopOffPanPresetCodec
 import com.example.camera.VideoEditParam
 import com.example.camera.VideoEditParams
 import com.example.data.CameraSettings
@@ -80,6 +82,8 @@ import com.example.data.SettingsTab
 import com.example.data.VolumeAction
 import com.example.ui.components.BackArrowIcon
 import com.example.ui.components.CameraLensDiagnosticsDialog
+import com.example.ui.components.TopOffPanPresetEditorDialog
+import java.util.Locale
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.DarkButtonBg
 import com.example.ui.theme.InterFontFamily
@@ -102,7 +106,8 @@ private enum class ActiveSettingsDialog {
     PHOTO_ORIENTATION,
     LENS_DIAGNOSTICS,
     AI_ZOOM_DIAGNOSTICS,
-    EIS_DIAGNOSTICS
+    EIS_DIAGNOSTICS,
+    TOP_OFF_PRESET_EDITOR
 }
 
 /**
@@ -127,10 +132,14 @@ fun SettingsScreen(
     onWarmUpAiZoom: () -> Unit = {},
     videoEdit: VideoEditParams = VideoEditParams.NEUTRAL,
     onVideoEditParamChange: (VideoEditParam, Float) -> Unit = { _, _ -> },
+    topOffPanLatencyMs: Float = 0f,
+    onSaveTopOffPanPreset: (TopOffPanPreset) -> Unit = {},
+    onDeleteTopOffPanPreset: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
     var activeDialog by remember { mutableStateOf(ActiveSettingsDialog.NONE) }
+    var pendingEditPresetId by remember { mutableStateOf<String?>(null) }
     val backCd = stringResource(R.string.cd_back)
 
     Box(
@@ -396,6 +405,105 @@ fun SettingsScreen(
                             testTag = "setting_eis_diagnostics"
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(22.dp))
+                    SettingsSectionHeader("Top-Off Zoom & Pan Presets")
+                    val customTopOffPresets = remember(settings.topOffCustomPresetsJson) {
+                        TopOffPanPresetCodec.decode(settings.topOffCustomPresetsJson)
+                    }
+                    SettingsGroupCard {
+                        SettingsTopOffSpeedRow(
+                            speed = settings.topOffJoystickSpeed,
+                            onCommitSpeed = { value ->
+                                val safe = value.coerceIn(0.25f, 4f)
+                                onUpdateSettings { it.copy(topOffJoystickSpeed = safe) }
+                            },
+                        )
+                        SettingsDivider()
+                        SettingsRowToggle(
+                            title = "Show control latency",
+                            subtitle = "Display live input-to-camera processing time on the joystick",
+                            checked = settings.topOffShowLatency,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(topOffShowLatency = v) } },
+                            testTag = "setting_top_off_show_latency",
+                        )
+                        SettingsDivider()
+                        SettingsRowValue(
+                            title = "Custom pan presets",
+                            value = when (customTopOffPresets.size) {
+                                0 -> "Create"
+                                1 -> "1 saved"
+                                else -> "${customTopOffPresets.size} saved"
+                            },
+                            onClick = {
+                                pendingEditPresetId = null
+                                activeDialog = ActiveSettingsDialog.TOP_OFF_PRESET_EDITOR
+                            },
+                            testTag = "setting_top_off_custom_presets",
+                        )
+                        if (customTopOffPresets.isNotEmpty()) {
+                            SettingsDivider()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                customTopOffPresets.forEach { preset ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                            Text(
+                                                text = preset.name,
+                                                fontFamily = InterFontFamily,
+                                                fontWeight = FontWeight.Medium,
+                                                fontSize = 14.sp,
+                                                color = PrimaryWhite,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${preset.points.size} points · ${preset.segmentDurationMs} ms / segment",
+                                                fontFamily = InterFontFamily,
+                                                fontSize = 12.sp,
+                                                color = MutedGrey,
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF242428))
+                                                    .clickable {
+                                                        pendingEditPresetId = preset.id
+                                                        activeDialog = ActiveSettingsDialog.TOP_OFF_PRESET_EDITOR
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text("Edit", fontFamily = InterFontFamily, fontSize = 12.sp, color = AccentOrange)
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF242428))
+                                                    .clickable { onDeleteTopOffPanPreset(preset.id) }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text("Delete", fontFamily = InterFontFamily, fontSize = 12.sp, color = Color(0xFFFF7A7A))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(22.dp))
@@ -609,6 +717,31 @@ fun SettingsScreen(
             EisDiagnosticsDialog(
                 report = eisDiagnostics.toDetailedReport(),
                 onDismiss = { activeDialog = ActiveSettingsDialog.NONE }
+            )
+        }
+        ActiveSettingsDialog.TOP_OFF_PRESET_EDITOR -> {
+            val savedPresets = remember(settings.topOffCustomPresetsJson) {
+                TopOffPanPresetCodec.decode(settings.topOffCustomPresetsJson)
+            }
+            TopOffPanPresetEditorDialog(
+                joystickSpeed = settings.topOffJoystickSpeed,
+                showLatency = settings.topOffShowLatency,
+                latencyMs = topOffPanLatencyMs,
+                savedPresets = savedPresets,
+                onJoystickSpeedChange = { speed ->
+                    val safe = speed.coerceIn(0.25f, 4f)
+                    onUpdateSettings { it.copy(topOffJoystickSpeed = safe) }
+                },
+                onShowLatencyChange = { show ->
+                    onUpdateSettings { it.copy(topOffShowLatency = show) }
+                },
+                onSavePreset = onSaveTopOffPanPreset,
+                onDeletePreset = onDeleteTopOffPanPreset,
+                initialEditingPresetId = pendingEditPresetId,
+                onDismiss = {
+                    pendingEditPresetId = null
+                    activeDialog = ActiveSettingsDialog.NONE
+                },
             )
         }
         ActiveSettingsDialog.NONE -> Unit
@@ -1036,6 +1169,108 @@ private fun SettingsVideoLevelRow(
             Text("0", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
             Text("50", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
             Text("100", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+        }
+    }
+}
+
+@Composable
+private fun SettingsTopOffSpeedRow(
+    speed: Float,
+    onCommitSpeed: (Float) -> Unit,
+) {
+    var draftSpeed by remember { mutableFloatStateOf(speed.coerceIn(0.25f, 4f)) }
+    LaunchedEffect(speed) {
+        draftSpeed = speed.coerceIn(0.25f, 4f)
+    }
+    val isDefault = kotlin.math.abs(draftSpeed - 1f) < 0.03f
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+            .testTag("setting_top_off_joystick_speed")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = "Joystick speed",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 16.sp,
+                    color = PrimaryWhite
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "Controls pan speed during Top-Off Zoom (0.25× – 4.00×)",
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.sp,
+                    color = MutedGrey
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!isDefault) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .background(Color(0xFF242428))
+                            .clickable {
+                                draftSpeed = 1f
+                                onCommitSpeed(1f)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("setting_top_off_speed_reset"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Reset",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            color = MutedGrey
+                        )
+                    }
+                }
+                Text(
+                    text = String.format(Locale.US, "%.2f×", draftSpeed),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    color = if (!isDefault) AccentOrange else PrimaryWhite,
+                    modifier = Modifier.testTag("setting_top_off_speed_value")
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Slider(
+            value = draftSpeed,
+            onValueChange = { draftSpeed = it.coerceIn(0.25f, 4f) },
+            onValueChangeFinished = { onCommitSpeed(draftSpeed) },
+            valueRange = 0.25f..4f,
+            colors = SliderDefaults.colors(
+                thumbColor = PrimaryWhite,
+                activeTrackColor = AccentOrange,
+                inactiveTrackColor = ToggleOffTrack
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("setting_top_off_speed_slider")
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("0.25×", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+            Text("1.00×", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
+            Text("4.00×", fontFamily = InterFontFamily, fontSize = 11.sp, color = MutedGrey)
         }
     }
 }
