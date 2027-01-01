@@ -74,4 +74,41 @@ class TopOffZoomMathTest {
         assertTrue(presets.any { it.id == TopOffPanPreset.BUILTIN_INCEPTION_ROLL_ID })
         assertEquals(9, presets.size)
     }
+
+    @Test
+    fun gyroPanFilterMathMapsAngleUsingFovAndCropZoom() {
+        // At 1x zoom there is zero pan travel.
+        assertEquals(0f, GyroPanFilterMath.normalizedPanForAngle(0.2f, 60f, 1f), 0.0001f)
+        // At default 2.5x crop zoom, positive angle yields positive clamped pan; zero angle yields zero.
+        assertEquals(0f, GyroPanFilterMath.normalizedPanForAngle(0f, 60f, POSITION_LOCK_CROP_ZOOM), 0.0001f)
+        val panPos = GyroPanFilterMath.normalizedPanForAngle(0.15f, 60f, POSITION_LOCK_CROP_ZOOM)
+        val panNeg = GyroPanFilterMath.normalizedPanForAngle(-0.15f, 60f, POSITION_LOCK_CROP_ZOOM)
+        assertTrue(panPos > 0f && panPos <= 1f)
+        assertEquals(-panPos, panNeg, 0.0001f)
+    }
+
+    @Test
+    fun gyroPanFilterMathExtractsAxisAngleFromRotationMatrix() {
+        val out = FloatArray(3)
+        val identity = floatArrayOf(
+            1f, 0f, 0f,
+            0f, 1f, 0f,
+            0f, 0f, 1f,
+        )
+        assertTrue(GyroPanFilterMath.rotationVectorFromMatrix(identity, out))
+        assertEquals(0f, out[0], 0.0001f)
+        assertEquals(0f, out[1], 0.0001f)
+        assertEquals(0f, out[2], 0.0001f)
+
+        // 90° rotation around Y axis
+        val rotY90 = floatArrayOf(
+            0f, 0f, 1f,
+            0f, 1f, 0f,
+            -1f, 0f, 0f,
+        )
+        assertTrue(GyroPanFilterMath.rotationVectorFromMatrix(rotY90, out))
+        assertEquals(0f, out[0], 0.001f)
+        assertEquals((Math.PI / 2.0).toFloat(), out[1], 0.001f)
+        assertEquals(0f, out[2], 0.001f)
+    }
 }

@@ -1,11 +1,16 @@
 package com.example.ui.components
 
 import android.view.TextureView
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,13 +27,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,8 +56,7 @@ import com.example.ui.theme.PrimaryWhite
  *
  * Hosts both the 1× main TextureView and 0.5× ultra-wide TextureView simultaneously
  * so switching lenses during preview OR recording happens with zero session rebuild
- * and smooth Camera Pro-style zoom transition easing. Includes a PiP show/hide toggle
- * matching Camera Pro's `spatialVideoShowUltraWidePreview`.
+ * and smooth crossfade + zoom scale easing matching Camera Pro.
  */
 @Composable
 fun SpecialVideoPreviewLayer(
@@ -68,6 +79,16 @@ fun SpecialVideoPreviewLayer(
         ),
         label = "special_video_zoom_scale",
     )
+    val wideFullAlpha by animateFloatAsState(
+        targetValue = if (showWideFullScreen) 1f else 0f,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "special_video_wide_alpha",
+    )
+    val mainFullAlpha by animateFloatAsState(
+        targetValue = if (showWideFullScreen) 0f else 1f,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "special_video_main_alpha",
+    )
 
     Box(
         modifier = modifier
@@ -83,8 +104,8 @@ fun SpecialVideoPreviewLayer(
             },
             modifier = Modifier
                 .fillMaxSize()
-                .alpha(if (showWideFullScreen) 0f else 1f)
                 .graphicsLayer(
+                    alpha = mainFullAlpha,
                     scaleX = if (!showWideFullScreen) animatedScale else 1f,
                     scaleY = if (!showWideFullScreen) animatedScale else 1f,
                 ),
@@ -97,7 +118,9 @@ fun SpecialVideoPreviewLayer(
                 wideTextureView
             },
             modifier = when {
-                showWideFullScreen -> Modifier.fillMaxSize()
+                showWideFullScreen -> Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(alpha = wideFullAlpha)
                 showUltraWidePip -> Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 112.dp, end = 16.dp)
@@ -161,8 +184,107 @@ fun SpecialVideoPreviewLayer(
 }
 
 /**
- * Compact frosted lens-angle switcher strip for Special Video mode (0.5× / 1× / optional 3.5×)
- * plus Camera Pro-style 0.5× PiP visibility toggle.
+ * Unified Hasselbled-style circular lens selector bar matching `ZoomSelectorRow` verbatim:
+ * - Active pill: `33.dp` translucent grey glass circle (`#B8565A62`), `0.5.dp` `#28FFFFFF` border,
+ *   orange `11.5.sp` SemiBold readout with `×` suffix (e.g. `1×`, `0.5×`, `3.5×`).
+ * - Inactive pills: `28.dp` transparent target, crisp white `11.5.sp` Medium label with drop shadow.
+ * - Spring size animation identical to the normal Camera lens bar.
+ *
+ * Used in BOTH live Camera Special Video mode AND Gallery Special Video playback.
+ */
+@Composable
+fun HasselbladSpecialLensBar(
+    activeLensZoom: Float,
+    showWide: Boolean,
+    showTelephoto: Boolean,
+    onSelectLensZoom: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    wideLabel: String = "0.5",
+    mainLabel: String = "1",
+    teleLabel: String = "3.5",
+    testTag: String = "special_video_lens_switcher",
+) {
+    data class SpecialLensStop(
+        val zoomRatio: Float,
+        val idleLabel: String,
+        val activeLabel: String,
+        val isSelected: Boolean,
+    )
+
+    val stops = remember(activeLensZoom, showWide, showTelephoto, wideLabel, mainLabel, teleLabel) {
+        buildList {
+            if (showWide) {
+                add(SpecialLensStop(0.5f, wideLabel, "${wideLabel}×", activeLensZoom < 0.9f))
+            }
+            add(SpecialLensStop(1.0f, mainLabel, "${mainLabel}×", activeLensZoom in 0.9f..2.5f))
+            if (showTelephoto) {
+                add(SpecialLensStop(3.5f, teleLabel, "${teleLabel}×", activeLensZoom >= 2.5f))
+            }
+        }
+    }
+
+    Row(
+        modifier = modifier.testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy((-12).dp),
+    ) {
+        stops.forEach { stop ->
+            val sizeDp by animateDpAsState(
+                targetValue = if (stop.isSelected) 33.dp else 28.dp,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                label = "hasselblad_special_pill_size",
+            )
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        role = Role.Button,
+                        onClickLabel = "Switch to ${stop.activeLabel} lens",
+                    ) { onSelectLensZoom(stop.zoomRatio) }
+                    .testTag("${testTag}_${stop.idleLabel}"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(sizeDp)
+                        .clip(CircleShape)
+                        .background(if (stop.isSelected) Color(0xB8565A62) else Color.Transparent)
+                        .border(
+                            width = if (stop.isSelected) 0.5.dp else 0.dp,
+                            color = if (stop.isSelected) Color(0x28FFFFFF) else Color.Transparent,
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (stop.isSelected) stop.activeLabel else stop.idleLabel,
+                        fontFamily = InterFontFamily,
+                        fontWeight = if (stop.isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        color = if (stop.isSelected) AccentOrange else PrimaryWhite,
+                        style = TextStyle(
+                            shadow = if (!stop.isSelected) {
+                                Shadow(
+                                    color = Color(0x99000000),
+                                    offset = Offset(0f, 1f),
+                                    blurRadius = 3f,
+                                )
+                            } else null,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Live Camera Special Video lens bar preserving the original Hasselbled `ZoomSelectorRow`
+ * appearance, with an optional matching circular glass PiP toggle beside it.
  */
 @Composable
 fun SpecialVideoLensSwitcher(
@@ -174,55 +296,52 @@ fun SpecialVideoLensSwitcher(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(Color(0xCC141418))
-            .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-            .padding(horizontal = 6.dp, vertical = 4.dp)
-            .testTag("special_video_lens_switcher"),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        SpecialAngleChip("0.5×", activeLensZoom < 0.9f) { onSelectLensZoom(0.5f) }
-        SpecialAngleChip("1×", activeLensZoom in 0.9f..2.5f) { onSelectLensZoom(1.0f) }
-        if (virtualTelephotoEnabled) {
-            SpecialAngleChip("3.5×", activeLensZoom >= 3.0f) { onSelectLensZoom(3.5f) }
-        }
+        HasselbladSpecialLensBar(
+            activeLensZoom = activeLensZoom,
+            showWide = true,
+            showTelephoto = virtualTelephotoEnabled,
+            onSelectLensZoom = onSelectLensZoom,
+            testTag = "special_video_lens_switcher",
+        )
+        // Compact circular Hasselbled-matched PiP toggle button beside the lens bar
         Box(
             modifier = Modifier
-                .clip(CircleShape)
-                .background(if (showUltraWidePip) Color.White.copy(alpha = 0.16f) else Color.Transparent)
-                .clickable(onClick = onToggleUltraWidePip)
-                .padding(horizontal = 9.dp, vertical = 7.dp)
+                .size(48.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    role = Role.Button,
+                    onClick = onToggleUltraWidePip,
+                )
+                .semantics {
+                    contentDescription = if (showUltraWidePip) "Hide 0.5x preview" else "Show 0.5x preview"
+                }
                 .testTag("special_video_pip_toggle"),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Filled.PictureInPictureAlt,
-                contentDescription = if (showUltraWidePip) "Hide 0.5x preview" else "Show 0.5x preview",
-                tint = if (showUltraWidePip) AccentOrange else PrimaryWhite.copy(alpha = 0.7f),
-                modifier = Modifier.size(16.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(if (showUltraWidePip) Color(0xB8565A62) else Color.Black.copy(alpha = 0.28f))
+                    .border(
+                        width = 0.5.dp,
+                        color = if (showUltraWidePip) Color(0x40FFFFFF) else Color(0x20FFFFFF),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PictureInPictureAlt,
+                    contentDescription = null,
+                    tint = if (showUltraWidePip) AccentOrange else PrimaryWhite.copy(alpha = 0.85f),
+                    modifier = Modifier.size(14.dp),
+                )
+            }
         }
-    }
-}
-
-@Composable
-private fun SpecialAngleChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(if (selected) AccentOrange else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            fontFamily = InterFontFamily,
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
-            color = if (selected) Color.Black else PrimaryWhite,
-        )
     }
 }

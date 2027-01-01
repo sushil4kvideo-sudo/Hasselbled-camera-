@@ -3,10 +3,14 @@ package com.example.ui.gallery
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.LayoutInflater
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -91,7 +95,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.camera.SpatialVideoStore
+import com.example.ui.components.HasselbladSpecialLensBar
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.PrimaryWhite
@@ -160,12 +166,17 @@ fun GalleryDetailScreen(
 
     fun shareSingleLens(item: GalleryMediaItem, lensZoom: Float) {
         runCatching {
-            val file: File? = when {
+            val companionUri: Uri? = when {
+                lensZoom < 0.9f -> item.companionWideUri
+                lensZoom >= 3.0f -> item.companionTeleUri
+                else -> null
+            }
+            val file: File? = if (companionUri == null) when {
                 lensZoom < 0.9f -> SpatialVideoStore.ultraWideFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }
                 lensZoom >= 3.0f -> SpatialVideoStore.telephotoFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }
                 else -> null
-            }
-            val uri: Uri = if (file != null) {
+            } else null
+            val uri: Uri = companionUri ?: if (file != null) {
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             } else item.uri
             val label = when {
@@ -190,11 +201,17 @@ fun GalleryDetailScreen(
             val uris = arrayListOf<Uri>()
             val mainCache = SpatialVideoStore.mainPlaybackFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }
             uris += if (mainCache != null) FileProvider.getUriForFile(context, authority, mainCache) else item.uri
-            SpatialVideoStore.ultraWideFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }?.let {
-                uris += FileProvider.getUriForFile(context, authority, it)
+            when {
+                item.companionWideUri != null -> uris += item.companionWideUri
+                else -> SpatialVideoStore.ultraWideFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }?.let {
+                    uris += FileProvider.getUriForFile(context, authority, it)
+                }
             }
-            SpatialVideoStore.telephotoFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }?.let {
-                uris += FileProvider.getUriForFile(context, authority, it)
+            when {
+                item.companionTeleUri != null -> uris += item.companionTeleUri
+                else -> SpatialVideoStore.telephotoFile(context, item.uri).takeIf { it.isFile && it.length() > 0L }?.let {
+                    uris += FileProvider.getUriForFile(context, authority, it)
+                }
             }
             val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                 type = "video/mp4"
@@ -528,6 +545,22 @@ private fun ZoomablePhotoPage(
 
 @OptIn(UnstableApi::class)
 @Composable
+private fun rememberGalleryPlayerView(context: Context): PlayerView {
+    return remember(context) {
+        (LayoutInflater.from(context).inflate(R.layout.view_gallery_video_player, null) as PlayerView).apply {
+            useController = false
+            controllerAutoShow = false
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+            isClickable = false
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
 private fun GalleryVideoPlayerPage(
     item: GalleryMediaItem,
     isActive: Boolean,
@@ -542,8 +575,8 @@ private fun GalleryVideoPlayerPage(
 
     var isExtractingTracks by remember(item.stableKey, isActive) { mutableStateOf(false) }
     var mainUri by remember(item.stableKey) { mutableStateOf(item.uri) }
-    var wideUri by remember(item.stableKey) { mutableStateOf<Uri?>(null) }
-    var teleUri by remember(item.stableKey) { mutableStateOf<Uri?>(null) }
+    var wideUri by remember(item.stableKey) { mutableStateOf(item.companionWideUri) }
+    var teleUri by remember(item.stableKey) { mutableStateOf(item.companionTeleUri) }
     var playbackError by remember(item.stableKey) { mutableStateOf<String?>(null) }
 
     var isPlaying by remember(item.stableKey) { mutableStateOf(false) }
@@ -554,8 +587,13 @@ private fun GalleryVideoPlayerPage(
     var isScrubbing by remember(item.stableKey) { mutableStateOf(false) }
     var scrubValueMs by remember(item.stableKey) { mutableFloatStateOf(0f) }
 
-    var hasWideTrack by remember(item.stableKey) { mutableStateOf(false) }
-    var hasTeleTrack by remember(item.stableKey) { mutableStateOf(false) }
+    var hasWideTrack by remember(item.stableKey) { mutableStateOf(item.companionWideUri != null) }
+    var hasTeleTrack by remember(item.stableKey) { mutableStateOf(item.companionTeleUri != null) }
+    var isWideReady by remember(item.stableKey) { mutableStateOf(false) }
+    var isTeleReady by remember(item.stableKey) { mutableStateOf(false) }
+    var wideAspect by remember(item.stableKey) { mutableFloatStateOf(0f) }
+    var teleAspect by remember(item.stableKey) { mutableFloatStateOf(0f) }
+    var mainAspect by remember(item.stableKey) { mutableFloatStateOf(0f) }
     var hasRetriedOriginalMain by remember(item.stableKey) { mutableStateOf(false) }
 
     val mainPlayer = remember(item.stableKey, isActive) {
@@ -567,9 +605,17 @@ private fun GalleryVideoPlayerPage(
                     isPlaying = playing
                 }
 
+                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                        if (ratio.isFinite() && ratio > 0f) mainAspect = ratio
+                    }
+                }
+
                 override fun onPlaybackStateChanged(state: Int) {
                     if (state == Player.STATE_READY && duration > 0L) {
                         durationMs = duration
+                        playbackError = null
                     }
                     if (state == Player.STATE_ENDED) {
                         isPlaying = false
@@ -599,6 +645,18 @@ private fun GalleryVideoPlayerPage(
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_OFF
             volume = 0f
+            addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                        if (ratio.isFinite() && ratio > 0f) wideAspect = ratio
+                    }
+                }
+
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_READY) isWideReady = true
+                }
+            })
         }
     }
     val telePlayer = remember(item.stableKey, isActive, hasTeleTrack) {
@@ -606,43 +664,85 @@ private fun GalleryVideoPlayerPage(
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_OFF
             volume = 0f
+            addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                        if (ratio.isFinite() && ratio > 0f) teleAspect = ratio
+                    }
+                }
+
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_READY) isTeleReady = true
+                }
+            })
         }
     }
 
-    val activeLensPlayer: ExoPlayer? = when {
-        activeLensZoom < 0.9f && widePlayer != null -> widePlayer
-        activeLensZoom >= 3.0f && telePlayer != null -> telePlayer
-        else -> mainPlayer
-    }
+    val mainPlayerView = rememberGalleryPlayerView(context)
+    val widePlayerView = rememberGalleryPlayerView(context)
+    val telePlayerView = rememberGalleryPlayerView(context)
     // Primary alias keeps transport controls clean and synchronized
     val exoPlayer = mainPlayer
 
-    // Restore isolated 1x / 0.5x / 3.5x tracks for Special Videos and pre-warm players
+    // Play normal videos immediately; for Special Videos (embedded tracks or companion pairs),
+    // restore isolated tracks in IO so multi-lens switching stays completely stutter-free.
     LaunchedEffect(item.stableKey, isActive) {
         if (!isActive || mainPlayer == null) return@LaunchedEffect
-        isExtractingTracks = true
         playbackError = null
+        val isCompanionPair = item.companionWideUri != null || item.companionTeleUri != null
+        if (isCompanionPair) {
+            wideUri = item.companionWideUri
+            teleUri = item.companionTeleUri
+            hasWideTrack = wideUri != null
+            hasTeleTrack = teleUri != null
+            onTrackAvailability(hasWideTrack, hasTeleTrack)
+            mainUri = item.uri
+            mainPlayer.setMediaItem(MediaItem.fromUri(item.uri))
+            mainPlayer.prepare()
+            mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            return@LaunchedEffect
+        }
+
+        if (!item.isSpecialVideo) {
+            // Normal video: start playing immediately with zero extraction delay.
+            mainUri = item.uri
+            mainPlayer.setMediaItem(MediaItem.fromUri(item.uri))
+            mainPlayer.prepare()
+            mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+
+        isExtractingTracks = item.isSpecialVideo
         val (resolvedMain, restoredCompanions) = withContext(Dispatchers.IO) {
             val mainFile = SpatialVideoStore.restoreMainPlaybackFile(context, item.uri)
             val companions = SpatialVideoStore.restoreCompanionFiles(context, item.uri)
             (mainFile?.let(Uri::fromFile) ?: item.uri) to companions
         }
-        mainUri = resolvedMain
-        wideUri = restoredCompanions.ultraWide?.let(Uri::fromFile)
-        teleUri = restoredCompanions.telephoto?.let(Uri::fromFile)
-        hasWideTrack = wideUri != null
-        hasTeleTrack = teleUri != null
-        onTrackAvailability(hasWideTrack, hasTeleTrack)
+        val foundWide = restoredCompanions.ultraWide?.let(Uri::fromFile)
+        val foundTele = restoredCompanions.telephoto?.let(Uri::fromFile)
         isExtractingTracks = false
 
-        mainPlayer.setMediaItem(MediaItem.fromUri(resolvedMain))
-        mainPlayer.prepare()
-        mainPlayer.playWhenReady = true
+        if (foundWide != null || foundTele != null) {
+            wideUri = foundWide
+            teleUri = foundTele
+            hasWideTrack = foundWide != null
+            hasTeleTrack = foundTele != null
+            onTrackAvailability(hasWideTrack, hasTeleTrack)
+        }
+        if (item.isSpecialVideo || (resolvedMain != item.uri && (foundWide != null || foundTele != null))) {
+            val resumePos = mainPlayer.currentPosition.coerceAtLeast(0L)
+            mainUri = resolvedMain
+            mainPlayer.setMediaItem(MediaItem.fromUri(resolvedMain))
+            mainPlayer.prepare()
+            if (resumePos > 0L) mainPlayer.seekTo(resumePos)
+            mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
     }
 
     LaunchedEffect(widePlayer, wideUri) {
         val wp = widePlayer ?: return@LaunchedEffect
         val wu = wideUri ?: return@LaunchedEffect
+        isWideReady = false
         wp.setMediaItem(MediaItem.fromUri(wu))
         wp.prepare()
         mainPlayer?.let { mp ->
@@ -655,6 +755,7 @@ private fun GalleryVideoPlayerPage(
     LaunchedEffect(telePlayer, teleUri) {
         val tp = telePlayer ?: return@LaunchedEffect
         val tu = teleUri ?: return@LaunchedEffect
+        isTeleReady = false
         tp.setMediaItem(MediaItem.fromUri(tu))
         tp.prepare()
         mainPlayer?.let { mp ->
@@ -664,8 +765,8 @@ private fun GalleryVideoPlayerPage(
         }
     }
 
-    // Keep companion players aligned in play/pause/timestamp/speed & mute inactive lenses (Camera Pro behavior)
-    LaunchedEffect(activeLensZoom, isMuted, playbackSpeed, isPlaying, mainPlayer, widePlayer, telePlayer) {
+    // Audio routing & speed only — lens switches NEVER seek decoders (Camera Pro zero-freeze design).
+    LaunchedEffect(activeLensZoom, isMuted, playbackSpeed, mainPlayer, widePlayer, telePlayer) {
         val mp = mainPlayer ?: return@LaunchedEffect
         val showingWide = activeLensZoom < 0.9f && widePlayer != null
         val showingTele = activeLensZoom >= 3.0f && telePlayer != null
@@ -677,27 +778,87 @@ private fun GalleryVideoPlayerPage(
         mp.playbackParameters = params
         widePlayer?.playbackParameters = params
         telePlayer?.playbackParameters = params
-
-        val masterPos = mp.currentPosition.coerceAtLeast(0L)
-        listOfNotNull(widePlayer, telePlayer).forEach { companion ->
-            if (kotlin.math.abs(companion.currentPosition - masterPos) > 120L) {
-                companion.seekTo(masterPos)
-            }
-            companion.playWhenReady = mp.playWhenReady
-        }
     }
 
-    // Poll progress bar position and keep companion tracks tightly synced while playing
+    // Mirror primary play/pause, EOS rewind (once), and seek discontinuities onto companion decoders.
+    DisposableEffect(mainPlayer, widePlayer, telePlayer, isWideReady, isTeleReady) {
+        val primary = mainPlayer ?: return@DisposableEffect onDispose { }
+        val companions = listOfNotNull(
+            widePlayer?.takeIf { isWideReady },
+            telePlayer?.takeIf { isTeleReady },
+        )
+        var eosHandled = false
+        fun mirrorPlayback(playing: Boolean) {
+            companions.forEach { companion ->
+                if (playing) {
+                    if (companion.playbackState == Player.STATE_ENDED ||
+                        kotlin.math.abs(companion.currentPosition - primary.currentPosition) > 250L
+                    ) {
+                        companion.seekTo(primary.currentPosition.coerceAtLeast(0L))
+                    }
+                    companion.play()
+                } else {
+                    companion.pause()
+                }
+            }
+        }
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                if (playing) eosHandled = false
+                mirrorPlayback(playing)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState != Player.STATE_ENDED || eosHandled) return
+                val dur = primary.duration
+                if (dur <= 0L || primary.mediaItemCount == 0) {
+                    eosHandled = true
+                    return
+                }
+                eosHandled = true
+                primary.pause()
+                companions.forEach { c ->
+                    c.pause()
+                    if (c.mediaItemCount > 0) c.seekTo(0L)
+                }
+                primary.seekTo(0L)
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                val target = primary.currentPosition.coerceAtLeast(0L)
+                companions.forEach { c ->
+                    if (c.mediaItemCount > 0 && kotlin.math.abs(c.currentPosition - target) > 120L) {
+                        c.seekTo(target)
+                    }
+                }
+            }
+        }
+        primary.addListener(listener)
+        mirrorPlayback(primary.isPlaying)
+        onDispose { primary.removeListener(listener) }
+    }
+
+    // UI seekbar poll + gentle drift correction (>750ms) matching Camera Pro (never fights active switch).
     LaunchedEffect(mainPlayer, widePlayer, telePlayer, isActive, isScrubbing) {
+        var lastDriftCheckMs = 0L
         while (isActive && mainPlayer != null) {
             if (!isScrubbing) {
                 val masterPos = mainPlayer.currentPosition.coerceAtLeast(0L)
                 currentPosMs = masterPos
                 if (mainPlayer.duration > 0L) durationMs = mainPlayer.duration
-                listOfNotNull(widePlayer, telePlayer).forEach { companion ->
-                    companion.playWhenReady = mainPlayer.playWhenReady
-                    if (kotlin.math.abs(companion.currentPosition - masterPos) > 220L) {
-                        companion.seekTo(masterPos)
+                val now = System.currentTimeMillis()
+                if (mainPlayer.isPlaying && mainPlayer.playbackState == Player.STATE_READY && now - lastDriftCheckMs >= 2_500L) {
+                    lastDriftCheckMs = now
+                    listOfNotNull(widePlayer, telePlayer).forEach { companion ->
+                        if (companion.playbackState == Player.STATE_READY &&
+                            kotlin.math.abs(companion.currentPosition - masterPos) > 750L
+                        ) {
+                            companion.seekTo(masterPos)
+                        }
                     }
                 }
             }
@@ -705,8 +866,8 @@ private fun GalleryVideoPlayerPage(
         }
     }
 
-    // Lifecycle pause & clean decoder release across all players
-    DisposableEffect(mainPlayer, widePlayer, telePlayer, lifecycle) {
+    // Lifecycle pause & safe teardown: detach every TextureView/PlayerView BEFORE releasing decoders.
+    DisposableEffect(mainPlayer, widePlayer, telePlayer, mainPlayerView, widePlayerView, telePlayerView, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
                 mainPlayer?.pause()
@@ -717,9 +878,61 @@ private fun GalleryVideoPlayerPage(
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
+            listOf(mainPlayerView, widePlayerView, telePlayerView).forEach { view ->
+                runCatching {
+                    view.keepScreenOn = false
+                    view.player = null
+                }
+            }
             mainPlayer?.release()
             widePlayer?.release()
             telePlayer?.release()
+        }
+    }
+
+    // Exact Camera Pro smooth optical transition curves across the 3 stacked TextureViews.
+    val animatedZoomRatio by animateFloatAsState(
+        targetValue = activeLensZoom.coerceIn(0.5f, 3.5f),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "gallery_special_zoom_ratio",
+    )
+    val isWideRequested = activeLensZoom < 0.9f && widePlayer != null
+    val isTeleRequested = activeLensZoom >= 3.0f && telePlayer != null
+    val wideHandoffAlpha by animateFloatAsState(
+        targetValue = if (isWideRequested && isWideReady) 1f else 0f,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "gallery_wide_handoff",
+    )
+    val teleHandoffAlpha by animateFloatAsState(
+        targetValue = if (isTeleRequested && isTeleReady) 1f else 0f,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "gallery_tele_handoff",
+    )
+    val showWideFeed = widePlayer != null && isWideReady
+    val showTeleFeed = telePlayer != null && isTeleReady
+    val wideZoomAlpha = if (showWideFeed) {
+        1f - ((animatedZoomRatio - 0.94f) / 0.06f).coerceIn(0f, 1f)
+    } else 0f
+    val wideAlpha = wideZoomAlpha * wideHandoffAlpha
+    val teleZoomAlpha = if (showTeleFeed) {
+        ((animatedZoomRatio - 3.35f) / 0.15f).coerceIn(0f, 1f)
+    } else 0f
+    val teleAlpha = teleZoomAlpha * teleHandoffAlpha
+    val mainAlpha = (1f - wideAlpha) * (1f - teleAlpha)
+    val wideScale = (animatedZoomRatio / 0.5f).coerceIn(1f, 2f)
+    val mainScale = if (hasWideTrack || hasTeleTrack) animatedZoomRatio.coerceIn(1f, 3.5f) else 1f
+    val teleScale = 1f
+
+    fun applyLayerTransform(view: PlayerView, alpha: Float, scale: Float, aspect: Float) {
+        view.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)?.let { frame ->
+            frame.alpha = alpha
+            frame.scaleX = scale
+            frame.scaleY = scale
+            if (view.width > 0 && view.height > 0) {
+                frame.pivotX = view.width / 2f
+                frame.pivotY = view.height / 2f
+            }
+            if (aspect > 0f) frame.setAspectRatio(aspect)
         }
     }
 
@@ -730,59 +943,44 @@ private fun GalleryVideoPlayerPage(
             .clickable(onClick = onToggleChrome),
         contentAlignment = Alignment.Center,
     ) {
-        // Render all pre-warmed PlayerViews stacked; flip alpha instantly for zero-stutter lens switching
-        if (mainPlayer != null) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        player = mainPlayer
-                    }
-                },
-                update = { view ->
-                    if (view.player !== mainPlayer) view.player = mainPlayer
-                },
-                onRelease = { view -> view.player = null },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(alpha = if (activeLensPlayer === mainPlayer) 1f else 0f),
-            )
-        }
         if (widePlayer != null) {
             AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        player = widePlayer
-                    }
+                factory = {
+                    (widePlayerView.parent as? android.view.ViewGroup)?.removeView(widePlayerView)
+                    widePlayerView
                 },
                 update = { view ->
                     if (view.player !== widePlayer) view.player = widePlayer
+                    applyLayerTransform(view, wideAlpha, wideScale, wideAspect)
                 },
-                onRelease = { view -> view.player = null },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(alpha = if (activeLensPlayer === widePlayer) 1f else 0f),
+                modifier = Modifier.fillMaxSize(),
             )
         }
         if (telePlayer != null) {
             AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        player = telePlayer
-                    }
+                factory = {
+                    (telePlayerView.parent as? android.view.ViewGroup)?.removeView(telePlayerView)
+                    telePlayerView
                 },
                 update = { view ->
                     if (view.player !== telePlayer) view.player = telePlayer
+                    applyLayerTransform(view, teleAlpha, teleScale, teleAspect)
                 },
-                onRelease = { view -> view.player = null },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(alpha = if (activeLensPlayer === telePlayer) 1f else 0f),
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (mainPlayer != null) {
+            AndroidView(
+                factory = {
+                    (mainPlayerView.parent as? android.view.ViewGroup)?.removeView(mainPlayerView)
+                    mainPlayerView
+                },
+                update = { view ->
+                    if (view.player !== mainPlayer) view.player = mainPlayer
+                    view.keepScreenOn = isActive && isPlaying
+                    applyLayerTransform(view, mainAlpha, mainScale, mainAspect)
+                },
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -808,7 +1006,7 @@ private fun GalleryVideoPlayerPage(
             }
         }
 
-        // Bottom frosted-glass playback controls + Special Video lens switcher
+        // Bottom frosted-glass playback controls + Hasselbled-style Special Video lens bar
         AnimatedVisibility(
             visible = controlsVisible && exoPlayer != null,
             enter = fadeIn(),
@@ -827,27 +1025,16 @@ private fun GalleryVideoPlayerPage(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Special Video live angle selector (0.5× / 1× / 3.5×)
+                // Original Hasselbled circular glass lens bar (0.5 / 1× / 3.5)
                 if (wideUri != null || teleUri != null) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .clip(CircleShape)
-                            .background(Color(0xCC1B1B1F))
-                            .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                            .testTag("gallery_special_lens_switcher"),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (wideUri != null) {
-                            SpecialLensChip("0.5×", activeLensZoom < 0.9f) { onLensZoomSelected(0.5f) }
-                        }
-                        SpecialLensChip("1×", activeLensZoom in 0.9f..2.5f) { onLensZoomSelected(1.0f) }
-                        if (teleUri != null) {
-                            SpecialLensChip("3.5×", activeLensZoom >= 3.0f) { onLensZoomSelected(3.5f) }
-                        }
-                    }
+                    HasselbladSpecialLensBar(
+                        activeLensZoom = activeLensZoom,
+                        showWide = wideUri != null,
+                        showTelephoto = teleUri != null,
+                        onSelectLensZoom = onLensZoomSelected,
+                        testTag = "gallery_special_lens_switcher",
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    )
                 }
 
                 // Scrubbable timeline
@@ -1003,26 +1190,6 @@ private fun GalleryVideoPlayerPage(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SpecialLensChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(if (selected) AccentOrange else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            fontFamily = InterFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 12.sp,
-            color = if (selected) Color.Black else PrimaryWhite,
-        )
     }
 }
 

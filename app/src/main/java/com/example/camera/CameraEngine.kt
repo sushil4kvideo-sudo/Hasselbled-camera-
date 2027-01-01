@@ -3486,6 +3486,33 @@ class CameraEngine(private val context: Context) {
         )
     }
 
+    /**
+     * Returns Camera Pro-style display-space horizontal/vertical FOV and crop zoom for Position Lock.
+     */
+    fun getTopOffGyroPanOptics(zoomRatio: Float): TopOffGyroOptics {
+        val safeZoom = zoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 20f) ?: POSITION_LOCK_CROP_ZOOM
+        val state = latestCameraUiState
+        val lens = if (state?.isFrontCamera == true) {
+            null
+        } else {
+            activeNativeRearLens ?: resolveActiveRearLens(state?.selectedRearLensIndex ?: 0)
+        }
+        val fov = if (lens != null && lens.focalLengthMm != null && lens.sensorWidthMm != null && lens.sensorHeightMm != null) {
+            GyroPanFilterMath.fieldOfViewDegrees(
+                activeSensorWidthMm = lens.sensorWidthMm,
+                activeSensorHeightMm = lens.sensorHeightMm,
+                sensorCoordinateAspectRatio = 16f / 9f,
+                focalLengthMm = lens.focalLengthMm,
+                sensorOrientationDegrees = lens.sensorOrientation,
+            )
+        } else null
+        return TopOffGyroOptics(
+            horizontalFovDegrees = fov?.horizontalDegrees ?: 60f,
+            verticalFovDegrees = fov?.verticalDegrees ?: 45f,
+            zoomRatio = safeZoom,
+        )
+    }
+
     /** Resolves a compatible rear 1× + 0.5× camera pair for Special Video multi-lens capture. */
     fun resolveSpecialVideoPair(isFrontCamera: Boolean): SpatialVideoPhysicalCameraPair? =
         SpatialVideoPhysicalCameraPairResolver.resolveFromDetectedLenses(
@@ -3494,21 +3521,50 @@ class CameraEngine(private val context: Context) {
         )
 
     /**
-     * Temporarily releases active CameraX / native Camera2 sessions so Special Video can
-     * open the physical 1× + 0.5× lenses concurrently without device-in-use conflicts.
+     * Temporarily releases active CameraX / native Camera2 sessions and waits for CameraService
+     * to report the device available so Special Video never hits CAMERA_IN_USE crashes.
      */
     suspend fun pauseForExternalSession() {
         bindRequestGeneration++
-        runCatching {
-            yuvImageAnalysis?.clearAnalyzer()
-            portraitImageAnalysis?.clearAnalyzer()
-            if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
-                specialCapture.stopNativeYuvVideoSession()
+        val nativeIdsToAwait = buildSet {
+            activeNativeRearLens?.cameraId?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val nativeReleased = if (nativeIdsToAwait.isNotEmpty() && (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive())) {
+            CompletableDeferred<Unit>()
+        } else null
+        val pendingIds = nativeIdsToAwait.toMutableSet()
+        val nativeCallback = nativeReleased?.let { deferred ->
+            object : CameraManager.AvailabilityCallback() {
+                override fun onCameraAvailable(cameraId: String) {
+                    if (pendingIds.remove(cameraId) && pendingIds.isEmpty()) {
+                        deferred.complete(Unit)
+                    }
+                }
             }
-            usingNativeCam2Session = false
-            activeNativeRearLens = null
-            boundNativeSurfaceMode = null
-            boundTimeLapseIntervalSec = null
+        }
+        if (nativeCallback != null) {
+            runCatching { manager.registerAvailabilityCallback(nativeCallback, Handler(Looper.getMainLooper())) }
+        }
+        try {
+            runCatching {
+                yuvImageAnalysis?.clearAnalyzer()
+                portraitImageAnalysis?.clearAnalyzer()
+                if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
+                    specialCapture.stopNativeYuvVideoSession()
+                }
+                usingNativeCam2Session = false
+                activeNativeRearLens = null
+                boundNativeSurfaceMode = null
+                boundTimeLapseIntervalSec = null
+            }
+            if (nativeReleased != null) {
+                withTimeoutOrNull(1200L) { nativeReleased.await() }
+            }
+        } finally {
+            if (nativeCallback != null) {
+                runCatching { manager.unregisterAvailabilityCallback(nativeCallback) }
+            }
         }
         val provider = cameraProvider ?: return
         runCatching { unbindCameraXAndAwaitRelease(provider) }

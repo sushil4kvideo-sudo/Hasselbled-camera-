@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.view.Display
 import android.view.Surface
@@ -185,11 +186,13 @@ import com.example.ui.components.ZoomArcDialPanel
 import com.example.ui.components.ZoomSelectorRow
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.camera.GyroPanMode
+import com.example.camera.POSITION_LOCK_CROP_ZOOM
 import com.example.camera.SpecialVideoSessionEngine
 import com.example.camera.TopOffPanPreset
 import com.example.camera.TopOffPanPresetCodec
 import com.example.camera.TopOffPresetController
 import com.example.data.VideoResolution
+import com.example.ui.components.PositionLockShortcutButton
 import com.example.ui.components.SpecialVideoLensSwitcher
 import com.example.ui.components.SpecialVideoPreviewLayer
 import com.example.ui.components.TopOffPanPresetEditorDialog
@@ -230,6 +233,8 @@ fun CameraScreen(
                 override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) = Unit
                 override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
                     specialSurfaceReady = false
+                    // Stop Camera2 before returning true so the HAL never writes into an abandoned BufferQueue.
+                    specialVideoEngine.stopPreview()
                     return true
                 }
                 override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) = Unit
@@ -364,6 +369,44 @@ fun CameraScreen(
         }
     }
 
+    val requiredGalleryPermissions = remember {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO
+            )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+    val startupPermissions = remember(requiredGalleryPermissions) {
+        arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO) + requiredGalleryPermissions
+    }
+
+    val startupPermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val camNow = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val audNow = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val mediaGranted = requiredGalleryPermissions.any {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        hasCameraPermission = camNow
+        hasAudioPermission = audNow
+        if (camNow) {
+            cameraEngine.prewarmAsync()
+        }
+        if (mediaGranted) {
+            galleryViewModel.refresh()
+        }
+    }
+
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -430,8 +473,11 @@ fun CameraScreen(
         // Wait until the camera home UI draws its very first frame before triggering any native dialog.
         withFrameNanos { }
         StartupProfiler.markFirstComposeFrame()
-        if (!hasCameraPermission) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        val missingStartup = startupPermissions.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missingStartup.isNotEmpty()) {
+            startupPermissionsLauncher.launch(missingStartup.toTypedArray())
         }
     }
 
@@ -493,13 +539,17 @@ fun CameraScreen(
         if (!active) {
             topOffController.stop()
         }
-        cameraEngine.updateTopOffZoom(
-            enabled = active,
-            zoomRatio = state.topOffZoomFactor,
-            panX = state.topOffPanX,
-            panY = state.topOffPanY,
-            rollDegrees = state.topOffRollDegrees
-        )
+        // When Position Lock is active, the 200Hz sensor thread writes panX/panY directly to the
+        // GPU pipeline; skip re-pushing throttled Compose values so frames never jitter backward.
+        if (!active || !state.topOffPositionLockActive) {
+            cameraEngine.updateTopOffZoom(
+                enabled = active,
+                zoomRatio = state.topOffZoomFactor,
+                panX = state.topOffPanX,
+                panY = state.topOffPanY,
+                rollDegrees = state.topOffRollDegrees
+            )
+        }
     }
 
     // Keep Special Video disabled if leaving Video mode or switching to front camera
@@ -512,13 +562,16 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(state.settings.specialVideoVirtualTelephoto) {
+        specialVideoEngine.updateVirtualTelephoto(state.settings.specialVideoVirtualTelephoto)
+    }
+
     // Bind Special Video multi-lens Camera2 session exclusively when enabled
     LaunchedEffect(
         hasCameraPermission,
         state.specialVideoEnabled,
         state.isVideoActive,
         state.isFrontCamera,
-        state.settings.specialVideoVirtualTelephoto,
         state.videoResolution,
         state.videoFrameRate,
         specialSurfaceReady,
@@ -533,6 +586,8 @@ fun CameraScreen(
             !state.isSettingsOpen
         if (wantSpecial) {
             cameraEngine.pauseForExternalSession()
+            // Allow strict Camera2 HALs a short settle window after releasing the main device.
+            kotlinx.coroutines.delay(80L)
             val pair = cameraEngine.resolveSpecialVideoPair(state.isFrontCamera)
             if (pair == null) {
                 viewModel.setSpecialVideoEnabled(false)
@@ -630,15 +685,16 @@ fun CameraScreen(
         hasCameraPermission,
         state.selectedRearLensIndex,
         state.isFrontCamera,
-        state.isRecording
+        state.isRecording,
+        state.specialVideoEnabled
     ) {
-        if (hasCameraPermission && !unifiedZoomController.isAnimating) {
+        if (hasCameraPermission && !state.specialVideoEnabled && !unifiedZoomController.isAnimating) {
             cameraEngine.applyLiveControls(state)
         }
     }
 
-    LaunchedEffect(hasCameraPermission, state.zoomRatio) {
-        if (!hasCameraPermission) return@LaunchedEffect
+    LaunchedEffect(hasCameraPermission, state.zoomRatio, state.specialVideoEnabled) {
+        if (!hasCameraPermission || state.specialVideoEnabled) return@LaunchedEffect
         // Skip duplicate dispatch when the unified zoom timeline or drag handler already sent
         // this exact zoom frame directly to CameraEngine.
         val lastDirect = lastDirectDispatchedZoom
@@ -735,9 +791,10 @@ fun CameraScreen(
         state.settings.videoStabilization,
         state.settings.hdrEnabled,
         state.actionModeEnabled,
-        state.activeMoreSubMode
+        state.activeMoreSubMode,
+        state.specialVideoEnabled
     ) {
-        if (hasCameraPermission) {
+        if (hasCameraPermission && !state.specialVideoEnabled) {
             cameraEngine.applyLiveControls(state)
         }
     }
@@ -1014,30 +1071,68 @@ private fun CameraMainViewport(
         }
     }
 
+    // Drive Camera Pro-style 200Hz Gyro Position Lock whenever toggled on (via shortcut or preset picker).
+    LaunchedEffect(state.topOffPositionLockActive, state.isVideoActive, state.specialVideoEnabled) {
+        val wantLock = state.topOffPositionLockActive && state.isVideoActive && !state.specialVideoEnabled
+        if (!wantLock) {
+            if (topOffController.currentPresetId() == TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID) {
+                topOffController.stop()
+            }
+            if (runningTopOffPreset?.gyroMode == GyroPanMode.POSITION_LOCK) {
+                runningTopOffPreset = null
+            }
+            return@LaunchedEffect
+        }
+        val optics = cameraEngine.getTopOffGyroPanOptics(latestTopOffZoomFactor)
+        var lastUiPushNs = 0L
+        val started = topOffController.startPositionLock(
+            presetId = TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID,
+            basePanX = state.topOffPanX,
+            basePanY = state.topOffPanY,
+            optics = optics,
+            onCorrection = { px, py, z, r ->
+                val t0 = System.nanoTime()
+                // Push directly to the lock-free GPU pipeline from the 200Hz sensor thread (zero Compose lag).
+                cameraEngine.updateTopOffZoom(
+                    enabled = true,
+                    zoomRatio = z,
+                    panX = px,
+                    panY = py,
+                    rollDegrees = r,
+                )
+                val nowNs = System.nanoTime()
+                if (nowNs - lastUiPushNs >= 33_000_000L) {
+                    lastUiPushNs = nowNs
+                    val latency = ((nowNs - t0) / 1_000_000f).coerceAtLeast(0.1f)
+                    viewModel.setTopOffFrameState(px, py, z, r, latency)
+                }
+            },
+        )
+        if (!started) {
+            viewModel.setTopOffPositionLockActive(false)
+            viewModel.showToast("Gyroscope sensor unavailable for Position Lock.")
+        }
+    }
+
+    LaunchedEffect(state.topOffZoomFactor, state.selectedRearLensIndex, state.topOffPositionLockActive) {
+        if (state.topOffPositionLockActive) {
+            topOffController.updateOptics(cameraEngine.getTopOffGyroPanOptics(state.topOffZoomFactor))
+        }
+    }
+
     LaunchedEffect(runningTopOffPreset) {
         val preset = runningTopOffPreset ?: return@LaunchedEffect
         if (preset.gyroMode == GyroPanMode.POSITION_LOCK) {
-            topOffController.startPreset(
-                preset = preset,
-                loop = false,
-                onFrame = { px, py, _, r ->
-                    val t0 = System.nanoTime()
-                    val z = latestTopOffZoomFactor.coerceIn(1f, 10f)
-                    cameraEngine.updateTopOffZoom(
-                        enabled = true,
-                        zoomRatio = z,
-                        panX = px,
-                        panY = py,
-                        rollDegrees = r,
-                    )
-                    val latency = ((System.nanoTime() - t0) / 1_000_000f).coerceAtLeast(0.1f)
-                    viewModel.setTopOffFrameState(px, py, z, r, latency)
-                },
-                onCompleted = {
-                    runningTopOffPreset = null
-                    viewModel.setTopOffActivePresetId(null)
-                },
-            )
+            val cropZoom = if (state.topOffZoomEnabled && state.topOffZoomFactor >= 1.35f) {
+                state.topOffZoomFactor
+            } else {
+                POSITION_LOCK_CROP_ZOOM
+            }
+            val started = viewModel.setTopOffPositionLockActive(enabled = true, cropZoom = cropZoom)
+            if (!started) {
+                runningTopOffPreset = null
+                viewModel.setTopOffActivePresetId(null)
+            }
             return@LaunchedEffect
         }
 
@@ -2796,10 +2891,13 @@ private fun CameraMainViewport(
                                                     customPresets = customPresets,
                                                     activePresetId = state.topOffActivePresetId,
                                                     onPanBy = { dx, dy ->
-                                                        if (runningTopOffPreset != null) {
+                                                        if (runningTopOffPreset != null || state.topOffPositionLockActive) {
                                                             runningTopOffPreset = null
                                                             topOffController.stop()
                                                             viewModel.setTopOffActivePresetId(null)
+                                                            if (state.topOffPositionLockActive) {
+                                                                viewModel.setTopOffPositionLockActive(false)
+                                                            }
                                                         }
                                                         val cur = viewModel.uiState.value
                                                         val nextX = (cur.topOffPanX + dx).coerceIn(-1f, 1f)
@@ -2820,6 +2918,9 @@ private fun CameraMainViewport(
                                                         runningTopOffPreset = null
                                                         topOffController.stop()
                                                         viewModel.setTopOffActivePresetId(null)
+                                                        if (state.topOffPositionLockActive) {
+                                                            viewModel.setTopOffPositionLockActive(false)
+                                                        }
                                                         viewModel.resetTopOffPan()
                                                         cameraEngine.updateTopOffZoom(
                                                             enabled = true,
@@ -2831,13 +2932,21 @@ private fun CameraMainViewport(
                                                     },
                                                     onStartPreset = { preset ->
                                                         topOffController.stop()
+                                                        if (preset.gyroMode != GyroPanMode.POSITION_LOCK && state.topOffPositionLockActive) {
+                                                            viewModel.setTopOffActivePresetId(null)
+                                                            viewModel.setTopOffPositionLockActive(false)
+                                                        }
                                                         viewModel.setTopOffActivePresetId(preset.id)
                                                         runningTopOffPreset = preset
                                                     },
                                                     onStopPreset = {
                                                         runningTopOffPreset = null
                                                         topOffController.stop()
-                                                        viewModel.setTopOffActivePresetId(null)
+                                                        if (state.topOffPositionLockActive) {
+                                                            viewModel.setTopOffPositionLockActive(false)
+                                                        } else {
+                                                            viewModel.setTopOffActivePresetId(null)
+                                                        }
                                                     },
                                                     onDisableTopOff = {
                                                         runningTopOffPreset = null
@@ -2863,17 +2972,51 @@ private fun CameraMainViewport(
                                                     onDragZoomChange = ::applyZoomFromUser
                                                 )
                                             } else {
-                                                ZoomSelectorRow(
-                                                    zoomRatio = zoomInputValue,
-                                                    minZoom = effectiveZoomMin,
-                                                    maxZoom = effectiveZoomMax,
-                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                                    onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
-                                                    onDragZoomChange = ::applyZoomFromUser,
-                                                    rearLensOptions = state.hardwareCaps.rearLensOptions,
-                                                    selectedRearLensIndex = state.selectedRearLensIndex,
-                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
-                                                )
+                                                val showPositionLockShortcut = isVideo &&
+                                                    !state.specialVideoEnabled &&
+                                                    !state.isFrontCamera &&
+                                                    state.activePanel == ActivePanel.NONE &&
+                                                    (!state.topOffZoomEnabled || state.topOffPositionLockActive)
+                                                Box(modifier = Modifier.fillMaxWidth()) {
+                                                    ZoomSelectorRow(
+                                                        zoomRatio = zoomInputValue,
+                                                        minZoom = effectiveZoomMin,
+                                                        maxZoom = effectiveZoomMax,
+                                                        onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                        onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
+                                                        onDragZoomChange = ::applyZoomFromUser,
+                                                        rearLensOptions = state.hardwareCaps.rearLensOptions,
+                                                        selectedRearLensIndex = state.selectedRearLensIndex,
+                                                        onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
+                                                        modifier = Modifier.align(Alignment.Center)
+                                                    )
+                                                    if (showPositionLockShortcut) {
+                                                        PositionLockShortcutButton(
+                                                            active = state.topOffPositionLockActive,
+                                                            enabled = !state.isNativeSurfaceVideoActive,
+                                                            onClick = {
+                                                                if (state.topOffPositionLockActive) {
+                                                                    runningTopOffPreset = null
+                                                                    topOffController.stop()
+                                                                    viewModel.setTopOffPositionLockActive(false)
+                                                                } else {
+                                                                    val cropZoom = if (state.topOffZoomEnabled && state.topOffZoomFactor >= 1.35f) {
+                                                                        state.topOffZoomFactor
+                                                                    } else {
+                                                                        POSITION_LOCK_CROP_ZOOM
+                                                                    }
+                                                                    viewModel.setTopOffPositionLockActive(
+                                                                        enabled = true,
+                                                                        cropZoom = cropZoom,
+                                                                    )
+                                                                }
+                                                            },
+                                                            modifier = Modifier
+                                                                .align(Alignment.CenterEnd)
+                                                                .padding(end = 12.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
 

@@ -25,6 +25,8 @@ data class GalleryMediaItem(
     val isSpecialVideo: Boolean = false,
     val specialTrackCount: Int = 0,
     val relativePath: String = "",
+    val companionWideUri: Uri? = null,
+    val companionTeleUri: Uri? = null,
 ) {
     val stableKey: String get() = "${if (isVideo) "v" else "i"}_$id"
 

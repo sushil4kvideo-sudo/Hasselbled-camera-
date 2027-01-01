@@ -23,11 +23,14 @@ class StartupOptimizationTest {
         val screen = readProjectFile("src/main/java/com/example/ui/screens/CameraScreen.kt")
         assertFalse("Custom PermissionEmptyView must be completely removed", screen.contains("PermissionEmptyView"))
         assertTrue(
-            "Cold start must request only CAMERA permission after first frame",
-            screen.contains("cameraPermissionLauncher.launch(Manifest.permission.CAMERA)")
+            "Cold start must request CAMERA, RECORD_AUDIO, and gallery permissions together after first frame",
+            screen.contains("startupPermissionsLauncher.launch(") &&
+                screen.contains("Manifest.permission.CAMERA") &&
+                screen.contains("Manifest.permission.RECORD_AUDIO") &&
+                screen.contains("Manifest.permission.READ_MEDIA_IMAGES")
         )
         assertTrue(
-            "RECORD_AUDIO must be requested on demand when recording video",
+            "RECORD_AUDIO must also be requested on demand if previously denied",
             screen.contains("audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)")
         )
         assertTrue(

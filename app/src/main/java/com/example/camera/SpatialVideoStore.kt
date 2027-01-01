@@ -29,6 +29,58 @@ import java.nio.ByteBuffer
  * The in-app Gallery extracts cached single-track clips (`_main_1x.mp4`, `_0_5x.mp4`, `_4x.mp4`)
  * on demand so playback can switch camera angles instantaneously with frame-accurate sync.
  */
+object SpecialVideoCompanionMatcher {
+    enum class LensRole { MAIN, ULTRA_WIDE, TELEPHOTO }
+
+    data class CompanionMatch(
+        val groupKey: String,
+        val role: LensRole,
+        val isExplicitSuffix: Boolean,
+    )
+
+    private val WIDE_SUFFIXES = listOf("_0_5x", "_0.5x", "_05x", "_ultrawide", "_ultra_wide", "_uw", "_wide")
+    private val TELE_SUFFIXES = listOf("_3_5x", "_3.5x", "_35x", "_4x", "_telephoto", "_tele")
+    private val MAIN_SUFFIXES = listOf("_main_1x", "_main", "_1x")
+
+    /**
+     * Classifies a video filename + relative folder to detect companion-file Special Video sets
+     * produced by older Hasselbled builds, Camera Pro exports, or third-party multi-lens apps.
+     */
+    fun classify(relativePath: String, displayName: String): CompanionMatch {
+        val normDir = relativePath.trim().replace('\\', '/').trimEnd('/').lowercase()
+        val stem = displayName.substringBeforeLast('.')
+        val lower = stem.lowercase()
+        for (suffix in WIDE_SUFFIXES) {
+            if (lower.endsWith(suffix) && stem.length > suffix.length) {
+                val base = stem.dropLast(suffix.length).trimEnd('_', '-', '.', ' ').lowercase()
+                return CompanionMatch("$normDir/$base", LensRole.ULTRA_WIDE, isExplicitSuffix = true)
+            }
+        }
+        for (suffix in TELE_SUFFIXES) {
+            if (lower.endsWith(suffix) && stem.length > suffix.length) {
+                val base = stem.dropLast(suffix.length).trimEnd('_', '-', '.', ' ').lowercase()
+                return CompanionMatch("$normDir/$base", LensRole.TELEPHOTO, isExplicitSuffix = true)
+            }
+        }
+        for (suffix in MAIN_SUFFIXES) {
+            if (lower.endsWith(suffix) && stem.length > suffix.length) {
+                val base = stem.dropLast(suffix.length).trimEnd('_', '-', '.', ' ').lowercase()
+                return CompanionMatch("$normDir/$base", LensRole.MAIN, isExplicitSuffix = true)
+            }
+        }
+        return CompanionMatch("$normDir/$lower", LensRole.MAIN, isExplicitSuffix = false)
+    }
+
+    fun isLikelySpecialFilename(displayName: String): Boolean {
+        val lower = displayName.lowercase()
+        return lower.startsWith("vid_sp_") ||
+            lower.contains("special_video") ||
+            lower.contains("spatial_video") ||
+            lower.contains("_multilens") ||
+            lower.contains("_multi_lens")
+    }
+}
+
 object SpatialVideoStore {
     private const val TAG = "SpatialVideoStore"
     private const val DIRECTORY_NAME = "spatial_video"
@@ -432,9 +484,15 @@ object SpatialVideoStore {
             muxer = null
 
             if (!isUsableVideoFile(tempFile)) return false
+            val staging = File(destination.parentFile, "${destination.name}.tmp")
+            if (staging.exists()) staging.delete()
+            tempFile.copyTo(staging, overwrite = true)
             if (destination.exists()) destination.delete()
-            tempFile.copyTo(destination, overwrite = true)
-            true
+            if (!staging.renameTo(destination)) {
+                staging.copyTo(destination, overwrite = true)
+                staging.delete()
+            }
+            isUsableVideoFile(destination)
         } catch (error: Exception) {
             Log.w(TAG, "extractVideoTrackWithAudio failed: ${error.message}")
             false

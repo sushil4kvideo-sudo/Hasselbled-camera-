@@ -99,4 +99,32 @@ class SpecialVideoAndStoreTest {
         timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.TELEPHOTO, 1_250L)
         assertEquals(1_400L, timeline.currentOriginUs())
     }
+
+    @Test
+    fun companionMatcherGroupsMainWideAndTelephotoVariants() {
+        val main = SpecialVideoCompanionMatcher.classify("DCIM/ProCamera/", "VID_20260101_120000.mp4")
+        val wide = SpecialVideoCompanionMatcher.classify("DCIM/ProCamera", "VID_20260101_120000_0_5x.mp4")
+        val tele = SpecialVideoCompanionMatcher.classify("DCIM/ProCamera/", "VID_20260101_120000_3_5x.mp4")
+        val legacyTele = SpecialVideoCompanionMatcher.classify("DCIM/ProCamera/", "VID_20260101_120000_4x.mp4")
+        val altWide = SpecialVideoCompanionMatcher.classify("DCIM/ProCamera/", "VID_20260101_120000_ultrawide.mp4")
+
+        assertEquals(SpecialVideoCompanionMatcher.LensRole.MAIN, main.role)
+        assertEquals(SpecialVideoCompanionMatcher.LensRole.ULTRA_WIDE, wide.role)
+        assertEquals(SpecialVideoCompanionMatcher.LensRole.TELEPHOTO, tele.role)
+        assertEquals(SpecialVideoCompanionMatcher.LensRole.TELEPHOTO, legacyTele.role)
+        assertEquals(SpecialVideoCompanionMatcher.LensRole.ULTRA_WIDE, altWide.role)
+
+        assertEquals(main.groupKey, wide.groupKey)
+        assertEquals(main.groupKey, tele.groupKey)
+        assertEquals(main.groupKey, legacyTele.groupKey)
+        assertEquals(main.groupKey, altWide.groupKey)
+    }
+
+    @Test
+    fun companionMatcherRecognizesExternalSpecialVideoNames() {
+        assertTrue(SpecialVideoCompanionMatcher.isLikelySpecialFilename("VID_SP_1700000000.mp4"))
+        assertTrue(SpecialVideoCompanionMatcher.isLikelySpecialFilename("trip_spatial_video.mp4"))
+        assertTrue(SpecialVideoCompanionMatcher.isLikelySpecialFilename("concert_multilens.mp4"))
+        assertFalse(SpecialVideoCompanionMatcher.isLikelySpecialFilename("VID_20260101_120000.mp4"))
+    }
 }

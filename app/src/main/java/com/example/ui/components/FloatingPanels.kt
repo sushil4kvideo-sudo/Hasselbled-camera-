@@ -1293,9 +1293,10 @@ fun VideoQualityPanelContent(
             }
         }
 
-        // Camera Pro-style Special Video & Top Off Zoom controls (normal/Pro video modes)
+        // Camera Pro-style Virtual Telephoto (3.5×) & Top Off Zoom controls inside Resolution window
+        // (Special Video ON/OFF toggle lives in the 6-dot Quick Settings menu, matching Camera Pro.)
         if (!isSlowMo && !isTimeLapse && !isPortraitVideo &&
-            (onToggleSpecialVideo != null || onToggleTopOffZoom != null)
+            (onToggleSpecialVideoVirtualTelephoto != null || onToggleTopOffZoom != null)
         ) {
             Box(
                 modifier = Modifier
@@ -1305,39 +1306,34 @@ fun VideoQualityPanelContent(
                     .background(Color.White.copy(alpha = 0.12f))
             )
 
-            if (onToggleSpecialVideo != null) {
+            if (onToggleSpecialVideoVirtualTelephoto != null) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .testTag("special_video_row"),
+                        .testTag("special_video_virtual_telephoto_row"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text(
-                            text = "Special Video",
+                            text = "Virtual Telephoto (3.5×)",
                             fontFamily = InterFontFamily,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.sp,
                             color = PrimaryWhite
                         )
                         Text(
-                            text = if (specialVideoSupported) {
-                                "Record synchronized 0.5× + 1× lenses"
-                            } else {
-                                "Requires rear 1× + 0.5× camera pair"
-                            },
+                            text = "Include the 3.5× lens in Special Video",
                             fontFamily = InterFontFamily,
                             fontSize = 11.sp,
                             color = SubtleWhite
                         )
                     }
                     Switch(
-                        checked = specialVideoEnabled,
-                        onCheckedChange = onToggleSpecialVideo,
-                        enabled = specialVideoSupported || specialVideoEnabled,
-                        modifier = Modifier.testTag("special_video_toggle"),
+                        checked = specialVideoVirtualTelephoto,
+                        onCheckedChange = onToggleSpecialVideoVirtualTelephoto,
+                        modifier = Modifier.testTag("special_video_virtual_telephoto_toggle"),
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = AccentOrange,
                             checkedTrackColor = AccentOrange.copy(alpha = 0.34f),
@@ -1345,44 +1341,6 @@ fun VideoQualityPanelContent(
                             uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
                         )
                     )
-                }
-
-                if (specialVideoEnabled && onToggleSpecialVideoVirtualTelephoto != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("special_video_virtual_telephoto_row"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Virtual Telephoto (3.5×)",
-                                fontFamily = InterFontFamily,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 13.sp,
-                                color = PrimaryWhite
-                            )
-                            Text(
-                                text = "Also encode a 3.5× lens track",
-                                fontFamily = InterFontFamily,
-                                fontSize = 11.sp,
-                                color = SubtleWhite
-                            )
-                        }
-                        Switch(
-                            checked = specialVideoVirtualTelephoto,
-                            onCheckedChange = onToggleSpecialVideoVirtualTelephoto,
-                            modifier = Modifier.testTag("special_video_virtual_telephoto_toggle"),
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = AccentOrange,
-                                checkedTrackColor = AccentOrange.copy(alpha = 0.34f),
-                                uncheckedThumbColor = PrimaryWhite.copy(alpha = 0.8f),
-                                uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
-                            )
-                        )
-                    }
                 }
             }
 
@@ -2086,7 +2044,7 @@ fun QuickSettingsPanelContent(
             if (onToggleSpecialVideo != null) {
                 add(
                     QuickSettingEntry(
-                        label = "Special",
+                        label = "Special Video",
                         active = state.specialVideoEnabled,
                         enabled = specialVideoSupported || state.specialVideoEnabled,
                         testTag = "quick_special_video",

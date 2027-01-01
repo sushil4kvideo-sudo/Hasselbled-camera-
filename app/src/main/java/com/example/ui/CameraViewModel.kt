@@ -1224,6 +1224,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     videoResolution = defaultRes,
                     topOffZoomEnabled = false,
                     topOffActivePresetId = null,
+                    topOffPositionLockActive = false,
                     topOffPanX = 0f,
                     topOffPanY = 0f,
                     topOffRollDegrees = 0f,
@@ -1310,8 +1311,58 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 topOffPanY = if (enabled) it.topOffPanY else 0f,
                 topOffRollDegrees = if (enabled) it.topOffRollDegrees else 0f,
                 topOffActivePresetId = if (enabled) it.topOffActivePresetId else null,
+                topOffPositionLockActive = if (enabled) it.topOffPositionLockActive else false,
             )
         }
+    }
+
+    fun setTopOffPositionLockActive(enabled: Boolean, cropZoom: Float? = null): Boolean {
+        val current = _uiState.value
+        if (enabled && (!current.isVideoActive || current.isNativeSurfaceVideoActive || current.specialVideoEnabled)) {
+            showToast("Position Lock is unavailable in this mode.")
+            return false
+        }
+        if (!enabled) {
+            _uiState.update {
+                it.copy(
+                    topOffPositionLockActive = false,
+                    topOffActivePresetId = if (it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID) null else it.topOffActivePresetId,
+                    topOffPanX = 0f,
+                    topOffPanY = 0f,
+                    topOffRollDegrees = 0f,
+                    // If Top-Off was only turned on implicitly by the shortcut button, restore cleanly.
+                    topOffZoomEnabled = if (it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID && it.topOffZoomEnabled) {
+                        false
+                    } else {
+                        it.topOffZoomEnabled
+                    },
+                    topOffZoomLockedRatio = if (it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID && it.topOffZoomEnabled) {
+                        Float.NaN
+                    } else {
+                        it.topOffZoomLockedRatio
+                    },
+                )
+            }
+            return true
+        }
+        val targetCropZoom = (cropZoom ?: current.topOffZoomFactor)
+            .takeIf { it.isFinite() && it >= 1.35f }
+            ?.coerceIn(1.35f, 10f)
+            ?: com.example.camera.POSITION_LOCK_CROP_ZOOM
+        val lockedRatio = (current.zoomRatio.coerceAtLeast(1f) * targetCropZoom).coerceIn(1f, 10f)
+        _uiState.update {
+            it.copy(
+                topOffZoomEnabled = true,
+                topOffPositionLockActive = true,
+                topOffZoomFactor = targetCropZoom,
+                topOffZoomLockedRatio = lockedRatio,
+                topOffPanX = 0f,
+                topOffPanY = 0f,
+                topOffRollDegrees = 0f,
+                topOffActivePresetId = com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID,
+            )
+        }
+        return true
     }
 
     fun setTopOffZoomFactor(factor: Float) {

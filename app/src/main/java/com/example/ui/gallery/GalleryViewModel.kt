@@ -16,6 +16,7 @@ import android.util.Size
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.camera.SpatialVideoStore
+import com.example.camera.SpecialVideoCompanionMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,7 +65,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         val count = cachedCount ?: probeVideoTrackCount(item.uri).also {
                             specialTrackCountCache[cacheKey] = it
                         }
-                        if (count >= 2) item.copy(isSpecialVideo = true, specialTrackCount = count)
+                        val companionCount = 1 +
+                            (if (item.companionWideUri != null) 1 else 0) +
+                            (if (item.companionTeleUri != null) 1 else 0)
+                        val totalCount = maxOf(count, if (companionCount >= 2) companionCount else 0)
+                        if (totalCount >= 2) item.copy(isSpecialVideo = true, specialTrackCount = totalCount)
                         else item
                     }
                 }
@@ -267,7 +272,30 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             runCatching { extractor.release() }
         }
 
-        val specialTracks = SpatialVideoStore.inspectSpecialVideoTracks(appContext, item.uri)
+        val embeddedTracks = SpatialVideoStore.inspectSpecialVideoTracks(appContext, item.uri)
+        val specialTracks = if (embeddedTracks.isNotEmpty()) {
+            embeddedTracks
+        } else if (item.companionWideUri != null || item.companionTeleUri != null) {
+            buildList {
+                add(
+                    SpatialVideoStore.SpecialVideoTrackSummary(
+                        label = "1× Main",
+                        zoomRatio = 1f,
+                        width = width,
+                        height = height,
+                        durationMs = durationMs,
+                        mimeType = mime,
+                        fps = if (fps > 0) fps else 30,
+                    )
+                )
+                item.companionWideUri?.let {
+                    add(probeCompanionSummary(it, "0.5× Ultra-Wide", 0.5f))
+                }
+                item.companionTeleUri?.let {
+                    add(probeCompanionSummary(it, "3.5× Telephoto", 3.5f))
+                }
+            }
+        } else emptyList()
         GalleryVideoMetadata(
             width = width,
             height = height,
@@ -279,6 +307,26 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             hasAudio = hasAudio,
             specialTracks = specialTracks,
         )
+    }
+
+    private fun probeCompanionSummary(
+        uri: Uri,
+        label: String,
+        zoomRatio: Float,
+    ): SpatialVideoStore.SpecialVideoTrackSummary {
+        val r = MediaMetadataRetriever()
+        var w = 0; var h = 0; var dur = 0L; var mime = "video/mp4"
+        try {
+            r.setDataSource(appContext, uri)
+            w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            mime = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) ?: "video/mp4"
+        } catch (_: Exception) {
+        } finally {
+            runCatching { r.release() }
+        }
+        return SpatialVideoStore.SpecialVideoTrackSummary(label, zoomRatio, w, h, dur, mime, 30)
     }
 
     private fun filterForTab(items: List<GalleryMediaItem>, tab: GalleryTab): List<GalleryMediaItem> =
@@ -303,7 +351,48 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (priorityUri != null && out.none { it.uri == priorityUri }) {
             probeSingleUri(priorityUri)?.let { out += it }
         }
-        return out.sortedByDescending { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+        return groupCompanionSpecialVideos(out)
+            .sortedByDescending { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+    }
+
+    /**
+     * Pairs old Hasselbled, Camera Pro, or external multi-lens companion videos (`_0_5x`, `_wide`,
+     * `_4x`, `_3_5x`, `_tele`) onto their primary 1× video item and hides duplicate sidecars from
+     * crowding the grid.
+     */
+    private fun groupCompanionSpecialVideos(items: List<GalleryMediaItem>): List<GalleryMediaItem> {
+        val photos = items.filter { !it.isVideo }
+        val videos = items.filter { it.isVideo }
+        if (videos.isEmpty()) return items
+
+        val grouped = videos.groupBy { video ->
+            SpecialVideoCompanionMatcher.classify(video.relativePath, video.displayName).groupKey
+        }
+        val mergedVideos = mutableListOf<GalleryMediaItem>()
+        for ((_, group) in grouped) {
+            if (group.size == 1) {
+                mergedVideos += group.first()
+                continue
+            }
+            val classified = group.map { v ->
+                v to SpecialVideoCompanionMatcher.classify(v.relativePath, v.displayName)
+            }
+            val mainEntry = classified.firstOrNull { it.second.role == SpecialVideoCompanionMatcher.LensRole.MAIN }
+            val wideEntry = classified.firstOrNull { it.second.role == SpecialVideoCompanionMatcher.LensRole.ULTRA_WIDE }
+            val teleEntry = classified.firstOrNull { it.second.role == SpecialVideoCompanionMatcher.LensRole.TELEPHOTO }
+            if (mainEntry != null && (wideEntry != null || teleEntry != null)) {
+                val trackCount = 1 + (if (wideEntry != null) 1 else 0) + (if (teleEntry != null) 1 else 0)
+                mergedVideos += mainEntry.first.copy(
+                    isSpecialVideo = true,
+                    specialTrackCount = maxOf(mainEntry.first.specialTrackCount, trackCount),
+                    companionWideUri = wideEntry?.first?.uri,
+                    companionTeleUri = teleEntry?.first?.uri,
+                )
+            } else {
+                mergedVideos += group
+            }
+        }
+        return photos + mergedVideos
     }
 
     private fun queryCollection(collection: Uri, isVideo: Boolean): List<GalleryMediaItem> {
@@ -343,7 +432,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
                 } else -1
 
-                while (cursor.moveToNext() && items.size < 400) {
+                while (cursor.moveToNext() && items.size < 1000) {
                     if (pendingIdx >= 0 && cursor.getInt(pendingIdx) == 1) continue
                     val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
                     if (size <= 0L) continue
@@ -358,7 +447,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     val w = if (wIdx >= 0) cursor.getInt(wIdx) else 0
                     val h = if (hIdx >= 0) cursor.getInt(hIdx) else 0
                     val dur = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
-                    val isLikelySpecialName = isVideo && name.startsWith("VID_SP_")
+                    val isLikelySpecialName = isVideo && SpecialVideoCompanionMatcher.isLikelySpecialFilename(name)
 
                     items += GalleryMediaItem(
                         id = id,

@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,9 +34,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -337,3 +348,111 @@ fun TopOffZoomOverlay(
         }
     }
 }
+
+/**
+ * Exact Camera Pro Position Lock shortcut button positioned near the zoom selector row.
+ * Renders a 32.dp circular glass button inside a 48.dp accessible touch target with four
+ * corner brackets, center reticle, and a bottom-right padlock badge.
+ */
+@Composable
+fun PositionLockShortcutButton(
+    active: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val description = if (active) "Disable Position Lock" else "Enable Position Lock"
+    Box(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .size(32.dp)
+            .clip(CircleShape)
+            .alpha(if (enabled) 1f else 0.45f)
+            .background(
+                color = if (active) AccentOrange else Color.White.copy(alpha = 0.14f),
+                shape = CircleShape,
+            )
+            .border(
+                width = 1.dp,
+                color = if (active) AccentOrange else Color.White.copy(alpha = 0.55f),
+                shape = CircleShape,
+            )
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = description,
+                onClick = onClick,
+            )
+            .testTag("position_lock_shortcut_button"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(
+            modifier = Modifier
+                .size(17.dp)
+                .semantics { contentDescription = description },
+        ) {
+            val iconColor = if (active) Color.Black else Color.White
+            val strokeWidth = 1.45.dp.toPx()
+            val inset = size.minDimension * 0.08f
+            val arm = size.minDimension * 0.22f
+            val right = size.width - inset
+            val bottom = size.height - inset
+
+            // Four corner brackets frame the locked subject region
+            drawLine(iconColor, Offset(inset, inset + arm), Offset(inset, inset), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(inset, inset), Offset(inset + arm, inset), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(right - arm, inset), Offset(right, inset), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(right, inset), Offset(right, inset + arm), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(inset, bottom - arm), Offset(inset, bottom), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(inset, bottom), Offset(inset + arm, bottom), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(right - arm, bottom), Offset(right, bottom), strokeWidth, StrokeCap.Round)
+            drawLine(iconColor, Offset(right, bottom - arm), Offset(right, bottom), strokeWidth, StrokeCap.Round)
+
+            // Center reticle ring + dot
+            drawCircle(
+                color = iconColor,
+                radius = size.minDimension * 0.19f,
+                style = Stroke(width = strokeWidth),
+            )
+            drawCircle(
+                color = iconColor,
+                radius = size.minDimension * 0.045f,
+            )
+
+            // Bottom-right padlock badge signaling framing lock
+            val badgeWidth = size.width * 0.34f
+            val badgeHeight = size.height * 0.30f
+            val badgeLeft = size.width - badgeWidth - size.width * 0.015f
+            val badgeTop = size.height - badgeHeight - size.height * 0.015f
+            val badgeStroke = strokeWidth * 0.9f
+            drawArc(
+                color = iconColor,
+                startAngle = 180f,
+                sweepAngle = 180f,
+                useCenter = false,
+                topLeft = Offset(
+                    badgeLeft + badgeWidth * 0.22f,
+                    badgeTop - badgeHeight * 0.32f,
+                ),
+                size = Size(badgeWidth * 0.56f, badgeHeight * 0.72f),
+                style = Stroke(width = badgeStroke, cap = StrokeCap.Round),
+            )
+            drawRoundRect(
+                color = iconColor,
+                topLeft = Offset(badgeLeft, badgeTop),
+                size = Size(badgeWidth, badgeHeight),
+                cornerRadius = CornerRadius(badgeWidth * 0.16f),
+                style = Stroke(width = badgeStroke),
+            )
+            drawCircle(
+                color = iconColor,
+                radius = badgeStroke * 0.75f,
+                center = Offset(
+                    badgeLeft + badgeWidth * 0.5f,
+                    badgeTop + badgeHeight * 0.42f,
+                ),
+            )
+        }
+    }
+}
+
