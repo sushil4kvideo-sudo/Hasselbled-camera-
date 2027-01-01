@@ -736,6 +736,7 @@ class CameraEngine(private val context: Context) {
             return
         }
         if (usingNativeCam2Session) {
+            if (recordingLensSwitchPending) return
             val prev = lastAppliedZoomRatio
             if (!forceSubmit && prev != null && lastAppliedZoomLensKey == currentLensKey &&
                 kotlin.math.abs(ln(prev / safeZoom)) < 0.0008f
@@ -1611,40 +1612,48 @@ class CameraEngine(private val context: Context) {
             return false
         }
 
-        val startZoom = initialZoomRatio.takeIf { it.isFinite() && it > 0f }
-            ?.coerceAtLeast(1.0f) ?: 1.0f
+        val posLockActive = isPositionLockActiveForVideo(state)
+        val startZoom = if (posLockActive) 1.0f else {
+            initialZoomRatio.takeIf { it.isFinite() && it > 0f }?.coerceAtLeast(1.0f) ?: 1.0f
+        }
+        val eisPlusActive = (state.settings.videoStabilization || posLockActive) && gyroTracker.isActive
+        val halStabForLens: (DetectedLensInfo) -> Boolean = { l ->
+            !posLockActive && state.settings.videoStabilization && !gyroTracker.isActive && l.supportsVideoStabilization
+        }
         val generation = recordingLensSwitchGeneration + 1L
         recordingLensSwitchGeneration = generation
         recordingLensSwitchPending = true
 
-        scope.launch {
+        // Run Camera2 close/reconfigure/open strictly on Dispatchers.IO so the UI thread NEVER freezes!
+        scope.launch(Dispatchers.IO) {
             var switched = false
             var rollbackSucceeded = false
             val displayRotation = latestYuvPreviewDisplayRotation
 
-            suspend fun openRecordingInput(
+            suspend fun tryReconfigureInPlace(
                 lens: DetectedLensInfo,
                 config: SupportedVideoConfig,
                 zoomRatio: Float
             ): Boolean {
+                val targetOpenId = if (lens.physicalId != null && lens.isStandalonePublic) {
+                    lens.physicalId
+                } else {
+                    lens.cameraId
+                }
+                if (!usingNativeCam2Session || specialCapture.getActiveOpenCameraId() != targetOpenId) {
+                    return false
+                }
                 val firstFrame = CompletableDeferred<Boolean>()
-                val sensorId = lens.physicalId ?: lens.cameraId
-                specialCapture.startNativeYuvVideoSession(
+                yuvVideoPipeline.prepareForRecordingLensSwitch(lens.cameraId, lens.physicalId, isFrontCamera = false)
+                val accepted = specialCapture.reconfigureActiveYuvRecordingLens(
                     lens = lens,
-                    previewSurface = null,
                     yuvWidth = config.width,
                     yuvHeight = config.height,
                     targetFps = recordingFps,
                     displayRotationDegrees = displayRotation,
                     pipeline = yuvVideoPipeline,
-                    includeYuvOutput = true,
-                    includeStandbyYuvOutput = false,
-                    includeJpegOutput = false,
-                    includeYuvInRepeatingRequest = true,
-                    useRecordTemplate = true,
-                    videoStabilizationEnabled = state.settings.videoStabilization &&
-                        !gyroTracker.isActive && lens.supportsVideoStabilization,
-                    eisPlusActive = state.settings.videoStabilization && gyroTracker.isActive,
+                    videoStabilizationEnabled = halStabForLens(lens),
+                    eisPlusActive = eisPlusActive,
                     initialZoomRatio = zoomRatio,
                     onActivePhysicalId = { physicalId ->
                         if (recordingLensSwitchGeneration == generation) {
@@ -1657,16 +1666,95 @@ class CameraEngine(private val context: Context) {
                     onStarted = {
                         Log.i(
                             lensTag,
-                            "Recording lens session configured: ${lens.identityKey} " +
+                            "In-place recording lens reconfigure started: ${lens.identityKey} " +
                                 "YUV=${config.width}x${config.height} output=${outputWidth}x${outputHeight}"
                         )
                     },
                     onError = { error ->
-                        Log.e(lensTag, "Recording lens session failed for ${lens.identityKey}: $error")
+                        Log.w(lensTag, "In-place recording lens reconfigure failed (${lens.identityKey}): $error")
                         if (!firstFrame.isCompleted) firstFrame.complete(false)
                     }
                 )
-                return withTimeoutOrNull(5_000L) { firstFrame.await() } == true
+                if (!accepted) return false
+                return withTimeoutOrNull(3_000L) { firstFrame.await() } == true
+            }
+
+            suspend fun openRecordingInput(
+                lens: DetectedLensInfo,
+                config: SupportedVideoConfig,
+                zoomRatio: Float,
+                allowInPlace: Boolean = true
+            ): Boolean {
+                if (allowInPlace && tryReconfigureInPlace(lens, config, zoomRatio)) {
+                    return true
+                }
+                // Wait for the previous CameraDevice to fully finish onClosed() on IO before opening
+                // the next device — eliminates ERROR_CAMERA_IN_USE stalls on Qualcomm/MTK/Exynos/Oppo.
+                specialCapture.stopNativeYuvVideoSessionAndAwaitClose(timeoutMs = 800L)
+
+                repeat(2) { attempt ->
+                    if (generation != recordingLensSwitchGeneration || !yuvVideoPipeline.isActive) {
+                        return false
+                    }
+                    yuvVideoPipeline.prepareForRecordingLensSwitch(
+                        lens.cameraId,
+                        lens.physicalId,
+                        isFrontCamera = false
+                    )
+                    val firstFrame = CompletableDeferred<Boolean>()
+                    specialCapture.startNativeYuvVideoSession(
+                        lens = lens,
+                        previewSurface = null,
+                        yuvWidth = config.width,
+                        yuvHeight = config.height,
+                        targetFps = recordingFps,
+                        displayRotationDegrees = displayRotation,
+                        pipeline = yuvVideoPipeline,
+                        includeYuvOutput = true,
+                        includeStandbyYuvOutput = false,
+                        includeJpegOutput = false,
+                        includeYuvInRepeatingRequest = true,
+                        useRecordTemplate = true,
+                        videoStabilizationEnabled = halStabForLens(lens),
+                        eisPlusActive = eisPlusActive,
+                        initialZoomRatio = zoomRatio,
+                        onActivePhysicalId = { physicalId ->
+                            if (recordingLensSwitchGeneration == generation) {
+                                activePhysicalIdVerified = physicalId
+                            }
+                        },
+                        onFirstFrame = {
+                            if (!firstFrame.isCompleted) firstFrame.complete(true)
+                        },
+                        onStarted = {
+                            Log.i(
+                                lensTag,
+                                "Recording lens session configured: ${lens.identityKey} " +
+                                    "YUV=${config.width}x${config.height} output=${outputWidth}x${outputHeight}"
+                            )
+                        },
+                        onError = { error ->
+                            Log.e(lensTag, "Recording lens session failed for ${lens.identityKey}: $error")
+                            if (!firstFrame.isCompleted) firstFrame.complete(false)
+                        }
+                    )
+                    val ok = withTimeoutOrNull(4_500L) { firstFrame.await() } == true
+                    if (ok) return true
+                    val errCode = specialCapture.lastNativeOpenErrorCode
+                    val transientRetryable = attempt == 0 && (
+                        errCode == android.hardware.camera2.CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
+                            errCode == android.hardware.camera2.CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ||
+                            errCode == 0
+                        )
+                    if (transientRetryable) {
+                        Log.w(lensTag, "Retrying recording lens open (${lens.identityKey}) after errCode=$errCode")
+                        specialCapture.stopNativeYuvVideoSessionAndAwaitClose(timeoutMs = 800L)
+                        kotlinx.coroutines.delay(120L)
+                    } else {
+                        return false
+                    }
+                }
+                return false
             }
 
             fun commitRecordingLens(lens: DetectedLensInfo, config: SupportedVideoConfig, zoom: Float) {
@@ -1679,7 +1767,7 @@ class CameraEngine(private val context: Context) {
                 latestYuvPreviewFps = recordingFps
                 latestYuvPreviewOrientationHint = orientation
                 latestYuvPreviewDisplayRotation = displayRotation
-                activeLensRouteLabel = "Camera2-Recording-Handoff (${sensorId})"
+                activeLensRouteLabel = "Camera2-Recording-Handoff ($sensorId)"
                 activePhysicalIdVerified = lens.physicalId
                 boundLensKey = "rear_${lens.identityKey}"
                 boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
@@ -1732,20 +1820,27 @@ class CameraEngine(private val context: Context) {
                 ) return@launch
 
                 // CameraX cannot be retargeted to a different physical camera while its
-                // ImageAnalysis use case is feeding the encoder. Release it first, then open
-                // a native Camera2 YUV input; the MediaCodec/MediaMuxer remain untouched.
+                // ImageAnalysis use case is feeding the encoder. Release it on Main first,
+                // then open a native Camera2 YUV input; MediaCodec/MediaMuxer stay untouched.
                 if (!usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive()) {
-                    yuvImageAnalysis?.clearAnalyzer()
-                    cameraProvider?.let { provider ->
-                        val releaseSummary = unbindCameraXAndAwaitRelease(provider)
+                    val provider = cameraProvider
+                    if (provider != null) {
+                        val releaseSummary = withContext(Dispatchers.Main) {
+                            yuvImageAnalysis?.clearAnalyzer()
+                            val summary = unbindCameraXAndAwaitRelease(provider)
+                            camera = null
+                            preview = null
+                            imageCapture = null
+                            yuvImageAnalysis = null
+                            usingNativeCam2Session = false
+                            activeNativeRearLens = null
+                            summary
+                        }
                         Log.i(lensTag, "CameraX release before recording lens handoff: $releaseSummary")
+                    } else {
+                        usingNativeCam2Session = false
+                        activeNativeRearLens = null
                     }
-                    camera = null
-                    preview = null
-                    imageCapture = null
-                    yuvImageAnalysis = null
-                    usingNativeCam2Session = false
-                    activeNativeRearLens = null
                 }
 
                 if (generation != recordingLensSwitchGeneration ||
@@ -1756,13 +1851,14 @@ class CameraEngine(private val context: Context) {
                 if (!switched) {
                     // A rejected destination must never leave the muxer attached to a dead
                     // sensor. Reopen the original source and continue the same recording.
-                    runCatching { specialCapture.stopNativeYuvVideoSession() }
+                    specialCapture.stopNativeYuvVideoSessionAndAwaitClose(timeoutMs = 800L)
                     usingNativeCam2Session = false
                     activeNativeRearLens = null
                     rollbackSucceeded = openRecordingInput(
                         currentLens,
                         currentConfig,
-                        state.zoomRatio.coerceAtLeast(1.0f)
+                        state.zoomRatio.coerceAtLeast(1.0f),
+                        allowInPlace = false
                     )
                     if (rollbackSucceeded) {
                         commitRecordingLens(currentLens, currentConfig, state.zoomRatio.coerceAtLeast(1.0f))
@@ -1775,17 +1871,25 @@ class CameraEngine(private val context: Context) {
                     }
                 } else {
                     commitRecordingLens(targetLens, targetConfig, startZoom)
-                    runCatching { onCapsCallback?.invoke(queryHardwareCapsNative(targetLens)) }
+                    val newCaps = queryHardwareCapsNative(targetLens)
                     lastVideoPipelineStatus =
                         "Recording lens changed · ${targetLens.identityKey} · encoder ${outputWidth}x${outputHeight}@${recordingFps}fps"
+                    withContext(Dispatchers.Main) {
+                        runCatching { onCapsCallback?.invoke(newCaps) }
+                    }
                 }
             } catch (error: Throwable) {
                 Log.e(lensTag, "Recording lens handoff crashed; restoring previous sensor", error)
-                runCatching { specialCapture.stopNativeYuvVideoSession() }
+                specialCapture.stopNativeYuvVideoSessionAndAwaitClose(timeoutMs = 800L)
                 usingNativeCam2Session = false
                 activeNativeRearLens = null
                 rollbackSucceeded = runCatching {
-                    openRecordingInput(currentLens, currentConfig, state.zoomRatio.coerceAtLeast(1.0f))
+                    openRecordingInput(
+                        currentLens,
+                        currentConfig,
+                        state.zoomRatio.coerceAtLeast(1.0f),
+                        allowInPlace = false
+                    )
                 }.getOrDefault(false)
                 if (rollbackSucceeded) {
                     commitRecordingLens(currentLens, currentConfig, state.zoomRatio.coerceAtLeast(1.0f))
@@ -1795,7 +1899,9 @@ class CameraEngine(private val context: Context) {
             } finally {
                 if (recordingLensSwitchGeneration == generation) {
                     recordingLensSwitchPending = false
-                    runCatching { onComplete(switched) }
+                    withContext(Dispatchers.Main) {
+                        runCatching { onComplete(switched) }
+                    }
                 }
             }
         }
@@ -6101,6 +6207,7 @@ class CameraEngine(private val context: Context) {
         onSaved: (Uri, String) -> Unit,
         onError: (String) -> Unit
     ) {
+        latestCameraUiState = state
         // Strict native Camera2 Surface -> MediaRecorder path for Slow Motion & Time-Lapse
         if (state.isNativeSurfaceVideoActive || nativeVideoRecorder.isPreviewing) {
             if (nativeVideoRecorder.isRecording || isCapturingHiRes) return

@@ -423,7 +423,7 @@ object SpatialVideoStore {
                 )
             }
             try {
-                copyTracksInTimestampOrder(muxerInstance, sources, maxEndPtsUs)
+                copyTracksInTimestampOrder(muxerInstance, sources, maxEndPtsUs, rebaseToZero = true)
             } finally {
                 runCatching { audioExtractor?.release() }
             }
@@ -551,7 +551,7 @@ object SpatialVideoStore {
                 sources += TrackCopySource(audioExtractor, audioTrackIndex, aOut, ByteBuffer.allocateDirect(maxBufferSize(aFormat)))
             }
             try {
-                copyTracksInTimestampOrder(m, sources, null)
+                copyTracksInTimestampOrder(m, sources, maxEndPtsUs = null, rebaseToZero = true)
             } finally {
                 runCatching { audioExtractor?.release() }
             }
@@ -655,20 +655,30 @@ object SpatialVideoStore {
         }
     }
 
-    /** Copies a local recorded temp MP4 into a MediaStore URI, fills SIZE/DURATION, and clears IS_PENDING. */
+    /** Copies a local recorded temp MP4 into a MediaStore URI, fsyncs, fills SIZE/DURATION, and clears IS_PENDING. */
     fun publishFileToMediaStore(context: Context, file: File, uri: Uri): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
         return try {
-            context.contentResolver.openOutputStream(uri, "w")?.use { out ->
-                file.inputStream().use { input ->
-                    val buf = ByteArray(COPY_BUFFER_SIZE)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        out.write(buf, 0, read)
+            val pfd = context.contentResolver.openFileDescriptor(uri, "rwt")
+                ?: context.contentResolver.openFileDescriptor(uri, "w")
+            if (pfd != null) {
+                pfd.use { descriptor ->
+                    FileOutputStream(descriptor.fileDescriptor).use { out ->
+                        file.inputStream().use { input ->
+                            input.copyTo(out, COPY_BUFFER_SIZE)
+                        }
+                        out.flush()
+                        runCatching { out.fd.sync() }
+                    }
+                }
+            } else {
+                context.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                    file.inputStream().use { input ->
+                        input.copyTo(out, COPY_BUFFER_SIZE)
                     }
                     out.flush()
-                }
-            } ?: return false
+                } ?: return false
+            }
             val durationMs = readDurationMsFromFile(file)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -725,12 +735,13 @@ object SpatialVideoStore {
     }
 
     fun validateMuxedOutput(file: File, expectedVideoCount: Int): Boolean {
-        if (!file.isFile || file.length() <= 0L) return false
+        if (!file.isFile || file.length() <= 1024L) return false
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(file.absolutePath)
-            val videoCount = (0 until extractor.trackCount).count { isVideoTrack(extractor, it) }
-            videoCount >= expectedVideoCount
+            val videoTracks = (0 until extractor.trackCount).filter { isVideoTrack(extractor, it) }
+            videoTracks.size >= expectedVideoCount &&
+                videoTracks.all { probeVideoTrack(extractor, it) != null }
         } catch (_: Exception) {
             false
         } finally {
@@ -796,10 +807,13 @@ object SpatialVideoStore {
         muxer: MediaMuxer,
         sources: List<TrackCopySource>,
         maxEndPtsUs: Long?,
+        rebaseToZero: Boolean = false,
     ) {
         sources.forEach { it.extractor.selectTrack(it.sourceTrack) }
         val bufferInfo = MediaCodec.BufferInfo()
         val finished = BooleanArray(sources.size)
+        val lastWrittenPts = LongArray(sources.size) { -1L }
+        var globalOriginUs: Long? = null
         while (true) {
             var bestIndex = -1
             var bestPts = Long.MAX_VALUE
@@ -821,11 +835,18 @@ object SpatialVideoStore {
                 }
             }
             if (bestIndex < 0) break
+            if (globalOriginUs == null) {
+                globalOriginUs = bestPts
+            }
             val src = sources[bestIndex]
             src.buffer.clear()
             val size = src.extractor.readSampleData(src.buffer, 0)
             if (size > 0) {
-                bufferInfo.set(0, size, bestPts.coerceAtLeast(0L), src.extractor.sampleFlags)
+                val basePts = if (rebaseToZero) (bestPts - (globalOriginUs ?: 0L)).coerceAtLeast(0L)
+                else bestPts.coerceAtLeast(0L)
+                val safePts = if (basePts <= lastWrittenPts[bestIndex]) lastWrittenPts[bestIndex] + 1L else basePts
+                lastWrittenPts[bestIndex] = safePts
+                bufferInfo.set(0, size, safePts, src.extractor.sampleFlags)
                 muxer.writeSampleData(src.outputTrack, src.buffer, bufferInfo)
             }
             if (!src.extractor.advance()) {
@@ -865,14 +886,65 @@ object SpatialVideoStore {
         index in 0 until extractor.trackCount &&
             extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
 
+    private data class VideoTrackProbe(
+        val sampleCount: Int,
+        val hasSyncFrame: Boolean,
+        val firstPtsUs: Long,
+        val lastPtsUs: Long,
+    )
+
+    /**
+     * Strictly verifies a video track matches Camera Pro's playability bar: valid dimensions,
+     * >= 2 non-empty samples, >= 100ms timeline span, and at least one keyframe (SYNC sample).
+     */
+    private fun probeVideoTrack(extractor: MediaExtractor, trackIndex: Int): VideoTrackProbe? {
+        if (!isVideoTrack(extractor, trackIndex)) return null
+        val fmt = extractor.getTrackFormat(trackIndex)
+        val w = fmt.optInt(MediaFormat.KEY_WIDTH, 0)
+        val h = fmt.optInt(MediaFormat.KEY_HEIGHT, 0)
+        if (w <= 0 || h <= 0) return null
+        var selected = false
+        return try {
+            extractor.selectTrack(trackIndex)
+            selected = true
+            var count = 0
+            var hasSync = false
+            var firstPts = Long.MAX_VALUE
+            var lastPts = Long.MIN_VALUE
+            while (extractor.sampleTime >= 0L) {
+                val pts = extractor.sampleTime
+                val size = extractor.sampleSize
+                if (size > 0L && pts >= 0L) {
+                    count++
+                    if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        hasSync = true
+                    }
+                    firstPts = minOf(firstPts, pts)
+                    lastPts = maxOf(lastPts, pts)
+                }
+                if (!extractor.advance()) break
+            }
+            if (count < 2 || !hasSync || firstPts == Long.MAX_VALUE || lastPts == Long.MIN_VALUE ||
+                (lastPts - firstPts) < MIN_PLAYABLE_DURATION_US
+            ) {
+                null
+            } else {
+                VideoTrackProbe(count, hasSync, firstPts, lastPts)
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (selected) runCatching { extractor.unselectTrack(trackIndex) }
+        }
+    }
+
     fun isUsableVideoFile(file: File): Boolean {
         if (!file.isFile || file.length() <= 1024L) return false
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(file.absolutePath)
             val vTrack = firstTrack(extractor, "video/") ?: return false
-            val dur = extractor.getTrackFormat(vTrack).optLong(MediaFormat.KEY_DURATION, 0L)
-            dur == 0L || dur >= MIN_PLAYABLE_DURATION_US
+            probeVideoTrack(extractor, vTrack) != null
         } catch (_: Exception) {
             false
         } finally {

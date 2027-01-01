@@ -70,7 +70,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                             (if (item.companionTeleUri != null) 1 else 0)
                         val totalCount = maxOf(count, if (companionCount >= 2) companionCount else 0)
                         if (totalCount >= 2) item.copy(isSpecialVideo = true, specialTrackCount = totalCount)
-                        else item
+                        else item.copy(isSpecialVideo = false, specialTrackCount = 0)
                     }
                 }
                 if (updated != loaded) {

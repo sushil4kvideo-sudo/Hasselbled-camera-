@@ -125,12 +125,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private var mainPreviewTexture: SurfaceTexture? = null
     private var widePreviewTexture: SurfaceTexture? = null
 
-    private var mainYuvReader: ImageReader? = null
-    private var wideYuvReader: ImageReader? = null
-
-    private var mainEncoder: SyncedTrackEncoder? = null
-    private var wideEncoder: SyncedTrackEncoder? = null
-    private var teleEncoder: SyncedTrackEncoder? = null
+    private var mainGlEncoder: SpecialVideoGlEncoder? = null
+    private var wideGlEncoder: SpecialVideoGlEncoder? = null
     private var audioPipeline: SyncedAudioPipeline? = null
 
     private var mainTempFile: File? = null
@@ -806,104 +802,74 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 } else null
                 audioPipeline = audio
 
-                val mEnc = SyncedTrackEncoder(
+                // Hardware COLOR_FormatSurface GL encoder for 1× main + optional 3.5× GPU center-crop
+                val teleOutW = minOf(recordSize.width, 1920)
+                val teleOutH = minOf(recordSize.height, 1080)
+                val mGl = SpecialVideoGlEncoder(
                     streamId = SpecialVideoRecordingTimeline.StreamId.MAIN,
                     outputFile = mFile,
-                    srcWidth = recordSize.width,
-                    srcHeight = recordSize.height,
-                    outWidth = recordSize.width,
-                    outHeight = recordSize.height,
-                    cropZoom = 1.0f,
+                    width = recordSize.width,
+                    height = recordSize.height,
                     fps = targetFps,
                     bitrate = resolveBitrate(recordSize, targetFps),
                     orientationHint = currentOrientationHint,
                     timeline = timeline,
-                    audioPipeline = audio,
-                ).also { it.start() }
-                mainEncoder = mEnc
+                    timestampToBoottimeUs = { rawNs -> mapToBoottimeUs(rawNs, mainTimestampRealtime) },
+                    resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
+                    isPrimaryMainStream = true,
+                    isSingleFallbackActive = { isMainOnlyFallback },
+                    isDrainCompleted = { timeline.isCameraDrainCompleted() },
+                    audioCallbackBinder = if (audio != null) {
+                        { onFmt, onSample ->
+                            audio.attachMuxerCallbacks(
+                                onFormat = onFmt,
+                                onSample = { s -> onSample(s.data, s.info) },
+                            )
+                        }
+                    } else null,
+                    audioIsActive = { audio?.isActive == true },
+                    teleOutputFile = if (virtualTeleEnabled) tFile else null,
+                    teleWidth = teleOutW,
+                    teleHeight = teleOutH,
+                    teleBitrate = resolveBitrate(Size(teleOutW, teleOutH), targetFps),
+                    teleCropZoom = 3.5f,
+                )
+                val mainInputSurface = mGl.start()
+                mainGlEncoder = mGl
 
                 val hasWideSource = usingLogicalPhysicalMode || wideDevice != null || fallbackPublicWideCameraId != null
                 isMainOnlyFallback = !hasWideSource
-                val wEnc = if (hasWideSource) {
-                    SyncedTrackEncoder(
-                        streamId = SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
-                        outputFile = wFile,
-                        srcWidth = recordSize.width,
-                        srcHeight = recordSize.height,
-                        outWidth = recordSize.width,
-                        outHeight = recordSize.height,
-                        cropZoom = 1.0f,
-                        fps = targetFps,
-                        bitrate = resolveBitrate(recordSize, targetFps),
-                        orientationHint = currentOrientationHint,
-                        timeline = timeline,
-                        audioPipeline = null,
-                    ).also { it.start() }
+                val wGl = if (hasWideSource) {
+                    runCatching {
+                        SpecialVideoGlEncoder(
+                            streamId = SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
+                            outputFile = wFile,
+                            width = recordSize.width,
+                            height = recordSize.height,
+                            fps = targetFps,
+                            bitrate = resolveBitrate(recordSize, targetFps),
+                            orientationHint = currentOrientationHint,
+                            timeline = timeline,
+                            timestampToBoottimeUs = { rawNs -> mapToBoottimeUs(rawNs, wideTimestampRealtime) },
+                            resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
+                            isPrimaryMainStream = false,
+                            isSingleFallbackActive = { isMainOnlyFallback },
+                            isDrainCompleted = { timeline.isCameraDrainCompleted() },
+                        ).also { it.start() }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Ultra-wide GL encoder unavailable; continuing 1x only: ${err.message}")
+                        isMainOnlyFallback = true
+                    }.getOrNull()
                 } else null
-                wideEncoder = wEnc
+                wideGlEncoder = wGl
+                val wideInputSurface = wGl?.cameraInputSurface
 
-                val tEnc = if (virtualTeleEnabled && tFile != null) {
-                    val teleOutW = minOf(recordSize.width, 1920)
-                    val teleOutH = minOf(recordSize.height, 1080)
-                    SyncedTrackEncoder(
-                        streamId = SpecialVideoRecordingTimeline.StreamId.TELEPHOTO,
-                        outputFile = tFile,
-                        srcWidth = recordSize.width,
-                        srcHeight = recordSize.height,
-                        outWidth = teleOutW,
-                        outHeight = teleOutH,
-                        cropZoom = 3.5f,
-                        fps = targetFps,
-                        bitrate = resolveBitrate(Size(teleOutW, teleOutH), targetFps),
-                        orientationHint = currentOrientationHint,
-                        timeline = timeline,
-                        audioPipeline = null,
-                    ).also { it.start() }
-                } else null
-                teleEncoder = tEnc
-
-                val mReader = ImageReader.newInstance(
-                    recordSize.width,
-                    recordSize.height,
-                    ImageFormat.YUV_420_888,
-                    4,
-                )
-                mReader.setOnImageAvailableListener({ r ->
-                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                    try {
-                        handleMainYuvFrame(img, mEnc, tEnc)
-                    } finally {
-                        runCatching { img.close() }
-                    }
-                }, h)
-                mainYuvReader = mReader
-
-                val wReader = if (wEnc != null) {
-                    ImageReader.newInstance(
-                        recordSize.width,
-                        recordSize.height,
-                        ImageFormat.YUV_420_888,
-                        4,
-                    ).also { r ->
-                        r.setOnImageAvailableListener({ reader ->
-                            val img = runCatching { reader.acquireLatestImage() }.getOrNull()
-                                ?: return@setOnImageAvailableListener
-                            try {
-                                handleWideYuvFrame(img, wEnc)
-                            } finally {
-                                runCatching { img.close() }
-                            }
-                        }, h)
-                    }
-                } else null
-                wideYuvReader = wReader
-
-                if (usingLogicalPhysicalMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && wReader != null) {
+                if (usingLogicalPhysicalMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && wideInputSurface != null) {
                     configureLogicalRecordSession(
                         device = mDevice,
                         pair = pair,
-                        mainYuvSurface = mReader.surface,
-                        wideYuvSurface = wReader.surface,
+                        mainYuvSurface = mainInputSurface,
+                        wideYuvSurface = wideInputSurface,
                         includeWidePreview = true,
                         onStarted = onStarted,
                         onError = onError,
@@ -912,8 +878,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     configureDualRecordSessions(
                         mDevice = mDevice,
                         wDevice = wideDevice,
-                        mainYuvSurface = mReader.surface,
-                        wideYuvSurface = wReader?.surface,
+                        mainYuvSurface = mainInputSurface,
+                        wideYuvSurface = wideInputSurface,
                         onStarted = onStarted,
                         onError = onError,
                     )
@@ -1020,7 +986,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
         if (firstMs > 0L && nowMs - firstMs >= ORIGIN_WAIT_TIMEOUT_MS) {
             val forced = timeline.forceOriginWithAvailableStreams()
             if (forced != null && isMainFrame && !isMainOnlyFallback) {
-                val wideHasFrames = (wideEncoder?.encodedFrameCount ?: 0) > 0
+                val wideHasFrames = (wideGlEncoder?.primaryEncodedFrames ?: 0) > 0
                 if (!wideHasFrames) {
                     isMainOnlyFallback = true
                 }
@@ -1085,8 +1051,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         }
                         mainRequestBuilder = req
                         isRecordingFlag.set(true)
+                        mainGlEncoder?.setRecordingActive(true)
+                        wideGlEncoder?.setRecordingActive(true)
                         session.setRepeatingRequest(req.build(), null, handler)
-                        emitState("Recording Special Video")
+                        emitState(null)
                         mainHandler.post { onStarted() }
                     } catch (e: Exception) {
                         Log.e(TAG, "Logical record session start failed (includeWidePreview=$includeWidePreview)", e)
@@ -1116,7 +1084,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
         onError: (String) -> Unit,
     ) {
         if (wasFourStreamAttempt) {
-            // Try 3-stream logical session (PRIV + YUV + YUV) — supported by nearly all multi-cam HALs.
+            // Try 3-stream logical session (PRIV main + GL main + GL wide) with GPU preview mirror for 0.5×.
+            wideGlEncoder?.attachMirrorPreviewSurface(widePreviewSurface)
             configureLogicalRecordSession(
                 device = device,
                 pair = pair,
@@ -1160,10 +1129,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     private fun disableWideTrackForSingleFallback() {
         isMainOnlyFallback = true
-        wideEncoder?.stopAndRelease()
-        wideEncoder = null
-        runCatching { wideYuvReader?.close() }
-        wideYuvReader = null
+        wideGlEncoder?.stopAndRelease()
+        wideGlEncoder = null
         wideTempFile?.let { runCatching { it.delete() } }
         wideTempFile = null
     }
@@ -1201,6 +1168,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             }
                             mainRequestBuilder = req
                             isRecordingFlag.set(true)
+                            mainGlEncoder?.setRecordingActive(true)
                             session.setRepeatingRequest(req.build(), null, handler)
 
                             if (wDevice != null && wideYuvSurface != null) {
@@ -1208,10 +1176,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             } else {
                                 isMainOnlyFallback = true
                             }
-                            emitState(
-                                if (isMainOnlyFallback) "Recording Special Video (1×${if (virtualTeleEnabled) " + 3.5×" else ""})"
-                                else "Recording Special Video"
-                            )
+                            emitState(null)
                             mainHandler.post { onStarted() }
                         } catch (e: Exception) {
                             Log.e(TAG, "Dual record main start failed", e)
@@ -1258,6 +1223,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, wideAeFpsRange)
                             }
                             wideRequestBuilder = req
+                            wideGlEncoder?.setRecordingActive(true)
                             session.setRepeatingRequest(req.build(), null, handler)
                         }.onFailure { err ->
                             Log.w(TAG, "Secondary 0.5x record start failed; continuing on 1x", err)
@@ -1299,20 +1265,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
             val mFile = mainTempFile
             val wFile = wideTempFile
             val tFile = teleTempFile
-            val mEnc = mainEncoder
-            val wEnc = wideEncoder
-            val tEnc = teleEncoder
+            val mGl = mainGlEncoder
+            val wGl = wideGlEncoder
             val aud = audioPipeline
-            val mRdr = mainYuvReader
-            val wRdr = wideYuvReader
             val singleFallback = isMainOnlyFallback
 
-            mainEncoder = null
-            wideEncoder = null
-            teleEncoder = null
+            mainGlEncoder = null
+            wideGlEncoder = null
             audioPipeline = null
-            mainYuvReader = null
-            wideYuvReader = null
             mainTempFile = null
             wideTempFile = null
             teleTempFile = null
@@ -1327,8 +1287,6 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 h.post {
                     runCatching { mainSession?.stopRepeating() }
                     runCatching { wideSession?.stopRepeating() }
-                    runCatching { mRdr?.close() }
-                    runCatching { wRdr?.close() }
                     stopDone.complete(Unit)
                 }
                 withTimeoutOrNull(500L) { stopDone.await() }
@@ -1336,20 +1294,21 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 val audFuture = aud?.let { launch(Dispatchers.IO) { it.stopAndDrain() } }
                 audFuture?.join()
 
-                val mainOk = mEnc?.stopAndRelease() == true
-                val wideOk = wEnc?.stopAndRelease() == true
-                val teleOk = tEnc?.stopAndRelease() == true
+                val mainRes = mGl?.stopAndRelease()
+                val wideRes = wGl?.stopAndRelease()
+                val mainOk = mainRes?.primaryOk == true
+                val wideOk = wideRes?.primaryOk == true
+                val teleOk = mainRes?.teleOk == true
                 Log.i(
                     TAG,
-                    "Special Video encode finished: 1x=${mEnc?.encodedFrameCount ?: 0} ($mainOk), " +
-                        "0.5x=${wEnc?.encodedFrameCount ?: 0} ($wideOk), " +
-                        "3.5x=${tEnc?.encodedFrameCount ?: 0} ($teleOk), " +
+                    "Special Video GL encode finished: 1x=${mainRes?.primaryFrames ?: 0} ($mainOk), " +
+                        "0.5x=${wideRes?.primaryFrames ?: 0} ($wideOk), " +
+                        "3.5x=${mainRes?.teleFrames ?: 0} ($teleOk), " +
                         "singleFallback=$singleFallback"
                 )
 
-                if (singleFallback || wEnc == null) {
-                    val mainEnd = mEnc?.lastNormalizedPtsUs
-                    timeline.reportVideoEnd(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, mainEnd)
+                if (singleFallback || wGl == null) {
+                    timeline.reportVideoEnd(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, mainRes?.primaryLastPtsUs)
                 }
 
                 val commonEndUs = withTimeoutOrNull(1_500L) { timeline.awaitCommonVideoEndUs() }
@@ -1470,12 +1429,12 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private fun queryStreamSizes(cameraId: String): List<Size> = runCatching {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val yuv = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
         val surf = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-        if (yuv.isNotEmpty() && surf.isNotEmpty()) {
-            yuv.filter { y -> surf.any { it.width == y.width && it.height == y.height } }.ifEmpty { yuv }
+        val rec = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+        if (surf.isNotEmpty() && rec.isNotEmpty()) {
+            surf.filter { s -> rec.any { it.width == s.width && it.height == s.height } }.ifEmpty { surf }
         } else {
-            yuv.ifEmpty { surf }.ifEmpty { map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty() }
+            surf.ifEmpty { rec }
         }
     }.getOrDefault(emptyList())
 
@@ -1495,18 +1454,12 @@ class SpecialVideoSessionEngine(private val context: Context) {
     }
 
     private fun cleanupRecorders() {
-        runCatching { mainYuvReader?.close() }
-        runCatching { wideYuvReader?.close() }
-        mainYuvReader = null
-        wideYuvReader = null
         audioPipeline?.stopAndDrain()
         audioPipeline = null
-        mainEncoder?.stopAndRelease()
-        wideEncoder?.stopAndRelease()
-        teleEncoder?.stopAndRelease()
-        mainEncoder = null
-        wideEncoder = null
-        teleEncoder = null
+        mainGlEncoder?.stopAndRelease()
+        wideGlEncoder?.stopAndRelease()
+        mainGlEncoder = null
+        wideGlEncoder = null
         isRecordingFlag.set(false)
     }
 

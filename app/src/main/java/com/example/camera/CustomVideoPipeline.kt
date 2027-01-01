@@ -1995,6 +1995,34 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
+    /**
+     * Atomically switches expected lens identity and drops stale queued frames from the previous
+     * sensor right as a non-instant recording session starts streaming the new lens.
+     * Prevents dropped opening frames (sourceLensKey mismatch) and UV layout flash/corruption.
+     */
+    internal fun prepareForRecordingLensSwitch(
+        cameraId: String,
+        physicalId: String?,
+        isFrontCamera: Boolean
+    ) {
+        activeLensGeneration.incrementAndGet()
+        cachedUvLayoutKey = ""
+        cachedUvW = -1
+        switchCommitWallNs = System.nanoTime()
+        awaitingFirstPostSwitchFrame = true
+        updateActiveLens(cameraId, physicalId, isFrontCamera)
+        synchronized(slotLock) {
+            val stalePending = pendingSlot
+            if (stalePending != null) {
+                pendingSlot = null
+                recycledSlotQueue.addLast(stalePending)
+            }
+            while (lookaheadSlots.isNotEmpty()) {
+                recycledSlotQueue.addLast(lookaheadSlots.removeFirst())
+            }
+        }
+    }
+
     /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
     fun updateEisEnabled(enabled: Boolean, tracker: GyroMotionTracker?) {
         gyroTrackerForEis = tracker

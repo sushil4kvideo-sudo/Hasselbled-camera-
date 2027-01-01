@@ -1378,6 +1378,7 @@ private fun CameraMainViewport(
 
     var pendingLensZoomTransition by remember { mutableStateOf<PendingLensZoomTransition?>(null) }
     var photoSwitchInFlightGeneration by remember { mutableStateOf<Long?>(null) }
+    var recordingSwitchInFlightGeneration by remember { mutableStateOf<Long?>(null) }
     var lensSwitchHoldGeneration by remember { mutableStateOf<Long?>(null) }
     var lensSwitchHoldJob by remember { mutableStateOf<Job?>(null) }
 
@@ -1607,7 +1608,11 @@ private fun CameraMainViewport(
         }
 
         fun handleRecordingLensSwitch() {
-            if (isLogicalTarget) {
+            val currentOption = options.getOrNull(latestState.selectedRearLensIndex)
+            val staysInSameLogicalSession = isLogicalTarget &&
+                currentOption?.switchMethodLabel == "LOGICAL_ZOOM_RATIO" &&
+                currentOption.cameraId == option.cameraId
+            if (staysInSameLogicalSession) {
                 viewModel.selectRearLens(
                     index,
                     safeTargetFinal,
@@ -1620,12 +1625,20 @@ private fun CameraMainViewport(
                 return
             }
 
-            // Reopen only the sensor input; the current YUV encoder and MP4 muxer stay active.
+            // Pause the unified zoom timeline cleanly while Camera2 reconfigures/reopens on IO
+            // so we never spam destination-lens zoom onto the outgoing sensor.
+            recordingSwitchInFlightGeneration = timelineGen
+            // Reopen only the sensor input (or reconfigure in place on the same CameraDevice);
+            // the live encoder and MP4 muxer stay active with zero interruption.
             retainCurrentPreviewFrame()
             val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
                 index = index,
                 initialZoomRatio = safeSwitchZoom
             ) { switched ->
+                if (recordingSwitchInFlightGeneration == timelineGen) {
+                    recordingSwitchInFlightGeneration = null
+                }
+                unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
                 lensHandoffSnapshotVisible = false
                 lensHandoffSnapshot = null
                 lensHandoffSnapshotRequestedEpoch = null
@@ -1656,6 +1669,10 @@ private fun CameraMainViewport(
                 }
             }
             if (!handoffAccepted) {
+                if (recordingSwitchInFlightGeneration == timelineGen) {
+                    recordingSwitchInFlightGeneration = null
+                }
+                unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
                 lensHandoffSnapshotVisible = false
                 lensHandoffSnapshot = null
                 lensHandoffSnapshotRequestedEpoch = null
@@ -1743,6 +1760,7 @@ private fun CameraMainViewport(
         lensSwitchHoldGeneration = null
         pendingLensZoomTransition = null
         photoSwitchInFlightGeneration = null
+        recordingSwitchInFlightGeneration = null
 
         val gen = unifiedZoomController.startTransition(startGlobal, targetGlobal, anchorOnFirstFrame = true)
         if (latestState.settings.instantLensSwitchEnabled &&
@@ -1862,7 +1880,9 @@ private fun CameraMainViewport(
             try {
                 while (unifiedZoomController.generation == gen) {
                     val frameTimeNs = withFrameNanos { it }
-                    val inFlight = photoSwitchInFlightGeneration == gen || lensSwitchHoldGeneration == gen
+                    val inFlight = photoSwitchInFlightGeneration == gen ||
+                        recordingSwitchInFlightGeneration == gen ||
+                        lensSwitchHoldGeneration == gen
                     if (inFlight) {
                         // Pause curve progression cleanly while awaiting cold Photo Camera2 IO
                         // (bounded by UnifiedZoomController.MAX_TIMELINE_HOLD_NS) so we never skip
@@ -1989,8 +2009,10 @@ private fun CameraMainViewport(
                         if (pendingLensZoomTransition != null) {
                             return@launch
                         }
-                        if (handoffAccepted && photoSwitchInFlightGeneration != gen) {
-                            // Committed synchronously (Video mode or pre-matched Photo fast-path).
+                        if (handoffAccepted && photoSwitchInFlightGeneration != gen &&
+                            recordingSwitchInFlightGeneration != gen
+                        ) {
+                            // Committed synchronously (Video Instant Switch or pre-matched Photo fast-path).
                             activeIdx = destIdx
                         } else if (!handoffAccepted && activeDesc != null) {
                             applyZoomFrame(
@@ -2054,6 +2076,7 @@ private fun CameraMainViewport(
         cameraEngine.isUnifiedZoomAnimating = false
         pendingLensZoomTransition = null
         photoSwitchInFlightGeneration = null
+        recordingSwitchInFlightGeneration = null
         val latestState = viewModel.uiState.value
         val targetGlobal = globalZoom.coerceIn(effectiveZoomMin, effectiveZoomMax)
         val gen = unifiedZoomController.snapTo(targetGlobal)

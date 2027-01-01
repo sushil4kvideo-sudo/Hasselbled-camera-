@@ -96,8 +96,9 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
+import androidx.compose.ui.draw.clipToBounds
 import com.example.camera.SpatialVideoStore
-import com.example.ui.components.HasselbladSpecialLensBar
+import com.example.ui.components.HasselbladGalleryZoomBar
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.PrimaryWhite
@@ -597,6 +598,7 @@ private fun GalleryVideoPlayerPage(
     var teleAspect by remember(item.stableKey) { mutableFloatStateOf(0f) }
     var mainAspect by remember(item.stableKey) { mutableFloatStateOf(0f) }
     var hasRetriedOriginalMain by remember(item.stableKey) { mutableStateOf(false) }
+    var hasLoadedMainSource by remember(item.stableKey, isActive) { mutableStateOf(false) }
 
     val mainPlayer = remember(item.stableKey, isActive) {
         if (!isActive) return@remember null
@@ -703,6 +705,7 @@ private fun GalleryVideoPlayerPage(
             mainPlayer.setMediaItem(MediaItem.fromUri(item.uri))
             mainPlayer.prepare()
             mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            hasLoadedMainSource = true
             return@LaunchedEffect
         }
 
@@ -712,6 +715,7 @@ private fun GalleryVideoPlayerPage(
             mainPlayer.setMediaItem(MediaItem.fromUri(item.uri))
             mainPlayer.prepare()
             mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            hasLoadedMainSource = true
         }
 
         isExtractingTracks = item.isSpecialVideo
@@ -731,15 +735,16 @@ private fun GalleryVideoPlayerPage(
             hasTeleTrack = foundTele != null
             onTrackAvailability(hasWideTrack, hasTeleTrack)
         }
-        if (item.isSpecialVideo || (resolvedMain != item.uri && (foundWide != null || foundTele != null))) {
+        // ALWAYS load resolvedMain if mainPlayer hasn't received a media item yet (fixes black screen
+        // on VID_SP_* single-track fallbacks or when extraction returns null -> resolvedMain == item.uri).
+        if (!hasLoadedMainSource || (resolvedMain != item.uri && mainUri != resolvedMain)) {
             val resumePos = mainPlayer.currentPosition.coerceAtLeast(0L)
-            if (mainUri != resolvedMain) {
-                mainUri = resolvedMain
-                mainPlayer.setMediaItem(MediaItem.fromUri(resolvedMain))
-                mainPlayer.prepare()
-                if (resumePos > 0L) mainPlayer.seekTo(resumePos)
-                mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-            }
+            mainUri = resolvedMain
+            mainPlayer.setMediaItem(MediaItem.fromUri(resolvedMain))
+            mainPlayer.prepare()
+            if (resumePos > 0L) mainPlayer.seekTo(resumePos)
+            mainPlayer.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            hasLoadedMainSource = true
         }
     }
 
@@ -942,6 +947,7 @@ private fun GalleryVideoPlayerPage(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .clipToBounds()
             .background(Color.Black)
             .clickable(onClick = onToggleChrome),
         contentAlignment = Alignment.Center,
@@ -1028,13 +1034,13 @@ private fun GalleryVideoPlayerPage(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Original Hasselbled circular glass lens bar (0.5 / 1× / 3.5)
+                // Hasselblad-styled Camera Pro Special Video lens bar (0.5 / 1 / 2 / 3.5 + continuous drag ruler)
                 if (hasWideTrack || hasTeleTrack || wideUri != null || teleUri != null) {
-                    HasselbladSpecialLensBar(
-                        activeLensZoom = activeLensZoom,
+                    HasselbladGalleryZoomBar(
+                        zoomRatio = activeLensZoom,
                         showWide = hasWideTrack || wideUri != null,
                         showTelephoto = hasTeleTrack || teleUri != null,
-                        onSelectLensZoom = onLensZoomSelected,
+                        onZoomChange = onLensZoomSelected,
                         testTag = "gallery_special_lens_switcher",
                         modifier = Modifier.align(Alignment.CenterHorizontally),
                     )
