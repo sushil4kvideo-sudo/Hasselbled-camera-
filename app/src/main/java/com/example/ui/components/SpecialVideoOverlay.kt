@@ -260,9 +260,14 @@ fun SpecialVideoLensSwitcher(
 }
 
 /**
- * Gallery multi-lens zoom bar combining Camera Pro's `SpatialVideoZoomControl` behavior
- * (`0.5 / 1 / 2 / 3.5` presets + smooth horizontal drag zoom with auto-hiding ruler) with
- * Hasselblad's exact `ZoomSelectorRow` glass circle + orange readout styling.
+ * Gallery multi-lens zoom bar matching Camera Pro's `SpatialVideoZoomControl` + `ZoomContinuousRuler`
+ * pixel-for-pixel:
+ * - Presets: `0.5` / `1` / `2` / `3.5` (shows `0.5x` / `1x` / `2x` / `3.5x` when selected)
+ * - Active pill: `29.dp` circle `#484651`, bold `14.sp` white text (`abs(zoom - preset) <= 0.045f`)
+ * - Inactive pill: `43.dp` stop width, `13.sp` medium white text
+ * - Horizontal drag switches smoothly (`exp(-dragAmount * 0.0027)`) to the exact logarithmic
+ *   `ZoomContinuousRuler` with `#FFD52A` center needle, floating readout above the track
+ *   (zero layout shift), close button, and 2-second auto-hide.
  */
 @Composable
 fun HasselbladGalleryZoomBar(
@@ -295,7 +300,7 @@ fun HasselbladGalleryZoomBar(
     val displayedZoom by animateFloatAsState(
         targetValue = if (isDragging) dragZoom else zoomRatio.coerceIn(minZoom, maxZoom),
         animationSpec = tween(durationMillis = 130, easing = FastOutSlowInEasing),
-        label = "gallery_hasselblad_zoom",
+        label = "gallerySpatialZoomControl",
     )
 
     LaunchedEffect(showRuler, lastInteractionMs, isDragging) {
@@ -307,14 +312,12 @@ fun HasselbladGalleryZoomBar(
         }
     }
 
-    val activePreset = remember(zoomRatio, presets) {
-        presets.minByOrNull { abs(it - zoomRatio) } ?: 1.0f
-    }
+    val rulerYellow = Color(0xFFFFD52A)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .height(48.dp)
             .pointerInput(minZoom, maxZoom) {
                 detectHorizontalDragGestures(
                     onDragStart = {
@@ -344,138 +347,185 @@ fun HasselbladGalleryZoomBar(
             .testTag(testTag),
         contentAlignment = Alignment.Center,
     ) {
-        AnimatedContent(
-            targetState = isDragging || showRuler,
-            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(150)) },
-            label = "gallery_zoom_ruler_switch",
-        ) { rulerVisible ->
-            if (rulerVisible) {
-                // Minimalist Hasselblad-style continuous zoom ruler (auto-hides 2s after drag)
-                Column(
+        if (isDragging || showRuler) {
+            // Exact Camera Pro ZoomContinuousRuler (33.dp pill height, zero layout shift)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(33.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                        .fillMaxSize()
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.4f)),
                 ) {
-                    Text(
-                        text = formatGalleryZoomReadout(displayedZoom),
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                        color = AccentOrange,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    )
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(22.dp)
-                            .clip(RoundedCornerShape(11.dp)),
-                    ) {
-                        val w = size.width
-                        val h = size.height
-                        val cx = w / 2f
-                        val logMin = ln(minZoom)
-                        val logMax = ln(maxZoom)
-                        val logCur = ln(displayedZoom.coerceIn(minZoom, maxZoom))
-                        val span = (logMax - logMin).coerceAtLeast(0.01f)
-                        val pxPerUnit = w * 0.52f / (span * 0.5f)
-
-                        val tickCount = 36
-                        for (i in 0..tickCount) {
-                            val frac = i / tickCount.toFloat()
-                            val tLog = logMin + frac * span
-                            val x = cx + (tLog - logCur) * pxPerUnit
-                            if (x < 0f || x > w) continue
-                            val distFrac = (abs(x - cx) / (w / 2f)).coerceIn(0f, 1f)
-                            val alpha = (1f - distFrac * distFrac).coerceIn(0.1f, 0.85f)
-                            val isMajor = (i % 6 == 0)
-                            val tickTop = if (isMajor) h * 0.22f else h * 0.44f
-                            drawLine(
-                                color = Color.White.copy(alpha = alpha),
-                                start = Offset(x, tickTop),
-                                end = Offset(x, h * 0.85f),
-                                strokeWidth = if (isMajor) 2.2f else 1.2f,
-                                cap = StrokeCap.Round,
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val safeZoom = displayedZoom.coerceAtLeast(0.001f).toDouble()
+                        val centerX = size.width / 2f
+                        val centerY = size.height / 2f
+                        val halfTickRange = (size.width / 2f - 48.dp.toPx()).coerceAtLeast(0f)
+                        if (halfTickRange > 0f) {
+                            val logRangePerPixel = ln(1.5) / (halfTickRange * 2.0)
+                            val visibleMin = maxOf(
+                                minZoom.toDouble(),
+                                safeZoom * exp(-halfTickRange * logRangePerPixel),
                             )
+                            val visibleMax = minOf(
+                                maxZoom.toDouble(),
+                                safeZoom * exp(halfTickRange * logRangePerPixel),
+                            )
+                            val tickLogStep = ln(1.01)
+                            if (visibleMin > 0.0 && visibleMax >= visibleMin) {
+                                val firstTick = kotlin.math.ceil(ln(visibleMin) / tickLogStep).toInt()
+                                val lastTick = kotlin.math.floor(ln(visibleMax) / tickLogStep).toInt()
+                                for (tickIndex in firstTick..lastTick) {
+                                    val tickZoom = exp(tickIndex * tickLogStep)
+                                    val x = centerX + (ln(tickZoom / safeZoom) / logRangePerPixel).toFloat()
+                                    if (x < centerX - halfTickRange || x > centerX + halfTickRange) continue
+                                    val majorTick = tickIndex % 5 == 0
+                                    val tickHeight = if (majorTick) 17.dp.toPx() else 11.dp.toPx()
+                                    drawLine(
+                                        color = Color.White.copy(alpha = if (majorTick) 0.86f else 0.58f),
+                                        start = Offset(x, centerY - tickHeight / 2f),
+                                        end = Offset(x, centerY + tickHeight / 2f),
+                                        strokeWidth = if (majorTick) 1.35.dp.toPx() else 1.dp.toPx(),
+                                    )
+                                }
+                            }
                         }
-                        // Active orange center needle
-                        drawLine(
-                            color = AccentOrange,
-                            start = Offset(cx, 0f),
-                            end = Offset(cx, h),
-                            strokeWidth = 3.2f,
-                            cap = StrokeCap.Round,
-                        )
                     }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.wrapContentWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy((-12).dp),
-                ) {
-                    presets.forEach { preset ->
-                        val isSelected = abs(preset - activePreset) < 0.02f
-                        val idleLabel = when {
-                            abs(preset - 0.5f) < 0.05f -> "0.5"
-                            abs(preset - 3.5f) < 0.05f -> "3.5"
-                            else -> preset.roundToInt().toString()
-                        }
-                        val shownLabel = if (isSelected) formatGalleryZoomReadout(zoomRatio) else idleLabel
-                        val sizeDp by animateDpAsState(
-                            targetValue = if (isSelected) 33.dp else 28.dp,
-                            animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                            label = "gallery_hasselblad_pill_size",
-                        )
+                    // Fixed Camera Pro yellow center needle
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(width = 2.5.dp, height = 22.dp)
+                            .clip(CircleShape)
+                            .background(rulerYellow),
+                    )
+                    // Close button with full 48.dp touch target
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .size(48.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onClickLabel = "Close zoom ruler",
+                            ) {
+                                showRuler = false
+                                isDragging = false
+                            },
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(48.dp)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    role = Role.Button,
-                                    onClickLabel = "Switch to ${idleLabel}× lens",
-                                ) {
-                                    showRuler = false
-                                    onZoomChange(preset)
-                                }
-                                .testTag("${testTag}_$idleLabel"),
+                                .padding(end = 6.dp)
+                                .size(25.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.4f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(sizeDp)
-                                    .clip(CircleShape)
-                                    .background(if (isSelected) Color(0xB8565A62) else Color.Transparent)
-                                    .border(
-                                        width = if (isSelected) 0.5.dp else 0.dp,
-                                        color = if (isSelected) Color(0x28FFFFFF) else Color.Transparent,
-                                        shape = CircleShape,
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = shownLabel,
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                    fontSize = 11.5.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    color = if (isSelected) AccentOrange else PrimaryWhite,
-                                    style = TextStyle(
-                                        shadow = if (!isSelected) {
-                                            Shadow(
-                                                color = Color(0x99000000),
-                                                offset = Offset(0f, 1f),
-                                                blurRadius = 3f,
-                                            )
-                                        } else null,
-                                    ),
+                            Canvas(modifier = Modifier.size(11.dp)) {
+                                val stroke = 1.7.dp.toPx()
+                                val inset = size.width * 0.22f
+                                drawLine(
+                                    color = Color.White.copy(alpha = 0.94f),
+                                    start = Offset(inset, inset),
+                                    end = Offset(size.width - inset, size.height - inset),
+                                    strokeWidth = stroke,
+                                )
+                                drawLine(
+                                    color = Color.White.copy(alpha = 0.94f),
+                                    start = Offset(size.width - inset, inset),
+                                    end = Offset(inset, size.height - inset),
+                                    strokeWidth = stroke,
                                 )
                             }
                         }
+                    }
+                }
+                // Live zoom readout floating above the pill (zero layout jump)
+                Text(
+                    text = formatGalleryZoomReadout(displayedZoom),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(bottom = 0.dp)
+                        .graphicsLayer { translationY = -20.dp.toPx() },
+                    style = TextStyle(
+                        fontFamily = InterFontFamily,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = rulerYellow,
+                        shadow = Shadow(
+                            color = Color(0xCC000000),
+                            offset = Offset(0f, 1f),
+                            blurRadius = 4f,
+                        ),
+                    ),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        } else {
+            // Exact Camera Pro preset pills (0.5 / 1 / 2 / 3.5)
+            Row(
+                modifier = Modifier
+                    .wrapContentWidth()
+                    .height(48.dp),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                presets.forEach { preset ->
+                    val selected = abs(zoomRatio - preset) <= 0.045f
+                    val label = when {
+                        abs(preset - 0.5f) < 0.05f -> "0.5"
+                        abs(preset - 3.5f) < 0.05f -> "3.5"
+                        else -> preset.roundToInt().toString()
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(width = 48.dp, height = 48.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onClickLabel = "Switch to ${label}x lens",
+                            ) {
+                                showRuler = false
+                                onZoomChange(preset)
+                            }
+                            .testTag("${testTag}_$label"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(29.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF484651)),
+                            )
+                        }
+                        Text(
+                            text = if (selected) "${label}x" else label,
+                            style = TextStyle(
+                                fontFamily = InterFontFamily,
+                                fontSize = if (selected) 14.sp else 13.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = Color.White,
+                                shadow = if (!selected) {
+                                    Shadow(
+                                        color = Color(0xAA000000),
+                                        offset = Offset(0f, 1f),
+                                        blurRadius = 3f,
+                                    )
+                                } else null,
+                            ),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -487,8 +537,8 @@ private fun formatGalleryZoomReadout(zoom: Float): String {
     val clamped = zoom.coerceIn(0.5f, 3.5f)
     val rounded = (clamped * 10f).roundToInt() / 10f
     return if (abs(rounded - rounded.roundToInt()) < 0.05f) {
-        "${rounded.roundToInt()}×"
+        "${rounded.roundToInt()}x"
     } else {
-        String.format(Locale.US, "%.1f×", rounded)
+        String.format(Locale.US, "%.1fx", rounded)
     }
 }

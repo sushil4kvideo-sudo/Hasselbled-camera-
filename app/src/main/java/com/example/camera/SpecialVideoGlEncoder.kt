@@ -62,6 +62,7 @@ internal class SpecialVideoGlEncoder(
     private val teleBitrate: Int = 0,
     private val teleCropZoom: Float = 3.5f,
     private val mirrorPreviewSurface: Surface? = null,
+    private val extraRotationDeg: Int = 0,
 ) {
     private val encW = (width / 2) * 2
     private val encH = (height / 2) * 2
@@ -120,7 +121,13 @@ internal class SpecialVideoGlEncoder(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
+            val coords = when (((extraRotationDeg % 360) + 360) % 360) {
+                90 -> floatArrayOf(1f, 0f, 1f, 1f, 0f, 0f, 0f, 1f)
+                180 -> floatArrayOf(1f, 1f, 0f, 1f, 1f, 0f, 0f, 0f)
+                270 -> floatArrayOf(0f, 1f, 0f, 0f, 1f, 1f, 1f, 0f)
+                else -> floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
+            }
+            put(coords)
             position(0)
         }
 
@@ -566,6 +573,7 @@ internal class SpecialVideoGlEncoder(
         private var audioTrackIndex = -1
         private var muxerStarted = false
         private val pendingVideoSamples = ArrayDeque<Pair<ByteArray, MediaCodec.BufferInfo>>()
+        private val pendingAudioSamples = ArrayDeque<Pair<ByteArray, MediaCodec.BufferInfo>>()
         private var lastSubmittedPtsUs = -1L
         private var lastVideoMuxPtsUs = -1L
         private var lastAudioMuxPtsUs = -1L
@@ -610,9 +618,19 @@ internal class SpecialVideoGlEncoder(
 
         fun writeAudioSample(bytes: ByteArray, info: MediaCodec.BufferInfo) {
             synchronized(lock) {
-                if (!muxerStarted || audioTrackIndex < 0) return
+                if (info.size <= 0) return
+                if (!muxerStarted) {
+                    if (pendingAudioSamples.size < 256) {
+                        val copyInfo = MediaCodec.BufferInfo().apply {
+                            set(0, bytes.size, info.presentationTimeUs, info.flags)
+                        }
+                        pendingAudioSamples += bytes.copyOf() to copyInfo
+                    }
+                    return
+                }
+                if (audioTrackIndex < 0) return
                 val m = muxer ?: return
-                if (info.size <= 0 || info.presentationTimeUs <= lastAudioMuxPtsUs) return
+                if (info.presentationTimeUs <= lastAudioMuxPtsUs) return
                 lastAudioMuxPtsUs = info.presentationTimeUs
                 val copyInfo = MediaCodec.BufferInfo().apply {
                     set(0, bytes.size, info.presentationTimeUs, info.flags)
@@ -646,6 +664,23 @@ internal class SpecialVideoGlEncoder(
                     lastVideoMuxPtsUs = origInfo.presentationTimeUs
                     muxedVideoSamples++
                 }
+            }
+
+            if (audioTrackIndex >= 0) {
+                val aInfo = MediaCodec.BufferInfo()
+                while (pendingAudioSamples.isNotEmpty()) {
+                    val (bytes, origInfo) = pendingAudioSamples.removeFirst()
+                    if (origInfo.presentationTimeUs <= lastAudioMuxPtsUs) continue
+                    aInfo.set(0, bytes.size, origInfo.presentationTimeUs, origInfo.flags)
+                    val ok = runCatching {
+                        m.writeSampleData(audioTrackIndex, ByteBuffer.wrap(bytes), aInfo)
+                    }.isSuccess
+                    if (ok) {
+                        lastAudioMuxPtsUs = origInfo.presentationTimeUs
+                    }
+                }
+            } else {
+                pendingAudioSamples.clear()
             }
         }
 
@@ -694,7 +729,7 @@ internal class SpecialVideoGlEncoder(
                                         set(0, copy.size, info.presentationTimeUs, info.flags)
                                     }
                                     pendingVideoSamples += copy to copyInfo
-                                    if (pendingVideoSamples.size >= 45 && videoFormat != null) {
+                                    if (pendingVideoSamples.size >= 75 && videoFormat != null) {
                                         // Audio format took too long — start video-only now so we keep the opening IDR keyframe.
                                         maybeStartMuxerLocked(allowWithoutAudio = true)
                                     }
@@ -756,6 +791,7 @@ internal class SpecialVideoGlEncoder(
                     muxer = null
                     muxerStarted = false
                     pendingVideoSamples.clear()
+                    pendingAudioSamples.clear()
                 }
                 runCatching { c?.stop() }
                 runCatching { c?.release() }

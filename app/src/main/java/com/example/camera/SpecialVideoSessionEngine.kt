@@ -43,6 +43,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -839,6 +840,9 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
                 val hasWideSource = usingLogicalPhysicalMode || wideDevice != null || fallbackPublicWideCameraId != null
                 isMainOnlyFallback = !hasWideSource
+                val wideCameraIdForOrient = pair.ultraWidePhysicalId ?: fallbackPublicWideCameraId ?: pair.mainCameraId
+                val wideOrientationHint = computeOrientationHint(wideCameraIdForOrient)
+                val wideDeltaRotationDeg = ((wideOrientationHint - currentOrientationHint) + 360) % 360
                 val wGl = if (hasWideSource) {
                     runCatching {
                         SpecialVideoGlEncoder(
@@ -855,6 +859,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             isPrimaryMainStream = false,
                             isSingleFallbackActive = { isMainOnlyFallback },
                             isDrainCompleted = { timeline.isCameraDrainCompleted() },
+                            extraRotationDeg = wideDeltaRotationDeg,
                         ).also { it.start() }
                     }.onFailure { err ->
                         Log.w(TAG, "Ultra-wide GL encoder unavailable; continuing 1x only: ${err.message}")
@@ -1294,8 +1299,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 val audFuture = aud?.let { launch(Dispatchers.IO) { it.stopAndDrain() } }
                 audFuture?.join()
 
-                val mainRes = mGl?.stopAndRelease()
-                val wideRes = wGl?.stopAndRelease()
+                val mainDeferred = mGl?.let { enc -> async(Dispatchers.IO) { enc.stopAndRelease() } }
+                val wideDeferred = wGl?.let { enc -> async(Dispatchers.IO) { enc.stopAndRelease() } }
+                val mainRes = mainDeferred?.await()
+                val wideRes = wideDeferred?.await()
                 val mainOk = mainRes?.primaryOk == true
                 val wideOk = wideRes?.primaryOk == true
                 val teleOk = mainRes?.teleOk == true
