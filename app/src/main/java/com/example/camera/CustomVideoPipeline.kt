@@ -806,9 +806,13 @@ class CustomVideoPipeline(private val context: Context) {
     private var encoderInputSurface: Surface? = null
     @Volatile private var gyroTrackerForEis: GyroMotionTracker? = null
     @Volatile private var gyroEisEnabled: Boolean = false
+    @Volatile private var positionLockEnabled: Boolean = false
+    @Volatile private var positionLockCropZoom: Float = POSITION_LOCK_CROP_ZOOM
     @Volatile private var eisFocalLengthPx: Float = 0f
     @Volatile private var eisSensorOrientationDeg: Int = 90
     @Volatile private var eisZoomRatio: Float = 1.0f
+
+    private fun isEisOrPositionLockEnabled(): Boolean = gyroEisEnabled || positionLockEnabled
     private val eisClockSync = EisClockSynchronizer(timestampSourceRealtime = false)
     private val eisEngine = EisStabilizerEngine()
     private val eisLookahead = EisLookaheadStabilizer(EisLookaheadStabilizer.DEFAULT_LOOKAHEAD_FRAMES)
@@ -1845,6 +1849,12 @@ class CustomVideoPipeline(private val context: Context) {
         topOffRollDegrees = rollDegrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f
     }
 
+    fun setPositionLockState(enabled: Boolean, cropZoom: Float = POSITION_LOCK_CROP_ZOOM) {
+        val safeZoom = cropZoom.takeIf { it.isFinite() }?.coerceIn(1.35f, 10f) ?: POSITION_LOCK_CROP_ZOOM
+        positionLockCropZoom = safeZoom
+        positionLockEnabled = enabled
+    }
+
     private fun uploadTopOffUniforms(
         enabledLoc: Int,
         cropRectLoc: Int,
@@ -1854,7 +1864,7 @@ class CustomVideoPipeline(private val context: Context) {
         transform: YuvAspectCropCalculator.RenderTargetTransform,
         forceDisabled: Boolean = false,
     ) {
-        val active = !forceDisabled && topOffEnabled
+        val active = !forceDisabled && !positionLockEnabled && topOffEnabled
         if (enabledLoc >= 0) GLES20.glUniform1f(enabledLoc, if (active) 1f else 0f)
         if (!active) {
             if (cropRectLoc >= 0) GLES20.glUniform4f(cropRectLoc, 0f, 0f, 1f, 1f)
@@ -2032,10 +2042,11 @@ class CustomVideoPipeline(private val context: Context) {
         focalLength35mmEquiv: Int,
         standbyZoomRatio: Float = 1.0f,
         lensInfo: DetectedLensInfo? = null
-    ) {
-        if (!gyroEisEnabled) return
-        val tracker = gyroTrackerForEis ?: return
-        if (!tracker.isActive) return
+    ): Boolean {
+        val eisActiveNow = isEisOrPositionLockEnabled()
+        if (!eisActiveNow) return false
+        val tracker = gyroTrackerForEis ?: return false
+        if (!tracker.isActive) return false
         val refWidth = if (encoderWidth > 0) encoderWidth else 1920
         val refHeight = if (encoderHeight > 0) encoderHeight else 1080
         val focalPx = if (lensInfo != null) {
@@ -2081,6 +2092,7 @@ class CustomVideoPipeline(private val context: Context) {
                 )
             }
         }
+        return warmed
     }
 
     /**
@@ -2151,6 +2163,7 @@ class CustomVideoPipeline(private val context: Context) {
             height = encoderHeight.coerceAtLeast(16)
         )
 
+        val posLock = positionLockEnabled
         val targetCal = PerLensEisCalibration(
             lensKey = nextKey,
             focalLengthPx = eisFocalLengthPx,
@@ -2159,7 +2172,11 @@ class CustomVideoPipeline(private val context: Context) {
             isTimestampSourceRealtime = isTimestampSourceRealtime,
             width = encoderWidth.coerceAtLeast(16),
             height = encoderHeight.coerceAtLeast(16),
-            zoomRatio = eisZoomRatio
+            zoomRatio = eisZoomRatio,
+            baseCropZoom = if (posLock) positionLockCropZoom else EisConfig.DEFAULT_BASE_CROP_ZOOM,
+            maxCropZoom = if (posLock) kotlin.math.max(EisConfig.DEFAULT_MAX_CROP_ZOOM, positionLockCropZoom) else EisConfig.DEFAULT_MAX_CROP_ZOOM,
+            positionLockEnabled = posLock,
+            maxRollRadians = if (posLock) EisConfig.POSITION_LOCK_MAX_ROLL_RADIANS else EisConfig.DEFAULT_MAX_ROLL_RADIANS
         )
         val isWarm = dualLensEisCoordinator.switchActiveLens(targetCal)
         prewarmedSwitchActive = isWarm
@@ -2219,14 +2236,24 @@ class CustomVideoPipeline(private val context: Context) {
         }
     }
 
-    private fun buildEisConfig(width: Int, height: Int): EisConfig = EisConfig(
-        width = width,
-        height = height,
-        sensorOrientationDegrees = eisSensorOrientationDeg,
-        isFrontCamera = activeIsFrontCamera,
-        focalLengthPx = eisFocalLengthPx,
-        zoomRatio = eisZoomRatio
-    )
+    private fun buildEisConfig(width: Int, height: Int): EisConfig {
+        val posLock = positionLockEnabled
+        val baseCrop = if (posLock) positionLockCropZoom.coerceIn(1.35f, 10f) else 1.25f
+        val maxCrop = if (posLock) maxOf(baseCrop, 1.25f) else 1.25f
+        val maxRollRad = if (posLock) Math.toRadians(18.0).toFloat() else Math.toRadians(3.8).toFloat()
+        return EisConfig(
+            width = width,
+            height = height,
+            sensorOrientationDegrees = eisSensorOrientationDeg,
+            isFrontCamera = activeIsFrontCamera,
+            focalLengthPx = eisFocalLengthPx,
+            zoomRatio = eisZoomRatio,
+            baseCropZoom = baseCrop,
+            maxCropZoom = maxCrop,
+            positionLockEnabled = posLock,
+            maxRollRadians = maxRollRad
+        )
+    }
 
     private fun uploadEisMeshUniforms(
         offsetLoc: Int,
@@ -2259,6 +2286,10 @@ class CustomVideoPipeline(private val context: Context) {
         height: Int,
         isTimestampSourceRealtime: Boolean = activeClockSourceRealtime
     ): PerLensEisCalibration {
+        val posLock = positionLockEnabled
+        val baseCrop = if (posLock) positionLockCropZoom.coerceIn(1.35f, 10f) else 1.25f
+        val maxCrop = if (posLock) maxOf(baseCrop, 1.25f) else 1.25f
+        val maxRollRad = if (posLock) Math.toRadians(18.0).toFloat() else Math.toRadians(3.8).toFloat()
         val cal = PerLensEisCalibration(
             lensKey = currentLensKey(),
             focalLengthPx = eisFocalLengthPx.coerceAtLeast(1f),
@@ -2267,7 +2298,11 @@ class CustomVideoPipeline(private val context: Context) {
             isTimestampSourceRealtime = isTimestampSourceRealtime,
             width = width.coerceAtLeast(16),
             height = height.coerceAtLeast(16),
-            zoomRatio = eisZoomRatio.coerceAtLeast(1.0f)
+            zoomRatio = eisZoomRatio.coerceAtLeast(1.0f),
+            baseCropZoom = baseCrop,
+            maxCropZoom = maxCrop,
+            positionLockEnabled = posLock,
+            maxRollRadians = maxRollRad
         )
         dualLensEisCoordinator.setActiveLens(cal)
         return cal
@@ -2285,9 +2320,10 @@ class CustomVideoPipeline(private val context: Context) {
         val activeClock = activeState?.clockSync ?: eisClockSync
         val activeLookahead = activeState?.lookahead ?: eisLookahead
         val isUhd = frame.width.toLong() * frame.height.toLong() >= 3840L * 2000L
+        val effectiveEisActive = isEisOrPositionLockEnabled()
         val (activeStatus, activeFailure) = dualLensEisCoordinator.statusForLens(
             state = activeState,
-            eisEnabled = gyroEisEnabled,
+            eisEnabled = effectiveEisActive,
             gyroActive = gyroActive,
             focalLengthPx = eisFocalLengthPx
         )
@@ -2299,7 +2335,7 @@ class CustomVideoPipeline(private val context: Context) {
             val sbFocal = sbState.calibration?.focalLengthPx ?: 0f
             dualLensEisCoordinator.statusForLens(
                 state = sbState,
-                eisEnabled = gyroEisEnabled,
+                eisEnabled = effectiveEisActive,
                 gyroActive = gyroActive,
                 focalLengthPx = sbFocal
             ).first.let { if (sbState.isPrewarmed && it == "WARMING") "WARM" else it }
@@ -2384,7 +2420,7 @@ class CustomVideoPipeline(private val context: Context) {
         height: Int
     ): EisFrameTransform {
         val tracker = gyroTrackerForEis
-        if (!gyroEisEnabled || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
+        if (!isEisOrPositionLockEnabled() || tracker == null || !tracker.isActive || eisFocalLengthPx <= 1f) {
             return eisEngine.updateDisabled(immediate = false)
         }
         val config = buildEisConfig(width, height)
@@ -2850,7 +2886,7 @@ class CustomVideoPipeline(private val context: Context) {
         sourceLensGeneration: Long = activeLensGeneration.get()
     ) {
         val packStartNs = System.nanoTime()
-        val mappedMotionTimestampNs = if (!gyroEisEnabled) {
+        val mappedMotionTimestampNs = if (!isEisOrPositionLockEnabled()) {
             timestampNs
         } else if (dualLensEisCoordinator.activeState() == null) {
             eisClockSync.mapToMotionTimestampNs(
@@ -3153,7 +3189,9 @@ class CustomVideoPipeline(private val context: Context) {
                 transitionEngine.onIncomingFramePresented(incoming.timestampNs)
 
                 val tracker = gyroTrackerForEis
-                val useLookahead = gyroEisEnabled && tracker != null && tracker.isActive && eisFocalLengthPx > 1f
+                val posLockNow = positionLockEnabled
+                val eisRequested = gyroEisEnabled || posLockNow
+                val useLookahead = eisRequested && tracker != null && tracker.isActive && eisFocalLengthPx > 1f
                 if (useLookahead) {
                     val isUhd = incoming.width.toLong() * incoming.height.toLong() >= 3840L * 2000L
                     lastActiveLookaheadDepth = if (isUhd) 1 else effectiveLookaheadDepth(incoming.width, incoming.height)
@@ -3179,6 +3217,9 @@ class CustomVideoPipeline(private val context: Context) {
                     val calLensKey = if (incoming.lensKey.isNotBlank()) incoming.lensKey else currentLensKey()
                     val calFocal = eisFocalLengthPx.coerceAtLeast(1f)
                     val calZoom = eisZoomRatio.coerceAtLeast(1.0f)
+                    val calBaseCrop = if (posLockNow) positionLockCropZoom.coerceIn(1.35f, 10f) else 1.25f
+                    val calMaxCrop = if (posLockNow) maxOf(calBaseCrop, 1.25f) else 1.25f
+                    val calMaxRoll = if (posLockNow) Math.toRadians(18.0).toFloat() else Math.toRadians(3.8).toFloat()
                     val prevCal = lastCalScratch
                     val cal = if (prevCal != null &&
                         prevCal.lensKey == calLensKey &&
@@ -3188,7 +3229,11 @@ class CustomVideoPipeline(private val context: Context) {
                         prevCal.isTimestampSourceRealtime == activeClockSourceRealtime &&
                         prevCal.width == incoming.width &&
                         prevCal.height == incoming.height &&
-                        prevCal.zoomRatio == calZoom
+                        prevCal.zoomRatio == calZoom &&
+                        prevCal.baseCropZoom == calBaseCrop &&
+                        prevCal.maxCropZoom == calMaxCrop &&
+                        prevCal.positionLockEnabled == posLockNow &&
+                        prevCal.maxRollRadians == calMaxRoll
                     ) {
                         prevCal
                     } else {
@@ -3200,7 +3245,11 @@ class CustomVideoPipeline(private val context: Context) {
                             isTimestampSourceRealtime = activeClockSourceRealtime,
                             width = incoming.width,
                             height = incoming.height,
-                            zoomRatio = calZoom
+                            zoomRatio = calZoom,
+                            baseCropZoom = calBaseCrop,
+                            maxCropZoom = calMaxCrop,
+                            positionLockEnabled = posLockNow,
+                            maxRollRadians = calMaxRoll
                         ).also { lastCalScratch = it }
                     }
                     val (activeEisState, eis) = dualLensEisCoordinator.emitForActiveLens(
@@ -4404,7 +4453,7 @@ class CustomVideoPipeline(private val context: Context) {
                     pendingSlot.also { pendingSlot = null }
                 }
                 if (pendingOnStop != null) {
-                    if (gyroEisEnabled && gyroTrackerForEis?.isActive == true && eisFocalLengthPx > 1f) {
+                    if (isEisOrPositionLockEnabled() && gyroTrackerForEis?.isActive == true && eisFocalLengthPx > 1f) {
                         val seq = ++frameSequenceCounter
                         pendingOnStop.sequenceId = seq
                         if (eisLookahead.enqueueFrame(
@@ -5540,6 +5589,8 @@ class CustomVideoPipeline(private val context: Context) {
         previewOutputHeight = 0
         gyroTrackerForEis = null
         gyroEisEnabled = false
+        positionLockEnabled = false
+        positionLockCropZoom = POSITION_LOCK_CROP_ZOOM
         eisFocalLengthPx = 0f
         resetEisState()
 

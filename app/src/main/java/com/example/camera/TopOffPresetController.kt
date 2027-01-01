@@ -222,6 +222,7 @@ class TopOffPresetController(private val context: Context) {
         var hasReference = false
         var lastPanX = anchorPanX
         var lastPanY = anchorPanY
+        var lastRollDegrees = 0f
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
@@ -272,12 +273,16 @@ class TopOffPresetController(private val context: Context) {
                         )
                     ).coerceIn(-1f, 1f)
 
+                    val rollAngleDegrees = -Math.toDegrees(relativeRotationVector[2].toDouble()).toFloat()
+
                     if (abs(nextPanX - lastPanX) >= POSITION_LOCK_UPDATE_EPSILON ||
-                        abs(nextPanY - lastPanY) >= POSITION_LOCK_UPDATE_EPSILON
+                        abs(nextPanY - lastPanY) >= POSITION_LOCK_UPDATE_EPSILON ||
+                        abs(rollAngleDegrees - lastRollDegrees) >= POSITION_LOCK_ROLL_EPSILON_DEG
                     ) {
                         lastPanX = nextPanX
                         lastPanY = nextPanY
-                        onCorrection(nextPanX, nextPanY, currentZoom, 0f)
+                        lastRollDegrees = rollAngleDegrees
+                        onCorrection(nextPanX, nextPanY, currentZoom, rollAngleDegrees)
                     }
                 } catch (_: Exception) {
                     // Ignore rare malformed sensor matrix frames safely
@@ -340,5 +345,6 @@ class TopOffPresetController(private val context: Context) {
         const val DEFAULT_VERTICAL_FOV_DEGREES = 45f
         const val POSITION_LOCK_SAMPLING_PERIOD_US = 5_000
         const val POSITION_LOCK_UPDATE_EPSILON = 0.000005f
+        const val POSITION_LOCK_ROLL_EPSILON_DEG = 0.02f
     }
 }

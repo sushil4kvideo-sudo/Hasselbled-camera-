@@ -223,6 +223,7 @@ fun CameraScreen(
     val topOffController = remember { TopOffPresetController(context.applicationContext) }
     val galleryViewModel: GalleryViewModel = viewModel()
     var specialSurfaceReady by remember { mutableStateOf(false) }
+    var specialSessionReleased by remember { mutableStateOf(true) }
     val specialMainTextureView = remember {
         TextureView(context).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -546,7 +547,7 @@ fun CameraScreen(
         // directly to the GPU pipeline; skip re-pushing throttled Compose values to avoid jitter.
         if (!active || (!state.topOffPositionLockActive && !isTopOffJoystickDragging)) {
             cameraEngine.updateTopOffZoom(
-                enabled = active,
+                enabled = active && !state.topOffPositionLockActive,
                 zoomRatio = state.topOffZoomFactor,
                 panX = state.topOffPanX,
                 panY = state.topOffPanY,
@@ -577,6 +578,8 @@ fun CameraScreen(
         state.isFrontCamera,
         state.videoResolution,
         state.videoFrameRate,
+        state.isRecording,
+        state.specialVideoFinalizing,
         specialSurfaceReady,
         state.isGalleryOpen,
         state.isSettingsOpen
@@ -588,18 +591,19 @@ fun CameraScreen(
             !state.isGalleryOpen &&
             !state.isSettingsOpen
         if (wantSpecial) {
-            cameraEngine.pauseForExternalSession()
-            // Allow strict Camera2 HALs a short settle window after releasing the main device.
-            kotlinx.coroutines.delay(80L)
+            if (!specialSurfaceReady || !specialMainTextureView.isAvailable) {
+                return@LaunchedEffect
+            }
             val pair = cameraEngine.resolveSpecialVideoPair(state.isFrontCamera)
             if (pair == null) {
                 viewModel.setSpecialVideoEnabled(false)
                 viewModel.showToast("Special Video requires rear 1× + 0.5× camera pair.")
                 return@LaunchedEffect
             }
-            if (!specialSurfaceReady || !specialMainTextureView.isAvailable) {
-                return@LaunchedEffect
-            }
+            specialSessionReleased = false
+            cameraEngine.pauseForExternalSession()
+            // Allow strict Camera2 HALs a short settle window after releasing the main device.
+            kotlinx.coroutines.delay(50L)
             val preferredSize = when (state.videoResolution) {
                 VideoResolution.RES_4K -> android.util.Size(1920, 1080)
                 VideoResolution.RES_1080P -> android.util.Size(1920, 1080)
@@ -622,9 +626,12 @@ fun CameraScreen(
                     viewModel.showToast(err)
                 }
             )
-        } else if (!specialVideoEngine.isRecording && !specialVideoEngine.isFinalizing) {
-            specialVideoEngine.stopPreview()
+        } else if (!specialVideoEngine.isRecording && !specialVideoEngine.isFinalizing &&
+            !state.isRecording && !state.specialVideoFinalizing
+        ) {
+            specialVideoEngine.stopPreviewAndAwait()
             viewModel.setSpecialVideoStatus(null)
+            specialSessionReleased = true
         }
     }
 
@@ -653,9 +660,12 @@ fun CameraScreen(
         state.settings.mirrorSelfie,
         state.isRecording,
         state.specialVideoEnabled,
+        specialSessionReleased,
         state.isGalleryOpen
     ) {
-        if (hasCameraPermission && !state.isRecording && !state.specialVideoEnabled && !state.isGalleryOpen) {
+        if (hasCameraPermission && !state.isRecording && !state.specialVideoEnabled &&
+            specialSessionReleased && !state.isGalleryOpen
+        ) {
             cameraEngine.bindCamera(
                 lifecycleOwner = lifecycleOwner,
                 previewView = previewView,
@@ -1080,52 +1090,49 @@ private fun CameraMainViewport(
         }
     }
 
-    // Drive Camera Pro-style 200Hz Gyro Position Lock whenever toggled on (via shortcut or preset picker).
-    LaunchedEffect(state.topOffPositionLockActive, state.isVideoActive, state.specialVideoEnabled) {
-        val wantLock = state.topOffPositionLockActive && state.isVideoActive && !state.specialVideoEnabled
+    // Drive Camera Pro-style 3D-pose Position Lock inside the frame-synchronized EIS pipeline
+    // (locks yaw, pitch, and roll onto a fixed 3D reference pose for both preview and recorded MP4).
+    LaunchedEffect(
+        state.topOffPositionLockActive,
+        state.isVideoActive,
+        state.specialVideoEnabled,
+        state.isFrontCamera,
+        state.isNativeSurfaceVideoActive,
+        cameraReadyEpoch
+    ) {
+        val wantLock = state.topOffPositionLockActive &&
+            state.isVideoActive &&
+            !state.specialVideoEnabled &&
+            !state.isFrontCamera &&
+            !state.isNativeSurfaceVideoActive
         if (!wantLock) {
-            if (topOffController.currentPresetId() == TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID) {
-                topOffController.stop()
-            }
+            cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
             if (runningTopOffPreset?.gyroMode == GyroPanMode.POSITION_LOCK) {
                 runningTopOffPreset = null
             }
             return@LaunchedEffect
         }
-        val optics = cameraEngine.getTopOffGyroPanOptics(latestTopOffZoomFactor)
-        var lastUiPushNs = 0L
-        val started = topOffController.startPositionLock(
-            presetId = TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID,
-            basePanX = state.topOffPanX,
-            basePanY = state.topOffPanY,
-            optics = optics,
-            onCorrection = { px, py, z, r ->
-                val t0 = System.nanoTime()
-                // Push directly to the lock-free GPU pipeline from the 200Hz sensor thread (zero Compose lag).
-                cameraEngine.updateTopOffZoom(
-                    enabled = true,
-                    zoomRatio = z,
-                    panX = px,
-                    panY = py,
-                    rollDegrees = r,
-                )
-                val nowNs = System.nanoTime()
-                if (nowNs - lastUiPushNs >= 33_000_000L) {
-                    lastUiPushNs = nowNs
-                    val latency = ((nowNs - t0) / 1_000_000f).coerceAtLeast(0.1f)
-                    viewModel.setTopOffFrameState(px, py, z, r, latency)
-                }
-            },
-        )
+        topOffController.stop()
+        val started = cameraEngine.setPositionLock(true, latestTopOffZoomFactor)
         if (!started) {
             viewModel.setTopOffPositionLockActive(false)
             viewModel.showToast("Gyroscope sensor unavailable for Position Lock.")
         }
     }
 
-    LaunchedEffect(state.topOffZoomFactor, state.selectedRearLensIndex, state.topOffPositionLockActive) {
-        if (state.topOffPositionLockActive) {
-            topOffController.updateOptics(cameraEngine.getTopOffGyroPanOptics(state.topOffZoomFactor))
+    LaunchedEffect(
+        state.topOffZoomFactor,
+        state.topOffPositionLockActive,
+        state.isVideoActive,
+        state.specialVideoEnabled,
+        state.isFrontCamera
+    ) {
+        if (state.topOffPositionLockActive &&
+            state.isVideoActive &&
+            !state.specialVideoEnabled &&
+            !state.isFrontCamera
+        ) {
+            cameraEngine.setPositionLock(true, state.topOffZoomFactor)
         }
     }
 
@@ -2924,6 +2931,7 @@ private fun CameraMainViewport(
                                                             topOffController.stop()
                                                             viewModel.setTopOffActivePresetId(null)
                                                             if (state.topOffPositionLockActive) {
+                                                                cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
                                                                 viewModel.setTopOffPositionLockActive(false)
                                                             }
                                                         }
@@ -2954,6 +2962,7 @@ private fun CameraMainViewport(
                                                         liveJoystickPanRef[1] = 0f
                                                         viewModel.setTopOffActivePresetId(null)
                                                         if (state.topOffPositionLockActive) {
+                                                            cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
                                                             viewModel.setTopOffPositionLockActive(false)
                                                         }
                                                         viewModel.resetTopOffPan()
@@ -2968,6 +2977,7 @@ private fun CameraMainViewport(
                                                     onStartPreset = { preset ->
                                                         topOffController.stop()
                                                         if (preset.gyroMode != GyroPanMode.POSITION_LOCK && state.topOffPositionLockActive) {
+                                                            cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
                                                             viewModel.setTopOffActivePresetId(null)
                                                             viewModel.setTopOffPositionLockActive(false)
                                                         }
@@ -2978,6 +2988,7 @@ private fun CameraMainViewport(
                                                         runningTopOffPreset = null
                                                         topOffController.stop()
                                                         if (state.topOffPositionLockActive) {
+                                                            cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
                                                             viewModel.setTopOffPositionLockActive(false)
                                                         } else {
                                                             viewModel.setTopOffActivePresetId(null)
@@ -2986,6 +2997,9 @@ private fun CameraMainViewport(
                                                     onDisableTopOff = {
                                                         runningTopOffPreset = null
                                                         topOffController.stop()
+                                                        if (state.topOffPositionLockActive) {
+                                                            cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
+                                                        }
                                                         onTopOffJoystickDragStateChanged(false)
                                                         viewModel.setTopOffZoomEnabled(false)
                                                     },
@@ -3025,11 +3039,12 @@ private fun CameraMainViewport(
                                                     if (showPositionLockShortcut) {
                                                         PositionLockShortcutButton(
                                                             active = state.topOffPositionLockActive,
-                                                            enabled = !state.isNativeSurfaceVideoActive,
+                                                            enabled = !state.isNativeSurfaceVideoActive && !state.specialVideoFinalizing,
                                                             onClick = {
                                                                 if (state.topOffPositionLockActive) {
                                                                     runningTopOffPreset = null
                                                                     topOffController.stop()
+                                                                    cameraEngine.setPositionLock(false, latestTopOffZoomFactor)
                                                                     viewModel.setTopOffPositionLockActive(false)
                                                                 } else {
                                                                     val cropZoom = if (state.topOffZoomEnabled && state.topOffZoomFactor >= 1.35f) {

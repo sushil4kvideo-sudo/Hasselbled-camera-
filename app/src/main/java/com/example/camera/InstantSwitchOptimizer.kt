@@ -163,7 +163,11 @@ internal data class PerLensEisCalibration(
     val isTimestampSourceRealtime: Boolean,
     val width: Int = 1920,
     val height: Int = 1080,
-    val zoomRatio: Float = 1.0f
+    val zoomRatio: Float = 1.0f,
+    val baseCropZoom: Float = 1.25f,
+    val maxCropZoom: Float = 1.25f,
+    val positionLockEnabled: Boolean = false,
+    val maxRollRadians: Float = Math.toRadians(3.8).toFloat()
 ) {
     fun toEisConfig(
         overrideWidth: Int = width,
@@ -175,7 +179,11 @@ internal data class PerLensEisCalibration(
         sensorOrientationDegrees = sensorOrientationDeg,
         isFrontCamera = isFrontCamera,
         focalLengthPx = focalLengthPx.coerceAtLeast(1f),
-        zoomRatio = overrideZoom.coerceAtLeast(1.0f)
+        zoomRatio = overrideZoom.coerceAtLeast(1.0f),
+        baseCropZoom = baseCropZoom,
+        maxCropZoom = maxCropZoom.coerceAtLeast(baseCropZoom),
+        positionLockEnabled = positionLockEnabled,
+        maxRollRadians = maxRollRadians
     )
 }
 

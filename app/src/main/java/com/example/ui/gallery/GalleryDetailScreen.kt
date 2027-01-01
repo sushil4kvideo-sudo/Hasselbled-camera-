@@ -765,14 +765,12 @@ private fun GalleryVideoPlayerPage(
         }
     }
 
-    // Audio routing & speed only — lens switches NEVER seek decoders (Camera Pro zero-freeze design).
+    // Audio routing & speed only — lens switches NEVER seek decoders or cut audio (Camera Pro zero-freeze design).
     LaunchedEffect(activeLensZoom, isMuted, playbackSpeed, mainPlayer, widePlayer, telePlayer) {
         val mp = mainPlayer ?: return@LaunchedEffect
-        val showingWide = activeLensZoom < 0.9f && widePlayer != null
-        val showingTele = activeLensZoom >= 3.0f && telePlayer != null
-        mp.volume = if (!isMuted && !showingWide && !showingTele) 1f else 0f
-        widePlayer?.volume = if (!isMuted && showingWide) 1f else 0f
-        telePlayer?.volume = if (!isMuted && showingTele) 1f else 0f
+        mp.volume = if (!isMuted) 1f else 0f
+        widePlayer?.volume = 0f
+        telePlayer?.volume = 0f
 
         val params = PlaybackParameters(playbackSpeed)
         mp.playbackParameters = params

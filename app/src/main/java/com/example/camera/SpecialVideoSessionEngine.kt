@@ -2,7 +2,10 @@ package com.example.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -13,10 +16,13 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.display.DisplayManager
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
@@ -32,29 +38,37 @@ import android.util.Size
 import android.view.Display
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
- * Real multi-lens Special Video engine matching Camera Pro's architecture.
+ * Multi-lens Special Video engine matching Camera Pro's architecture.
  *
  * Simultaneously previews and records:
- * - 1× Main sensor (with AAC audio when permitted)
- * - 0.5× Ultra-Wide sensor (via logical multi-camera physical outputs, with automatic
- *   dual-CameraDevice fallback on devices that disallow concurrent physical streams)
- * - Optional 3.5× Virtual Telephoto track center-cropped and encoded from the 1× stream
+ * - 1× Main sensor (with synchronized BOOTTIME AAC audio when permitted)
+ * - 0.5× Ultra-Wide sensor (logical physical -> 3-stream logical fallback -> dual CameraDevice fallback -> main-only fallback)
+ * - Optional 3.5× Virtual Telephoto track center-cropped and encoded on a dedicated thread from the 1× YUV stream
  *
- * On stop, all tracks are muxed via [SpatialVideoStore.muxSpecialVideoIntoPrimary] into ONE
- * self-contained MediaStore MP4 containing the `PHOTON_SPECIAL_VIDEO_V1` lens track map,
- * allowing the in-app Gallery to switch camera angles seamlessly at any playback timestamp.
+ * Every sensor enforces <= 2 concurrent Camera2 surfaces (Preview + YUV ImageReader), shares a
+ * single CLOCK_BOOTTIME [SpecialVideoRecordingTimeline], drains pre-cutoff frames before stopping
+ * repeating requests, and muxes all tracks with [SpatialVideoStore.muxSpecialVideoIntoPrimary].
  */
 class SpecialVideoSessionEngine(private val context: Context) {
 
@@ -76,7 +90,15 @@ class SpecialVideoSessionEngine(private val context: Context) {
         val pair: SpatialVideoPhysicalCameraPair? = null,
     )
 
+    private data class CopiedYuvFrame(
+        val i420: ByteArray,
+        val width: Int,
+        val height: Int,
+        val boottimeUs: Long,
+    )
+
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
     private val timeline = SpecialVideoRecordingTimeline()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -92,25 +114,39 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private var mainRequestBuilder: CaptureRequest.Builder? = null
     private var wideRequestBuilder: CaptureRequest.Builder? = null
 
+    private var mainPreviewView: TextureView? = null
+    private var widePreviewView: TextureView? = null
+    private var mainLayoutListener: View.OnLayoutChangeListener? = null
+    private var wideLayoutListener: View.OnLayoutChangeListener? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
     private var mainPreviewSurface: Surface? = null
     private var widePreviewSurface: Surface? = null
     private var mainPreviewTexture: SurfaceTexture? = null
     private var widePreviewTexture: SurfaceTexture? = null
 
-    private var mainRecorder: MediaRecorder? = null
-    private var wideRecorder: MediaRecorder? = null
+    private var mainYuvReader: ImageReader? = null
+    private var wideYuvReader: ImageReader? = null
+
+    private var mainEncoder: SyncedTrackEncoder? = null
+    private var wideEncoder: SyncedTrackEncoder? = null
+    private var teleEncoder: SyncedTrackEncoder? = null
+    private var audioPipeline: SyncedAudioPipeline? = null
+
     private var mainTempFile: File? = null
     private var wideTempFile: File? = null
     private var teleTempFile: File? = null
 
-    private var teleReader: ImageReader? = null
-    private var teleEncoder: VirtualTelephotoEncoder? = null
-
     private var activePair: SpatialVideoPhysicalCameraPair? = null
+    private var fallbackPublicWideCameraId: String? = null
     private var recordSize: Size = Size(1920, 1080)
     private var targetFps: Int = 30
     private var mainAeFpsRange: Range<Int> = Range(24, 30)
     private var wideAeFpsRange: Range<Int> = Range(24, 30)
+    private var mainSensorOrientation: Int = 90
+    private var wideSensorOrientation: Int = 90
+    private var mainTimestampRealtime: Boolean = false
+    private var wideTimestampRealtime: Boolean = false
     private var virtualTeleEnabled: Boolean = false
     private var recordAudioEnabled: Boolean = true
     private var currentZoomRatio: Float = 1f
@@ -119,9 +155,16 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private var mainActiveArray: Rect? = null
     private var mainMaxDigitalZoom: Float = 8f
     private var usingLogicalPhysicalMode: Boolean = false
+    private var usingThreeStreamLogicalFallback: Boolean = false
+    private var isMainOnlyFallback: Boolean = false
+
     private val isRecordingFlag = AtomicBoolean(false)
     private val isFinalizingFlag = AtomicBoolean(false)
     private val isStartedFlag = AtomicBoolean(false)
+    private val sessionEpoch = AtomicLong(0L)
+    private val lastWideBlitTimeMs = AtomicLong(0L)
+    private var wideBlitBitmap: Bitmap? = null
+    private var wideBlitPixels: IntArray? = null
 
     private var onStateChanged: ((SessionState) -> Unit)? = null
     private var onErrorCallback: ((String) -> Unit)? = null
@@ -170,8 +213,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
         val h = ensureHandler()
         onStateChanged = stateListener
         onErrorCallback = errorListener
+        val epoch = sessionEpoch.incrementAndGet()
 
         h.post {
+            if (epoch != sessionEpoch.get()) return@post
             try {
                 closeDevicesAndSessions()
                 val availableIds = runCatching { cameraManager.cameraIdList.toSet() }.getOrDefault(emptySet())
@@ -179,11 +224,15 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     handleError("Main camera (${pair.mainCameraId}) is unavailable.")
                     return@post
                 }
+
                 activePair = pair
+                fallbackPublicWideCameraId = resolvePublicWideCameraId(pair, availableIds)
                 virtualTeleEnabled = virtualTelephoto
                 targetFps = fps.coerceIn(24, 30)
                 activeLens = ActiveLens.MAIN
                 currentZoomRatio = 1f
+                usingThreeStreamLogicalFallback = false
+                isMainOnlyFallback = false
 
                 val parentChars = runCatching {
                     cameraManager.getCameraCharacteristics(pair.mainCameraId)
@@ -196,7 +245,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
                 } else false
 
-                // Only use logical physical outputs when the parent truly exposes BOTH physical IDs.
+                // Prefer Logical Multi-Camera only when the parent exposes both physical IDs cleanly.
                 usingLogicalPhysicalMode = pair.isLogicalMultiCamera &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                     hasLogicalCap &&
@@ -209,12 +258,23 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     cameraManager.getCameraCharacteristics(pair.mainPhysicalId ?: pair.mainCameraId)
                 }.getOrNull() ?: parentChars
                 val wideChars = runCatching {
-                    cameraManager.getCameraCharacteristics(pair.ultraWidePhysicalId ?: pair.ultraWideCameraId)
+                    cameraManager.getCameraCharacteristics(
+                        pair.ultraWidePhysicalId
+                            ?: pair.ultraWideCameraId.takeIf { it in availableIds }
+                            ?: fallbackPublicWideCameraId
+                            ?: pair.mainCameraId
+                    )
                 }.getOrNull() ?: mainChars
 
                 mainActiveArray = mainChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
                 mainMaxDigitalZoom = (mainChars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 8f)
                     .coerceAtLeast(1f)
+                mainSensorOrientation = mainChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                wideSensorOrientation = wideChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: mainSensorOrientation
+                mainTimestampRealtime = mainChars?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                    CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+                wideTimestampRealtime = wideChars?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                    CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
                 mainAeFpsRange = pickSupportedFpsRange(mainChars, targetFps)
                 wideAeFpsRange = pickSupportedFpsRange(wideChars, targetFps)
                 recordSize = resolveCompatibleVideoSize(pair, preferredSize)
@@ -231,10 +291,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     mainHandler.post { errorListener("Could not create main Special Video preview surface.") }
                     return@post
                 }
-                val mainOrientation = mainChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                mainTextureView.post {
-                    applyTextureTransform(mainTextureView, recordSize, mainOrientation)
-                }
+
+                mainPreviewView = mainTextureView
+                widePreviewView = wideTextureView
+                attachPreviewLayoutAndDisplayListeners(mainTextureView, wideTextureView)
 
                 val wideTex = wideTextureView?.surfaceTexture
                 if (wideTex != null && wideTextureView != null) {
@@ -246,10 +306,6 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         widePreviewTexture = null
                         widePreviewSurface = null
                     }
-                    val wideOrientation = wideChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: mainOrientation
-                    wideTextureView.post {
-                        applyTextureTransform(wideTextureView, recordSize, wideOrientation)
-                    }
                 } else {
                     widePreviewTexture = null
                     widePreviewSurface = null
@@ -258,11 +314,109 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 isStartedFlag.set(true)
                 emitState("Opening Special Video cameras…")
 
-                openMainCameraWithRetry(pair, availableIds, h, attempt = 0)
+                openMainCameraWithRetry(pair, availableIds, h, epoch, attempt = 0)
             } catch (t: Throwable) {
                 Log.e(TAG, "Unexpected error starting Special Video preview", t)
                 handleError("Could not start Special Video: ${t.message ?: t.javaClass.simpleName}")
             }
+        }
+    }
+
+    private fun attachPreviewLayoutAndDisplayListeners(
+        mainView: TextureView,
+        wideView: TextureView?,
+    ) {
+        mainHandler.post {
+            detachPreviewLayoutAndDisplayListeners()
+            val ml = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                applyTextureTransform(mainView, recordSize, mainSensorOrientation)
+            }
+            mainView.addOnLayoutChangeListener(ml)
+            mainLayoutListener = ml
+            applyTextureTransform(mainView, recordSize, mainSensorOrientation)
+
+            if (wideView != null) {
+                val wl = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                    applyTextureTransform(wideView, recordSize, wideSensorOrientation)
+                }
+                wideView.addOnLayoutChangeListener(wl)
+                wideLayoutListener = wl
+                applyTextureTransform(wideView, recordSize, wideSensorOrientation)
+            }
+
+            val dl = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) = Unit
+                override fun onDisplayRemoved(displayId: Int) = Unit
+                override fun onDisplayChanged(displayId: Int) {
+                    if (displayId == Display.DEFAULT_DISPLAY) {
+                        applyTextureTransform(mainView, recordSize, mainSensorOrientation)
+                        if (wideView != null) {
+                            applyTextureTransform(wideView, recordSize, wideSensorOrientation)
+                        }
+                    }
+                }
+            }
+            displayManager?.registerDisplayListener(dl, mainHandler)
+            displayListener = dl
+        }
+    }
+
+    private fun detachPreviewLayoutAndDisplayListeners() {
+        mainLayoutListener?.let { listener ->
+            mainHandler.post { mainPreviewView?.removeOnLayoutChangeListener(listener) }
+        }
+        mainLayoutListener = null
+        wideLayoutListener?.let { listener ->
+            mainHandler.post { widePreviewView?.removeOnLayoutChangeListener(listener) }
+        }
+        wideLayoutListener = null
+        displayListener?.let { dl ->
+            runCatching { displayManager?.unregisterDisplayListener(dl) }
+        }
+        displayListener = null
+    }
+
+    /**
+     * Finds a separate public rear ultra-wide Camera2 device when a device cannot run
+     * concurrent physical streams inside a single logical parent.
+     */
+    private fun resolvePublicWideCameraId(
+        pair: SpatialVideoPhysicalCameraPair,
+        availableIds: Set<String>,
+    ): String? {
+        if (!pair.isLogicalMultiCamera && pair.ultraWideCameraId in availableIds && pair.ultraWideCameraId != pair.mainCameraId) {
+            return pair.ultraWideCameraId
+        }
+        val concurrentSet = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                cameraManager.concurrentCameraIds.firstOrNull { set -> pair.mainCameraId in set }
+            }.getOrNull()
+        } else null
+
+        val candidates = availableIds.filter { id ->
+            id != pair.mainCameraId &&
+                runCatching {
+                    val c = cameraManager.getCameraCharacteristics(id)
+                    c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                }.getOrDefault(false)
+        }
+        // Check concurrent match first, then focal-length ultra-wide.
+        val prioritized = if (concurrentSet != null) {
+            candidates.filter { it in concurrentSet }.ifEmpty { candidates }
+        } else candidates
+
+        return prioritized.firstOrNull { id ->
+            id == pair.ultraWidePhysicalId || runCatching {
+                val c = cameraManager.getCameraCharacteristics(id)
+                val focals = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                val mainFocals = runCatching {
+                    cameraManager.getCameraCharacteristics(pair.mainCameraId)
+                        .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                }.getOrNull()
+                val fWide = focals?.firstOrNull() ?: return@runCatching false
+                val fMain = mainFocals?.firstOrNull() ?: 4.5f
+                fWide < fMain * 0.78f
+            }.getOrDefault(false)
         }
     }
 
@@ -271,13 +425,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
         pair: SpatialVideoPhysicalCameraPair,
         availableIds: Set<String>,
         h: Handler,
+        epoch: Long,
         attempt: Int,
     ) {
-        if (!isStartedFlag.get()) return
+        if (!isStartedFlag.get() || epoch != sessionEpoch.get()) return
         try {
             cameraManager.openCamera(pair.mainCameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    if (!isStartedFlag.get()) {
+                    if (!isStartedFlag.get() || epoch != sessionEpoch.get()) {
                         runCatching { camera.close() }
                         return
                     }
@@ -287,13 +442,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             configureLogicalPreviewSession(camera, pair)
                         } else {
                             configureSinglePreviewSession(camera, isMain = true, targetSurface = mainPreviewSurface)
-                            if (pair.ultraWideCameraId in availableIds) {
-                                openSecondaryWideDevice(pair)
+                            val wideId = fallbackPublicWideCameraId
+                            if (wideId != null && wideId in availableIds && wideId != pair.mainCameraId) {
+                                openSecondaryWideDevice(wideId, epoch)
                             }
                         }
                     } catch (t: Throwable) {
                         Log.e(TAG, "Preview session setup failed after open", t)
-                        fallbackToDualDeviceMode(pair)
+                        fallbackToDualDeviceMode(pair, epoch)
                     }
                 }
 
@@ -308,16 +464,24 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 override fun onError(camera: CameraDevice, error: Int) {
                     runCatching { camera.close() }
                     if (mainDevice === camera) mainDevice = null
-                    if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE && attempt < 2 && isStartedFlag.get()) {
-                        h.postDelayed({ openMainCameraWithRetry(pair, availableIds, h, attempt + 1) }, 350L)
+                    if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE &&
+                        attempt < 3 &&
+                        isStartedFlag.get() &&
+                        epoch == sessionEpoch.get()
+                    ) {
+                        h.postDelayed({ openMainCameraWithRetry(pair, availableIds, h, epoch, attempt + 1) }, 250L)
                         return
                     }
                     handleError("Main camera error ($error) in Special Video.")
                 }
             }, h)
         } catch (e: android.hardware.camera2.CameraAccessException) {
-            if (e.reason == android.hardware.camera2.CameraAccessException.CAMERA_IN_USE && attempt < 2 && isStartedFlag.get()) {
-                h.postDelayed({ openMainCameraWithRetry(pair, availableIds, h, attempt + 1) }, 350L)
+            if (e.reason == android.hardware.camera2.CameraAccessException.CAMERA_IN_USE &&
+                attempt < 3 &&
+                isStartedFlag.get() &&
+                epoch == sessionEpoch.get()
+            ) {
+                h.postDelayed({ openMainCameraWithRetry(pair, availableIds, h, epoch, attempt + 1) }, 250L)
                 return
             }
             Log.e(TAG, "CameraAccessException opening main Special Video camera", e)
@@ -329,30 +493,49 @@ class SpecialVideoSessionEngine(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun openSecondaryWideDevice(pair: SpatialVideoPhysicalCameraPair) {
+    private fun openSecondaryWideDevice(
+        wideId: String,
+        epoch: Long,
+        onOpenedAndReady: ((CameraDevice) -> Unit)? = null,
+        onOpenFailed: (() -> Unit)? = null,
+    ) {
         val h = ensureHandler()
-        val wideId = pair.ultraWideCameraId
-        if (wideId == pair.mainCameraId) return
+        val pair = activePair
+        if (wideId == pair?.mainCameraId) {
+            onOpenFailed?.invoke()
+            return
+        }
         try {
             cameraManager.openCamera(wideId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (!isStartedFlag.get() || epoch != sessionEpoch.get()) {
+                        runCatching { camera.close() }
+                        return
+                    }
                     wideDevice = camera
-                    configureSinglePreviewSession(camera, isMain = false, targetSurface = widePreviewSurface)
+                    if (onOpenedAndReady != null) {
+                        onOpenedAndReady(camera)
+                    } else {
+                        configureSinglePreviewSession(camera, isMain = false, targetSurface = widePreviewSurface)
+                    }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
+                    runCatching { camera.close() }
                     if (wideDevice === camera) wideDevice = null
+                    onOpenFailed?.invoke()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
+                    runCatching { camera.close() }
                     if (wideDevice === camera) wideDevice = null
                     Log.w(TAG, "Secondary 0.5x camera failed ($error)")
+                    onOpenFailed?.invoke()
                 }
             }, h)
         } catch (e: Exception) {
             Log.w(TAG, "Unable to open secondary 0.5x camera: ${e.message}")
+            onOpenFailed?.invoke()
         }
     }
 
@@ -396,34 +579,37 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             emitState("Special Video ready (0.5× + 1×${if (virtualTeleEnabled) " + 3.5×" else ""})")
                         }.onFailure { err ->
                             Log.e(TAG, "Logical preview request failed", err)
-                            fallbackToDualDeviceMode(pair)
+                            fallbackToDualDeviceMode(pair, sessionEpoch.get())
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         Log.w(TAG, "Logical multi-camera physical preview failed; falling back to dual CameraDevice mode")
-                        fallbackToDualDeviceMode(pair)
+                        runCatching { session.close() }
+                        fallbackToDualDeviceMode(pair, sessionEpoch.get())
                     }
                 }
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Could not build logical preview session config", t)
-            fallbackToDualDeviceMode(pair)
+            fallbackToDualDeviceMode(pair, sessionEpoch.get())
             return
         }
         runCatching { device.createCaptureSession(sessionConfig) }.onFailure {
-            fallbackToDualDeviceMode(pair)
+            fallbackToDualDeviceMode(pair, sessionEpoch.get())
         }
     }
 
-    private fun fallbackToDualDeviceMode(pair: SpatialVideoPhysicalCameraPair) {
+    private fun fallbackToDualDeviceMode(pair: SpatialVideoPhysicalCameraPair, epoch: Long) {
         usingLogicalPhysicalMode = false
         val main = mainDevice ?: return
         configureSinglePreviewSession(main, isMain = true, targetSurface = mainPreviewSurface)
-        if (pair.ultraWideCameraId != pair.mainCameraId) {
-            openSecondaryWideDevice(pair)
+        val wideId = fallbackPublicWideCameraId
+        if (wideId != null && wideId != pair.mainCameraId) {
+            openSecondaryWideDevice(wideId, epoch)
         } else {
-            emitState("Special Video active (single physical stream fallback)")
+            isMainOnlyFallback = true
+            emitState("Special Video active (1×${if (virtualTeleEnabled) " + 3.5×" else ""})")
         }
     }
 
@@ -476,6 +662,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         Log.w(TAG, "Preview session configure failed (isMain=$isMain)")
+                        runCatching { session.close() }
                     }
                 },
                 handler,
@@ -486,44 +673,55 @@ class SpecialVideoSessionEngine(private val context: Context) {
     fun updateVirtualTelephoto(enabled: Boolean) {
         if (isRecordingFlag.get() || isFinalizingFlag.get()) return
         virtualTeleEnabled = enabled
-        emitState("Special Video ready (0.5× + 1×${if (enabled) " + 3.5×" else ""})")
+        if (isStartedFlag.get()) {
+            emitState("Special Video ready (0.5× + 1×${if (enabled) " + 3.5×" else ""})")
+        }
     }
 
     fun setActiveLens(lens: ActiveLens) {
         activeLens = lens
         // Keep the physical 1× sensor stream uncropped (1.0f) so both the saved 1× MP4 track
         // and the 3.5× virtual telephoto center-crop encoder stay undistorted while the UI
-        // preview smoothly animates to 3.5×. Matches Camera Pro's exact Special Video behavior.
+        // preview smoothly animates to 3.5× (matches Camera Pro's Special Video).
         currentZoomRatio = 1f
         applyZoomInternal(1f)
         emitState()
     }
 
+    /**
+     * Exact Camera2 TextureView fill-center + display rotation matrix across all 4 display orientations
+     * (0°/90°/180°/270°) and any TextureView size (both PiP 86×114dp and full-screen).
+     */
     private fun applyTextureTransform(view: TextureView, bufferSize: Size, sensorOrientationDegrees: Int) {
         runCatching {
             if (!view.isAvailable || !view.isAttachedToWindow) return
             val vw = view.width.toFloat()
             val vh = view.height.toFloat()
             if (vw <= 0f || vh <= 0f) return
-            val swapped = (sensorOrientationDegrees % 180) != 0
-            val contentW = (if (swapped) bufferSize.height else bufferSize.width).toFloat()
-            val contentH = (if (swapped) bufferSize.width else bufferSize.height).toFloat()
-            if (contentW <= 0f || contentH <= 0f) return
-            val scale = maxOf(vw / contentW, vh / contentH)
-            val matrix = android.graphics.Matrix()
+
+            val rot = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            val rot90or270 = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
+            val sensorSwapped = (sensorOrientationDegrees % 180) != 0
+            val uprightW = if (sensorSwapped xor rot90or270) bufferSize.height.toFloat() else bufferSize.width.toFloat()
+            val uprightH = if (sensorSwapped xor rot90or270) bufferSize.width.toFloat() else bufferSize.height.toFloat()
+            if (uprightW <= 0f || uprightH <= 0f) return
+
+            val scale = maxOf(vw / uprightW, vh / uprightH)
+            val drawW = uprightW * scale
+            val drawH = uprightH * scale
+
+            val matrix = Matrix()
             val cx = vw / 2f
             val cy = vh / 2f
-            matrix.setScale((contentW * scale) / vw, (contentH * scale) / vh, cx, cy)
-            val rot = context.getSystemService(DisplayManager::class.java)
-                ?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
-            val displayRotDeg = when (rot) {
-                Surface.ROTATION_90 -> 90f
-                Surface.ROTATION_180 -> 180f
-                Surface.ROTATION_270 -> 270f
-                else -> 0f
-            }
-            if (displayRotDeg != 0f) {
-                matrix.postRotate(-displayRotDeg, cx, cy)
+            if (rot90or270) {
+                matrix.setScale(drawH / vw, drawW / vh, cx, cy)
+                val angle = if (rot == Surface.ROTATION_90) -90f else 90f
+                matrix.postRotate(angle, cx, cy)
+            } else {
+                matrix.setScale(drawW / vw, drawH / vh, cx, cy)
+                if (rot == Surface.ROTATION_180) {
+                    matrix.postRotate(180f, cx, cy)
+                }
             }
             view.setTransform(matrix)
         }
@@ -553,12 +751,13 @@ class SpecialVideoSessionEngine(private val context: Context) {
             val active = mainActiveArray ?: return
             val cropW = (active.width() / ratio).toInt().coerceAtLeast(2)
             val cropH = (active.height() / ratio).toInt().coerceAtLeast(2)
-            val left = (active.left + (active.width() - cropW) / 2)
-            val top = (active.top + (active.height() - cropH) / 2)
+            val left = active.left + (active.width() - cropW) / 2
+            val top = active.top + (active.height() - cropH) / 2
             builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun startRecording(
         recordAudio: Boolean,
         hasAudioPermission: Boolean,
@@ -571,13 +770,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
             val pair = activePair
             val mDevice = mainDevice
             if (pair == null || mDevice == null) {
-                onError("Special Video cameras are not ready yet.")
+                mainHandler.post { onError("Special Video cameras are not ready yet.") }
                 return@post
             }
 
             recordAudioEnabled = recordAudio && hasAudioPermission
             timeline.reset(includeTelephoto = virtualTeleEnabled)
             currentOrientationHint = computeOrientationHint(pair.mainPhysicalId ?: pair.mainCameraId)
+            usingThreeStreamLogicalFallback = false
 
             val stamp = System.currentTimeMillis()
             val cacheDir = File(context.cacheDir, "special_video_tmp").apply { mkdirs() }
@@ -589,81 +789,244 @@ class SpecialVideoSessionEngine(private val context: Context) {
             teleTempFile = tFile
 
             try {
-                mainRecorder = buildMediaRecorder(mFile, includeAudio = recordAudioEnabled)
-                val mainRecSurface = mainRecorder!!.surface
-
-                val hasDualWideTarget = usingLogicalPhysicalMode || wideDevice != null
-                val wideRecSurface = if (hasDualWideTarget) {
-                    wideRecorder = buildMediaRecorder(wFile, includeAudio = false)
-                    wideRecorder!!.surface
+                // Start synchronized AAC audio pipeline (shares timeline origin & cutoff with 1x Main video)
+                val audio = if (recordAudioEnabled) {
+                    SyncedAudioPipeline(timeline = timeline).also { it.start() }
                 } else null
+                audioPipeline = audio
 
-                if (virtualTeleEnabled && tFile != null) {
-                    val reader = ImageReader.newInstance(
-                        recordSize.width,
-                        recordSize.height,
-                        ImageFormat.YUV_420_888,
-                        3,
-                    )
-                    val encoder = VirtualTelephotoEncoder(
+                val mEnc = SyncedTrackEncoder(
+                    streamId = SpecialVideoRecordingTimeline.StreamId.MAIN,
+                    outputFile = mFile,
+                    srcWidth = recordSize.width,
+                    srcHeight = recordSize.height,
+                    outWidth = recordSize.width,
+                    outHeight = recordSize.height,
+                    cropZoom = 1.0f,
+                    fps = targetFps,
+                    bitrate = resolveBitrate(recordSize, targetFps),
+                    orientationHint = currentOrientationHint,
+                    timeline = timeline,
+                    audioPipeline = audio,
+                ).also { it.start() }
+                mainEncoder = mEnc
+
+                val hasWideSource = usingLogicalPhysicalMode || wideDevice != null || fallbackPublicWideCameraId != null
+                isMainOnlyFallback = !hasWideSource
+                val wEnc = if (hasWideSource) {
+                    SyncedTrackEncoder(
+                        streamId = SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
+                        outputFile = wFile,
+                        srcWidth = recordSize.width,
+                        srcHeight = recordSize.height,
+                        outWidth = recordSize.width,
+                        outHeight = recordSize.height,
+                        cropZoom = 1.0f,
+                        fps = targetFps,
+                        bitrate = resolveBitrate(recordSize, targetFps),
+                        orientationHint = currentOrientationHint,
+                        timeline = timeline,
+                        audioPipeline = null,
+                    ).also { it.start() }
+                } else null
+                wideEncoder = wEnc
+
+                val tEnc = if (virtualTeleEnabled && tFile != null) {
+                    val teleOutW = minOf(recordSize.width, 1920)
+                    val teleOutH = minOf(recordSize.height, 1080)
+                    SyncedTrackEncoder(
+                        streamId = SpecialVideoRecordingTimeline.StreamId.TELEPHOTO,
                         outputFile = tFile,
                         srcWidth = recordSize.width,
                         srcHeight = recordSize.height,
-                        outWidth = minOf(recordSize.width, 1920),
-                        outHeight = minOf(recordSize.height, 1080),
+                        outWidth = teleOutW,
+                        outHeight = teleOutH,
+                        cropZoom = 3.5f,
                         fps = targetFps,
+                        bitrate = resolveBitrate(Size(teleOutW, teleOutH), targetFps),
                         orientationHint = currentOrientationHint,
                         timeline = timeline,
-                    )
-                    encoder.start()
-                    reader.setOnImageAvailableListener({ r ->
-                        val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                        try {
-                            encoder.submitFrame(img)
-                        } finally {
-                            img.close()
-                        }
-                    }, h)
-                    teleReader = reader
-                    teleEncoder = encoder
-                }
+                        audioPipeline = null,
+                    ).also { it.start() }
+                } else null
+                teleEncoder = tEnc
 
-                if (usingLogicalPhysicalMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && wideRecSurface != null) {
-                    configureLogicalRecordSession(mDevice, pair, mainRecSurface, wideRecSurface, onStarted, onError)
+                val mReader = ImageReader.newInstance(
+                    recordSize.width,
+                    recordSize.height,
+                    ImageFormat.YUV_420_888,
+                    4,
+                )
+                mReader.setOnImageAvailableListener({ r ->
+                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                    try {
+                        handleMainYuvFrame(img, mEnc, tEnc)
+                    } finally {
+                        runCatching { img.close() }
+                    }
+                }, h)
+                mainYuvReader = mReader
+
+                val wReader = if (wEnc != null) {
+                    ImageReader.newInstance(
+                        recordSize.width,
+                        recordSize.height,
+                        ImageFormat.YUV_420_888,
+                        4,
+                    ).also { r ->
+                        r.setOnImageAvailableListener({ reader ->
+                            val img = runCatching { reader.acquireLatestImage() }.getOrNull()
+                                ?: return@setOnImageAvailableListener
+                            try {
+                                handleWideYuvFrame(img, wEnc)
+                            } finally {
+                                runCatching { img.close() }
+                            }
+                        }, h)
+                    }
+                } else null
+                wideYuvReader = wReader
+
+                if (usingLogicalPhysicalMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && wReader != null) {
+                    configureLogicalRecordSession(
+                        device = mDevice,
+                        pair = pair,
+                        mainYuvSurface = mReader.surface,
+                        wideYuvSurface = wReader.surface,
+                        includeWidePreview = true,
+                        onStarted = onStarted,
+                        onError = onError,
+                    )
                 } else {
-                    configureDualRecordSessions(mDevice, wideDevice, mainRecSurface, wideRecSurface, onStarted, onError)
+                    configureDualRecordSessions(
+                        mDevice = mDevice,
+                        wDevice = wideDevice,
+                        mainYuvSurface = mReader.surface,
+                        wideYuvSurface = wReader?.surface,
+                        onStarted = onStarted,
+                        onError = onError,
+                    )
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start Special Video recording", e)
                 cleanupRecorders()
-                onError("Special Video recording failed to start: ${e.message}")
+                mainHandler.post { onError("Special Video recording failed to start: ${e.message}") }
             }
         }
     }
 
+    private fun mapToBoottimeUs(rawTimestampNs: Long, isRealtime: Boolean): Long {
+        val nowBootNs = SystemClock.elapsedRealtimeNanos()
+        val boottimeNs = if (isRealtime) {
+            rawTimestampNs
+        } else {
+            rawTimestampNs + timeline.resolveCameraTimestampOffsetNs(nowBootNs - rawTimestampNs)
+        }
+        return boottimeNs / 1_000L
+    }
+
+    private fun handleMainYuvFrame(
+        image: Image,
+        mEnc: SyncedTrackEncoder,
+        tEnc: SyncedTrackEncoder?,
+    ) {
+        if (!isRecordingFlag.get() && (!isFinalizingFlag.get() || timeline.isCameraDrainCompleted())) return
+        val ptsUs = mapToBoottimeUs(image.timestamp, mainTimestampRealtime)
+        val stopUs = timeline.currentStopTimeUs()
+        if (stopUs != null && ptsUs > stopUs) {
+            mEnc.markCutoffReached()
+            tEnc?.markCutoffReached()
+            return
+        }
+
+        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.MAIN, ptsUs)
+        if (tEnc != null) {
+            timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.TELEPHOTO, ptsUs)
+        }
+        if (isMainOnlyFallback) {
+            // Keep timeline origin unblocked when ultra-wide hardware stream is unavailable.
+            timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, ptsUs)
+        }
+
+        val originUs = timeline.currentOriginUs() ?: return
+        if (ptsUs < originUs) return
+
+        val i420 = packImageToI420(image)
+        mEnc.enqueueCopiedFrame(
+            CopiedYuvFrame(i420 = i420, width = image.width, height = image.height, boottimeUs = ptsUs)
+        )
+        tEnc?.enqueueCopiedFrame(
+            CopiedYuvFrame(i420 = i420, width = image.width, height = image.height, boottimeUs = ptsUs)
+        )
+    }
+
+    private fun handleWideYuvFrame(
+        image: Image,
+        wEnc: SyncedTrackEncoder,
+    ) {
+        if (!isRecordingFlag.get() && (!isFinalizingFlag.get() || timeline.isCameraDrainCompleted())) return
+        val ptsUs = mapToBoottimeUs(image.timestamp, wideTimestampRealtime)
+        val stopUs = timeline.currentStopTimeUs()
+        if (stopUs != null && ptsUs > stopUs) {
+            wEnc.markCutoffReached()
+            return
+        }
+
+        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, ptsUs)
+
+        val originUs = timeline.currentOriginUs() ?: return
+        if (ptsUs < originUs) return
+
+        val i420 = packImageToI420(image)
+        wEnc.enqueueCopiedFrame(
+            CopiedYuvFrame(i420 = i420, width = image.width, height = image.height, boottimeUs = ptsUs)
+        )
+
+        // When hardware dropped widePreviewSurface (3-stream logical fallback), still render a live
+        // ~15fps scaled preview frame onto wideTextureView so PiP and 0.5× toggle stay alive!
+        if (usingThreeStreamLogicalFallback) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val prevMs = lastWideBlitTimeMs.get()
+            if (nowMs - prevMs >= 65L && lastWideBlitTimeMs.compareAndSet(prevMs, nowMs)) {
+                val view = widePreviewView
+                if (view != null && view.isAvailable && view.isAttachedToWindow) {
+                    blitPreviewFromI420(view, i420, image.width, image.height, wideSensorOrientation)
+                }
+            }
+        }
+    }
+
+    /**
+     * Configures the logical multi-camera recording session:
+     * - Attempt 1 (includeWidePreview = true): 4 streams (2 main + 2 wide, <= 2 per sensor)
+     * - Attempt 2 (includeWidePreview = false): 3 streams (PRIV main + YUV main + YUV wide),
+     *   mandatory Camera2 FULL/LIMITED stream combo with software preview blit for 0.5×.
+     * - Attempt 3: Dual CameraDevice fallback if distinct public wide camera exists.
+     * - Attempt 4: Main-only recording (1× + optional 3.5×) so user never loses recording!
+     */
     private fun configureLogicalRecordSession(
         device: CameraDevice,
         pair: SpatialVideoPhysicalCameraPair,
-        mainRecSurface: Surface,
-        wideRecSurface: Surface,
+        mainYuvSurface: Surface,
+        wideYuvSurface: Surface,
+        includeWidePreview: Boolean,
         onStarted: () -> Unit,
         onError: (String) -> Unit,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         val mainPreview = mainPreviewSurface?.takeIf { it.isValid }
-        val widePreview = widePreviewSurface?.takeIf { it.isValid }
+        val widePreview = if (includeWidePreview) widePreviewSurface?.takeIf { it.isValid } else null
+        usingThreeStreamLogicalFallback = !includeWidePreview
+
         val configs = mutableListOf<OutputConfiguration>()
         if (mainPreview != null) {
             configs += OutputConfiguration(mainPreview).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
         }
-        configs += OutputConfiguration(mainRecSurface).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
+        configs += OutputConfiguration(mainYuvSurface).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
         if (widePreview != null) {
             configs += OutputConfiguration(widePreview).apply { pair.ultraWidePhysicalId?.let { setPhysicalCameraId(it) } }
         }
-        configs += OutputConfiguration(wideRecSurface).apply { pair.ultraWidePhysicalId?.let { setPhysicalCameraId(it) } }
-        teleReader?.surface?.let { tSurf ->
-            configs += OutputConfiguration(tSurf).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
-        }
+        configs += OutputConfiguration(wideYuvSurface).apply { pair.ultraWidePhysicalId?.let { setPhysicalCameraId(it) } }
 
         val sessionConfig = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
@@ -671,114 +1034,188 @@ class SpecialVideoSessionEngine(private val context: Context) {
             sessionExecutor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (mainDevice !== device || !isStartedFlag.get()) {
+                        runCatching { session.close() }
+                        return
+                    }
                     mainSession = session
                     try {
                         val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                             if (mainPreview != null) addTarget(mainPreview)
-                            addTarget(mainRecSurface)
+                            addTarget(mainYuvSurface)
                             if (widePreview != null) addTarget(widePreview)
-                            addTarget(wideRecSurface)
-                            teleReader?.surface?.let { addTarget(it) }
+                            addTarget(wideYuvSurface)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
                             applyDigitalZoom(this, currentZoomRatio)
                         }
                         mainRequestBuilder = req
-                        session.setRepeatingRequest(req.build(), null, handler)
-                        val startUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-                        mainRecorder?.start()
-                        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.MAIN, startUs)
-                        wideRecorder?.start()
-                        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, startUs)
                         isRecordingFlag.set(true)
+                        session.setRepeatingRequest(req.build(), null, handler)
                         emitState("Recording Special Video")
-                        onStarted()
+                        mainHandler.post { onStarted() }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Logical record session start failed", e)
-                        cleanupRecorders()
-                        onError("Special Video capture failed: ${e.message}")
+                        Log.e(TAG, "Logical record session start failed (includeWidePreview=$includeWidePreview)", e)
+                        tryLogicalRecordFallback(device, pair, mainYuvSurface, wideYuvSurface, includeWidePreview, onStarted, onError)
                     }
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    Log.w(TAG, "Logical record session configure failed; trying dual-device fallback")
-                    cleanupRecorders()
-                    onError("Device rejected simultaneous multi-lens recording stream.")
+                    Log.w(TAG, "Logical record configure failed (includeWidePreview=$includeWidePreview)")
+                    runCatching { session.close() }
+                    tryLogicalRecordFallback(device, pair, mainYuvSurface, wideYuvSurface, includeWidePreview, onStarted, onError)
                 }
             }
         )
-        device.createCaptureSession(sessionConfig)
+        runCatching { device.createCaptureSession(sessionConfig) }.onFailure {
+            tryLogicalRecordFallback(device, pair, mainYuvSurface, wideYuvSurface, includeWidePreview, onStarted, onError)
+        }
+    }
+
+    private fun tryLogicalRecordFallback(
+        device: CameraDevice,
+        pair: SpatialVideoPhysicalCameraPair,
+        mainYuvSurface: Surface,
+        wideYuvSurface: Surface,
+        wasFourStreamAttempt: Boolean,
+        onStarted: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        if (wasFourStreamAttempt) {
+            // Try 3-stream logical session (PRIV + YUV + YUV) — supported by nearly all multi-cam HALs.
+            configureLogicalRecordSession(
+                device = device,
+                pair = pair,
+                mainYuvSurface = mainYuvSurface,
+                wideYuvSurface = wideYuvSurface,
+                includeWidePreview = false,
+                onStarted = onStarted,
+                onError = onError,
+            )
+            return
+        }
+
+        usingThreeStreamLogicalFallback = false
+        val wideId = fallbackPublicWideCameraId
+        if (wideId != null && wideId != pair.mainCameraId) {
+            usingLogicalPhysicalMode = false
+            val curWide = wideDevice
+            if (curWide != null) {
+                configureDualRecordSessions(device, curWide, mainYuvSurface, wideYuvSurface, onStarted, onError)
+            } else {
+                openSecondaryWideDevice(
+                    wideId = wideId,
+                    epoch = sessionEpoch.get(),
+                    onOpenedAndReady = { openedWide ->
+                        configureDualRecordSessions(device, openedWide, mainYuvSurface, wideYuvSurface, onStarted, onError)
+                    },
+                    onOpenFailed = {
+                        // Fall back cleanly to 1x + optional 3.5x on primary sensor
+                        disableWideTrackForSingleFallback()
+                        configureDualRecordSessions(device, null, mainYuvSurface, null, onStarted, onError)
+                    }
+                )
+            }
+            return
+        }
+
+        // Last resort: single-sensor 1x (+ optional 3.5x) recording instead of aborting
+        disableWideTrackForSingleFallback()
+        configureDualRecordSessions(device, null, mainYuvSurface, null, onStarted, onError)
+    }
+
+    private fun disableWideTrackForSingleFallback() {
+        isMainOnlyFallback = true
+        wideEncoder?.stopAndRelease()
+        wideEncoder = null
+        runCatching { wideYuvReader?.close() }
+        wideYuvReader = null
+        wideTempFile?.let { runCatching { it.delete() } }
+        wideTempFile = null
     }
 
     @Suppress("DEPRECATION")
     private fun configureDualRecordSessions(
         mDevice: CameraDevice,
         wDevice: CameraDevice?,
-        mainRecSurface: Surface,
-        wideRecSurface: Surface?,
+        mainYuvSurface: Surface,
+        wideYuvSurface: Surface?,
         onStarted: () -> Unit,
         onError: (String) -> Unit,
     ) {
         val mainPreview = mainPreviewSurface?.takeIf { it.isValid }
         val mainTargets = buildList {
             if (mainPreview != null) add(mainPreview)
-            add(mainRecSurface)
-            teleReader?.surface?.let { add(it) }
+            add(mainYuvSurface)
         }
-        mDevice.createCaptureSession(
-            mainTargets,
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    mainSession = session
-                    try {
-                        val req = mDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            mainTargets.forEach { addTarget(it) }
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
-                            applyDigitalZoom(this, currentZoomRatio)
+        runCatching {
+            mDevice.createCaptureSession(
+                mainTargets,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (mainDevice !== mDevice || !isStartedFlag.get()) {
+                            runCatching { session.close() }
+                            return
                         }
-                        mainRequestBuilder = req
-                        session.setRepeatingRequest(req.build(), null, handler)
-                        val startUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-                        mainRecorder?.start()
-                        timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.MAIN, startUs)
+                        mainSession = session
+                        try {
+                            val req = mDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                mainTargets.forEach { addTarget(it) }
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
+                                applyDigitalZoom(this, currentZoomRatio)
+                            }
+                            mainRequestBuilder = req
+                            isRecordingFlag.set(true)
+                            session.setRepeatingRequest(req.build(), null, handler)
 
-                        if (wDevice != null && wideRecSurface != null) {
-                            startSecondaryWideRecordSession(wDevice, wideRecSurface)
-                        } else {
-                            timeline.reportFirstAcceptedFrame(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, startUs)
+                            if (wDevice != null && wideYuvSurface != null) {
+                                startSecondaryWideRecordSession(wDevice, wideYuvSurface)
+                            } else {
+                                isMainOnlyFallback = true
+                            }
+                            emitState(
+                                if (isMainOnlyFallback) "Recording Special Video (1×${if (virtualTeleEnabled) " + 3.5×" else ""})"
+                                else "Recording Special Video"
+                            )
+                            mainHandler.post { onStarted() }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Dual record main start failed", e)
+                            cleanupRecorders()
+                            mainHandler.post { onError("Special Video failed to start: ${e.message}") }
                         }
-                        isRecordingFlag.set(true)
-                        emitState("Recording Special Video")
-                        onStarted()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Dual record main start failed", e)
-                        cleanupRecorders()
-                        onError("Special Video failed to start: ${e.message}")
                     }
-                }
 
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    cleanupRecorders()
-                    onError("Failed to configure main Special Video session.")
-                }
-            },
-            handler,
-        )
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        runCatching { session.close() }
+                        cleanupRecorders()
+                        mainHandler.post { onError("Failed to configure main Special Video session.") }
+                    }
+                },
+                handler,
+            )
+        }.onFailure { e ->
+            cleanupRecorders()
+            mainHandler.post { onError("Failed to create main Special Video session: ${e.message}") }
+        }
     }
 
     @Suppress("DEPRECATION")
-    private fun startSecondaryWideRecordSession(wDevice: CameraDevice, wideRecSurface: Surface) {
+    private fun startSecondaryWideRecordSession(wDevice: CameraDevice, wideYuvSurface: Surface) {
         val widePreview = widePreviewSurface?.takeIf { it.isValid }
         val targets = buildList {
             if (widePreview != null) add(widePreview)
-            add(wideRecSurface)
+            add(wideYuvSurface)
         }
         runCatching {
             wDevice.createCaptureSession(
                 targets,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
+                        if (wideDevice !== wDevice || !isRecordingFlag.get()) {
+                            runCatching { session.close() }
+                            return
+                        }
                         wideSession = session
                         runCatching {
                             val req = wDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -788,22 +1225,22 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             }
                             wideRequestBuilder = req
                             session.setRepeatingRequest(req.build(), null, handler)
-                            wideRecorder?.start()
-                            timeline.reportFirstAcceptedFrame(
-                                SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
-                                SystemClock.elapsedRealtimeNanos() / 1_000L,
-                            )
                         }.onFailure { err ->
-                            Log.w(TAG, "Secondary 0.5x record start failed: ${err.message}")
+                            Log.w(TAG, "Secondary 0.5x record start failed; continuing on 1x", err)
+                            disableWideTrackForSingleFallback()
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.w(TAG, "Secondary 0.5x record session configure failed")
+                        Log.w(TAG, "Secondary 0.5x record session configure failed; continuing on 1x")
+                        runCatching { session.close() }
+                        disableWideTrackForSingleFallback()
                     }
                 },
                 handler,
             )
+        }.onFailure {
+            disableWideTrackForSingleFallback()
         }
     }
 
@@ -812,41 +1249,70 @@ class SpecialVideoSessionEngine(private val context: Context) {
         onError: (String) -> Unit,
     ) {
         val h = handler ?: run {
-            onError("Special Video session was not active.")
+            mainHandler.post { onError("Special Video session was not active.") }
             return
         }
         h.post {
             if (!isRecordingFlag.getAndSet(false)) return@post
             isFinalizingFlag.set(true)
             timeline.requestStop()
+            audioPipeline?.stopAt(timeline.currentStopTimeUs())
             emitState("Saving Special Video…")
 
             val mFile = mainTempFile
             val wFile = wideTempFile
             val tFile = teleTempFile
-            val mRec = mainRecorder
-            val wRec = wideRecorder
+            val mEnc = mainEncoder
+            val wEnc = wideEncoder
             val tEnc = teleEncoder
-            val tRdr = teleReader
-            mainRecorder = null
-            wideRecorder = null
+            val aud = audioPipeline
+            val mRdr = mainYuvReader
+            val wRdr = wideYuvReader
+            val singleFallback = isMainOnlyFallback
+
+            mainEncoder = null
+            wideEncoder = null
             teleEncoder = null
-            teleReader = null
+            audioPipeline = null
+            mainYuvReader = null
+            wideYuvReader = null
             mainTempFile = null
             wideTempFile = null
             teleTempFile = null
 
-            runCatching { mainSession?.stopRepeating() }
-            runCatching { wideSession?.stopRepeating() }
-            runCatching { tRdr?.close() }
-
             scope.launch {
-                val mainOk = stopRecorderSafely(mRec, "1x")
-                val wideOk = stopRecorderSafely(wRec, "0.5x")
-                val teleOk = tEnc?.stopAndRelease() ?: false
+                // Keep repeating requests alive briefly (~120ms, matching Camera Pro's paired drain window)
+                // so in-flight pre-cutoff sensor frames finish arriving before Camera2 stops repeating.
+                delay(120L)
+                timeline.completeCameraDrain()
 
-                // Restore preview immediately while muxing runs in background
+                val stopDone = CompletableDeferred<Unit>()
                 h.post {
+                    runCatching { mainSession?.stopRepeating() }
+                    runCatching { wideSession?.stopRepeating() }
+                    runCatching { mRdr?.close() }
+                    runCatching { wRdr?.close() }
+                    stopDone.complete(Unit)
+                }
+                withTimeoutOrNull(500L) { stopDone.await() }
+
+                val audFuture = aud?.let { launch(Dispatchers.IO) { it.stopAndDrain() } }
+                audFuture?.join()
+
+                val mainOk = mEnc?.stopAndRelease() == true
+                val wideOk = wEnc?.stopAndRelease() == true
+                val teleOk = tEnc?.stopAndRelease() == true
+
+                if (singleFallback || wEnc == null) {
+                    val mainEnd = mEnc?.lastNormalizedPtsUs
+                    timeline.reportVideoEnd(SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE, mainEnd)
+                }
+
+                val commonEndUs = withTimeoutOrNull(1_500L) { timeline.awaitCommonVideoEndUs() }
+
+                // Restore live preview immediately while final MP4 mux runs in background
+                h.post {
+                    usingThreeStreamLogicalFallback = false
                     val pair = activePair
                     val dev = mainDevice
                     if (isStartedFlag.get() && pair != null && dev != null) {
@@ -871,6 +1337,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                                     primaryVideoUri = entry,
                                     ultraWideFile = wFile,
                                     telephotoFile = tFile?.takeIf { teleUsable },
+                                    maxEndPtsUs = commonEndUs,
                                 )
                                 if (!muxed) {
                                     SpatialVideoStore.saveFallbackCompanion(context, entry, wFile, isTelephoto = false)
@@ -878,6 +1345,9 @@ class SpecialVideoSessionEngine(private val context: Context) {
                                         SpatialVideoStore.saveFallbackCompanion(context, entry, tFile, isTelephoto = true)
                                     }
                                 }
+                            } else if (teleUsable && tFile != null) {
+                                // Main + Telephoto fallback when ultra-wide was absent on single-sensor fallback
+                                SpatialVideoStore.saveFallbackCompanion(context, entry, tFile, isTelephoto = true)
                             }
                             entry
                         } else null
@@ -902,48 +1372,6 @@ class SpecialVideoSessionEngine(private val context: Context) {
         }
     }
 
-    private fun stopRecorderSafely(recorder: MediaRecorder?, label: String): Boolean {
-        if (recorder == null) return false
-        return try {
-            recorder.stop()
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "MediaRecorder stop failed ($label): ${e.message}")
-            false
-        } finally {
-            runCatching { recorder.reset() }
-            runCatching { recorder.release() }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun buildMediaRecorder(outputFile: File, includeAudio: Boolean): MediaRecorder {
-        val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(context)
-        } else {
-            MediaRecorder()
-        }
-        rec.apply {
-            if (includeAudio) setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
-            setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setOutputFile(outputFile.absolutePath)
-            setVideoEncodingBitRate(resolveBitrate(recordSize, targetFps))
-            setVideoFrameRate(targetFps)
-            setVideoSize(recordSize.width, recordSize.height)
-            setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            if (includeAudio) {
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioSamplingRate(48_000)
-                setAudioEncodingBitRate(192_000)
-                setAudioChannels(2)
-            }
-            setOrientationHint(currentOrientationHint)
-            prepare()
-        }
-        return rec
-    }
-
     private fun resolveBitrate(size: Size, fps: Int): Int {
         val px = size.width.toLong() * size.height.toLong()
         return when {
@@ -964,7 +1392,6 @@ class SpecialVideoSessionEngine(private val context: Context) {
         } else mainSizes
         val pool = common.ifEmpty { mainSizes }.ifEmpty { listOf(Size(1920, 1080)) }
         val targetRatio = preferred.width.toFloat() / preferred.height.coerceAtLeast(1)
-        // Prefer 1080p 16:9 for reliable simultaneous dual encoding across Android hardware.
         return pool
             .filter { it.width in 1280..1920 && it.height in 720..1080 }
             .minByOrNull { s ->
@@ -980,7 +1407,13 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private fun queryStreamSizes(cameraId: String): List<Size> = runCatching {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+        val yuv = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+        val surf = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        if (yuv.isNotEmpty() && surf.isNotEmpty()) {
+            yuv.filter { y -> surf.any { it.width == y.width && it.height == y.height } }.ifEmpty { yuv }
+        } else {
+            yuv.ifEmpty { surf }.ifEmpty { map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty() }
+        }
     }.getOrDefault(emptyList())
 
     private fun computeOrientationHint(cameraId: String): Int {
@@ -988,8 +1421,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
             cameraManager.getCameraCharacteristics(cameraId)
                 .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         }.getOrDefault(90)
-        val displayRot = context.getSystemService(DisplayManager::class.java)
-            ?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        val displayRot = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         val displayDeg = when (displayRot) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
@@ -1000,13 +1432,17 @@ class SpecialVideoSessionEngine(private val context: Context) {
     }
 
     private fun cleanupRecorders() {
-        runCatching { mainRecorder?.release() }
-        runCatching { wideRecorder?.release() }
-        mainRecorder = null
-        wideRecorder = null
-        runCatching { teleReader?.close() }
-        teleReader = null
+        runCatching { mainYuvReader?.close() }
+        runCatching { wideYuvReader?.close() }
+        mainYuvReader = null
+        wideYuvReader = null
+        audioPipeline?.stopAndDrain()
+        audioPipeline = null
+        mainEncoder?.stopAndRelease()
+        wideEncoder?.stopAndRelease()
         teleEncoder?.stopAndRelease()
+        mainEncoder = null
+        wideEncoder = null
         teleEncoder = null
         isRecordingFlag.set(false)
     }
@@ -1023,6 +1459,9 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     private fun closeDevicesAndSessions() {
         cleanupRecorders()
+        detachPreviewLayoutAndDisplayListeners()
+        runCatching { mainSession?.stopRepeating() }
+        runCatching { wideSession?.stopRepeating() }
         runCatching { mainSession?.close() }
         runCatching { wideSession?.close() }
         mainSession = null
@@ -1039,10 +1478,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
         widePreviewTexture = null
         mainRequestBuilder = null
         wideRequestBuilder = null
+        wideBlitBitmap?.let { if (!it.isRecycled) it.recycle() }
+        wideBlitBitmap = null
+        wideBlitPixels = null
     }
 
     fun stopPreview() {
         val h = handler
+        sessionEpoch.incrementAndGet()
         isStartedFlag.set(false)
         if (h != null) {
             h.post {
@@ -1056,8 +1499,30 @@ class SpecialVideoSessionEngine(private val context: Context) {
         }
     }
 
+    /** Stops the Special Video preview and suspends until all CameraDevice instances are closed. */
+    suspend fun stopPreviewAndAwait(timeoutMs: Long = 1000L) {
+        val h = handler ?: run {
+            closeDevicesAndSessions()
+            return
+        }
+        sessionEpoch.incrementAndGet()
+        isStartedFlag.set(false)
+        val latch = CountDownLatch(1)
+        h.post {
+            if (!isRecordingFlag.get() && !isFinalizingFlag.get()) {
+                closeDevicesAndSessions()
+                emitState(null)
+            }
+            latch.countDown()
+        }
+        withContext(Dispatchers.IO) {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     fun release() {
         val h = handler
+        sessionEpoch.incrementAndGet()
         isStartedFlag.set(false)
         if (h != null) {
             h.post {
@@ -1074,243 +1539,563 @@ class SpecialVideoSessionEngine(private val context: Context) {
         }
     }
 
+    /** Lightweight 4x downsampled preview blit used ONLY when 3-stream HAL fallback omits widePreviewSurface. */
+    private fun blitPreviewFromI420(
+        view: TextureView,
+        i420: ByteArray,
+        w: Int,
+        h: Int,
+        sensorOrient: Int,
+    ) {
+        val dw = (w / 4).coerceAtLeast(16)
+        val dh = (h / 4).coerceAtLeast(16)
+        val needed = dw * dh
+        val pixels = wideBlitPixels?.takeIf { it.size == needed }
+            ?: IntArray(needed).also { wideBlitPixels = it }
+        val ySize = w * h
+        val cSize = (w / 2) * (h / 2)
+        val uOff = ySize
+        val vOff = ySize + cSize
+        val cw = w / 2
+
+        var idx = 0
+        for (dy in 0 until dh) {
+            val sy = (dy * 4).coerceAtMost(h - 1)
+            val yRow = sy * w
+            val cRow = (sy shr 1) * cw
+            for (dx in 0 until dw) {
+                val sx = (dx * 4).coerceAtMost(w - 1)
+                val y = (i420[yRow + sx].toInt() and 0xFF) - 16
+                val u = (i420[uOff + cRow + (sx shr 1)].toInt() and 0xFF) - 128
+                val v = (i420[vOff + cRow + (sx shr 1)].toInt() and 0xFF) - 128
+                val y1192 = 1192 * y.coerceAtLeast(0)
+                val r = ((y1192 + 1634 * v) shr 10).coerceIn(0, 255)
+                val g = ((y1192 - 833 * v - 400 * u) shr 10).coerceIn(0, 255)
+                val b = ((y1192 + 2066 * u) shr 10).coerceIn(0, 255)
+                pixels[idx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        val bmp = wideBlitBitmap?.takeIf { !it.isRecycled && it.width == dw && it.height == dh }
+            ?: Bitmap.createBitmap(dw, dh, Bitmap.Config.ARGB_8888).also {
+                wideBlitBitmap?.recycle()
+                wideBlitBitmap = it
+            }
+        bmp.setPixels(pixels, 0, dw, 0, 0, dw, dh)
+        mainHandler.post {
+            if (!view.isAvailable || !view.isAttachedToWindow) return@post
+            val canvas: Canvas = view.lockCanvas() ?: return@post
+            try {
+                canvas.save()
+                canvas.translate(canvas.width / 2f, canvas.height / 2f)
+                canvas.rotate(sensorOrient.toFloat())
+                val srcRect = Rect(0, 0, dw, dh)
+                val halfW = if (sensorOrient % 180 != 0) canvas.height / 2f else canvas.width / 2f
+                val halfH = if (sensorOrient % 180 != 0) canvas.width / 2f else canvas.height / 2f
+                canvas.drawBitmap(bmp, srcRect, android.graphics.RectF(-halfW, -halfH, halfW, halfH), null)
+                canvas.restore()
+            } finally {
+                view.unlockCanvasAndPost(canvas)
+            }
+        }
+    }
+
     /**
-     * Real software-cropped 3.5× virtual telephoto encoder consuming YUV_420_888 frames
-     * from the 1× main sensor stream and outputting a synchronized H.264 MP4 track.
+     * Synchronized AAC audio capture + encoder attached exclusively to the 1× Main MP4 muxer.
+     * Drops pre-origin and post-stop samples using the exact same BOOTTIME clock as video.
      */
-    private class VirtualTelephotoEncoder(
+    private class SyncedAudioPipeline(
+        private val timeline: SpecialVideoRecordingTimeline,
+    ) {
+        @Suppress("ArrayInDataClass")
+        data class EncodedSample(val data: ByteArray, val info: MediaCodec.BufferInfo)
+
+        private var audioRecord: AudioRecord? = null
+        private var codec: MediaCodec? = null
+        private var thread: Thread? = null
+        private val running = AtomicBoolean(false)
+        @Volatile private var stopTimeUs: Long? = null
+
+        val isActive: Boolean get() = running.get()
+
+        var outputFormat: MediaFormat? = null
+            private set
+        private val pendingSamples = ArrayDeque<EncodedSample>()
+        private var onSampleListener: ((EncodedSample) -> Unit)? = null
+        private var onFormatListener: ((MediaFormat) -> Unit)? = null
+        private var lastWrittenPtsUs = -1L
+        private val sampleLock = Any()
+
+        fun attachMuxerCallbacks(
+            onFormat: (MediaFormat) -> Unit,
+            onSample: (EncodedSample) -> Unit,
+        ) {
+            synchronized(sampleLock) {
+                onFormatListener = onFormat
+                onSampleListener = onSample
+                outputFormat?.let(onFormat)
+                while (pendingSamples.isNotEmpty()) {
+                    onSample(pendingSamples.removeFirst())
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        fun start() {
+            val sampleRate = 48_000
+            val channelConfig = AudioFormat.CHANNEL_IN_STEREO
+            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+            val bufBytes = maxOf(minBuf * 2, 16_384)
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.CAMCORDER,
+                sampleRate,
+                channelConfig,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufBytes,
+            )
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { record.release() }
+                return
+            }
+
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 2).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+            }
+            val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            mc.start()
+
+            audioRecord = record
+            codec = mc
+            running.set(true)
+            record.startRecording()
+
+            thread = Thread({
+                val pcm = ByteArray(4096)
+                val info = MediaCodec.BufferInfo()
+                while (running.get()) {
+                    val read = record.read(pcm, 0, pcm.size)
+                    if (read <= 0) continue
+                    val readEndBootUs = SystemClock.elapsedRealtimeNanos() / 1_000L
+                    val batchDurationUs = (read / 4L) * 1_000_000L / sampleRate
+                    val batchStartBootUs = readEndBootUs - batchDurationUs
+
+                    val originUs = timeline.currentOriginUs() ?: continue
+                    val cutoffUs = stopTimeUs ?: timeline.currentStopTimeUs()
+                    if (batchEndBeforeOrigin(batchStartBootUs, originUs)) continue
+                    if (cutoffUs != null && batchStartBootUs > cutoffUs) {
+                        running.set(false)
+                        break
+                    }
+
+                    var ptsUs = (batchStartBootUs - originUs).coerceAtLeast(0L)
+                    if (ptsUs <= lastWrittenPtsUs) ptsUs = lastWrittenPtsUs + 1L
+                    lastWrittenPtsUs = ptsUs
+
+                    val inIdx = runCatching { mc.dequeueInputBuffer(5_000L) }.getOrDefault(-1)
+                    if (inIdx >= 0) {
+                        val inBuf = mc.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val count = minOf(read, inBuf.remaining())
+                            inBuf.put(pcm, 0, count)
+                            mc.queueInputBuffer(inIdx, 0, count, ptsUs, 0)
+                        }
+                    }
+                    drainAudioOutput(mc, info, endOfStream = false)
+                }
+            }, "SpecialVidAudio").apply { start() }
+        }
+
+        private fun batchEndBeforeOrigin(batchStartUs: Long, originUs: Long): Boolean =
+            batchStartUs < originUs - 20_000L
+
+        fun stopAt(cutoffUs: Long?) {
+            stopTimeUs = cutoffUs
+        }
+
+        fun stopAndDrain() {
+            running.set(false)
+            runCatching { thread?.join(600L) }
+            thread = null
+
+            val mc = codec
+            val rec = audioRecord
+            codec = null
+            audioRecord = null
+
+            runCatching { rec?.stop() }
+            runCatching { rec?.release() }
+            if (mc != null) {
+                runCatching {
+                    val idx = mc.dequeueInputBuffer(10_000L)
+                    if (idx >= 0) {
+                        mc.queueInputBuffer(
+                            idx,
+                            0,
+                            0,
+                            lastWrittenPtsUs.coerceAtLeast(0L),
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                        )
+                    }
+                    drainAudioOutput(mc, MediaCodec.BufferInfo(), endOfStream = true)
+                }
+                runCatching { mc.stop() }
+                runCatching { mc.release() }
+            }
+        }
+
+        private fun drainAudioOutput(mc: MediaCodec, info: MediaCodec.BufferInfo, endOfStream: Boolean) {
+            var guard = 0
+            while (guard++ < 64) {
+                val idx = runCatching {
+                    mc.dequeueOutputBuffer(info, if (endOfStream) 8_000L else 0L)
+                }.getOrDefault(-1)
+                when {
+                    idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
+                    idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = mc.outputFormat
+                        synchronized(sampleLock) {
+                            outputFormat = fmt
+                            onFormatListener?.invoke(fmt)
+                        }
+                    }
+                    idx >= 0 -> {
+                        val outBuf = mc.getOutputBuffer(idx)
+                        if (outBuf != null && info.size > 0 &&
+                            (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        ) {
+                            val bytes = ByteArray(info.size)
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            outBuf.get(bytes)
+                            val copyInfo = MediaCodec.BufferInfo().apply {
+                                set(0, bytes.size, info.presentationTimeUs, info.flags)
+                            }
+                            val sample = EncodedSample(bytes, copyInfo)
+                            synchronized(sampleLock) {
+                                val cb = onSampleListener
+                                if (cb != null) cb(sample)
+                                else if (pendingSamples.size < 256) pendingSamples += sample
+                            }
+                        }
+                        runCatching { mc.releaseOutputBuffer(idx, false) }
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    }
+                    else -> break
+                }
+            }
+        }
+    }
+
+    /**
+     * Dedicated-thread H.264 encoder writing synchronized tracks (`1×`, `0.5×`, or `3.5×` crop).
+     * Never blocks Camera2 callbacks and preserves exact BOOTTIME-relative PTS + orientation hint.
+     */
+    private class SyncedTrackEncoder(
+        private val streamId: SpecialVideoRecordingTimeline.StreamId,
         private val outputFile: File,
         private val srcWidth: Int,
         private val srcHeight: Int,
-        private val outWidth: Int,
-        private val outHeight: Int,
+        outWidth: Int,
+        outHeight: Int,
+        private val cropZoom: Float,
         private val fps: Int,
+        private val bitrate: Int,
         private val orientationHint: Int,
         private val timeline: SpecialVideoRecordingTimeline,
+        private val audioPipeline: SyncedAudioPipeline?,
     ) {
+        private val dstW = (outWidth / 2) * 2
+        private val dstH = (outHeight / 2) * 2
+
+        private var encThread: HandlerThread? = null
+        private var encHandler: Handler? = null
         private var codec: MediaCodec? = null
         private var muxer: MediaMuxer? = null
-        private var trackIndex = -1
+        private var videoTrackIndex = -1
+        private var audioTrackIndex = -1
+        private var videoFormat: MediaFormat? = null
+        private var audioFormat: MediaFormat? = null
         private var muxerStarted = false
-        private var firstPtsNs = -1L
-        private var lastPtsUs = -1L
-        private val bufferInfo = MediaCodec.BufferInfo()
-        private var yuvBuf = ByteArray(outWidth * outHeight * 3 / 2)
+        private var useSemiPlanarNv12 = false
+
+        private val pendingVideoSamples = ArrayDeque<Pair<ByteArray, MediaCodec.BufferInfo>>()
+        private var packScratch = ByteArray(dstW * dstH * 3 / 2)
         private val lock = Any()
         private var started = false
+        @Volatile private var cutoffReached = false
+
+        @Volatile var lastNormalizedPtsUs: Long? = null
+            private set
+        private var lastVideoMuxPtsUs = -1L
+
+        // Precomputed lookup tables for fast center-crop scaling (1× pass-through OR 3.5× telephoto)
+        private val xLut = IntArray(dstW)
+        private val yLut = IntArray(dstH)
+        private val cxLut = IntArray(dstW / 2)
+        private val cyLut = IntArray(dstH / 2)
+
+        init {
+            val cropW = (srcWidth / cropZoom).toInt().coerceIn(2, srcWidth)
+            val cropH = (srcHeight / cropZoom).toInt().coerceIn(2, srcHeight)
+            val startX = ((srcWidth - cropW) / 2) and 1.inv()
+            val startY = ((srcHeight - cropH) / 2) and 1.inv()
+            for (dx in 0 until dstW) {
+                xLut[dx] = (startX + (dx * cropW) / dstW).coerceIn(0, srcWidth - 1)
+            }
+            for (dy in 0 until dstH) {
+                yLut[dy] = (startY + (dy * cropH) / dstH).coerceIn(0, srcHeight - 1)
+            }
+            val startCX = startX / 2
+            val startCY = startY / 2
+            val srcCW = cropW / 2
+            val srcCH = cropH / 2
+            for (cx in 0 until dstW / 2) {
+                cxLut[cx] = (startCX + (cx * srcCW) / (dstW / 2)).coerceIn(0, srcWidth / 2 - 1)
+            }
+            for (cy in 0 until dstH / 2) {
+                cyLut[cy] = (startCY + (cy * srcCH) / (dstH / 2)).coerceIn(0, srcHeight / 2 - 1)
+            }
+        }
 
         fun start() {
-            val w = (outWidth / 2) * 2
-            val h = (outHeight / 2) * 2
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                setInteger(MediaFormat.KEY_BIT_RATE, if (w >= 1920) 14_000_000 else 8_000_000)
+            val t = HandlerThread("SpecialEnc_${streamId.logName}").apply { start() }
+            encThread = t
+            encHandler = Handler(t.looper)
+
+            val chosenColorFormat = pickAvcColorFormat()
+            useSemiPlanarNv12 = (chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
+
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, dstW, dstH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_STRIDE, dstW)
+                setInteger(MediaFormat.KEY_SLICE_HEIGHT, dstH)
             }
             val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             c.start()
+
             val m = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             m.setOrientationHint(orientationHint)
-            codec = c
-            muxer = m
-            started = true
+
+            synchronized(lock) {
+                codec = c
+                muxer = m
+                started = true
+            }
+
+            audioPipeline?.attachMuxerCallbacks(
+                onFormat = { aFmt ->
+                    encHandler?.post {
+                        synchronized(lock) {
+                            if (!started) return@synchronized
+                            audioFormat = aFmt
+                            maybeStartMuxerLocked()
+                        }
+                    }
+                },
+                onSample = { sample ->
+                    synchronized(lock) {
+                        if (!started || !muxerStarted || audioTrackIndex < 0) return@synchronized
+                        val mActive = muxer ?: return@synchronized
+                        val buf = ByteBuffer.wrap(sample.data)
+                        runCatching { mActive.writeSampleData(audioTrackIndex, buf, sample.info) }
+                    }
+                },
+            )
         }
 
-        fun submitFrame(image: Image) {
+        private fun pickAvcColorFormat(): Int {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            for (info in list.codecInfos) {
+                if (!info.isEncoder) continue
+                if (MediaFormat.MIMETYPE_VIDEO_AVC !in info.supportedTypes) continue
+                val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull()
+                    ?: continue
+                if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar in caps.colorFormats) {
+                    return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                }
+                if (MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar in caps.colorFormats) {
+                    return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+                }
+            }
+            return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        }
+
+        fun markCutoffReached() {
+            cutoffReached = true
+        }
+
+        fun enqueueCopiedFrame(frame: CopiedYuvFrame) {
+            if (cutoffReached || !started) return
+            encHandler?.post {
+                encodeFrameOnWorker(frame)
+            }
+        }
+
+        private fun encodeFrameOnWorker(frame: CopiedYuvFrame) {
             synchronized(lock) {
                 val c = codec ?: return
-                if (!started) return
-                val inputIndex = c.dequeueInputBuffer(0L)
-                if (inputIndex < 0) {
-                    drainOutput(c, endOfStream = false)
+                if (!started || cutoffReached) return
+
+                val originUs = timeline.currentOriginUs() ?: return
+                val stopUs = timeline.currentStopTimeUs()
+                if (stopUs != null && frame.boottimeUs > stopUs) {
+                    cutoffReached = true
                     return
                 }
-                val cropZoom = 3.5f
-                val w = (outWidth / 2) * 2
-                val h = (outHeight / 2) * 2
-                val required = w * h * 3 / 2
+                var relPtsUs = (frame.boottimeUs - originUs).coerceAtLeast(0L)
+                if (relPtsUs <= lastVideoMuxPtsUs) {
+                    relPtsUs = lastVideoMuxPtsUs + (1_000_000L / fps.coerceAtLeast(1))
+                }
 
-                val inputImage = runCatching { c.getInputImage(inputIndex) }.getOrNull()
-                val bytesToPut = if (inputImage != null) {
-                    cropScaleYuv420IntoImage(image, cropZoom, w, h, inputImage)
-                    required
+                val inputIndex = runCatching { c.dequeueInputBuffer(5_000L) }.getOrDefault(-1)
+                if (inputIndex < 0) {
+                    drainOutputLocked(c, endOfStream = false)
+                    return
+                }
+
+                val bytesToPut = prepareInputBuffer(c, inputIndex, frame)
+                if (bytesToPut <= 0) return
+
+                lastVideoMuxPtsUs = relPtsUs
+                lastNormalizedPtsUs = relPtsUs
+                c.queueInputBuffer(inputIndex, 0, bytesToPut, relPtsUs, 0)
+                drainOutputLocked(c, endOfStream = false)
+            }
+        }
+
+        private fun prepareInputBuffer(c: MediaCodec, inputIndex: Int, frame: CopiedYuvFrame): Int {
+            val required = dstW * dstH * 3 / 2
+            if (packScratch.size < required) packScratch = ByteArray(required)
+
+            val ySrcSize = frame.width * frame.height
+            val cSrcSize = (frame.width / 2) * (frame.height / 2)
+            val src = frame.i420
+            val dst = packScratch
+
+            val directCopy = cropZoom == 1.0f && frame.width == dstW && frame.height == dstH
+            if (directCopy) {
+                System.arraycopy(src, 0, dst, 0, ySrcSize)
+                if (useSemiPlanarNv12) {
+                    // Interleave U and V into NV12
+                    val uOff = ySrcSize
+                    val vOff = ySrcSize + cSrcSize
+                    var out = ySrcSize
+                    for (i in 0 until cSrcSize) {
+                        dst[out++] = src[uOff + i]
+                        dst[out++] = src[vOff + i]
+                    }
                 } else {
-                    val inBuf = c.getInputBuffer(inputIndex) ?: return
-                    inBuf.clear()
-                    if (yuvBuf.size < required) yuvBuf = ByteArray(required)
-                    cropScaleYuv420ToI420(image, cropZoom, w, h, yuvBuf)
-                    val count = minOf(required, inBuf.remaining())
-                    inBuf.put(yuvBuf, 0, count)
-                    count
+                    System.arraycopy(src, ySrcSize, dst, ySrcSize, cSrcSize * 2)
                 }
-
-                val tsNs = image.timestamp
-                if (firstPtsNs < 0L) {
-                    firstPtsNs = tsNs
-                    timeline.reportFirstAcceptedFrame(
-                        SpecialVideoRecordingTimeline.StreamId.TELEPHOTO,
-                        tsNs / 1_000L,
-                    )
+            } else {
+                // Fast LUT-based center crop & scale (for 3.5× virtual telephoto OR resolution mismatch)
+                var out = 0
+                for (dy in 0 until dstH) {
+                    val sRow = yLut[dy] * frame.width
+                    for (dx in 0 until dstW) {
+                        dst[out++] = src[sRow + xLut[dx]]
+                    }
                 }
-                var ptsUs = ((tsNs - firstPtsNs) / 1_000L).coerceAtLeast(0L)
-                if (ptsUs <= lastPtsUs) ptsUs = lastPtsUs + (1_000_000L / fps.coerceAtLeast(1))
-                lastPtsUs = ptsUs
+                val srcCW = frame.width / 2
+                val uOff = ySrcSize
+                val vOff = ySrcSize + cSrcSize
+                if (useSemiPlanarNv12) {
+                    for (cy in 0 until dstH / 2) {
+                        val cRow = cyLut[cy] * srcCW
+                        for (cx in 0 until dstW / 2) {
+                            val idx = cRow + cxLut[cx]
+                            dst[out++] = src[uOff + idx]
+                            dst[out++] = src[vOff + idx]
+                        }
+                    }
+                } else {
+                    for (cy in 0 until dstH / 2) {
+                        val cRow = cyLut[cy] * srcCW
+                        for (cx in 0 until dstW / 2) {
+                            dst[out++] = src[uOff + cRow + cxLut[cx]]
+                        }
+                    }
+                    for (cy in 0 until dstH / 2) {
+                        val cRow = cyLut[cy] * srcCW
+                        for (cx in 0 until dstW / 2) {
+                            dst[out++] = src[vOff + cRow + cxLut[cx]]
+                        }
+                    }
+                }
+            }
 
-                c.queueInputBuffer(inputIndex, 0, bytesToPut, ptsUs, 0)
-                drainOutput(c, endOfStream = false)
+            val inBuf = runCatching { c.getInputBuffer(inputIndex) }.getOrNull() ?: return 0
+            inBuf.clear()
+            val count = minOf(required, inBuf.remaining())
+            inBuf.put(dst, 0, count)
+            return count
+        }
+
+        private fun maybeStartMuxerLocked() {
+            if (muxerStarted) return
+            val m = muxer ?: return
+            val vFmt = videoFormat ?: return
+            if (audioPipeline?.isActive == true && audioFormat == null) return
+
+            videoTrackIndex = m.addTrack(vFmt)
+            audioFormat?.let { aFmt ->
+                audioTrackIndex = m.addTrack(aFmt)
+            }
+            m.start()
+            muxerStarted = true
+
+            val vInfo = MediaCodec.BufferInfo()
+            while (pendingVideoSamples.isNotEmpty()) {
+                val (bytes, origInfo) = pendingVideoSamples.removeFirst()
+                vInfo.set(0, bytes.size, origInfo.presentationTimeUs, origInfo.flags)
+                runCatching { m.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), vInfo) }
             }
         }
 
-        /** Writes cropped YUV directly into MediaCodec's native input Image planes (handles NV12 & I420). */
-        private fun cropScaleYuv420IntoImage(
-            src: Image,
-            zoom: Float,
-            dstW: Int,
-            dstH: Int,
-            dst: Image,
-        ) {
-            val cropW = (srcWidth / zoom).toInt().coerceIn(2, srcWidth)
-            val cropH = (srcHeight / zoom).toInt().coerceIn(2, srcHeight)
-            val startX = ((srcWidth - cropW) / 2) and 1.inv()
-            val startY = ((srcHeight - cropH) / 2) and 1.inv()
-
-            val srcY = src.planes[0]
-            val srcU = src.planes[1]
-            val srcV = src.planes[2]
-            val dstY = dst.planes[0]
-            val dstU = dst.planes[1]
-            val dstV = dst.planes[2]
-
-            val syBuf = srcY.buffer
-            val dyBuf = dstY.buffer
-            for (dy in 0 until dstH.coerceAtMost(dst.height)) {
-                val sy = (startY + (dy * cropH) / dstH).coerceIn(0, src.height - 1)
-                val sRow = sy * srcY.rowStride
-                val dRow = dy * dstY.rowStride
-                for (dx in 0 until dstW.coerceAtMost(dst.width)) {
-                    val sx = (startX + (dx * cropW) / dstW).coerceIn(0, src.width - 1)
-                    val sPos = (sRow + sx * srcY.pixelStride).coerceIn(0, syBuf.limit() - 1)
-                    val dPos = dRow + dx * dstY.pixelStride
-                    if (dPos in 0 until dyBuf.limit()) dyBuf.put(dPos, syBuf.get(sPos))
-                }
-            }
-
-            val dstChromaW = (dstW / 2).coerceAtMost(dst.width / 2)
-            val dstChromaH = (dstH / 2).coerceAtMost(dst.height / 2)
-            val srcChromaW = cropW / 2
-            val srcChromaH = cropH / 2
-            val startCX = startX / 2
-            val startCY = startY / 2
-
-            val suBuf = srcU.buffer
-            val svBuf = srcV.buffer
-            val duBuf = dstU.buffer
-            val dvBuf = dstV.buffer
-            for (cy in 0 until dstChromaH) {
-                val scy = (startCY + (cy * srcChromaH) / dstChromaH).coerceIn(0, src.height / 2 - 1)
-                val suRow = scy * srcU.rowStride
-                val svRow = scy * srcV.rowStride
-                val duRow = cy * dstU.rowStride
-                val dvRow = cy * dstV.rowStride
-                for (cx in 0 until dstChromaW) {
-                    val scx = (startCX + (cx * srcChromaW) / dstChromaW).coerceIn(0, src.width / 2 - 1)
-                    val suPos = (suRow + scx * srcU.pixelStride).coerceIn(0, suBuf.limit() - 1)
-                    val svPos = (svRow + scx * srcV.pixelStride).coerceIn(0, svBuf.limit() - 1)
-                    val duPos = duRow + cx * dstU.pixelStride
-                    val dvPos = dvRow + cx * dstV.pixelStride
-                    if (duPos in 0 until duBuf.limit()) duBuf.put(duPos, suBuf.get(suPos))
-                    if (dvPos in 0 until dvBuf.limit()) dvBuf.put(dvPos, svBuf.get(svPos))
-                }
-            }
-        }
-
-        private fun cropScaleYuv420ToI420(
-            image: Image,
-            zoom: Float,
-            dstW: Int,
-            dstH: Int,
-            out: ByteArray,
-        ) {
-            val cropW = (srcWidth / zoom).toInt().coerceIn(2, srcWidth)
-            val cropH = (srcHeight / zoom).toInt().coerceIn(2, srcHeight)
-            val startX = ((srcWidth - cropW) / 2) and 1.inv()
-            val startY = ((srcHeight - cropH) / 2) and 1.inv()
-
-            val yPlane = image.planes[0]
-            val uPlane = image.planes[1]
-            val vPlane = image.planes[2]
-            val yBuf = yPlane.buffer
-            val uBuf = uPlane.buffer
-            val vBuf = vPlane.buffer
-
-            val yRowStride = yPlane.rowStride
-            val yPixStride = yPlane.pixelStride
-            var outIdx = 0
-            for (dy in 0 until dstH) {
-                val sy = (startY + (dy * cropH) / dstH).coerceIn(0, image.height - 1)
-                val rowOff = sy * yRowStride
-                for (dx in 0 until dstW) {
-                    val sx = (startX + (dx * cropW) / dstW).coerceIn(0, image.width - 1)
-                    out[outIdx++] = yBuf.get((rowOff + sx * yPixStride).coerceIn(0, yBuf.limit() - 1))
-                }
-            }
-            val dstChromaW = dstW / 2
-            val dstChromaH = dstH / 2
-            val srcChromaW = cropW / 2
-            val srcChromaH = cropH / 2
-            val startCX = startX / 2
-            val startCY = startY / 2
-            val uRowStride = uPlane.rowStride
-            val uPixStride = uPlane.pixelStride
-            val vRowStride = vPlane.rowStride
-            val vPixStride = vPlane.pixelStride
-            for (cy in 0 until dstChromaH) {
-                val scy = (startCY + (cy * srcChromaH) / dstChromaH).coerceIn(0, image.height / 2 - 1)
-                val uRow = scy * uRowStride
-                for (cx in 0 until dstChromaW) {
-                    val scx = (startCX + (cx * srcChromaW) / dstChromaW).coerceIn(0, image.width / 2 - 1)
-                    out[outIdx++] = uBuf.get((uRow + scx * uPixStride).coerceIn(0, uBuf.limit() - 1))
-                }
-            }
-            for (cy in 0 until dstChromaH) {
-                val scy = (startCY + (cy * srcChromaH) / dstChromaH).coerceIn(0, image.height / 2 - 1)
-                val vRow = scy * vRowStride
-                for (cx in 0 until dstChromaW) {
-                    val scx = (startCX + (cx * srcChromaW) / dstChromaW).coerceIn(0, image.width / 2 - 1)
-                    out[outIdx++] = vBuf.get((vRow + scx * vPixStride).coerceIn(0, vBuf.limit() - 1))
-                }
-            }
-        }
-
-        private fun drainOutput(c: MediaCodec, endOfStream: Boolean) {
+        private fun drainOutputLocked(c: MediaCodec, endOfStream: Boolean) {
+            val info = MediaCodec.BufferInfo()
             var guard = 0
             while (guard++ < 64) {
-                val idx = c.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
+                val idx = runCatching {
+                    c.dequeueOutputBuffer(info, if (endOfStream) 10_000L else 0L)
+                }.getOrDefault(-1)
                 when {
-                    idx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (!endOfStream) break
-                    }
+                    idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val m = muxer ?: return
-                        if (!muxerStarted) {
-                            trackIndex = m.addTrack(c.outputFormat)
-                            m.start()
-                            muxerStarted = true
-                        }
+                        videoFormat = c.outputFormat
+                        maybeStartMuxerLocked()
                     }
                     idx >= 0 -> {
                         val outBuf = c.getOutputBuffer(idx)
-                        if (outBuf != null && muxerStarted && bufferInfo.size > 0 &&
-                            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        if (outBuf != null && info.size > 0 &&
+                            (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                         ) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            muxer?.writeSampleData(trackIndex, outBuf, bufferInfo)
+                            if (muxerStarted && videoTrackIndex >= 0) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                runCatching { muxer?.writeSampleData(videoTrackIndex, outBuf, info) }
+                            } else {
+                                val copy = ByteArray(info.size)
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                outBuf.get(copy)
+                                val copyInfo = MediaCodec.BufferInfo().apply {
+                                    set(0, copy.size, info.presentationTimeUs, info.flags)
+                                }
+                                if (pendingVideoSamples.size < 120) {
+                                    pendingVideoSamples += copy to copyInfo
+                                }
+                            }
                         }
-                        c.releaseOutputBuffer(idx, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                        runCatching { c.releaseOutputBuffer(idx, false) }
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                     }
                     else -> break
                 }
@@ -1318,37 +2103,146 @@ class SpecialVideoSessionEngine(private val context: Context) {
         }
 
         fun stopAndRelease(): Boolean {
-            synchronized(lock) {
-                if (!started) return false
-                started = false
-                val c = codec
-                val m = muxer
-                codec = null
-                muxer = null
-                return try {
-                    if (c != null) {
-                        val inIdx = c.dequeueInputBuffer(10_000L)
-                        if (inIdx >= 0) {
-                            c.queueInputBuffer(inIdx, 0, 0, lastPtsUs.coerceAtLeast(0L), MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        }
-                        drainOutput(c, endOfStream = true)
+            val h = encHandler
+            val done = CountDownLatch(1)
+            var result = false
+
+            val finalizeBlock = Runnable {
+                synchronized(lock) {
+                    if (!started) {
+                        done.countDown()
+                        return@Runnable
                     }
-                    if (muxerStarted) m?.stop()
-                    true
-                } catch (e: Exception) {
-                    Log.w(TAG, "VirtualTelephotoEncoder stop error: ${e.message}")
-                    false
-                } finally {
-                    runCatching { c?.stop() }
-                    runCatching { c?.release() }
-                    runCatching { m?.release() }
-                    muxerStarted = false
+                    started = false
+                    val c = codec
+                    val m = muxer
+                    codec = null
+                    muxer = null
+                    result = try {
+                        if (c != null) {
+                            val inIdx = runCatching { c.dequeueInputBuffer(10_000L) }.getOrDefault(-1)
+                            if (inIdx >= 0) {
+                                c.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    (lastNormalizedPtsUs ?: 0L).coerceAtLeast(0L),
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                            }
+                            drainOutputLocked(c, endOfStream = true)
+                        }
+                        // If audio format never arrived, still start muxer for video-only output
+                        if (!muxerStarted && m != null && videoFormat != null) {
+                            videoTrackIndex = m.addTrack(videoFormat!!)
+                            m.start()
+                            muxerStarted = true
+                            val vInfo = MediaCodec.BufferInfo()
+                            while (pendingVideoSamples.isNotEmpty()) {
+                                val (bytes, origInfo) = pendingVideoSamples.removeFirst()
+                                vInfo.set(0, bytes.size, origInfo.presentationTimeUs, origInfo.flags)
+                                runCatching { m.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), vInfo) }
+                            }
+                        }
+                        if (muxerStarted) {
+                            m?.stop()
+                        }
+                        lastNormalizedPtsUs != null
+                    } catch (e: Exception) {
+                        Log.w(TAG, "SyncedTrackEncoder stop error (${streamId.logName}): ${e.message}")
+                        false
+                    } finally {
+                        runCatching { c?.stop() }
+                        runCatching { c?.release() }
+                        runCatching { m?.release() }
+                        muxerStarted = false
+                        pendingVideoSamples.clear()
+                        timeline.reportVideoEnd(streamId, lastNormalizedPtsUs)
+                    }
                 }
+                done.countDown()
             }
+
+            if (h != null && encThread?.isAlive == true) {
+                h.post(finalizeBlock)
+                runCatching { done.await(3_000L, TimeUnit.MILLISECONDS) }
+            } else {
+                finalizeBlock.run()
+            }
+            encThread?.quitSafely()
+            encThread = null
+            encHandler = null
+            return result
         }
     }
 
     companion object {
         private const val TAG = "SpecialVideoEngine"
+
+        /**
+         * Fast bulk row copy from any Android Camera2 `YUV_420_888` Image into tightly packed I420.
+         * Correctly preserves U/V chroma regardless of NV12 vs NV21 vs I420 plane strides.
+         */
+        internal fun packImageToI420(image: Image): ByteArray {
+            val w = image.width
+            val h = image.height
+            val ySize = w * h
+            val cw = w / 2
+            val ch = h / 2
+            val cSize = cw * ch
+            val out = ByteArray(ySize + cSize * 2)
+
+            val yPlane = image.planes[0]
+            val uPlane = image.planes[1]
+            val vPlane = image.planes[2]
+
+            copyPlane(yPlane.buffer, yPlane.rowStride, yPlane.pixelStride, w, h, out, 0)
+            copyPlane(uPlane.buffer, uPlane.rowStride, uPlane.pixelStride, cw, ch, out, ySize)
+            copyPlane(vPlane.buffer, vPlane.rowStride, vPlane.pixelStride, cw, ch, out, ySize + cSize)
+            return out
+        }
+
+        private fun copyPlane(
+            buf: ByteBuffer,
+            rowStride: Int,
+            pixelStride: Int,
+            width: Int,
+            height: Int,
+            dst: ByteArray,
+            dstOffset: Int,
+        ) {
+            val dup = buf.duplicate()
+            val limit = dup.limit()
+            if (pixelStride == 1 && rowStride == width && limit >= width * height) {
+                dup.position(0)
+                dup.get(dst, dstOffset, width * height)
+                return
+            }
+            if (pixelStride == 1) {
+                var outIdx = dstOffset
+                for (row in 0 until height) {
+                    val pos = row * rowStride
+                    if (pos + width <= limit) {
+                        dup.position(pos)
+                        dup.get(dst, outIdx, width)
+                    } else if (pos < limit) {
+                        val avail = (limit - pos).coerceAtMost(width)
+                        dup.position(pos)
+                        dup.get(dst, outIdx, avail)
+                    }
+                    outIdx += width
+                }
+                return
+            }
+            // Interleaved chroma (NV12/NV21: pixelStride == 2)
+            var outIdx = dstOffset
+            for (row in 0 until height) {
+                val rowStart = row * rowStride
+                for (col in 0 until width) {
+                    val pos = rowStart + col * pixelStride
+                    dst[outIdx++] = if (pos < limit) dup.get(pos) else 0
+                }
+            }
+        }
     }
 }

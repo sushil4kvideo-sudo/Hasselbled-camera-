@@ -36,8 +36,17 @@ internal data class EisConfig(
     /** Gyro angular speed (rad/s) below which residual noise is damped toward zero drift. */
     val deadzoneRadPerSec: Float = 0.008f,
     /** Maximum gap between consecutive frames before decaying smoothly instead of integrating. */
-    val maxFrameDeltaNs: Long = 180_000_000L
-)
+    val maxFrameDeltaNs: Long = 180_000_000L,
+    /** Camera Pro Position Lock mode: locks pitch, yaw, and roll onto a fixed reference pose. */
+    val positionLockEnabled: Boolean = false
+) {
+    companion object {
+        const val DEFAULT_BASE_CROP_ZOOM = 1.25f
+        const val DEFAULT_MAX_CROP_ZOOM = 1.25f
+        val DEFAULT_MAX_ROLL_RADIANS = Math.toRadians(3.8).toFloat()
+        val POSITION_LOCK_MAX_ROLL_RADIANS = Math.toRadians(15.0).toFloat()
+    }
+}
 
 internal class EisFrameTransform {
     @JvmField var offsetU: Float = 0f

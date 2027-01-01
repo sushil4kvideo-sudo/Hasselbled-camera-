@@ -701,20 +701,22 @@ class CameraEngine(private val context: Context) {
         val currentLensKey = boundLensKey
         val activeRearLens = activeNativeRearLens
         val isVideo = requestedState?.isVideoActive == true
+        val posLockActive = isPositionLockActiveForVideo(requestedState)
+        val effectiveRequestedZoom = if (posLockActive) 1.0f else requestedZoom
         val mainEq = mainRearZoomEquivalent(isVideo)
         val activeEq = calibratedZoomEquivalent(activeRearLens, isVideo)
         val safeZoom = if (!usingNativeCam2Session || activeRearLens == null) {
-            requestedZoom
+            effectiveRequestedZoom
         } else if (activeRearLens.lensType == LensType.ULTRA_WIDE &&
             activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
         ) {
             val hwMax = activeRearLens.zoomRatioRange?.upper?.coerceAtLeast(1.0f) ?: 10.0f
-            requestedZoom.coerceIn(
+            effectiveRequestedZoom.coerceIn(
                 1.0f,
                 ultraWideMaxLocalZoom(activeEq, hwMax, mainEquivalent = mainEq)
             )
         } else {
-            requestedZoom
+            effectiveRequestedZoom
         }
         if (nativeVideoRecorder.isActive) {
             val st = latestCameraUiState
@@ -746,7 +748,8 @@ class CameraEngine(private val context: Context) {
                 val globalZoom = if (activeRearLens != null &&
                     activeRearLens.switchMethod != LensSwitchMethod.LOGICAL_ZOOM_RATIO
                 ) safeZoom * activeEq else safeZoom
-                if (!isUnifiedZoomAnimating &&
+                if (!posLockActive &&
+                    !isUnifiedZoomAnimating &&
                     (globalZoom <= mainEq + 1.5f || activeRearLens?.lensType == LensType.ULTRA_WIDE)
                 ) {
                     specialCapture.syncInactiveLensForHandoff(targetGlobalZoom = mainEq, mainEquivalent = mainEq)
@@ -764,8 +767,8 @@ class CameraEngine(private val context: Context) {
         val activeCamera = camera ?: return
         val zoomState = activeCamera.cameraInfo.zoomState.value
         val minZoom = zoomState?.minZoomRatio ?: 1.0f
-        val maxZoom = zoomState?.maxZoomRatio ?: requestedZoom.coerceAtLeast(minZoom)
-        val target = requestedZoom.coerceIn(minZoom, maxZoom.coerceAtLeast(minZoom))
+        val maxZoom = zoomState?.maxZoomRatio ?: effectiveRequestedZoom.coerceAtLeast(minZoom)
+        val target = effectiveRequestedZoom.coerceIn(minZoom, maxZoom.coerceAtLeast(minZoom))
         yuvVideoPipeline.updateEisZoomRatio(target)
         val previous = lastAppliedZoomRatio
         if (previous != null && previous > 0f &&
@@ -1687,6 +1690,11 @@ class CameraEngine(private val context: Context) {
                     lens,
                     config.width,
                     config.height
+                )
+                yuvVideoPipeline.updateActiveLens(
+                    cameraId = lens.cameraId,
+                    physicalId = lens.physicalId,
+                    isFrontCamera = false
                 )
                 yuvVideoPipeline.updateEisLensMetadata(
                     focalLengthPx = focalLengthPx,
@@ -2827,7 +2835,9 @@ class CameraEngine(private val context: Context) {
             releaseTempNativeSurface()
             releaseYuvPreviewSurface()
 
-            if (state.settings.videoStabilization) {
+            val posLockActive = isPositionLockActiveForVideo(state)
+            yuvVideoPipeline.setPositionLockState(posLockActive, state.topOffZoomFactor)
+            if (state.settings.videoStabilization || posLockActive) {
                 val gyroStarted = gyroTracker.start()
                 if (!gyroStarted) {
                     Log.w(
@@ -2836,7 +2846,7 @@ class CameraEngine(private val context: Context) {
                             "); using Camera2 HAL EIS when this lens supports it"
                     )
                 } else {
-                    Log.i("[EIS+]", "Software gyro EIS active: " + gyroTracker.status)
+                    Log.i("[EIS+]", "Software gyro EIS active (posLock=$posLockActive): " + gyroTracker.status)
                 }
             } else {
                 gyroTracker.stop()
@@ -2871,6 +2881,8 @@ class CameraEngine(private val context: Context) {
                     onReady = {
                         activeLensRouteLabel = "Camera2-YUV-Preview (${lens.physicalId ?: lens.cameraId})"
                         val startNativeSession: (Surface?, Surface?) -> Unit = { primaryPreviewSurface, standbyPreviewSurface ->
+                            val livePosLock = isPositionLockActiveForVideo(latestCameraUiState ?: state)
+                            val initialZoom = if (livePosLock) 1.0f else (latestCameraUiState ?: state).zoomRatio
                             specialCapture.startNativeYuvVideoSession(
                             lens = lens,
                             previewSurface = primaryPreviewSurface,
@@ -2880,7 +2892,7 @@ class CameraEngine(private val context: Context) {
                             targetFps = fps,
                             displayRotationDegrees = displayRot,
                             pipeline = yuvVideoPipeline,
-                            initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
+                            initialZoomRatio = initialZoom,
                             standbyLens = instantStandbyPair?.first,
                             standbyYuvWidth = instantStandbyPair?.second?.width,
                             standbyYuvHeight = instantStandbyPair?.second?.height,
@@ -2900,9 +2912,11 @@ class CameraEngine(private val context: Context) {
                             },
                             // Prefer the gyro-driven GPU path. Use HAL EIS only if sensor sampling
                             // could not be registered; never stack both crops on the same frame.
-                            videoStabilizationEnabled = state.settings.videoStabilization &&
+                            // Position Lock forces HAL EIS OFF and OIS OFF whenever gyro is active.
+                            videoStabilizationEnabled = !livePosLock &&
+                                state.settings.videoStabilization &&
                                 !gyroTracker.isActive && lens.supportsVideoStabilization,
-                            eisPlusActive = state.settings.videoStabilization && gyroTracker.isActive,
+                            eisPlusActive = (livePosLock || state.settings.videoStabilization) && gyroTracker.isActive,
                             includeYuvOutput = true,
                             includeJpegOutput = false,
                             includeYuvInRepeatingRequest = true,
@@ -3277,6 +3291,9 @@ class CameraEngine(private val context: Context) {
             )
         )
 
+        val liveStateForPreview = latestCameraUiState ?: state
+        val posLockActive = isPositionLockActiveForVideo(liveStateForPreview)
+        yuvVideoPipeline.setPositionLockState(posLockActive, liveStateForPreview.topOffZoomFactor)
         yuvVideoPipeline.startPreview(
             // Render the viewfinder with the same crop/aspect as the selected recording output.
             // The Camera2 ImageReader below still receives the verified native YUV input size.
@@ -3299,11 +3316,11 @@ class CameraEngine(private val context: Context) {
             cameraId = lens.cameraId,
             physicalId = lens.physicalId,
             gyroTracker = gyroTracker,
-            enableGyroEis = state.settings.videoStabilization && gyroTracker.isActive,
+            enableGyroEis = (state.settings.videoStabilization || posLockActive) && gyroTracker.isActive,
             focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(lens, config.width, config.height),
             sensorOrientationDegrees = lens.sensorOrientation,
             isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
-            initialZoomRatio = (latestCameraUiState ?: state).zoomRatio,
+            initialZoomRatio = if (posLockActive) 1.0f else liveStateForPreview.zoomRatio,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             bokehStyle = state.activePortraitBokehStyle,
             videoEdit = if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL,
@@ -3347,7 +3364,9 @@ class CameraEngine(private val context: Context) {
         val width = latestYuvPreviewWidth
         val height = latestYuvPreviewHeight
         val fps = latestYuvPreviewFps
-        if (state.settings.videoStabilization) {
+        val posLockActive = isPositionLockActiveForVideo(state)
+        yuvVideoPipeline.setPositionLockState(posLockActive, state.topOffZoomFactor)
+        if (state.settings.videoStabilization || posLockActive) {
             gyroTracker.start()
         } else {
             gyroTracker.stop()
@@ -3366,7 +3385,8 @@ class CameraEngine(private val context: Context) {
                 yuvVideoPipeline.updateVideoEdit(
                     if (liveState.isYuvVideoActive) liveState.videoEdit else VideoEditParams.NEUTRAL
                 )
-                val eisActiveNow = liveState.settings.videoStabilization && gyroTracker.isActive
+                val eisActiveNow = (liveState.settings.videoStabilization || isPositionLockActiveForVideo(liveState)) &&
+                    gyroTracker.isActive
                 specialCapture.attachYuvPipelineToActiveSession(
                     yuvVideoPipeline,
                     latestYuvPreviewOrientationHint,
@@ -3486,6 +3506,47 @@ class CameraEngine(private val context: Context) {
         )
     }
 
+    private fun isPositionLockActiveForVideo(state: CameraUiState?): Boolean =
+        state != null &&
+            state.isVideoActive &&
+            !state.isNativeSurfaceVideoActive &&
+            !state.specialVideoEnabled &&
+            !state.isFrontCamera &&
+            state.topOffPositionLockActive
+
+    /**
+     * Toggles Camera Pro-style 3D-pose Position Lock directly inside the frame-synchronized
+     * DualLensEisCoordinator -> EisLookaheadStabilizer pipeline.
+     * Locks horizontal X, vertical Y, and roll onto a fixed 3D pose on both preview and MP4,
+     * while pinning Camera2 hardware zoom at 1x and forcing OIS + HAL-EIS OFF.
+     */
+    fun setPositionLock(
+        enabled: Boolean,
+        cropZoom: Float = POSITION_LOCK_CROP_ZOOM,
+    ): Boolean {
+        val safeZoom = cropZoom.takeIf { it.isFinite() }?.coerceIn(1.35f, 10f) ?: POSITION_LOCK_CROP_ZOOM
+        if (enabled) {
+            val gyroStarted = gyroTracker.start()
+            if (!gyroStarted) {
+                yuvVideoPipeline.setPositionLockState(false, safeZoom)
+                return false
+            }
+            yuvVideoPipeline.setPositionLockState(true, safeZoom)
+            yuvVideoPipeline.updateEisEnabled(true, gyroTracker)
+        } else {
+            yuvVideoPipeline.setPositionLockState(false, safeZoom)
+        }
+        latestCameraUiState?.let { liveState ->
+            val updated = liveState.copy(
+                topOffPositionLockActive = enabled,
+                topOffZoomFactor = safeZoom
+            )
+            latestCameraUiState = updated
+            applyLiveControls(updated)
+        }
+        return true
+    }
+
     /**
      * Returns Camera Pro-style display-space horizontal/vertical FOV and crop zoom for Position Lock.
      */
@@ -3497,11 +3558,17 @@ class CameraEngine(private val context: Context) {
         } else {
             activeNativeRearLens ?: resolveActiveRearLens(state?.selectedRearLensIndex ?: 0)
         }
+        val cfg = latestYuvPreviewConfig
+        val sensorCoordAspect = if (cfg != null && cfg.height > 0) {
+            cfg.width.toFloat() / cfg.height.toFloat()
+        } else {
+            16f / 9f
+        }
         val fov = if (lens != null && lens.focalLengthMm != null && lens.sensorWidthMm != null && lens.sensorHeightMm != null) {
             GyroPanFilterMath.fieldOfViewDegrees(
                 activeSensorWidthMm = lens.sensorWidthMm,
                 activeSensorHeightMm = lens.sensorHeightMm,
-                sensorCoordinateAspectRatio = 16f / 9f,
+                sensorCoordinateAspectRatio = sensorCoordAspect,
                 focalLengthMm = lens.focalLengthMm,
                 sensorOrientationDegrees = lens.sensorOrientation,
             )
@@ -3928,6 +3995,11 @@ class CameraEngine(private val context: Context) {
             return
         }
 
+        val posLockActive = isPositionLockActiveForVideo(state)
+        if (state.isVideoActive) {
+            yuvVideoPipeline.setPositionLockState(posLockActive, state.topOffZoomFactor)
+        }
+
         if (usingNativeCam2Session) {
             // The Photo handoff already submitted these exact controls on Dispatchers.IO.
             // Consume this one state-driven callback rather than replacing the same repeating
@@ -3939,8 +4011,9 @@ class CameraEngine(private val context: Context) {
             }
             if (state.isVideoActive && skipNextVideoNativeLiveControls) {
                 skipNextVideoNativeLiveControls = false
-                lastAppliedZoomRatio = state.zoomRatio
-                yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio)
+                val z = if (posLockActive) 1.0f else state.zoomRatio
+                lastAppliedZoomRatio = z
+                yuvVideoPipeline.updateEisZoomRatio(z)
                 return
             }
             val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
@@ -3949,9 +4022,20 @@ class CameraEngine(private val context: Context) {
             lastAppliedEvIdx = evIdx
             val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
                 (state.isVideoActive && state.flashMode == FlashMode.ON)
+            // Never let a stale state.zoomRatio (e.g. 1.0f) overwrite an active unified zoom transition.
+            val effectiveZoomRatio = if (posLockActive) {
+                1.0f
+            } else if (isUnifiedZoomAnimating &&
+                lastAppliedZoomLensKey == requestedLensKey &&
+                lastAppliedZoomRatio != null
+            ) {
+                lastAppliedZoomRatio!!
+            } else {
+                state.zoomRatio
+            }
             val eisPlusActive = if (state.isVideoActive) {
-                yuvVideoPipeline.updateEisZoomRatio(state.zoomRatio)
-                if (state.settings.videoStabilization) {
+                yuvVideoPipeline.updateEisZoomRatio(effectiveZoomRatio)
+                if (state.settings.videoStabilization || posLockActive) {
                     val active = gyroTracker.start()
                     yuvVideoPipeline.updateEisEnabled(active, gyroTracker)
                     active
@@ -3963,20 +4047,11 @@ class CameraEngine(private val context: Context) {
             } else {
                 false
             }
-            // Never let a stale state.zoomRatio (e.g. 1.0f) overwrite an active unified zoom transition.
-            val effectiveZoomRatio = if (isUnifiedZoomAnimating &&
-                lastAppliedZoomLensKey == requestedLensKey &&
-                lastAppliedZoomRatio != null
-            ) {
-                lastAppliedZoomRatio!!
-            } else {
-                state.zoomRatio
-            }
             if (specialCapture.applyNativeControls(
                     evIndex = evIdx,
                     torchOn = torchOn,
                     zoomRatio = effectiveZoomRatio,
-                    videoStabilizationEnabled = state.isVideoActive && state.settings.videoStabilization,
+                    videoStabilizationEnabled = state.isVideoActive && !posLockActive && state.settings.videoStabilization,
                     eisPlusActive = eisPlusActive
                 )
             ) {
@@ -3993,7 +4068,7 @@ class CameraEngine(private val context: Context) {
         val liveZoomRange = cam.cameraInfo.zoomState.value
         val minZ = liveZoomRange?.minZoomRatio ?: caps.minZoom
         val maxZ = liveZoomRange?.maxZoomRatio ?: caps.maxZoom
-        val targetZoom = state.zoomRatio.coerceIn(minZ, maxZ.coerceAtLeast(minZ))
+        val targetZoom = if (posLockActive) 1.0f else state.zoomRatio.coerceIn(minZ, maxZ.coerceAtLeast(minZ))
         dispatchLiveZoom(targetZoom)
 
         imageCapture?.flashMode = mapImageFlashMode(state.flashMode)
@@ -4017,7 +4092,7 @@ class CameraEngine(private val context: Context) {
 
         val eisPlusActive = if (state.isVideoActive) {
             yuvVideoPipeline.updateEisZoomRatio(targetZoom)
-            if (state.settings.videoStabilization) {
+            if (state.settings.videoStabilization || posLockActive) {
                 val gyroActive = gyroTracker.start()
                 yuvVideoPipeline.updateEisEnabled(gyroActive, gyroTracker)
                 gyroActive
@@ -4031,9 +4106,9 @@ class CameraEngine(private val context: Context) {
         }
         val stabDecision = VideoStabilizationCoordinator.resolve(
             isVideoMode = state.isVideoActive,
-            userStabilizationEnabled = state.settings.videoStabilization,
+            userStabilizationEnabled = state.settings.videoStabilization || posLockActive,
             gyroEisActive = eisPlusActive,
-            supportsHalEis = caps.supportsVideoStabilization,
+            supportsHalEis = !posLockActive && caps.supportsVideoStabilization,
             supportsOis = caps.supportsOis
         )
         if (state.isVideoActive) {
@@ -6213,11 +6288,13 @@ class CameraEngine(private val context: Context) {
             }
         }
 
-        val gyroActiveForRecording = if (state.settings.videoStabilization) {
+        val posLockActive = isPositionLockActiveForVideo(state)
+        yuvVideoPipeline.setPositionLockState(posLockActive, state.topOffZoomFactor)
+        val gyroActiveForRecording = if (state.settings.videoStabilization || posLockActive) {
             val ok = gyroTracker.start()
             Log.i(
                 "[EIS+]",
-                "Recording start EIS+: enabled=true gyroActive=$ok " +
+                "Recording start EIS+: enabled=true posLock=$posLockActive gyroActive=$ok " +
                     "tsSrc=${if (targetLens?.isTimestampSourceRealtime == true) "REALTIME" else "UNKNOWN"} " +
                     "sensorOrient=${targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90} " +
                     "zoom=${"%.2f".format(Locale.US, state.zoomRatio)}x (${gyroTracker.status})"
@@ -6279,10 +6356,11 @@ class CameraEngine(private val context: Context) {
                             pipeline = yuvVideoPipeline,
                             // If software gyro sampling failed, let Camera2 stabilize the
                             // recording stream; never enable HAL and GPU EIS simultaneously.
-                            videoStabilizationEnabled = state.settings.videoStabilization &&
+                            videoStabilizationEnabled = !posLockActive &&
+                                state.settings.videoStabilization &&
                                 !gyroActiveForRecording && targetLens.supportsVideoStabilization,
                             eisPlusActive = gyroActiveForRecording,
-                            initialZoomRatio = state.zoomRatio,
+                            initialZoomRatio = if (posLockActive) 1.0f else state.zoomRatio,
                             includeYuvOutput = true,
                             includeJpegOutput = false,
                             includeYuvInRepeatingRequest = true,
@@ -6397,7 +6475,7 @@ class CameraEngine(private val context: Context) {
                 focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(targetLens, inputW, inputH),
                 sensorOrientationDegrees = targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90,
                 isTimestampSourceRealtime = targetLens?.isTimestampSourceRealtime == true,
-                initialZoomRatio = state.zoomRatio,
+                initialZoomRatio = if (posLockActive) 1.0f else state.zoomRatio,
                 portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
                 bokehStyle = state.activePortraitBokehStyle,
                 videoEdit = state.videoEdit,
@@ -6451,7 +6529,7 @@ class CameraEngine(private val context: Context) {
             focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(targetLens, inputW, inputH),
             sensorOrientationDegrees = targetLens?.sensorOrientation ?: if (state.isFrontCamera) 270 else 90,
             isTimestampSourceRealtime = targetLens?.isTimestampSourceRealtime == true,
-            initialZoomRatio = state.zoomRatio,
+            initialZoomRatio = if (posLockActive) 1.0f else state.zoomRatio,
             portraitEngine = if (isPortraitVideo) portraitAiEngine else null,
             bokehStyle = state.activePortraitBokehStyle,
             videoEdit = if (state.isYuvVideoActive) state.videoEdit else VideoEditParams.NEUTRAL,
@@ -6507,7 +6585,8 @@ class CameraEngine(private val context: Context) {
                             yuvVideoPipeline.updateVideoEdit(
                                 if (liveState.isYuvVideoActive) liveState.videoEdit else VideoEditParams.NEUTRAL
                             )
-                            val eisActiveNow = liveState.settings.videoStabilization && gyroTracker.isActive
+                            val eisActiveNow = (liveState.settings.videoStabilization || isPositionLockActiveForVideo(liveState)) &&
+                                gyroTracker.isActive
                             specialCapture.attachYuvPipelineToActiveSession(
                                 yuvVideoPipeline,
                                 latestYuvPreviewOrientationHint,

@@ -242,6 +242,13 @@ internal class EisLookaheadStabilizer(
     private var liveHeldDurationSec = 0.0
     private var liveHasValidOutput = false
 
+    // Persistent 3D reference orientation for Camera Pro Position Lock (pitch, yaw, and roll lock).
+    private var livePosLockActive = false
+    private var livePosLockRefQw = 1.0
+    private var livePosLockRefQx = 0.0
+    private var livePosLockRefQy = 0.0
+    private var livePosLockRefQz = 0.0
+
     // Scratch arrays (zero per-frame heap allocation)
     private val deltaScratch = DoubleArray(3)
     private val rowOffsetsRawU = FloatArray(EisRowMeshTransform.KNOT_COUNT)
@@ -308,6 +315,8 @@ internal class EisLookaheadStabilizer(
         liveStationarySec = 0.0
         liveHeldDurationSec = 0.0
         liveHasValidOutput = false
+        livePosLockActive = false
+        livePosLockRefQw = 1.0; livePosLockRefQx = 0.0; livePosLockRefQy = 0.0; livePosLockRefQz = 0.0
         integratedFrames = 0L
         heldFrames = 0L
         recoveredFrames = 0L
@@ -454,6 +463,19 @@ internal class EisLookaheadStabilizer(
                     }
                 }
             }
+            if (config.positionLockEnabled) {
+                livePosLockActive = true
+                livePosLockRefQw = liveQw
+                livePosLockRefQx = liveQx
+                livePosLockRefQy = liveQy
+                livePosLockRefQz = liveQz
+                liveSmoothQw = liveQw
+                liveSmoothQx = liveQx
+                liveSmoothQy = liveQy
+                liveSmoothQz = liveQz
+            } else {
+                livePosLockActive = false
+            }
             if (liveLastIntegratedTsNs >= motionTs || !integrateSignedFn(liveLastIntegratedTsNs, motionTs, deltaScratch)) {
                 liveLastIntegratedTsNs = motionTs
                 integratedFrames++
@@ -468,6 +490,21 @@ internal class EisLookaheadStabilizer(
                     motionTs = motionTs,
                     holding = false
                 )
+            }
+        } else {
+            if (config.positionLockEnabled && !livePosLockActive) {
+                // Capture reference pose once at the moment Position Lock is toggled on.
+                livePosLockActive = true
+                livePosLockRefQw = liveQw
+                livePosLockRefQx = liveQx
+                livePosLockRefQy = liveQy
+                livePosLockRefQz = liveQz
+                liveSmoothQw = liveQw
+                liveSmoothQx = liveQx
+                liveSmoothQy = liveQy
+                liveSmoothQz = liveQz
+            } else if (!config.positionLockEnabled && livePosLockActive) {
+                livePosLockActive = false
             }
         }
 
@@ -488,26 +525,28 @@ internal class EisLookaheadStabilizer(
         }
 
         if (dtNs > config.maxFrameDeltaNs) {
-            // Long stall/pause (or switching back to an idle lens): re-anchor cleanly,
-            // smoothly decay stale offset toward center (no slam), and resume ACTIVE immediately.
+            // Long stall/pause: in Position Lock hold fixed reference without decaying back to center;
+            // in normal EIS+ re-anchor cleanly and smoothly decay stale offset toward center.
             liveLastIntegratedTsNs = motionTs
             liveHeldDurationSec = 0.0
             missingGyroIntervals++
             integratedFrames++
-            val decay = exp(-stepDtSec / LIVE_HOLD_DECAY_TAU_SEC)
-            slerpIntoScratch(
-                liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
-                liveQw, liveQx, liveQy, liveQz,
-                1.0 - decay
-            )
-            liveSmoothQw = quatScratch[0]
-            liveSmoothQx = quatScratch[1]
-            liveSmoothQy = quatScratch[2]
-            liveSmoothQz = quatScratch[3]
-            val fDecay = decay.toFloat()
-            liveLastOffsetU *= fDecay
-            liveLastOffsetV *= fDecay
-            liveLastRollRad *= fDecay
+            if (!config.positionLockEnabled) {
+                val decay = exp(-stepDtSec / LIVE_HOLD_DECAY_TAU_SEC)
+                slerpIntoScratch(
+                    liveSmoothQw, liveSmoothQx, liveSmoothQy, liveSmoothQz,
+                    liveQw, liveQx, liveQy, liveQz,
+                    1.0 - decay
+                )
+                liveSmoothQw = quatScratch[0]
+                liveSmoothQx = quatScratch[1]
+                liveSmoothQy = quatScratch[2]
+                liveSmoothQz = quatScratch[3]
+                val fDecay = decay.toFloat()
+                liveLastOffsetU *= fDecay
+                liveLastOffsetV *= fDecay
+                liveLastRollRad *= fDecay
+            }
             return writeLiveRigidOutput(
                 offsetU = liveLastOffsetU,
                 offsetV = liveLastOffsetV,
@@ -533,8 +572,13 @@ internal class EisLookaheadStabilizer(
         if (!ok || corruptSpike) {
             liveHeldDurationSec = (liveHeldDurationSec + stepDtSec).coerceAtMost(10.0)
             heldFrames++
-            if (liveHeldDurationSec <= LIVE_DELAY_HOLD_SEC && !corruptSpike) {
-                // Keep liveLastIntegratedTsNs anchored so delayed SensorHub samples integrate intact!
+            if ((liveHeldDurationSec <= LIVE_DELAY_HOLD_SEC && !corruptSpike) || config.positionLockEnabled) {
+                if (corruptSpike) {
+                    liveLastIntegratedTsNs = motionTs
+                    missingGyroIntervals++
+                }
+                // Keep liveLastIntegratedTsNs anchored so delayed SensorHub samples integrate intact,
+                // and in Position Lock never decay away from the locked frame during brief sensor gaps.
                 return writeLiveRigidOutput(
                     offsetU = liveLastOffsetU,
                     offsetV = liveLastOffsetV,
@@ -591,6 +635,18 @@ internal class EisLookaheadStabilizer(
         multiplyLiveQuaternion(rx, ry, rz)
         liveLastIntegratedTsNs = motionTs
         liveHeldDurationSec = 0.0
+
+        if (config.positionLockEnabled) {
+            return solvePositionLockFrame(
+                config = config,
+                effectiveFocalPx = effectiveFocalPx,
+                integratedDtSec = integratedDtSec,
+                wf = wf,
+                hf = hf,
+                frameTs = frameTs,
+                motionTs = motionTs
+            )
+        }
 
         if (angSpeed < LIVE_STOP_SPEED_RAD_PER_SEC) {
             liveStationarySec = (liveStationarySec + integratedDtSec).coerceAtMost(10.0)
@@ -701,6 +757,152 @@ internal class EisLookaheadStabilizer(
             offsetV = appliedV,
             rollRad = appliedRoll,
             cropZoom = liveCropZoom,
+            wf = wf,
+            hf = hf,
+            frameTs = frameTs,
+            motionTs = motionTs,
+            holding = false
+        )
+    }
+
+    /**
+     * Camera Pro `stabilizePositionLocked` equivalent:
+     * - Locks X (yaw), Y (pitch), and roll onto the fixed `livePosLockRef*` pose (zero pan-follow,
+     *   zero stationary drift, zero rubber-band rebound).
+     * - Computes minimum scalar `feasibilityBlend in [0, 1]` on `slerp(ref, curr, blend)` ONLY
+     *   when corners would exceed `[marginU, 1 - marginU] x [marginV, 1 - marginV]`, leaving
+     *   `livePosLockRef*` untouched so returning into range re-locks onto the exact original subject.
+     */
+    private fun solvePositionLockFrame(
+        config: EisConfig,
+        effectiveFocalPx: Float,
+        integratedDtSec: Double,
+        wf: Float,
+        hf: Float,
+        frameTs: Long,
+        motionTs: Long
+    ): EisFrameTransform {
+        liveStationarySec = 0.0
+        val targetCrop = config.baseCropZoom.coerceIn(1.0f, config.maxCropZoom.coerceAtLeast(config.baseCropZoom))
+        val cropAlpha = (1.0 - exp(-integratedDtSec / 0.04)).toFloat().coerceIn(0f, 1f)
+        liveCropZoom += (targetCrop - liveCropZoom) * cropAlpha
+        if (abs(targetCrop - liveCropZoom) < 0.002f) {
+            liveCropZoom = targetCrop
+        }
+        val activeCrop = liveCropZoom.coerceIn(1.0f, config.maxCropZoom.coerceAtLeast(1.0f))
+
+        val marginU = 2f / wf
+        val marginV = 2f / hf
+
+        // Fast exact check at blend = 0.0 (100% locked onto livePosLockRef*)
+        fun evaluateBlend(blend: Double, outU: FloatArray): Boolean {
+            if (blend <= 1e-7) {
+                quatScratch[0] = livePosLockRefQw
+                quatScratch[1] = livePosLockRefQx
+                quatScratch[2] = livePosLockRefQy
+                quatScratch[3] = livePosLockRefQz
+            } else {
+                slerpIntoScratch(
+                    livePosLockRefQw, livePosLockRefQx, livePosLockRefQy, livePosLockRefQz,
+                    liveQw, liveQx, liveQy, liveQz,
+                    blend
+                )
+            }
+            val vw = quatScratch[0]; val vx = quatScratch[1]; val vy = quatScratch[2]; val vz = quatScratch[3]
+            val err = computeRelativeRotationVector(vw, vx, vy, vz, liveQw, liveQx, liveQy, liveQz)
+            val shiftXUpRad = err[1]
+            val shiftYUpRad = if (config.isFrontCamera) err[0] else -err[0]
+            val desiredRoll = if (config.enableRollCompensation) {
+                (if (config.isFrontCamera) -err[2] else err[2]).toFloat()
+            } else 0f
+            val rollRad = desiredRoll.coerceIn(-config.maxRollRadians, config.maxRollRadians)
+            val rawShiftPx = mapUprightToRawSensorPx(
+                dxUpPx = (shiftXUpRad * effectiveFocalPx).toFloat(),
+                dyUpPx = (shiftYUpRad * effectiveFocalPx).toFloat(),
+                sensorOrientationDegrees = config.sensorOrientationDegrees
+            )
+            val offU = rawShiftPx[0] / wf
+            val offV = rawShiftPx[1] / hf
+            val absCos = abs(cos(rollRad))
+            val absSin = abs(sin(rollRad))
+            val minRollZoomU = (absCos + (hf / wf) * absSin) / (1f - 2f * marginU).coerceAtLeast(0.5f)
+            val minRollZoomV = ((wf / hf) * absSin + absCos) / (1f - 2f * marginV).coerceAtLeast(0.5f)
+            val safeU = safeMarginUForRoll(absCos, absSin, wf, hf, activeCrop, marginU)
+            val safeV = safeMarginVForRoll(absCos, absSin, wf, hf, activeCrop, marginV)
+            val feasible = abs(desiredRoll) <= config.maxRollRadians + 1e-4f &&
+                activeCrop >= max(minRollZoomU, minRollZoomV) &&
+                abs(offU) <= safeU &&
+                abs(offV) <= safeV
+            outU[0] = offU.coerceIn(-safeU, safeU)
+            outU[1] = offV.coerceIn(-safeV, safeV)
+            outU[2] = rollRad
+            outU[3] = safeU
+            outU[4] = safeV
+            return feasible
+        }
+
+        val evalScratch = FloatArray(5)
+        val chosenBlend: Double
+        if (evaluateBlend(0.0, evalScratch)) {
+            chosenBlend = 0.0
+        } else {
+            var lo = 0.0
+            var hi = 1.0
+            for (iter in 0 until 12) {
+                val mid = 0.5 * (lo + hi)
+                if (evaluateBlend(mid, evalScratch)) {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            chosenBlend = hi
+            evaluateBlend(chosenBlend, evalScratch)
+        }
+
+        // Track virtual pose inside liveSmooth* so turning Position Lock off never snaps.
+        if (chosenBlend <= 1e-7) {
+            liveSmoothQw = livePosLockRefQw
+            liveSmoothQx = livePosLockRefQx
+            liveSmoothQy = livePosLockRefQy
+            liveSmoothQz = livePosLockRefQz
+        } else {
+            slerpIntoScratch(
+                livePosLockRefQw, livePosLockRefQx, livePosLockRefQy, livePosLockRefQz,
+                liveQw, liveQx, liveQy, liveQz,
+                chosenBlend
+            )
+            liveSmoothQw = quatScratch[0]
+            liveSmoothQx = quatScratch[1]
+            liveSmoothQy = quatScratch[2]
+            liveSmoothQz = quatScratch[3]
+        }
+
+        val appliedU = evalScratch[0]
+        val appliedV = evalScratch[1]
+        val appliedRoll = evalScratch[2]
+        // Ensure zoom covers applied roll even on edge cases
+        val absCos = abs(cos(appliedRoll))
+        val absSin = abs(sin(appliedRoll))
+        val minRollZoomU = (absCos + (hf / wf) * absSin) / (1f - 2f * marginU).coerceAtLeast(0.5f)
+        val minRollZoomV = ((wf / hf) * absSin + absCos) / (1f - 2f * marginV).coerceAtLeast(0.5f)
+        val safeCrop = max(activeCrop, max(minRollZoomU, minRollZoomV))
+        val finalSafeU = safeMarginUForRoll(absCos, absSin, wf, hf, safeCrop, marginU)
+        val finalSafeV = safeMarginVForRoll(absCos, absSin, wf, hf, safeCrop, marginV)
+        val clampedU = appliedU.coerceIn(-finalSafeU, finalSafeU)
+        val clampedV = appliedV.coerceIn(-finalSafeV, finalSafeV)
+
+        liveLastOffsetU = clampedU
+        liveLastOffsetV = clampedV
+        liveLastRollRad = appliedRoll
+        liveHasValidOutput = true
+        integratedFrames++
+
+        return writeLiveRigidOutput(
+            offsetU = clampedU,
+            offsetV = clampedV,
+            rollRad = appliedRoll,
+            cropZoom = safeCrop,
             wf = wf,
             hf = hf,
             frameTs = frameTs,

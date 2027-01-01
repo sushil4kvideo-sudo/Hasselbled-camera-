@@ -144,7 +144,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 proVideoToolsVisible = false,
                 videoResolution = nextRes,
                 videoFrameRate = nextFps,
-                zoomRatio = if (mode == PrimaryMode.VIDEO) 1.0f else state.zoomRatio
+                zoomRatio = if (mode == PrimaryMode.VIDEO) 1.0f else state.zoomRatio,
+                topOffPositionLockActive = if (mode == PrimaryMode.VIDEO) state.topOffPositionLockActive else false,
+                topOffImplicitFromPositionLock = if (mode == PrimaryMode.VIDEO) state.topOffImplicitFromPositionLock else false,
+                topOffZoomEnabled = if (mode == PrimaryMode.VIDEO) state.topOffZoomEnabled else false,
+                topOffActivePresetId = if (mode == PrimaryMode.VIDEO) state.topOffActivePresetId else null,
+                specialVideoEnabled = if (mode == PrimaryMode.VIDEO) state.specialVideoEnabled else false,
             )
         }
     }
@@ -162,7 +167,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 activePanel = ActivePanel.NONE,
                 panoCapturedCount = 0,
                 proVideoToolsVisible = false,
-                videoResolution = restoredRes
+                videoResolution = restoredRes,
+                topOffPositionLockActive = false,
+                topOffImplicitFromPositionLock = false,
+                topOffZoomEnabled = false,
+                topOffActivePresetId = null,
+                specialVideoEnabled = false,
             )
         }
     }
@@ -199,6 +209,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val nextFps = if (fpsAllowed.isNotEmpty() && !fpsAllowed.contains(state.videoFrameRate)) {
                 if (fpsAllowed.contains(VideoFrameRate.FPS_30)) VideoFrameRate.FPS_30 else fpsAllowed.first()
             } else state.videoFrameRate
+            val supportsTopOffAndPosLock = subMode == MoreSubMode.PRO_VIDEO || subMode == MoreSubMode.PORTRAIT_VIDEO
             state.copy(
                 primaryMode = PrimaryMode.MORE,
                 activeMoreSubMode = subMode,
@@ -206,7 +217,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 panoCapturedCount = 0,
                 proVideoToolsVisible = false,
                 videoResolution = nextRes,
-                videoFrameRate = nextFps
+                videoFrameRate = nextFps,
+                topOffPositionLockActive = if (supportsTopOffAndPosLock) state.topOffPositionLockActive else false,
+                topOffImplicitFromPositionLock = if (supportsTopOffAndPosLock) state.topOffImplicitFromPositionLock else false,
+                topOffZoomEnabled = if (supportsTopOffAndPosLock) state.topOffZoomEnabled else false,
+                topOffActivePresetId = if (supportsTopOffAndPosLock) state.topOffActivePresetId else null,
+                specialVideoEnabled = false,
             )
         }
         val notice = when (subMode) {
@@ -370,11 +386,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun switchCamera() {
         if (_uiState.value.isRecording || _uiState.value.isProcessingCapture) return
         _uiState.update {
+            val nextIsFront = !it.isFrontCamera
+            val clearPosLock = nextIsFront && it.topOffPositionLockActive
+            val clearSpecial = nextIsFront && it.specialVideoEnabled
             it.copy(
-                isFrontCamera = !it.isFrontCamera,
+                isFrontCamera = nextIsFront,
                 zoomRatio = 1.0f,
                 flashMode = FlashMode.OFF,
-                activePanel = ActivePanel.NONE
+                activePanel = ActivePanel.NONE,
+                specialVideoEnabled = if (clearSpecial) false else it.specialVideoEnabled,
+                topOffPositionLockActive = if (clearPosLock) false else it.topOffPositionLockActive,
+                topOffImplicitFromPositionLock = if (clearPosLock) false else it.topOffImplicitFromPositionLock,
+                topOffZoomEnabled = if (clearPosLock && it.topOffImplicitFromPositionLock) false else it.topOffZoomEnabled,
+                topOffZoomLockedRatio = if (clearPosLock && it.topOffImplicitFromPositionLock) Float.NaN else it.topOffZoomLockedRatio,
+                topOffActivePresetId = if (clearPosLock && it.topOffActivePresetId == com.example.camera.TopOffPanPreset.BUILTIN_GYRO_POSITION_LOCK_ID) null else it.topOffActivePresetId,
             )
         }
     }
@@ -1320,7 +1345,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setTopOffPositionLockActive(enabled: Boolean, cropZoom: Float? = null): Boolean {
         val current = _uiState.value
-        if (enabled && (!current.isVideoActive || current.isNativeSurfaceVideoActive || current.specialVideoEnabled)) {
+        if (current.specialVideoFinalizing) {
+            showToast("Finish saving Special Video before changing Position Lock.")
+            return false
+        }
+        if (enabled && (!current.isVideoActive || current.isNativeSurfaceVideoActive || current.specialVideoEnabled || current.isFrontCamera)) {
             showToast("Position Lock is unavailable in this mode.")
             return false
         }

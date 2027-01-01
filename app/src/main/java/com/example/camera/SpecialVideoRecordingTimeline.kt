@@ -164,6 +164,8 @@ class SpecialVideoRecordingTimeline {
         cameraDrainCompleted.await()
     }
 
+    fun isCameraDrainCompleted(): Boolean = cameraDrainCompleted.isCompleted
+
     @Synchronized
     fun reset(includeTelephoto: Boolean = false) {
         originUs = UNSET
