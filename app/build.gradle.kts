@@ -141,6 +141,8 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.litert)
   implementation(libs.litert.gpu)
+  implementation(libs.media3.exoplayer)
+  implementation(libs.media3.ui)
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)

@@ -3466,6 +3466,56 @@ class CameraEngine(private val context: Context) {
     }
 
     /**
+     * Lock-free live update for Camera Pro-style Top-Off Zoom crop, pan, and roll.
+     * Applies directly inside CustomVideoPipeline GPU vertex shaders for both live preview
+     * and recorded MP4 with zero Camera2 session restarts.
+     */
+    fun updateTopOffZoom(
+        enabled: Boolean,
+        zoomRatio: Float,
+        panX: Float,
+        panY: Float,
+        rollDegrees: Float = 0f,
+    ) {
+        yuvVideoPipeline.updateTopOffZoom(
+            enabled = enabled,
+            zoomRatio = zoomRatio,
+            panX = panX,
+            panY = panY,
+            rollDegrees = rollDegrees,
+        )
+    }
+
+    /** Resolves a compatible rear 1× + 0.5× camera pair for Special Video multi-lens capture. */
+    fun resolveSpecialVideoPair(isFrontCamera: Boolean): SpatialVideoPhysicalCameraPair? =
+        SpatialVideoPhysicalCameraPairResolver.resolveFromDetectedLenses(
+            selectedIsFront = isFrontCamera,
+            allRearLenses = discoveryReport.allDiscoveredRearLenses.ifEmpty { discoveryReport.rearLenses },
+        )
+
+    /**
+     * Temporarily releases active CameraX / native Camera2 sessions so Special Video can
+     * open the physical 1× + 0.5× lenses concurrently without device-in-use conflicts.
+     */
+    suspend fun pauseForExternalSession() {
+        bindRequestGeneration++
+        runCatching {
+            yuvImageAnalysis?.clearAnalyzer()
+            portraitImageAnalysis?.clearAnalyzer()
+            if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
+                specialCapture.stopNativeYuvVideoSession()
+            }
+            usingNativeCam2Session = false
+            activeNativeRearLens = null
+            boundNativeSurfaceMode = null
+            boundTimeLapseIntervalSec = null
+        }
+        val provider = cameraProvider ?: return
+        runCatching { unbindCameraXAndAwaitRelease(provider) }
+        camera = null
+    }
+
+    /**
      * Pushes Portrait Face Beauty, bokeh strength, and bokeh style live to both the shared
      * YUV video pipeline and the GL preview shader without rebinding Camera2/CameraX.
      */

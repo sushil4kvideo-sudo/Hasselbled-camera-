@@ -57,6 +57,10 @@ import androidx.compose.material.icons.rounded.TripOrigin
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoStable
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -1013,6 +1017,21 @@ fun VideoQualityPanelContent(
     onSelectTimeLapseInterval: ((Double) -> Unit)? = null,
     logProfile: LogProfile = LogProfile.OFF,
     onSelectLogProfile: ((LogProfile) -> Unit)? = null,
+    specialVideoSupported: Boolean = false,
+    specialVideoEnabled: Boolean = false,
+    specialVideoVirtualTelephoto: Boolean = false,
+    onToggleSpecialVideo: ((Boolean) -> Unit)? = null,
+    onToggleSpecialVideoVirtualTelephoto: ((Boolean) -> Unit)? = null,
+    topOffZoomAvailable: Boolean = false,
+    topOffZoomEnabled: Boolean = false,
+    topOffZoomFactor: Float = 2f,
+    topOffJoystickSpeed: Float = 1f,
+    topOffShowLatency: Boolean = false,
+    onToggleTopOffZoom: ((Boolean) -> Unit)? = null,
+    onTopOffZoomFactorChange: ((Float) -> Unit)? = null,
+    onTopOffJoystickSpeedChange: ((Float) -> Unit)? = null,
+    onToggleTopOffLatency: (() -> Unit)? = null,
+    onOpenTopOffPresetEditor: (() -> Unit)? = null,
     onSwipeUpDismiss: () -> Unit = {}
 ) {
     Column(
@@ -1273,6 +1292,252 @@ fun VideoQualityPanelContent(
                 }
             }
         }
+
+        // Camera Pro-style Special Video & Top Off Zoom controls (normal/Pro video modes)
+        if (!isSlowMo && !isTimeLapse && !isPortraitVideo &&
+            (onToggleSpecialVideo != null || onToggleTopOffZoom != null)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .height(0.75.dp)
+                    .background(Color.White.copy(alpha = 0.12f))
+            )
+
+            if (onToggleSpecialVideo != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("special_video_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Special Video",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            color = PrimaryWhite
+                        )
+                        Text(
+                            text = if (specialVideoSupported) {
+                                "Record synchronized 0.5× + 1× lenses"
+                            } else {
+                                "Requires rear 1× + 0.5× camera pair"
+                            },
+                            fontFamily = InterFontFamily,
+                            fontSize = 11.sp,
+                            color = SubtleWhite
+                        )
+                    }
+                    Switch(
+                        checked = specialVideoEnabled,
+                        onCheckedChange = onToggleSpecialVideo,
+                        enabled = specialVideoSupported || specialVideoEnabled,
+                        modifier = Modifier.testTag("special_video_toggle"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AccentOrange,
+                            checkedTrackColor = AccentOrange.copy(alpha = 0.34f),
+                            uncheckedThumbColor = PrimaryWhite.copy(alpha = 0.8f),
+                            uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
+                        )
+                    )
+                }
+
+                if (specialVideoEnabled && onToggleSpecialVideoVirtualTelephoto != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("special_video_virtual_telephoto_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Virtual Telephoto (3.5×)",
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = PrimaryWhite
+                            )
+                            Text(
+                                text = "Also encode a 3.5× lens track",
+                                fontFamily = InterFontFamily,
+                                fontSize = 11.sp,
+                                color = SubtleWhite
+                            )
+                        }
+                        Switch(
+                            checked = specialVideoVirtualTelephoto,
+                            onCheckedChange = onToggleSpecialVideoVirtualTelephoto,
+                            modifier = Modifier.testTag("special_video_virtual_telephoto_toggle"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = AccentOrange,
+                                checkedTrackColor = AccentOrange.copy(alpha = 0.34f),
+                                uncheckedThumbColor = PrimaryWhite.copy(alpha = 0.8f),
+                                uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (onToggleTopOffZoom != null) {
+                if (topOffZoomAvailable) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("top_off_zoom_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Top Off Zoom",
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                color = PrimaryWhite
+                            )
+                            Text(
+                                text = "Live crop, joystick pan & roll presets",
+                                fontFamily = InterFontFamily,
+                                fontSize = 11.sp,
+                                color = SubtleWhite
+                            )
+                        }
+                        Switch(
+                            checked = topOffZoomEnabled,
+                            onCheckedChange = onToggleTopOffZoom,
+                            modifier = Modifier.testTag("top_off_zoom_toggle"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = AccentOrange,
+                                checkedTrackColor = AccentOrange.copy(alpha = 0.34f),
+                                uncheckedThumbColor = PrimaryWhite.copy(alpha = 0.8f),
+                                uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
+                            )
+                        )
+                    }
+                    if (topOffZoomEnabled && onTopOffZoomFactorChange != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Zoom value", fontFamily = InterFontFamily, fontSize = 12.sp, color = SubtleWhite)
+                            Text(
+                                text = String.format(Locale.US, "%.1f×", topOffZoomFactor),
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                color = AccentOrange
+                            )
+                        }
+                        Slider(
+                            value = topOffZoomFactor.coerceIn(1f, 10f),
+                            onValueChange = onTopOffZoomFactorChange,
+                            valueRange = 1f..10f,
+                            steps = 17,
+                            colors = SliderDefaults.colors(
+                                thumbColor = AccentOrange,
+                                activeTrackColor = AccentOrange,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier.testTag("top_off_zoom_factor_slider")
+                        )
+                        if (onTopOffJoystickSpeedChange != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Joystick speed", fontFamily = InterFontFamily, fontSize = 12.sp, color = SubtleWhite)
+                                Text(
+                                    text = String.format(Locale.US, "%.1f×", topOffJoystickSpeed),
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                    color = AccentOrange
+                                )
+                            }
+                            Slider(
+                                value = topOffJoystickSpeed.coerceIn(0.25f, 4f),
+                                onValueChange = onTopOffJoystickSpeedChange,
+                                valueRange = 0.25f..4f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = AccentOrange,
+                                    activeTrackColor = AccentOrange,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier.testTag("top_off_joystick_speed_slider")
+                            )
+                        }
+                        if (onToggleTopOffLatency != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Show pan latency", fontFamily = InterFontFamily, fontSize = 12.sp, color = SubtleWhite)
+                                Switch(
+                                    checked = topOffShowLatency,
+                                    onCheckedChange = { onToggleTopOffLatency() },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = AccentOrange,
+                                        checkedTrackColor = AccentOrange.copy(alpha = 0.34f),
+                                        uncheckedThumbColor = PrimaryWhite.copy(alpha = 0.8f),
+                                        uncheckedTrackColor = Color.White.copy(alpha = 0.18f)
+                                    )
+                                )
+                            }
+                        }
+                        if (onOpenTopOffPresetEditor != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .clickable(onClick = onOpenTopOffPresetEditor)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                                    .testTag("video_panel_edit_top_off_presets"),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Custom pan presets & path editor",
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 12.sp,
+                                    color = PrimaryWhite
+                                )
+                                Text(
+                                    text = "Edit ›",
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                    color = AccentOrange
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Top Off Zoom is unavailable while Special Video is active.",
+                        fontFamily = InterFontFamily,
+                        fontSize = 11.sp,
+                        color = SubtleWhite,
+                        modifier = Modifier
+                            .padding(vertical = 4.dp)
+                            .testTag("top_off_zoom_unavailable")
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1389,7 +1654,9 @@ fun QuickSettingsPanelContent(
     onSelectPortraitBlur: ((Float) -> Unit)? = null,
     onVideoEditParamChange: (com.example.camera.VideoEditParam, Float) -> Unit = { _, _ -> },
     onVideoEditResetParam: (com.example.camera.VideoEditParam) -> Unit = {},
-    onVideoEditResetAll: () -> Unit = {}
+    onVideoEditResetAll: () -> Unit = {},
+    specialVideoSupported: Boolean = false,
+    onToggleSpecialVideo: (() -> Unit)? = null
 ) {
     var expandedItemKey by remember { mutableStateOf<String?>(null) }
     var showVideoEditControls by remember { mutableStateOf(false) }
@@ -1815,9 +2082,29 @@ fun QuickSettingsPanelContent(
             state.activeMoreSubMode == MoreSubMode.PANO -> listOf(
             aspectItem, gridItem, timerItem, settingsItem
         )
-        state.primaryMode == PrimaryMode.VIDEO -> listOf(
-            stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem
-        )
+        state.primaryMode == PrimaryMode.VIDEO -> buildList {
+            if (onToggleSpecialVideo != null) {
+                add(
+                    QuickSettingEntry(
+                        label = "Special",
+                        active = state.specialVideoEnabled,
+                        enabled = specialVideoSupported || state.specialVideoEnabled,
+                        testTag = "quick_special_video",
+                        onClick = onToggleSpecialVideo
+                    ) { tint ->
+                        Text(
+                            text = "0.5·1×",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            color = tint,
+                            maxLines = 1
+                        )
+                    }
+                )
+            }
+            addAll(listOf(stabItem, gridItem, audioItem, videoEditItem, timerItem, settingsItem))
+        }
         state.primaryMode == PrimaryMode.PORTRAIT -> listOf(
             beautyItem, blurItem, aspectItem, hdrItem, timerItem, gridItem, settingsItem
         )

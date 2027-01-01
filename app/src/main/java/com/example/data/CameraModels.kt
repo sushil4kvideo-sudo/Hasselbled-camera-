@@ -219,7 +219,14 @@ data class CameraSettings(
     // Experimental on-device ~5 FPS intelligent auto exposure correction
     val aiAutoExposureEnabled: Boolean = false,
     // Real-ESRGAN General-x4v3 4x AI super-resolution for zoomed photos
-    val aiZoomEnhanceEnabled: Boolean = false
+    val aiZoomEnhanceEnabled: Boolean = false,
+    // Special Video (multi-lens simultaneous capture) virtual telephoto track setting
+    val specialVideoVirtualTelephoto: Boolean = false,
+    // Top-Off Zoom persisted defaults matching Camera Pro
+    val topOffZoomFactor: Float = 2.0f,
+    val topOffJoystickSpeed: Float = 1.0f,
+    val topOffShowLatency: Boolean = false,
+    val topOffCustomPresetsJson: String = ""
 )
 
 data class RearLensUiOption(
@@ -370,6 +377,24 @@ data class CameraUiState(
     val aiAeLearnedCount: Int = 0,
     val videoEdit: com.example.camera.VideoEditParams = com.example.camera.VideoEditParams.DEFAULT,
     val aiZoomDiagnostics: com.example.camera.AiZoomDiagnostics = com.example.camera.AiZoomDiagnostics(),
+    // Special Video (simultaneous 0.5x + 1x + optional 3.5x multi-lens recording)
+    val specialVideoEnabled: Boolean = false,
+    val specialVideoActiveLensZoom: Float = 1.0f,
+    val specialVideoShowUltraWidePreview: Boolean = true,
+    val resolutionBeforeSpecialVideo: VideoResolution? = null,
+    val specialVideoFinalizing: Boolean = false,
+    val specialVideoStatus: String? = null,
+    // Top-Off Zoom (real-time GPU crop + pan + roll + presets)
+    val topOffZoomEnabled: Boolean = false,
+    val topOffZoomFactor: Float = 2.0f,
+    val topOffZoomLockedRatio: Float = Float.NaN,
+    val topOffPanX: Float = 0.0f,
+    val topOffPanY: Float = 0.0f,
+    val topOffRollDegrees: Float = 0.0f,
+    val topOffPanLatencyMs: Float = 0.0f,
+    val topOffActivePresetId: String? = null,
+    // In-app Gallery overlay state
+    val isGalleryOpen: Boolean = false,
     val primaryModeOrder: List<PrimaryMode> = listOf(
         PrimaryMode.PRO,
         PrimaryMode.VIDEO,

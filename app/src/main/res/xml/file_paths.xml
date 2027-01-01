@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="spatial_video_cache"
+        path="spatial_video_cache/" />
+    <cache-path
+        name="shared_cache"
+        path="." />
+    <files-path
+        name="spatial_video_files"
+        path="spatial_video/" />
+    <external-path
+        name="external_dcim"
+        path="DCIM/" />
+</paths>

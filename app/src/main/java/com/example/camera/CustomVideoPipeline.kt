@@ -939,6 +939,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var cCropScaleUniform = -1
     private var cMirrorXUniform = -1
     private var cMirrorYUniform = -1
+    private var cTopOffEnabledUniform = -1
+    private var cTopOffCropRectUniform = -1
+    private var cTopOffRollUniform = -1
+    private var cTopOffAspectUniform = -1
+    private var cTopOffCoverScaleUniform = -1
     private var vertexBuffer: FloatBuffer? = null
     private var yuvTexCoordBuffer: FloatBuffer? = null
     private var screenTexCoordBuffer: FloatBuffer? = null
@@ -1037,6 +1042,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var bMirrorXUniform = -1
     private var bMirrorYUniform = -1
     private var bCropScaleUniform = -1
+    private var bTopOffEnabledUniform = -1
+    private var bTopOffCropRectUniform = -1
+    private var bTopOffRollUniform = -1
+    private var bTopOffAspectUniform = -1
+    private var bTopOffCoverScaleUniform = -1
     private var bEditEnabledUniform = -1
     private var bEditContrastUniform = -1
     private var bEditShadowContrastUniform = -1
@@ -1080,6 +1090,11 @@ class CustomVideoPipeline(private val context: Context) {
     private var fCropScaleUniform = -1
     private var fMirrorXUniform = -1
     private var fMirrorYUniform = -1
+    private var fTopOffEnabledUniform = -1
+    private var fTopOffCropRectUniform = -1
+    private var fTopOffRollUniform = -1
+    private var fTopOffAspectUniform = -1
+    private var fTopOffCoverScaleUniform = -1
     private var fLutTexUniform = -1
     private var fLogModeUniform = -1
     private var fUseBt2020Uniform = -1
@@ -1806,6 +1821,62 @@ class CustomVideoPipeline(private val context: Context) {
                     "noiseReduction=${(params.noiseReduction * 100f).toInt()}"
             )
         }
+    }
+
+    // Lock-free Top-Off Zoom software crop, pan, and aspect-preserving roll state
+    // matching Camera Pro's exact GPU preview + encoder path (zero Camera2 session rebuild).
+    @Volatile private var topOffEnabled: Boolean = false
+    @Volatile private var topOffZoomRatio: Float = 1f
+    @Volatile private var topOffPanX: Float = 0f
+    @Volatile private var topOffPanY: Float = 0f
+    @Volatile private var topOffRollDegrees: Float = 0f
+
+    fun updateTopOffZoom(
+        enabled: Boolean,
+        zoomRatio: Float,
+        panX: Float,
+        panY: Float,
+        rollDegrees: Float = 0f,
+    ) {
+        topOffEnabled = enabled
+        topOffZoomRatio = zoomRatio.takeIf { it.isFinite() }?.coerceIn(1f, 20f) ?: 1f
+        topOffPanX = panX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        topOffPanY = panY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        topOffRollDegrees = rollDegrees.takeIf { it.isFinite() }?.coerceIn(-360f, 360f) ?: 0f
+    }
+
+    private fun uploadTopOffUniforms(
+        enabledLoc: Int,
+        cropRectLoc: Int,
+        rollLoc: Int,
+        aspectLoc: Int,
+        coverScaleLoc: Int,
+        transform: YuvAspectCropCalculator.RenderTargetTransform,
+        forceDisabled: Boolean = false,
+    ) {
+        val active = !forceDisabled && topOffEnabled
+        if (enabledLoc >= 0) GLES20.glUniform1f(enabledLoc, if (active) 1f else 0f)
+        if (!active) {
+            if (cropRectLoc >= 0) GLES20.glUniform4f(cropRectLoc, 0f, 0f, 1f, 1f)
+            if (rollLoc >= 0) GLES20.glUniform2f(rollLoc, 1f, 0f)
+            if (aspectLoc >= 0) GLES20.glUniform1f(aspectLoc, 1f)
+            if (coverScaleLoc >= 0) GLES20.glUniform1f(coverScaleLoc, 1f)
+            return
+        }
+        val crop = TopOffZoomMath.resolveCropRect(
+            zoomRatio = topOffZoomRatio,
+            panX = topOffPanX,
+            panY = topOffPanY,
+        )
+        val rot = PreviewTransformMath.normalizeDegrees(transform.rotationDegrees)
+        val dispW = if (rot == 90 || rot == 270) transform.outputHeight else transform.outputWidth
+        val dispH = if (rot == 90 || rot == 270) transform.outputWidth else transform.outputHeight
+        val aspect = (dispW.coerceAtLeast(1).toFloat() / dispH.coerceAtLeast(1).toFloat()).coerceIn(0.1f, 10f)
+        val roll = TopOffZoomMath.resolveRollParams(topOffRollDegrees, aspect)
+        if (cropRectLoc >= 0) GLES20.glUniform4f(cropRectLoc, crop.left, crop.top, crop.right, crop.bottom)
+        if (rollLoc >= 0) GLES20.glUniform2f(rollLoc, roll.cosAngle, roll.sinAngle)
+        if (aspectLoc >= 0) GLES20.glUniform1f(aspectLoc, aspect)
+        if (coverScaleLoc >= 0) GLES20.glUniform1f(coverScaleLoc, roll.coverScale)
     }
 
     /** Kept as a no-op stub; per-frame adaptive local shadow pass was removed for 4K real-time speed. */
@@ -3408,6 +3479,14 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(bRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (bMirrorXUniform >= 0) GLES20.glUniform1f(bMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
         if (bMirrorYUniform >= 0) GLES20.glUniform1f(bMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+        uploadTopOffUniforms(
+            enabledLoc = bTopOffEnabledUniform,
+            cropRectLoc = bTopOffCropRectUniform,
+            rollLoc = bTopOffRollUniform,
+            aspectLoc = bTopOffAspectUniform,
+            coverScaleLoc = bTopOffCoverScaleUniform,
+            transform = transform,
+        )
         uploadVideoEditUniforms(
             enabledLoc = bEditEnabledUniform,
             contrastLoc = bEditContrastUniform,
@@ -3459,6 +3538,14 @@ class CustomVideoPipeline(private val context: Context) {
         GLES20.glUniform1i(cRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
         if (cMirrorXUniform >= 0) GLES20.glUniform1f(cMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
         if (cMirrorYUniform >= 0) GLES20.glUniform1f(cMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+        uploadTopOffUniforms(
+            enabledLoc = cTopOffEnabledUniform,
+            cropRectLoc = cTopOffCropRectUniform,
+            rollLoc = cTopOffRollUniform,
+            aspectLoc = cTopOffAspectUniform,
+            coverScaleLoc = cTopOffCoverScaleUniform,
+            transform = transform,
+        )
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         if (checkErr) checkGlError("fast_copy_pass")
     }
@@ -3513,11 +3600,28 @@ class CustomVideoPipeline(private val context: Context) {
             if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, 1f, 1f)
             if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, 0f)
             if (fMirrorYUniform >= 0) GLES20.glUniform1f(fMirrorYUniform, 0f)
+            uploadTopOffUniforms(
+                enabledLoc = fTopOffEnabledUniform,
+                cropRectLoc = fTopOffCropRectUniform,
+                rollLoc = fTopOffRollUniform,
+                aspectLoc = fTopOffAspectUniform,
+                coverScaleLoc = fTopOffCoverScaleUniform,
+                transform = transform,
+                forceDisabled = true,
+            )
         } else {
             GLES20.glUniform1i(fRotationUniform, PreviewTransformMath.normalizeDegrees(transform.rotationDegrees))
             if (fCropScaleUniform >= 0) GLES20.glUniform2f(fCropScaleUniform, transform.cropScaleX, transform.cropScaleY)
             if (fMirrorXUniform >= 0) GLES20.glUniform1f(fMirrorXUniform, if (transform.mirrorHorizontal) 1f else 0f)
             if (fMirrorYUniform >= 0) GLES20.glUniform1f(fMirrorYUniform, if (transform.mirrorVertical) 1f else 0f)
+            uploadTopOffUniforms(
+                enabledLoc = fTopOffEnabledUniform,
+                cropRectLoc = fTopOffCropRectUniform,
+                rollLoc = fTopOffRollUniform,
+                aspectLoc = fTopOffAspectUniform,
+                coverScaleLoc = fTopOffCoverScaleUniform,
+                transform = transform,
+            )
         }
 
         GLES20.glUniform1i(fLogModeUniform, activeLogProfile.shaderMode)
@@ -4905,6 +5009,11 @@ class CustomVideoPipeline(private val context: Context) {
         bMirrorXUniform = GLES20.glGetUniformLocation(blitProgram, "uMirrorX")
         bMirrorYUniform = GLES20.glGetUniformLocation(blitProgram, "uMirrorY")
         bCropScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uCropScale")
+        bTopOffEnabledUniform = GLES20.glGetUniformLocation(blitProgram, "uTopOffEnabled")
+        bTopOffCropRectUniform = GLES20.glGetUniformLocation(blitProgram, "uTopOffCropRect")
+        bTopOffRollUniform = GLES20.glGetUniformLocation(blitProgram, "uTopOffRoll")
+        bTopOffAspectUniform = GLES20.glGetUniformLocation(blitProgram, "uTopOffAspect")
+        bTopOffCoverScaleUniform = GLES20.glGetUniformLocation(blitProgram, "uTopOffCoverScale")
         bMaskTexUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskTex")
         bMaskValidUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskValid")
         bMaskConfidenceUniform = GLES20.glGetUniformLocation(blitProgram, "uMaskConfidence")
@@ -4960,6 +5069,11 @@ class CustomVideoPipeline(private val context: Context) {
         fCropScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uCropScale")
         fMirrorXUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorX")
         fMirrorYUniform = GLES20.glGetUniformLocation(fusedProgram, "uMirrorY")
+        fTopOffEnabledUniform = GLES20.glGetUniformLocation(fusedProgram, "uTopOffEnabled")
+        fTopOffCropRectUniform = GLES20.glGetUniformLocation(fusedProgram, "uTopOffCropRect")
+        fTopOffRollUniform = GLES20.glGetUniformLocation(fusedProgram, "uTopOffRoll")
+        fTopOffAspectUniform = GLES20.glGetUniformLocation(fusedProgram, "uTopOffAspect")
+        fTopOffCoverScaleUniform = GLES20.glGetUniformLocation(fusedProgram, "uTopOffCoverScale")
         fLutTexUniform = GLES20.glGetUniformLocation(fusedProgram, "uLutTex")
         fLogModeUniform = GLES20.glGetUniformLocation(fusedProgram, "uLogMode")
         fUseBt2020Uniform = GLES20.glGetUniformLocation(fusedProgram, "uUseBt2020")
@@ -4999,6 +5113,11 @@ class CustomVideoPipeline(private val context: Context) {
         cCropScaleUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uCropScale")
         cMirrorXUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uMirrorX")
         cMirrorYUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uMirrorY")
+        cTopOffEnabledUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uTopOffEnabled")
+        cTopOffCropRectUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uTopOffCropRect")
+        cTopOffRollUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uTopOffRoll")
+        cTopOffAspectUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uTopOffAspect")
+        cTopOffCoverScaleUniform = GLES20.glGetUniformLocation(fastCopyProgram, "uTopOffCoverScale")
 
         // Create & upload 3D LUT packed 2D strip atlas (or 2^3 identity fallback so sampler2D is complete)
         val extraTexIds = IntArray(3)
@@ -5592,11 +5711,27 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uMirrorX;
             uniform float uMirrorY;
             uniform vec2 uCropScale;
+            uniform float uTopOffEnabled;
+            uniform vec4 uTopOffCropRect;
+            uniform vec2 uTopOffRoll;
+            uniform float uTopOffAspect;
+            uniform float uTopOffCoverScale;
             varying vec2 vYuvCoord;
             void main() {
                 gl_Position = aPosition;
                 // Crop in final/display coordinates before applying the sensor-to-display rotation.
                 vec2 outputUv = (aYuvTexCoord - vec2(0.5)) * uCropScale + vec2(0.5);
+                if (uTopOffEnabled > 0.5) {
+                    vec2 centered = outputUv - vec2(0.5);
+                    centered.x *= uTopOffAspect;
+                    vec2 rotated = vec2(
+                        centered.x * uTopOffRoll.x - centered.y * uTopOffRoll.y,
+                        centered.x * uTopOffRoll.y + centered.y * uTopOffRoll.x
+                    ) / max(uTopOffCoverScale, 0.001);
+                    rotated.x /= max(uTopOffAspect, 0.001);
+                    vec2 rolledUv = clamp(rotated + vec2(0.5), vec2(0.0), vec2(1.0));
+                    outputUv = uTopOffCropRect.xy + rolledUv * (uTopOffCropRect.zw - uTopOffCropRect.xy);
+                }
                 float ux = (uMirrorX > 0.5) ? (1.0 - outputUv.x) : outputUv.x;
                 float uy = (uMirrorY > 0.5) ? (1.0 - outputUv.y) : outputUv.y;
                 vec2 uv;
@@ -6108,6 +6243,11 @@ class CustomVideoPipeline(private val context: Context) {
             uniform float uMirrorX;
             uniform float uMirrorY;
             uniform vec2 uCropScale;
+            uniform float uTopOffEnabled;
+            uniform vec4 uTopOffCropRect;
+            uniform vec2 uTopOffRoll;
+            uniform float uTopOffAspect;
+            uniform float uTopOffCoverScale;
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = aPosition;
@@ -6115,6 +6255,17 @@ class CustomVideoPipeline(private val context: Context) {
                 // applying the sensor-to-display rotation. This prevents portrait
                 // preview stretching when the two-pass image path is active.
                 vec2 outputUv = (vec2(aTexCoord.x, 1.0 - aTexCoord.y) - vec2(0.5)) * uCropScale + vec2(0.5);
+                if (uTopOffEnabled > 0.5) {
+                    vec2 centered = outputUv - vec2(0.5);
+                    centered.x *= uTopOffAspect;
+                    vec2 rotated = vec2(
+                        centered.x * uTopOffRoll.x - centered.y * uTopOffRoll.y,
+                        centered.x * uTopOffRoll.y + centered.y * uTopOffRoll.x
+                    ) / max(uTopOffCoverScale, 0.001);
+                    rotated.x /= max(uTopOffAspect, 0.001);
+                    vec2 rolledUv = clamp(rotated + vec2(0.5), vec2(0.0), vec2(1.0));
+                    outputUv = uTopOffCropRect.xy + rolledUv * (uTopOffCropRect.zw - uTopOffCropRect.xy);
+                }
                 float ux = (uMirrorX > 0.5) ? (1.0 - outputUv.x) : outputUv.x;
                 // For quarter-turn MP4 metadata, display-horizontal selfie mirroring
                 // maps to the encoder's vertical source axis.

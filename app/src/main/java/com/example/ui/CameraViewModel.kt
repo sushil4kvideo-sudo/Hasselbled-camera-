@@ -1189,6 +1189,222 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---- Gallery ----
+    fun openGallery() {
+        _uiState.update { it.copy(isGalleryOpen = true, activePanel = ActivePanel.NONE) }
+    }
+
+    fun closeGallery() {
+        _uiState.update { it.copy(isGalleryOpen = false) }
+    }
+
+    // ---- Special Video (multi-lens synchronized capture) ----
+    fun setSpecialVideoEnabled(enabled: Boolean) {
+        val current = _uiState.value
+        if (current.isRecording || current.specialVideoFinalizing) {
+            showToast("Stop recording before changing Special Video.")
+            return
+        }
+        if (enabled && (!current.isVideoActive || current.isNativeSurfaceVideoActive || current.isFrontCamera)) {
+            showToast("Special Video requires rear Video mode.")
+            return
+        }
+        if (current.specialVideoEnabled == enabled) return
+        _uiState.update {
+            if (enabled) {
+                val defaultRes = if (it.settings.specialVideoVirtualTelephoto) {
+                    VideoResolution.RES_720P
+                } else {
+                    VideoResolution.RES_1080P
+                }
+                it.copy(
+                    specialVideoEnabled = true,
+                    specialVideoActiveLensZoom = 1.0f,
+                    resolutionBeforeSpecialVideo = it.videoResolution,
+                    videoResolution = defaultRes,
+                    topOffZoomEnabled = false,
+                    topOffActivePresetId = null,
+                    topOffPanX = 0f,
+                    topOffPanY = 0f,
+                    topOffRollDegrees = 0f,
+                    topOffZoomLockedRatio = Float.NaN,
+                    specialVideoStatus = "Starting Special Video…",
+                )
+            } else {
+                val restoredRes = it.resolutionBeforeSpecialVideo ?: it.videoResolution
+                it.copy(
+                    specialVideoEnabled = false,
+                    videoResolution = restoredRes,
+                    resolutionBeforeSpecialVideo = null,
+                    specialVideoStatus = null,
+                )
+            }
+        }
+    }
+
+    fun setSpecialVideoVirtualTelephoto(enabled: Boolean) {
+        val current = _uiState.value
+        if (current.isRecording || current.specialVideoFinalizing) {
+            showToast("Stop recording before changing 3.5× virtual lens.")
+            return
+        }
+        updateSettings { it.copy(specialVideoVirtualTelephoto = enabled) }
+        if (current.specialVideoEnabled) {
+            val defaultRes = if (enabled) VideoResolution.RES_720P else VideoResolution.RES_1080P
+            _uiState.update {
+                it.copy(
+                    videoResolution = defaultRes,
+                    specialVideoActiveLensZoom = if (!enabled && it.specialVideoActiveLensZoom >= 3.0f) {
+                        1.0f
+                    } else {
+                        it.specialVideoActiveLensZoom
+                    },
+                )
+            }
+        }
+    }
+
+    fun toggleSpecialVideoShowUltraWidePreview() {
+        _uiState.update {
+            it.copy(specialVideoShowUltraWidePreview = !it.specialVideoShowUltraWidePreview)
+        }
+    }
+
+    fun setSpecialVideoActiveLensZoom(zoom: Float) {
+        _uiState.update { it.copy(specialVideoActiveLensZoom = zoom.coerceIn(0.5f, 3.5f)) }
+    }
+
+    fun setSpecialVideoFinalizing(finalizing: Boolean, status: String? = null) {
+        _uiState.update {
+            it.copy(specialVideoFinalizing = finalizing, specialVideoStatus = status)
+        }
+    }
+
+    fun setSpecialVideoStatus(status: String?) {
+        _uiState.update { it.copy(specialVideoStatus = status) }
+    }
+
+    // ---- Top-Off Zoom (real-time GPU crop + pan + roll + presets) ----
+    fun setTopOffZoomEnabled(enabled: Boolean) {
+        val current = _uiState.value
+        if (current.isRecording || current.specialVideoFinalizing) {
+            showToast("Stop recording before changing Top Off Zoom.")
+            return
+        }
+        if (enabled && (!current.isVideoActive || current.isNativeSurfaceVideoActive || current.specialVideoEnabled)) {
+            showToast("Top Off Zoom is unavailable in this mode.")
+            return
+        }
+        val persistedFactor = current.settings.topOffZoomFactor.coerceIn(1f, 10f)
+        val lockedRatio = if (enabled) {
+            (current.zoomRatio.coerceAtLeast(1f) * persistedFactor).coerceIn(1f, 10f)
+        } else {
+            Float.NaN
+        }
+        _uiState.update {
+            it.copy(
+                topOffZoomEnabled = enabled,
+                topOffZoomFactor = if (enabled) persistedFactor else it.topOffZoomFactor,
+                topOffZoomLockedRatio = lockedRatio,
+                topOffPanX = if (enabled) it.topOffPanX else 0f,
+                topOffPanY = if (enabled) it.topOffPanY else 0f,
+                topOffRollDegrees = if (enabled) it.topOffRollDegrees else 0f,
+                topOffActivePresetId = if (enabled) it.topOffActivePresetId else null,
+            )
+        }
+    }
+
+    fun setTopOffZoomFactor(factor: Float) {
+        val safe = factor.takeIf { it.isFinite() }?.coerceIn(1f, 10f) ?: 2f
+        val current = _uiState.value
+        val lockedRatio = (current.zoomRatio.coerceAtLeast(1f) * safe).coerceIn(1f, 10f)
+        _uiState.update {
+            it.copy(topOffZoomFactor = safe, topOffZoomLockedRatio = lockedRatio)
+        }
+        updateSettings { it.copy(topOffZoomFactor = safe) }
+    }
+
+    fun setTopOffPan(panX: Float, panY: Float, latencyMs: Float? = null) {
+        val sx = panX.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        val sy = panY.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        _uiState.update {
+            it.copy(
+                topOffPanX = sx,
+                topOffPanY = sy,
+                // Manual joystick drag clears any active roll angle, matching Camera Pro
+                topOffRollDegrees = 0f,
+                topOffPanLatencyMs = latencyMs ?: it.topOffPanLatencyMs,
+            )
+        }
+    }
+
+    fun setTopOffFrameState(
+        panX: Float,
+        panY: Float,
+        zoomFactor: Float,
+        rollDegrees: Float,
+        latencyMs: Float? = null,
+    ) {
+        _uiState.update {
+            it.copy(
+                topOffPanX = panX.coerceIn(-1f, 1f),
+                topOffPanY = panY.coerceIn(-1f, 1f),
+                topOffZoomFactor = zoomFactor.coerceIn(1f, 10f),
+                topOffRollDegrees = rollDegrees.coerceIn(-360f, 360f),
+                topOffPanLatencyMs = latencyMs ?: it.topOffPanLatencyMs,
+            )
+        }
+    }
+
+    fun resetTopOffPan() {
+        _uiState.update {
+            it.copy(topOffPanX = 0f, topOffPanY = 0f, topOffRollDegrees = 0f, topOffActivePresetId = null)
+        }
+    }
+
+    fun setTopOffActivePresetId(presetId: String?) {
+        _uiState.update { it.copy(topOffActivePresetId = presetId) }
+    }
+
+    fun setTopOffJoystickSpeed(speed: Float) {
+        val safe = speed.takeIf { it.isFinite() }?.coerceIn(0.25f, 4.0f) ?: 1f
+        updateSettings { it.copy(topOffJoystickSpeed = safe) }
+    }
+
+    fun setTopOffShowLatency(show: Boolean) {
+        updateSettings { it.copy(topOffShowLatency = show) }
+    }
+
+    fun toggleTopOffShowLatency() {
+        updateSettings { it.copy(topOffShowLatency = !it.topOffShowLatency) }
+    }
+
+    fun saveTopOffPanPreset(preset: com.example.camera.TopOffPanPreset) {
+        val normalized = preset.normalized()
+        updateSettings { current ->
+            val existing = com.example.camera.TopOffPanPresetCodec.decode(current.topOffCustomPresetsJson)
+            val updated = existing.filterNot { it.id == normalized.id } + normalized
+            current.copy(
+                topOffCustomPresetsJson = com.example.camera.TopOffPanPresetCodec.encode(updated)
+            )
+        }
+        showToast("Saved preset \"${normalized.name}\"")
+    }
+
+    fun deleteTopOffPanPreset(presetId: String) {
+        updateSettings { current ->
+            val existing = com.example.camera.TopOffPanPresetCodec.decode(current.topOffCustomPresetsJson)
+            val updated = existing.filterNot { it.id == presetId }
+            current.copy(
+                topOffCustomPresetsJson = com.example.camera.TopOffPanPresetCodec.encode(updated)
+            )
+        }
+        _uiState.update { state ->
+            if (state.topOffActivePresetId == presetId) state.copy(topOffActivePresetId = null) else state
+        }
+        showToast("Deleted preset")
+    }
+
     fun onHardwareVolumeKey(isUp: Boolean, onShutter: () -> Unit): Boolean {
         return when (_uiState.value.settings.volumeButtonAction) {
             VolumeAction.SHUTTER -> {

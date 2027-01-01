@@ -183,6 +183,19 @@ import com.example.ui.components.TopControlBar
 import com.example.ui.components.VideoQualityPanelContent
 import com.example.ui.components.ZoomArcDialPanel
 import com.example.ui.components.ZoomSelectorRow
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.camera.GyroPanMode
+import com.example.camera.SpecialVideoSessionEngine
+import com.example.camera.TopOffPanPreset
+import com.example.camera.TopOffPanPresetCodec
+import com.example.camera.TopOffPresetController
+import com.example.data.VideoResolution
+import com.example.ui.components.SpecialVideoLensSwitcher
+import com.example.ui.components.SpecialVideoPreviewLayer
+import com.example.ui.components.TopOffPanPresetEditorDialog
+import com.example.ui.components.TopOffZoomOverlay
+import com.example.ui.gallery.GalleryScreen
+import com.example.ui.gallery.GalleryViewModel
 import com.example.ui.theme.AccentOrange
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.JakartaFontFamily
@@ -204,6 +217,26 @@ fun CameraScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val cameraEngine = remember { CameraEngine(context.applicationContext) }
+    val specialVideoEngine = remember { SpecialVideoSessionEngine(context.applicationContext) }
+    val topOffController = remember { TopOffPresetController(context.applicationContext) }
+    val galleryViewModel: GalleryViewModel = viewModel()
+    var specialSurfaceReady by remember { mutableStateOf(false) }
+    val specialMainTextureView = remember {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                    specialSurfaceReady = true
+                }
+                override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) = Unit
+                override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+                    specialSurfaceReady = false
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) = Unit
+            }
+        }
+    }
+    val specialWideTextureView = remember { TextureView(context) }
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
     val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
     val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
@@ -306,17 +339,29 @@ fun CameraScreen(
 
     val startRecordingWithAudioState: (Boolean) -> Unit = { audioGranted ->
         val s = latestState
-        cameraEngine.startVideoRecording(
-            lifecycleOwner = lifecycleOwner,
-            state = s,
-            hasAudioPermission = audioGranted,
-            onStarted = viewModel::onRecordingStarted,
-            onSaved = viewModel::onMediaSaved,
-            onError = { err ->
-                viewModel.onRecordingStopped()
-                viewModel.showToast(err)
-            }
-        )
+        if (s.specialVideoEnabled) {
+            specialVideoEngine.startRecording(
+                recordAudio = s.settings.recordAudio,
+                hasAudioPermission = audioGranted,
+                onStarted = { viewModel.onRecordingStarted() },
+                onError = { err ->
+                    viewModel.onRecordingStopped()
+                    viewModel.showToast(err)
+                }
+            )
+        } else {
+            cameraEngine.startVideoRecording(
+                lifecycleOwner = lifecycleOwner,
+                state = s,
+                hasAudioPermission = audioGranted,
+                onStarted = viewModel::onRecordingStarted,
+                onSaved = viewModel::onMediaSaved,
+                onError = { err ->
+                    viewModel.onRecordingStopped()
+                    viewModel.showToast(err)
+                }
+            )
+        }
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -425,10 +470,103 @@ fun CameraScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            topOffController.stop()
+            specialVideoEngine.release()
             panoStripBitmap?.let { if (!it.isRecycled) it.recycle() }
             panoStripBitmap = null
             glLutPreviewViewRef[0]?.release()
             cameraEngine.release()
+        }
+    }
+
+    // Live Top-Off Zoom GPU uniforms (lock-free update for both preview and recorded MP4)
+    LaunchedEffect(
+        state.topOffZoomEnabled,
+        state.topOffZoomFactor,
+        state.topOffPanX,
+        state.topOffPanY,
+        state.topOffRollDegrees,
+        state.isVideoActive,
+        state.specialVideoEnabled
+    ) {
+        val active = state.topOffZoomEnabled && state.isVideoActive && !state.specialVideoEnabled
+        if (!active) {
+            topOffController.stop()
+        }
+        cameraEngine.updateTopOffZoom(
+            enabled = active,
+            zoomRatio = state.topOffZoomFactor,
+            panX = state.topOffPanX,
+            panY = state.topOffPanY,
+            rollDegrees = state.topOffRollDegrees
+        )
+    }
+
+    // Keep Special Video disabled if leaving Video mode or switching to front camera
+    LaunchedEffect(state.isVideoActive, state.isFrontCamera) {
+        if (state.specialVideoEnabled && (!state.isVideoActive || state.isFrontCamera)) {
+            viewModel.setSpecialVideoEnabled(false)
+        }
+        if (state.topOffZoomEnabled && !state.isVideoActive) {
+            viewModel.setTopOffZoomEnabled(false)
+        }
+    }
+
+    // Bind Special Video multi-lens Camera2 session exclusively when enabled
+    LaunchedEffect(
+        hasCameraPermission,
+        state.specialVideoEnabled,
+        state.isVideoActive,
+        state.isFrontCamera,
+        state.settings.specialVideoVirtualTelephoto,
+        state.videoResolution,
+        state.videoFrameRate,
+        specialSurfaceReady,
+        state.isGalleryOpen,
+        state.isSettingsOpen
+    ) {
+        val wantSpecial = hasCameraPermission &&
+            state.specialVideoEnabled &&
+            state.isVideoActive &&
+            !state.isFrontCamera &&
+            !state.isGalleryOpen &&
+            !state.isSettingsOpen
+        if (wantSpecial) {
+            cameraEngine.pauseForExternalSession()
+            val pair = cameraEngine.resolveSpecialVideoPair(state.isFrontCamera)
+            if (pair == null) {
+                viewModel.setSpecialVideoEnabled(false)
+                viewModel.showToast("Special Video requires rear 1× + 0.5× camera pair.")
+                return@LaunchedEffect
+            }
+            if (!specialSurfaceReady || !specialMainTextureView.isAvailable) {
+                return@LaunchedEffect
+            }
+            val preferredSize = when (state.videoResolution) {
+                VideoResolution.RES_4K -> android.util.Size(1920, 1080)
+                VideoResolution.RES_1080P -> android.util.Size(1920, 1080)
+                VideoResolution.RES_720P -> android.util.Size(1280, 720)
+            }
+            val fps = state.videoFrameRate.value.coerceIn(24, 30)
+            specialVideoEngine.startPreview(
+                pair = pair,
+                mainTextureView = specialMainTextureView,
+                wideTextureView = specialWideTextureView,
+                preferredSize = preferredSize,
+                fps = fps,
+                virtualTelephoto = state.settings.specialVideoVirtualTelephoto,
+                stateListener = { sessionState ->
+                    viewModel.setSpecialVideoStatus(sessionState.statusMessage)
+                    viewModel.setSpecialVideoActiveLensZoom(sessionState.activeLens.zoomRatio)
+                    viewModel.setSpecialVideoFinalizing(sessionState.isFinalizing, sessionState.statusMessage)
+                },
+                errorListener = { err ->
+                    viewModel.showToast(err)
+                }
+            )
+        } else if (!specialVideoEngine.isRecording && !specialVideoEngine.isFinalizing) {
+            specialVideoEngine.stopPreview()
+            viewModel.setSpecialVideoStatus(null)
         }
     }
 
@@ -455,9 +593,11 @@ fun CameraScreen(
         state.isPortraitActive,
         state.useGlLutPreview,
         state.settings.mirrorSelfie,
-        state.isRecording
+        state.isRecording,
+        state.specialVideoEnabled,
+        state.isGalleryOpen
     ) {
-        if (hasCameraPermission && !state.isRecording) {
+        if (hasCameraPermission && !state.isRecording && !state.specialVideoEnabled && !state.isGalleryOpen) {
             cameraEngine.bindCamera(
                 lifecycleOwner = lifecycleOwner,
                 previewView = previewView,
@@ -610,8 +750,23 @@ fun CameraScreen(
             viewModel.cancelCountdown()
         } else if (s.isVideoActive) {
             if (s.isRecording) {
-                cameraEngine.stopVideoRecording(playSound = s.settings.shutterSound)
-                viewModel.onRecordingStopped()
+                if (s.specialVideoEnabled) {
+                    viewModel.onRecordingStopped()
+                    viewModel.setSpecialVideoFinalizing(true, "Muxing Special Video…")
+                    specialVideoEngine.stopRecording(
+                        onSaved = { uri, _ ->
+                            viewModel.setSpecialVideoFinalizing(false, null)
+                            viewModel.onMediaSaved(uri, "Special Video saved")
+                        },
+                        onError = { err ->
+                            viewModel.setSpecialVideoFinalizing(false, null)
+                            viewModel.showToast(err)
+                        }
+                    )
+                } else {
+                    cameraEngine.stopVideoRecording(playSound = s.settings.shutterSound)
+                    viewModel.onRecordingStopped()
+                }
             } else if (s.settings.recordAudio && !hasAudioPermission && !requestedAudioThisSession) {
                 requestedAudioThisSession = true
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -681,8 +836,11 @@ fun CameraScreen(
         }
     }
 
-    // Back press closes active inline pill or active floating panel first
-    BackHandler(enabled = !state.isSettingsOpen && state.activePanel != ActivePanel.NONE) {
+    // Back press closes Gallery or active inline pill / floating panel first
+    BackHandler(enabled = state.isGalleryOpen) {
+        viewModel.closeGallery()
+    }
+    BackHandler(enabled = !state.isSettingsOpen && !state.isGalleryOpen && state.activePanel != ActivePanel.NONE) {
         if (state.activePanel == ActivePanel.QUICK_SETTINGS && isQuickInlinePickerOpen) {
             quickInlinePickerResetToken++
             isQuickInlinePickerOpen = false
@@ -702,14 +860,25 @@ fun CameraScreen(
     }
 
     CompositionLocalProvider(LocalDensity provides scaledDensity) {
+        val screenTarget = when {
+            state.isGalleryOpen -> 2
+            state.isSettingsOpen -> 1
+            else -> 0
+        }
         AnimatedContent(
-            targetState = state.isSettingsOpen,
+            targetState = screenTarget,
             transitionSpec = {
                 fadeIn(tween(200)) togetherWith fadeOut(tween(180))
             },
-            label = "camera_settings_switch"
-        ) { settingsOpen ->
-            if (settingsOpen) {
+            label = "camera_settings_gallery_switch"
+        ) { target ->
+            if (target == 2) {
+                GalleryScreen(
+                    viewModel = galleryViewModel,
+                    initialPriorityUri = state.lastCapturedUri,
+                    onClose = viewModel::closeGallery
+                )
+            } else if (target == 1) {
                 SettingsScreen(
                     settings = state.settings,
                     activeTab = state.activeSettingsTab,
@@ -732,6 +901,10 @@ fun CameraScreen(
                     state = state,
                     hasCameraPermission = hasCameraPermission,
                     cameraEngine = cameraEngine,
+                    specialVideoEngine = specialVideoEngine,
+                    specialMainTextureView = specialMainTextureView,
+                    specialWideTextureView = specialWideTextureView,
+                    topOffController = topOffController,
                     cameraReadyEpoch = cameraReadyEpoch,
                     previewView = previewView,
                     glLutPreviewView = glLutPreviewView,
@@ -749,7 +922,7 @@ fun CameraScreen(
                         cubeLutPickerLauncher.launch(arrayOf("*/*"))
                     },
                     onFocusTap = { x, y ->
-                        if (hasCameraPermission) {
+                        if (hasCameraPermission && !state.specialVideoEnabled) {
                             cameraEngine.focusAt(
                                 previewView = previewView,
                                 x = x,
@@ -764,21 +937,8 @@ fun CameraScreen(
                     },
                     onShutterClick = triggerCapture,
                     onGalleryClick = {
-                        val uri = state.lastCapturedUri
-                        if (uri != null) {
-                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, if (uri.toString().contains("video")) "video/*" else "image/*")
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            runCatching { context.startActivity(viewIntent) }.onFailure {
-                                galleryPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                )
-                            }
-                        } else {
-                            galleryPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                            )
+                        if (!state.isRecording && !state.specialVideoFinalizing) {
+                            viewModel.openGallery()
                         }
                     },
                     quickInlinePickerResetToken = quickInlinePickerResetToken,
@@ -803,6 +963,10 @@ private fun CameraMainViewport(
     state: CameraUiState,
     hasCameraPermission: Boolean,
     cameraEngine: CameraEngine,
+    specialVideoEngine: SpecialVideoSessionEngine,
+    specialMainTextureView: TextureView,
+    specialWideTextureView: TextureView,
+    topOffController: TopOffPresetController,
     cameraReadyEpoch: Int,
     previewView: PreviewView,
     glLutPreviewView: GlLutPreviewView?,
@@ -836,6 +1000,112 @@ private fun CameraMainViewport(
     val selectedZoomLens = rearZoomOptions.getOrNull(state.selectedRearLensIndex)
     val ultraWideZoomLens = rearZoomOptions.firstOrNull { it.isUltraWide }
     val mainZoomLens = rearZoomOptions.firstOrNull { !it.isUltraWide && !it.isTelephoto }
+
+    // Camera Pro Top-Off Zoom live state for frame-accurate withFrameNanos preset playback
+    var showTopOffPresetEditorDialog by remember { mutableStateOf(false) }
+    var runningTopOffPreset by remember { mutableStateOf<TopOffPanPreset?>(null) }
+    val latestTopOffZoomFactor by rememberUpdatedState(state.topOffZoomFactor)
+    val latestTopOffJoystickSpeed by rememberUpdatedState(state.settings.topOffJoystickSpeed)
+
+    LaunchedEffect(state.topOffZoomEnabled, state.isVideoActive, state.specialVideoEnabled) {
+        if (!state.topOffZoomEnabled || !state.isVideoActive || state.specialVideoEnabled) {
+            runningTopOffPreset = null
+            topOffController.stop()
+        }
+    }
+
+    LaunchedEffect(runningTopOffPreset) {
+        val preset = runningTopOffPreset ?: return@LaunchedEffect
+        if (preset.gyroMode == GyroPanMode.POSITION_LOCK) {
+            topOffController.startPreset(
+                preset = preset,
+                loop = false,
+                onFrame = { px, py, _, r ->
+                    val t0 = System.nanoTime()
+                    val z = latestTopOffZoomFactor.coerceIn(1f, 10f)
+                    cameraEngine.updateTopOffZoom(
+                        enabled = true,
+                        zoomRatio = z,
+                        panX = px,
+                        panY = py,
+                        rollDegrees = r,
+                    )
+                    val latency = ((System.nanoTime() - t0) / 1_000_000f).coerceAtLeast(0.1f)
+                    viewModel.setTopOffFrameState(px, py, z, r, latency)
+                },
+                onCompleted = {
+                    runningTopOffPreset = null
+                    viewModel.setTopOffActivePresetId(null)
+                },
+            )
+            return@LaunchedEffect
+        }
+
+        // Camera Pro withFrameNanos waypoint interpolation: preserves live zoom slider on every frame
+        // and locks Inception 360° Roll to exact 7 seconds regardless of joystick speed.
+        val pts = preset.points
+        if (pts.isEmpty()) {
+            runningTopOffPreset = null
+            viewModel.setTopOffActivePresetId(null)
+            return@LaunchedEffect
+        }
+        val segmentCount = (pts.size - 1).coerceAtLeast(1)
+        val baseSegMs = preset.segmentDurationMs.coerceIn(0L, 10_000L)
+        if (pts.size == 1 || baseSegMs == 0L) {
+            val last = pts.last().normalized()
+            val z = latestTopOffZoomFactor.coerceIn(1f, 10f)
+            val t0 = System.nanoTime()
+            cameraEngine.updateTopOffZoom(true, z, last.panX, last.panY, last.rollDegrees)
+            val latency = ((System.nanoTime() - t0) / 1_000_000f).coerceAtLeast(0.1f)
+            viewModel.setTopOffFrameState(last.panX, last.panY, z, last.rollDegrees, latency)
+            runningTopOffPreset = null
+            viewModel.setTopOffActivePresetId(null)
+            return@LaunchedEffect
+        }
+
+        var elapsedMs = 0.0
+        var lastFrameNs = withFrameNanos { it }
+        val totalMs = (segmentCount * baseSegMs).toDouble()
+        while (runningTopOffPreset?.id == preset.id) {
+            val nowNs = withFrameNanos { it }
+            val dtMs = ((nowNs - lastFrameNs) / 1_000_000.0).coerceIn(0.0, 100.0)
+            lastFrameNs = nowNs
+
+            val playbackSpeed = if (preset.id == TopOffPanPreset.BUILTIN_INCEPTION_ROLL_ID) {
+                1f
+            } else {
+                latestTopOffJoystickSpeed.coerceIn(0.25f, 4.0f)
+            }
+            elapsedMs += dtMs * playbackSpeed
+            val clampedElapsed = elapsedMs.coerceIn(0.0, totalMs)
+            val segIdx = (clampedElapsed / baseSegMs).toInt().coerceIn(0, segmentCount - 1)
+            val rawT = ((clampedElapsed - segIdx * baseSegMs) / baseSegMs).toFloat().coerceIn(0f, 1f)
+            val eased = rawT * rawT * (3f - 2f * rawT)
+            val a = pts[segIdx].normalized()
+            val b = pts[segIdx + 1].normalized()
+            val px = a.panX + (b.panX - a.panX) * eased
+            val py = a.panY + (b.panY - a.panY) * eased
+            val roll = a.rollDegrees + (b.rollDegrees - a.rollDegrees) * eased
+            val z = latestTopOffZoomFactor.coerceIn(1f, 10f)
+
+            val t0 = System.nanoTime()
+            cameraEngine.updateTopOffZoom(
+                enabled = true,
+                zoomRatio = z,
+                panX = px,
+                panY = py,
+                rollDegrees = roll,
+            )
+            val latency = ((System.nanoTime() - t0) / 1_000_000f).coerceAtLeast(0.1f)
+            viewModel.setTopOffFrameState(px, py, z, roll, latency)
+
+            if (elapsedMs >= totalMs) {
+                runningTopOffPreset = null
+                viewModel.setTopOffActivePresetId(null)
+                break
+            }
+        }
+    }
 
     // CameraX/Camera2 report sensor-local zoom. Convert it to system-equivalent
     // magnification so every zoom control has one consistent 0.6x–10x coordinate space.
@@ -1925,7 +2195,26 @@ private fun CameraMainViewport(
                     }
             ) {
                 if (hasCameraPermission) {
-                    if ((state.isVideoActive || instantPhotoPreviewActive) && yuvPreviewView != null) {
+                    if (state.specialVideoEnabled && isVideo) {
+                        SpecialVideoPreviewLayer(
+                            mainTextureView = specialMainTextureView,
+                            wideTextureView = specialWideTextureView,
+                            activeLensZoom = state.specialVideoActiveLensZoom,
+                            showUltraWidePip = state.specialVideoShowUltraWidePreview,
+                            isFinalizing = state.specialVideoFinalizing,
+                            statusMessage = state.specialVideoStatus,
+                            onToggleMainWide = {
+                                val nextLens = if (state.specialVideoActiveLensZoom < 0.9f) {
+                                    SpecialVideoSessionEngine.ActiveLens.MAIN
+                                } else {
+                                    SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
+                                }
+                                specialVideoEngine.setActiveLens(nextLens)
+                                viewModel.setSpecialVideoActiveLensZoom(nextLens.zoomRatio)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if ((state.isVideoActive || instantPhotoPreviewActive) && yuvPreviewView != null) {
                         Box(Modifier.fillMaxSize()) {
                             AndroidView(
                                 factory = {
@@ -2472,29 +2761,120 @@ private fun CameraMainViewport(
                                             )
                                         }
 
-                                        if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
-                                            PortraitBottomPreviewRow(
-                                                state = state,
-                                                onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
-                                                onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
-                                                onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                                onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
-                                                onOpenZoomDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
-                                                displayZoomRatio = zoomInputValue,
-                                                onDragZoomChange = ::applyZoomFromUser
+                                        if (state.specialVideoEnabled && isVideo) {
+                                            SpecialVideoLensSwitcher(
+                                                activeLensZoom = state.specialVideoActiveLensZoom,
+                                                virtualTelephotoEnabled = state.settings.specialVideoVirtualTelephoto,
+                                                showUltraWidePip = state.specialVideoShowUltraWidePreview,
+                                                onSelectLensZoom = { zoom ->
+                                                    val lens = when {
+                                                        zoom < 0.9f -> SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
+                                                        zoom >= 3.0f -> SpecialVideoSessionEngine.ActiveLens.TELEPHOTO
+                                                        else -> SpecialVideoSessionEngine.ActiveLens.MAIN
+                                                    }
+                                                    specialVideoEngine.setActiveLens(lens)
+                                                    viewModel.setSpecialVideoActiveLensZoom(lens.zoomRatio)
+                                                },
+                                                onToggleUltraWidePip = viewModel::toggleSpecialVideoShowUltraWidePreview,
+                                                modifier = Modifier.padding(bottom = 10.dp)
                                             )
                                         } else {
-                                            ZoomSelectorRow(
-                                                zoomRatio = zoomInputValue,
-                                                minZoom = effectiveZoomMin,
-                                                maxZoom = effectiveZoomMax,
-                                                onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
-                                                onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
-                                                onDragZoomChange = ::applyZoomFromUser,
-                                                rearLensOptions = state.hardwareCaps.rearLensOptions,
-                                                selectedRearLensIndex = state.selectedRearLensIndex,
-                                                onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
-                                            )
+                                            if (state.topOffZoomEnabled && isVideo && state.activePanel == ActivePanel.NONE) {
+                                                val customPresets = remember(state.settings.topOffCustomPresetsJson) {
+                                                    TopOffPanPresetCodec.decode(state.settings.topOffCustomPresetsJson)
+                                                }
+                                                val allPresets = remember(customPresets) {
+                                                    TopOffPanPreset.builtInPresets() + customPresets
+                                                }
+                                                TopOffZoomOverlay(
+                                                    zoomFactor = state.topOffZoomFactor,
+                                                    rollDegrees = state.topOffRollDegrees,
+                                                    joystickSpeed = state.settings.topOffJoystickSpeed,
+                                                    showLatency = state.settings.topOffShowLatency,
+                                                    latencyMs = state.topOffPanLatencyMs,
+                                                    presets = allPresets,
+                                                    customPresets = customPresets,
+                                                    activePresetId = state.topOffActivePresetId,
+                                                    onPanBy = { dx, dy ->
+                                                        if (runningTopOffPreset != null) {
+                                                            runningTopOffPreset = null
+                                                            topOffController.stop()
+                                                            viewModel.setTopOffActivePresetId(null)
+                                                        }
+                                                        val cur = viewModel.uiState.value
+                                                        val nextX = (cur.topOffPanX + dx).coerceIn(-1f, 1f)
+                                                        val nextY = (cur.topOffPanY + dy).coerceIn(-1f, 1f)
+                                                        val z = cur.topOffZoomFactor.coerceIn(1f, 10f)
+                                                        val requestedAtNs = System.nanoTime()
+                                                        cameraEngine.updateTopOffZoom(
+                                                            enabled = true,
+                                                            zoomRatio = z,
+                                                            panX = nextX,
+                                                            panY = nextY,
+                                                            rollDegrees = 0f,
+                                                        )
+                                                        val latency = ((System.nanoTime() - requestedAtNs) / 1_000_000f).coerceAtLeast(0.1f)
+                                                        viewModel.setTopOffPan(nextX, nextY, latency)
+                                                    },
+                                                    onCenterReset = {
+                                                        runningTopOffPreset = null
+                                                        topOffController.stop()
+                                                        viewModel.setTopOffActivePresetId(null)
+                                                        viewModel.resetTopOffPan()
+                                                        cameraEngine.updateTopOffZoom(
+                                                            enabled = true,
+                                                            zoomRatio = latestTopOffZoomFactor.coerceIn(1f, 10f),
+                                                            panX = 0f,
+                                                            panY = 0f,
+                                                            rollDegrees = 0f,
+                                                        )
+                                                    },
+                                                    onStartPreset = { preset ->
+                                                        topOffController.stop()
+                                                        viewModel.setTopOffActivePresetId(preset.id)
+                                                        runningTopOffPreset = preset
+                                                    },
+                                                    onStopPreset = {
+                                                        runningTopOffPreset = null
+                                                        topOffController.stop()
+                                                        viewModel.setTopOffActivePresetId(null)
+                                                    },
+                                                    onDisableTopOff = {
+                                                        runningTopOffPreset = null
+                                                        topOffController.stop()
+                                                        viewModel.setTopOffZoomEnabled(false)
+                                                    },
+                                                    onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
+                                                    onShowLatencyChange = viewModel::setTopOffShowLatency,
+                                                    onSavePreset = viewModel::saveTopOffPanPreset,
+                                                    onDeletePreset = viewModel::deleteTopOffPanPreset,
+                                                    modifier = Modifier.padding(bottom = 8.dp)
+                                                )
+                                            }
+                                            if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO) {
+                                                PortraitBottomPreviewRow(
+                                                    state = state,
+                                                    onOpenFaceBeauty = { viewModel.togglePanel(ActivePanel.FACE_BEAUTY_PANEL) },
+                                                    onOpenBokehPanel = { viewModel.togglePanel(ActivePanel.PORTRAIT_STYLE_PICKER) },
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) },
+                                                    onOpenZoomDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
+                                                    displayZoomRatio = zoomInputValue,
+                                                    onDragZoomChange = ::applyZoomFromUser
+                                                )
+                                            } else {
+                                                ZoomSelectorRow(
+                                                    zoomRatio = zoomInputValue,
+                                                    minZoom = effectiveZoomMin,
+                                                    maxZoom = effectiveZoomMax,
+                                                    onSelectZoom = { zoom -> animateZoomStopTo(zoom) },
+                                                    onOpenDial = { viewModel.openPanel(ActivePanel.ZOOM_DIAL) },
+                                                    onDragZoomChange = ::applyZoomFromUser,
+                                                    rearLensOptions = state.hardwareCaps.rearLensOptions,
+                                                    selectedRearLensIndex = state.selectedRearLensIndex,
+                                                    onSelectRearLens = { index, zoom -> selectRearLensWithTransition(index, zoom) }
+                                                )
+                                            }
                                         }
 
                                         if (isProVideo) {
@@ -2988,6 +3368,9 @@ private fun CameraMainViewport(
             }
         },
         expandedContent = {
+            val specialSupportedInQuick = remember(state.isFrontCamera, state.hardwareCaps.rearLensOptions) {
+                cameraEngine.resolveSpecialVideoPair(state.isFrontCamera) != null
+            }
             QuickSettingsPanelContent(
                 state = state,
                 onAspectRatioClick = viewModel::cycleAspectRatio,
@@ -3018,7 +3401,17 @@ private fun CameraMainViewport(
                 onSelectPortraitBlur = viewModel::setPortraitBlurLevel,
                 onVideoEditParamChange = viewModel::setVideoEditParam,
                 onVideoEditResetParam = viewModel::resetVideoEditParam,
-                onVideoEditResetAll = viewModel::resetAllVideoEdit
+                onVideoEditResetAll = viewModel::resetAllVideoEdit,
+                specialVideoSupported = specialSupportedInQuick,
+                onToggleSpecialVideo = {
+                    val enable = !state.specialVideoEnabled
+                    if (enable && state.topOffZoomEnabled) {
+                        runningTopOffPreset = null
+                        topOffController.stop()
+                        viewModel.setTopOffZoomEnabled(false)
+                    }
+                    viewModel.setSpecialVideoEnabled(enable)
+                }
             )
         }
     )
@@ -3072,6 +3465,9 @@ private fun CameraMainViewport(
             )
         },
         expandedContent = {
+            val specialSupported = remember(state.isFrontCamera, state.hardwareCaps.rearLensOptions) {
+                cameraEngine.resolveSpecialVideoPair(state.isFrontCamera) != null
+            }
             VideoQualityPanelContent(
                 resolution = state.videoResolution,
                 frameRate = state.videoFrameRate,
@@ -3086,10 +3482,57 @@ private fun CameraMainViewport(
                 onSelectTimeLapseInterval = viewModel::setTimeLapseInterval,
                 logProfile = state.activeLogProfile,
                 onSelectLogProfile = viewModel::setLogProfile,
+                specialVideoSupported = specialSupported,
+                specialVideoEnabled = state.specialVideoEnabled,
+                specialVideoVirtualTelephoto = state.settings.specialVideoVirtualTelephoto,
+                onToggleSpecialVideo = { enabled ->
+                    if (enabled && state.topOffZoomEnabled) {
+                        topOffController.stop()
+                        viewModel.setTopOffZoomEnabled(false)
+                    }
+                    viewModel.setSpecialVideoEnabled(enabled)
+                },
+                onToggleSpecialVideoVirtualTelephoto = viewModel::setSpecialVideoVirtualTelephoto,
+                topOffZoomAvailable = !state.specialVideoEnabled,
+                topOffZoomEnabled = state.topOffZoomEnabled,
+                topOffZoomFactor = state.topOffZoomFactor,
+                topOffJoystickSpeed = state.settings.topOffJoystickSpeed,
+                topOffShowLatency = state.settings.topOffShowLatency,
+                onToggleTopOffZoom = { enabled ->
+                    if (!enabled) {
+                        runningTopOffPreset = null
+                        topOffController.stop()
+                    }
+                    viewModel.setTopOffZoomEnabled(enabled)
+                },
+                onTopOffZoomFactorChange = viewModel::setTopOffZoomFactor,
+                onTopOffJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
+                onToggleTopOffLatency = viewModel::toggleTopOffShowLatency,
+                onOpenTopOffPresetEditor = {
+                    viewModel.closePanel()
+                    showTopOffPresetEditorDialog = true
+                },
                 onSwipeUpDismiss = viewModel::closePanel
             )
         }
     )
+
+    if (showTopOffPresetEditorDialog) {
+        val customPresets = remember(state.settings.topOffCustomPresetsJson) {
+            TopOffPanPresetCodec.decode(state.settings.topOffCustomPresetsJson)
+        }
+        TopOffPanPresetEditorDialog(
+            joystickSpeed = state.settings.topOffJoystickSpeed,
+            showLatency = state.settings.topOffShowLatency,
+            latencyMs = state.topOffPanLatencyMs,
+            savedPresets = customPresets,
+            onJoystickSpeedChange = viewModel::setTopOffJoystickSpeed,
+            onShowLatencyChange = viewModel::setTopOffShowLatency,
+            onSavePreset = viewModel::saveTopOffPanPreset,
+            onDeletePreset = viewModel::deleteTopOffPanPreset,
+            onDismiss = { showTopOffPresetEditorDialog = false },
+        )
+    }
     }
 }
 
