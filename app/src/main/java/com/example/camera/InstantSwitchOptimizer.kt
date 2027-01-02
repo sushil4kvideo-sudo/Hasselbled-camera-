@@ -24,6 +24,8 @@ internal class PerLensTimingRing(
     private val wbG = FloatArray(capacity) { 1f }
     private val wbB = FloatArray(capacity) { 1f }
     private val zoomRatios = FloatArray(capacity) { 0f }
+    // Camera2 repeating-request tag observed for each exact SENSOR_TIMESTAMP.
+    private val captureRequestGenerations = LongArray(capacity)
     private var writeIdx = 0
 
     @Volatile var lastExposureTimeNs: Long = 0L
@@ -59,7 +61,8 @@ internal class PerLensTimingRing(
         redGain: Float = 0f,
         greenGain: Float = 0f,
         blueGain: Float = 0f,
-        renderedZoomRatio: Float = 0f
+        renderedZoomRatio: Float = 0f,
+        captureRequestGeneration: Long = 0L
     ) {
         if (expNs > 0L) lastExposureTimeNs = expNs
         if (rollingShutterSkewNs > 0L) lastRollingShutterSkewNs = rollingShutterSkewNs
@@ -90,7 +93,7 @@ internal class PerLensTimingRing(
             lastRenderedZoomRatio = renderedZoomRatio
         }
 
-        if (sensorTsNs > 0L && (expNs > 0L || rollingShutterSkewNs > 0L || validZoom)) {
+        if (sensorTsNs > 0L && (expNs > 0L || rollingShutterSkewNs > 0L || validZoom || captureRequestGeneration > 0L)) {
             synchronized(lock) {
                 val idx = writeIdx
                 timestamps[idx] = sensorTsNs
@@ -107,6 +110,7 @@ internal class PerLensTimingRing(
                     wbB[idx] = 1f
                 }
                 zoomRatios[idx] = if (validZoom) renderedZoomRatio else 0f
+                captureRequestGenerations[idx] = captureRequestGeneration
                 if (validZoom) renderedZoomSampleCount++
                 writeIdx = (idx + 1) % capacity
             }
@@ -149,6 +153,17 @@ internal class PerLensTimingRing(
         }
     }
 
+    /** Returns the exact repeating-request generation associated with this capture-result timestamp. */
+    fun lookupCaptureRequestGenerationExact(imageTimestampNs: Long): Long {
+        if (imageTimestampNs <= 0L) return 0L
+        synchronized(lock) {
+            for (i in 0 until capacity) {
+                if (timestamps[i] == imageTimestampNs) return captureRequestGenerations[i]
+            }
+        }
+        return 0L
+    }
+
     /** Returns the exact rendered zoom for this frame, or 0 when no matching result exists. */
     fun lookupRenderedZoomRatioExact(imageTimestampNs: Long): Float {
         if (imageTimestampNs <= 0L) return 0f
@@ -189,6 +204,7 @@ internal class PerLensTimingRing(
                 wbG.fill(1f)
                 wbB.fill(1f)
                 zoomRatios.fill(0f)
+                captureRequestGenerations.fill(0L)
                 System.arraycopy(other.timestamps, 0, timestamps, 0, copyCap)
                 System.arraycopy(other.exposureNs, 0, exposureNs, 0, copyCap)
                 System.arraycopy(other.skewNs, 0, skewNs, 0, copyCap)
@@ -197,6 +213,7 @@ internal class PerLensTimingRing(
                 System.arraycopy(other.wbG, 0, wbG, 0, copyCap)
                 System.arraycopy(other.wbB, 0, wbB, 0, copyCap)
                 System.arraycopy(other.zoomRatios, 0, zoomRatios, 0, copyCap)
+                System.arraycopy(other.captureRequestGenerations, 0, captureRequestGenerations, 0, copyCap)
                 writeIdx = other.writeIdx % capacity
                 lastExposureTimeNs = other.lastExposureTimeNs
                 lastRollingShutterSkewNs = other.lastRollingShutterSkewNs
@@ -236,6 +253,7 @@ internal class PerLensTimingRing(
             wbG.fill(1f)
             wbB.fill(1f)
             zoomRatios.fill(0f)
+            captureRequestGenerations.fill(0L)
             writeIdx = 0
         }
     }
@@ -250,6 +268,7 @@ internal class InstantLensFrameHandoffGate(
     private val targetLensKey: String,
     private val expectedZoomRatio: Float,
     private val baselineSensorTimestampNs: Long,
+    private val expectedCaptureRequestGeneration: Long,
     private val toleranceLog: Float = 0.02f
 ) {
     private var committed = false
@@ -266,17 +285,22 @@ internal class InstantLensFrameHandoffGate(
         imageTimestampNs: Long,
         exactRenderedZoomRatio: Float,
         hasCaptureResultForTimestamp: Boolean,
+        captureRequestGeneration: Long,
         zoomMetadataAvailable: Boolean,
         appliedZoomRatio: Float
     ): Boolean {
         if (completed || lensKey != targetLensKey) return true
         if (!committed || imageTimestampNs <= baselineSensorTimestampNs ||
-            !hasCaptureResultForTimestamp
+            !hasCaptureResultForTimestamp ||
+            expectedCaptureRequestGeneration <= 0L ||
+            captureRequestGeneration != expectedCaptureRequestGeneration
         ) return false
 
-        // Prefer the result matched to this exact image timestamp. Only use applied zoom when
-        // this sensor has never exposed rendered zoom metadata at all; never substitute a stale
-        // last-rendered value for a frame whose own result is missing.
+        // A matching timestamp is not enough: Camera2 may still deliver buffers queued by the
+        // previous repeating request after setRepeatingRequest() has returned. Require the exact
+        // request tag attached to this handoff before allowing the first target frame through.
+        // Prefer zoom metadata from this same result. Applied zoom is only a fallback when the
+        // HAL never reports rendered zoom, and only after the request-tag fence has matched.
         val renderedZoom = when {
             exactRenderedZoomRatio.isFinite() && exactRenderedZoomRatio >= 1.0f ->
                 exactRenderedZoomRatio
