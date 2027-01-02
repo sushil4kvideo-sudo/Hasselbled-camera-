@@ -175,6 +175,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private var usingThreeStreamLogicalFallback: Boolean = false
     private var isMainOnlyFallback: Boolean = false
     private var wideHasLiveFrame: Boolean = false
+    @Volatile private var mainMirrorActive: Boolean = false
+    @Volatile private var wideMirrorActive: Boolean = false
+    private var activeRecordingDisplayRotDeg: Int = 0
+    private var activeRecordSize: Size = Size(1920, 1080)
     private var currentPreviewScale: Float = 1.0f
     private var lastRecordedLensCount: Int = 0
     private var orientationListener: OrientationEventListener? = null
@@ -503,7 +507,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 widePreviewSurface = surf
                 mainHandler.post { applyTextureTransform(wideView, recordSize, wideSensorOrientation) }
                 if (surf != null) {
-                    if (usingThreeStreamLogicalFallback) {
+                    if (wideMirrorActive) {
+                        mainHandler.post { wideView.setTransform(Matrix()) }
+                        wideGlEncoder?.attachMirrorPreviewSurface(surf)
+                    } else if (usingThreeStreamLogicalFallback) {
+                        mainHandler.post { wideView.setTransform(Matrix()) }
                         wideGlEncoder?.attachMirrorPreviewSurface(surf)
                     } else if (!isRecordingFlag.get() && !isFinalizingFlag.get()) {
                         val pair = activePair
@@ -978,6 +986,13 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private fun applyTextureTransform(view: TextureView, bufferSize: Size, sensorOrientationDegrees: Int) {
         runCatching {
             if (!view.isAvailable || !view.isAttachedToWindow) return
+            // When SpecialVideoGlEncoder renders directly into this TextureView via EGL mirror,
+            // it is already rotated upright and fill-center cropped — keep View transform identity
+            // so Android never double-rotates or stretches the live preview.
+            if ((view === mainPreviewView && mainMirrorActive) || (view === widePreviewView && wideMirrorActive)) {
+                view.setTransform(Matrix())
+                return
+            }
             val vw = view.width.toFloat()
             val vh = view.height.toFloat()
             if (vw <= 0f || vh <= 0f) return
@@ -1061,6 +1076,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
             recordAudioEnabled = recordAudio && hasAudioPermission
             timeline.reset(includeTelephoto = virtualTeleEnabled)
             firstAcceptedFrameWallMs.set(0L)
+            activeRecordingDisplayRotDeg = currentDisplayRotationDegrees()
+            activeRecordSize = recordSize
             currentOrientationHint = computeOrientationHint(pair.mainPhysicalId ?: pair.mainCameraId)
             usingThreeStreamLogicalFallback = false
 
@@ -1085,96 +1102,62 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 } else null
                 audioPipeline = audio
 
-                // Hardware COLOR_FormatSurface GL encoder for 1× main + optional 3.5× GPU center-crop
-                val teleOutW = minOf(recordSize.width, 1920)
-                val teleOutH = minOf(recordSize.height, 1080)
-                val mGl = SpecialVideoGlEncoder(
-                    streamId = SpecialVideoRecordingTimeline.StreamId.MAIN,
-                    outputFile = mFile,
-                    width = recordSize.width,
-                    height = recordSize.height,
-                    fps = targetFps,
-                    bitrate = resolveBitrate(recordSize, targetFps),
-                    orientationHint = currentOrientationHint,
-                    timeline = timeline,
-                    timestampToBoottimeUs = { rawNs ->
-                        mapToBoottimeUs(rawNs, mainTimestampRealtime, SpecialVideoRecordingTimeline.StreamId.MAIN)
-                    },
-                    resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
-                    isPrimaryMainStream = true,
-                    isSingleFallbackActive = { isMainOnlyFallback },
-                    isDrainCompleted = { timeline.isCameraDrainCompleted() },
-                    audioCallbackBinder = if (audio != null) {
-                        { onFmt, onSample ->
-                            audio.attachMuxerCallbacks(
-                                onFormat = onFmt,
-                                onSample = { s -> onSample(s.data, s.info) },
-                            )
-                        }
-                    } else null,
-                    audioIsActive = { audio?.isActive == true },
-                    teleOutputFile = if (virtualTeleEnabled) tFile else null,
-                    teleWidth = teleOutW,
-                    teleHeight = teleOutH,
-                    teleBitrate = resolveBitrate(Size(teleOutW, teleOutH), targetFps),
-                    teleCropZoom = 3.5f,
-                )
-                val mainInputSurface = mGl.start()
-                mainGlEncoder = mGl
-
                 val hasWideSource = usingLogicalPhysicalMode || wideDevice != null || fallbackPublicWideCameraId != null
                 isMainOnlyFallback = !hasWideSource
-                val wideDeltaRotationDeg = SpecialVideoMath.computeRelativeSensorRotationDeg(
-                    mainSensorOrientationDeg = mainSensorOrientation,
-                    secondarySensorOrientationDeg = wideSensorOrientation,
-                )
-                val wGl = if (hasWideSource) {
+
+                // Disconnect preview CameraCaptureSessions BEFORE attaching EGL mirror surfaces to
+                // the preview TextureViews — Android's BufferQueue forbids two concurrent producers
+                // (Camera2 + EGL) on the same Surface.
+                runCatching { mainSession?.stopRepeating() }
+                runCatching { wideSession?.stopRepeating() }
+                runCatching { mainSession?.close() }
+                runCatching { wideSession?.close() }
+                mainSession = null
+                wideSession = null
+                mainRequestBuilder = null
+                wideRequestBuilder = null
+                mainPreviewTexture?.let { tex ->
                     runCatching {
-                        SpecialVideoGlEncoder(
-                            streamId = SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
-                            outputFile = wFile,
-                            width = recordSize.width,
-                            height = recordSize.height,
-                            fps = targetFps,
-                            bitrate = resolveBitrate(recordSize, targetFps),
-                            orientationHint = currentOrientationHint,
-                            timeline = timeline,
-                            timestampToBoottimeUs = { rawNs ->
-                                mapToBoottimeUs(
-                                    rawNs,
-                                    wideTimestampRealtime,
-                                    SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
-                                )
-                            },
-                            resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
-                            isPrimaryMainStream = false,
-                            isSingleFallbackActive = { isMainOnlyFallback },
-                            isDrainCompleted = { timeline.isCameraDrainCompleted() },
-                            extraRotationDeg = wideDeltaRotationDeg,
-                            mirrorSensorOrientationDeg = wideSensorOrientation,
-                            mirrorDisplayRotationProvider = { currentDisplayRotationDegrees() },
-                            onFirstFrameRendered = {
-                                if (!wideHasLiveFrame) {
-                                    wideHasLiveFrame = true
-                                    emitState()
-                                }
-                            },
-                        ).also { it.start() }
-                    }.onFailure { err ->
-                        Log.w(TAG, "Ultra-wide GL encoder unavailable; continuing 1x only: ${err.message}")
-                        isMainOnlyFallback = true
-                    }.getOrNull()
-                } else null
-                wideGlEncoder = wGl
-                val wideInputSurface = wGl?.cameraInputSurface
+                        mainPreviewSurface?.release()
+                        mainPreviewSurface = Surface(tex).takeIf { it.isValid }
+                    }
+                }
+                widePreviewTexture?.let { tex ->
+                    runCatching {
+                        widePreviewSurface?.release()
+                        widePreviewSurface = Surface(tex).takeIf { it.isValid }
+                    }
+                }
+
+                // Always route recording through GL encoders with EGL mirror previews:
+                // - Uses ONLY 1 Camera2 surface per sensor (2 surfaces total for logical multi-cam!)
+                // - Bakes upright orientation (0° metadata) directly into pixels when supported
+                // - Guarantees 100% WYSIWYG parity between preview and exported MP4
+                val surfaces = createRecordingGlEncoders(
+                    captureSize = recordSize,
+                    mFile = mFile,
+                    wFile = wFile,
+                    tFile = tFile,
+                    audio = audio,
+                    includeWide = hasWideSource,
+                    mirrorMainPreview = true,
+                    mirrorWidePreview = hasWideSource,
+                )
+                val mainInputSurface = surfaces.first
+                val wideInputSurface = surfaces.second
 
                 if (usingLogicalPhysicalMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && wideInputSurface != null) {
                     configureLogicalRecordSession(
                         device = mDevice,
                         pair = pair,
-                        mainYuvSurface = mainInputSurface,
-                        wideYuvSurface = wideInputSurface,
-                        includeWidePreview = true,
+                        mainEncSurface = mainInputSurface,
+                        wideEncSurface = wideInputSurface,
+                        captureSize = recordSize,
+                        hasRetried720p = false,
+                        mFile = mFile,
+                        wFile = wFile,
+                        tFile = tFile,
+                        audio = audio,
                         onStarted = onStarted,
                         onError = onError,
                     )
@@ -1221,6 +1204,176 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 mainHandler.post { onError("Special Video recording failed to start: ${e.message}") }
             }
         }
+    }
+
+    /**
+     * Builds main (`1×` + optional `3.5×`) and ultra-wide (`0.5×`) hardware GL encoders at
+     * [captureSize], baking exact upright orientation into the pixels (`orientationHint = 0`)
+     * whenever the device H.264 encoder supports the upright dimensions.
+     */
+    private fun createRecordingGlEncoders(
+        captureSize: Size,
+        mFile: File,
+        wFile: File,
+        tFile: File?,
+        audio: SyncedAudioPipeline?,
+        includeWide: Boolean,
+        mirrorMainPreview: Boolean,
+        mirrorWidePreview: Boolean,
+    ): Pair<Surface, Surface?> {
+        // Release any previous encoders cleanly when retrying at 720p.
+        mainGlEncoder?.stopAndRelease()
+        wideGlEncoder?.stopAndRelease()
+        mainGlEncoder = null
+        wideGlEncoder = null
+        timeline.reset(includeTelephoto = virtualTeleEnabled)
+        firstAcceptedFrameWallMs.set(0L)
+        activeRecordSize = captureSize
+
+        val mainRawRot = PreviewTransformMath.computeOrientationHint(
+            sensorOrientation = mainSensorOrientation,
+            displayRotationDegrees = activeRecordingDisplayRotDeg,
+            isFront = false,
+        )
+        val wideRawRot = PreviewTransformMath.computeOrientationHint(
+            sensorOrientation = wideSensorOrientation,
+            displayRotationDegrees = activeRecordingDisplayRotDeg,
+            isFront = false,
+        )
+
+        val bakedGeomCandidate = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = captureSize.width,
+            cameraHeight = captureSize.height,
+            orientationHintDeg = mainRawRot,
+            bakeUpright = true,
+        )
+        val canBakeUpright = SpecialVideoGlEncoder.supportsAvcSize(
+            bakedGeomCandidate.outWidth,
+            bakedGeomCandidate.outHeight,
+        )
+        val mainGeom = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = captureSize.width,
+            cameraHeight = captureSize.height,
+            orientationHintDeg = mainRawRot,
+            bakeUpright = canBakeUpright,
+        )
+        currentOrientationHint = mainGeom.muxerOrientationHint
+        val wideGlRotDeg = if (canBakeUpright) {
+            wideRawRot
+        } else {
+            SpecialVideoMath.computeRelativeSensorRotationDeg(mainSensorOrientation, wideSensorOrientation)
+        }
+
+        val mainMirrorSurf = if (mirrorMainPreview) mainPreviewSurface?.takeIf { it.isValid } else null
+        val wideMirrorSurf = if (mirrorWidePreview) widePreviewSurface?.takeIf { it.isValid } else null
+        mainMirrorActive = mainMirrorSurf != null
+        wideMirrorActive = wideMirrorSurf != null
+        if (mainMirrorActive) {
+            mainHandler.post { mainPreviewView?.setTransform(Matrix()) }
+        }
+        if (wideMirrorActive) {
+            mainHandler.post { widePreviewView?.setTransform(Matrix()) }
+        }
+
+        val acceptGate: () -> Boolean = {
+            isRecordingFlag.get() || (isFinalizingFlag.get() && !timeline.isCameraDrainCompleted())
+        }
+
+        val teleOutW = minOf(mainGeom.outWidth, if (mainGeom.outHeight > mainGeom.outWidth) 1080 else 1920)
+        val teleOutH = minOf(mainGeom.outHeight, if (mainGeom.outHeight > mainGeom.outWidth) 1920 else 1080)
+        Log.i(
+            TAG,
+            "Creating Special Video GL encoders: cam=${captureSize.width}x${captureSize.height} " +
+                "enc=${mainGeom.outWidth}x${mainGeom.outHeight} bakeUpright=$canBakeUpright " +
+                "mainRot=${mainGeom.glRotationDeg} wideRot=$wideGlRotDeg muxHint=${mainGeom.muxerOrientationHint} " +
+                "includeWide=$includeWide mirrorMain=$mainMirrorActive mirrorWide=$wideMirrorActive"
+        )
+
+        val mGl = SpecialVideoGlEncoder(
+            streamId = SpecialVideoRecordingTimeline.StreamId.MAIN,
+            outputFile = mFile,
+            width = mainGeom.outWidth,
+            height = mainGeom.outHeight,
+            cameraWidth = captureSize.width,
+            cameraHeight = captureSize.height,
+            fps = targetFps,
+            bitrate = resolveBitrate(Size(mainGeom.outWidth, mainGeom.outHeight), targetFps),
+            orientationHint = mainGeom.muxerOrientationHint,
+            timeline = timeline,
+            timestampToBoottimeUs = { rawNs ->
+                mapToBoottimeUs(rawNs, mainTimestampRealtime, SpecialVideoRecordingTimeline.StreamId.MAIN)
+            },
+            resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
+            isPrimaryMainStream = true,
+            isSingleFallbackActive = { isMainOnlyFallback },
+            isDrainCompleted = { timeline.isCameraDrainCompleted() },
+            isAcceptingRecordingFrames = acceptGate,
+            audioCallbackBinder = if (audio != null) {
+                { onFmt, onSample ->
+                    audio.attachMuxerCallbacks(
+                        onFormat = onFmt,
+                        onSample = { s -> onSample(s.data, s.info) },
+                    )
+                }
+            } else null,
+            audioIsActive = { audio?.isActive == true },
+            teleOutputFile = if (virtualTeleEnabled) tFile else null,
+            teleWidth = teleOutW,
+            teleHeight = teleOutH,
+            teleBitrate = resolveBitrate(Size(teleOutW, teleOutH), targetFps),
+            teleCropZoom = 3.5f,
+            mirrorPreviewSurface = mainMirrorSurf,
+            extraRotationDeg = mainGeom.glRotationDeg,
+            mirrorSensorOrientationDeg = mainSensorOrientation,
+            mirrorDisplayRotationProvider = { currentDisplayRotationDegrees() },
+        )
+        val mainInputSurface = mGl.start()
+        mainGlEncoder = mGl
+
+        val wGl = if (includeWide) {
+            runCatching {
+                SpecialVideoGlEncoder(
+                    streamId = SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
+                    outputFile = wFile,
+                    width = mainGeom.outWidth,
+                    height = mainGeom.outHeight,
+                    cameraWidth = captureSize.width,
+                    cameraHeight = captureSize.height,
+                    fps = targetFps,
+                    bitrate = resolveBitrate(Size(mainGeom.outWidth, mainGeom.outHeight), targetFps),
+                    orientationHint = mainGeom.muxerOrientationHint,
+                    timeline = timeline,
+                    timestampToBoottimeUs = { rawNs ->
+                        mapToBoottimeUs(
+                            rawNs,
+                            wideTimestampRealtime,
+                            SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
+                        )
+                    },
+                    resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
+                    isPrimaryMainStream = false,
+                    isSingleFallbackActive = { isMainOnlyFallback },
+                    isDrainCompleted = { timeline.isCameraDrainCompleted() },
+                    isAcceptingRecordingFrames = acceptGate,
+                    mirrorPreviewSurface = wideMirrorSurf,
+                    extraRotationDeg = wideGlRotDeg,
+                    mirrorSensorOrientationDeg = wideSensorOrientation,
+                    mirrorDisplayRotationProvider = { currentDisplayRotationDegrees() },
+                    onFirstFrameRendered = {
+                        if (!wideHasLiveFrame) {
+                            wideHasLiveFrame = true
+                            emitState()
+                        }
+                    },
+                ).also { it.start() }
+            }.onFailure { err ->
+                Log.w(TAG, "Ultra-wide GL encoder unavailable; continuing 1x only: ${err.message}")
+                isMainOnlyFallback = true
+                wideMirrorActive = false
+            }.getOrNull()
+        } else null
+        wideGlEncoder = wGl
+        return mainInputSurface to wGl?.cameraInputSurface
     }
 
     private fun mapToBoottimeUs(
@@ -1319,49 +1472,44 @@ class SpecialVideoSessionEngine(private val context: Context) {
         firstAcceptedFrameWallMs.compareAndSet(0L, nowMs)
         val firstMs = firstAcceptedFrameWallMs.get()
         if (firstMs > 0L && nowMs - firstMs >= ORIGIN_WAIT_TIMEOUT_MS) {
-            val forced = timeline.forceOriginWithAvailableStreams()
-            if (forced != null && isMainFrame && !isMainOnlyFallback) {
-                val wideHasFrames = (wideGlEncoder?.primaryEncodedFrames ?: 0) > 0
-                if (!wideHasFrames) {
-                    isMainOnlyFallback = true
-                }
-            }
-            return forced
+            // Never prematurely mark isMainOnlyFallback while wideGlEncoder is still live;
+            // wide's secondary anchor will align cleanly if its first frame arrives slightly later.
+            return timeline.forceOriginWithAvailableStreams()
         }
         return null
     }
 
     /**
-     * Configures the logical multi-camera recording session:
-     * - Attempt 1 (includeWidePreview = true): 4 streams (2 main + 2 wide, <= 2 per sensor)
-     * - Attempt 2 (includeWidePreview = false): 3 streams (PRIV main + YUV main + YUV wide),
-     *   mandatory Camera2 FULL/LIMITED stream combo with software preview blit for 0.5×.
-     * - Attempt 3: Dual CameraDevice fallback if distinct public wide camera exists.
-     * - Attempt 4: Main-only recording (1× + optional 3.5×) so user never loses recording!
+     * Configures the logical multi-camera recording session using the absolute minimum stream
+     * count (ONLY 2 Camera2 surfaces total: 1 on physical `1×` + 1 on physical `0.5×`) with live
+     * EGL preview mirroring so preview and exported MP4 are 100% identical.
+     *
+     * Fallback ladder:
+     * 1. 2-surface logical physical at `recordSize` (e.g. `1920×1080`)
+     * 2. 2-surface logical physical at `1280×720` (for ISP bandwidth-limited multi-cam HALs)
+     * 3. Dual `CameraDevice` (`mainDevice` + `wideDevice`, 1 surface per device + EGL mirror)
+     * 4. Main-only `1×` (+ optional `3.5×`) as absolute last resort
      */
     private fun configureLogicalRecordSession(
         device: CameraDevice,
         pair: SpatialVideoPhysicalCameraPair,
-        mainYuvSurface: Surface,
-        wideYuvSurface: Surface,
-        includeWidePreview: Boolean,
+        mainEncSurface: Surface,
+        wideEncSurface: Surface,
+        captureSize: Size,
+        hasRetried720p: Boolean,
+        mFile: File,
+        wFile: File,
+        tFile: File?,
+        audio: SyncedAudioPipeline?,
         onStarted: () -> Unit,
         onError: (String) -> Unit,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-        val mainPreview = mainPreviewSurface?.takeIf { it.isValid }
-        val widePreview = if (includeWidePreview) widePreviewSurface?.takeIf { it.isValid } else null
-        usingThreeStreamLogicalFallback = !includeWidePreview
+        usingThreeStreamLogicalFallback = true
 
         val configs = mutableListOf<OutputConfiguration>()
-        if (mainPreview != null) {
-            configs += OutputConfiguration(mainPreview).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
-        }
-        configs += OutputConfiguration(mainYuvSurface).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
-        if (widePreview != null) {
-            configs += OutputConfiguration(widePreview).apply { pair.ultraWidePhysicalId?.let { setPhysicalCameraId(it) } }
-        }
-        configs += OutputConfiguration(wideYuvSurface).apply { pair.ultraWidePhysicalId?.let { setPhysicalCameraId(it) } }
+        configs += OutputConfiguration(mainEncSurface).apply { pair.mainPhysicalId?.let { setPhysicalCameraId(it) } }
+        configs += OutputConfiguration(wideEncSurface).apply { pair.ultraWidePhysicalId?.let { setPhysicalCameraId(it) } }
 
         val sessionConfig = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
@@ -1376,16 +1524,15 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     mainSession = session
                     try {
                         val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            if (mainPreview != null) addTarget(mainPreview)
-                            addTarget(mainYuvSurface)
-                            if (widePreview != null) addTarget(widePreview)
-                            addTarget(wideYuvSurface)
+                            addTarget(mainEncSurface)
+                            addTarget(wideEncSurface)
                             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
                             applyLiveControlsToBuilder(this, isMain = true)
-                            applyDigitalZoom(this, currentZoomRatio)
+                            // Always keep logical zoom locked at 1.0× when binding physical 1× + 0.5× streams.
+                            applyDigitalZoom(this, 1.0f)
                         }
                         mainRequestBuilder = req
                         isRecordingFlag.set(true)
@@ -1395,45 +1542,78 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         emitState(null)
                         mainHandler.post { onStarted() }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Logical record session start failed (includeWidePreview=$includeWidePreview)", e)
-                        tryLogicalRecordFallback(device, pair, mainYuvSurface, wideYuvSurface, includeWidePreview, onStarted, onError)
+                        Log.e(TAG, "Logical 2-surface record start failed (${captureSize.width}x${captureSize.height})", e)
+                        tryLogicalRecordFallback(
+                            device, pair, mainEncSurface, wideEncSurface, captureSize, hasRetried720p,
+                            mFile, wFile, tFile, audio, onStarted, onError,
+                        )
                     }
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    Log.w(TAG, "Logical record configure failed (includeWidePreview=$includeWidePreview)")
+                    Log.w(TAG, "Logical 2-surface record configure failed (${captureSize.width}x${captureSize.height}, hasRetried720p=$hasRetried720p)")
                     runCatching { session.close() }
-                    tryLogicalRecordFallback(device, pair, mainYuvSurface, wideYuvSurface, includeWidePreview, onStarted, onError)
+                    tryLogicalRecordFallback(
+                        device, pair, mainEncSurface, wideEncSurface, captureSize, hasRetried720p,
+                        mFile, wFile, tFile, audio, onStarted, onError,
+                    )
                 }
             }
         )
         runCatching { device.createCaptureSession(sessionConfig) }.onFailure {
-            tryLogicalRecordFallback(device, pair, mainYuvSurface, wideYuvSurface, includeWidePreview, onStarted, onError)
+            tryLogicalRecordFallback(
+                device, pair, mainEncSurface, wideEncSurface, captureSize, hasRetried720p,
+                mFile, wFile, tFile, audio, onStarted, onError,
+            )
         }
     }
 
     private fun tryLogicalRecordFallback(
         device: CameraDevice,
         pair: SpatialVideoPhysicalCameraPair,
-        mainYuvSurface: Surface,
-        wideYuvSurface: Surface,
-        wasFourStreamAttempt: Boolean,
+        mainEncSurface: Surface,
+        wideEncSurface: Surface,
+        captureSize: Size,
+        hasRetried720p: Boolean,
+        mFile: File,
+        wFile: File,
+        tFile: File?,
+        audio: SyncedAudioPipeline?,
         onStarted: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        if (wasFourStreamAttempt) {
-            // Try 3-stream logical session (PRIV main + GL main + GL wide) with GPU preview mirror for 0.5×.
-            wideGlEncoder?.attachMirrorPreviewSurface(widePreviewSurface)
-            configureLogicalRecordSession(
-                device = device,
-                pair = pair,
-                mainYuvSurface = mainYuvSurface,
-                wideYuvSurface = wideYuvSurface,
-                includeWidePreview = false,
-                onStarted = onStarted,
-                onError = onError,
-            )
-            return
+        if (!hasRetried720p && (captureSize.width > 1280 || captureSize.height > 720)) {
+            val size720p = Size(1280, 720)
+            Log.i(TAG, "Retrying logical 2-surface Special Video at 1280x720 for multi-cam ISP compatibility")
+            val retried = runCatching {
+                createRecordingGlEncoders(
+                    captureSize = size720p,
+                    mFile = mFile,
+                    wFile = wFile,
+                    tFile = tFile,
+                    audio = audio,
+                    includeWide = true,
+                    mirrorMainPreview = true,
+                    mirrorWidePreview = true,
+                )
+            }.getOrNull()
+            if (retried != null && retried.second != null) {
+                configureLogicalRecordSession(
+                    device = device,
+                    pair = pair,
+                    mainEncSurface = retried.first,
+                    wideEncSurface = retried.second!!,
+                    captureSize = size720p,
+                    hasRetried720p = true,
+                    mFile = mFile,
+                    wFile = wFile,
+                    tFile = tFile,
+                    audio = audio,
+                    onStarted = onStarted,
+                    onError = onError,
+                )
+                return
+            }
         }
 
         usingThreeStreamLogicalFallback = false
@@ -1442,18 +1622,17 @@ class SpecialVideoSessionEngine(private val context: Context) {
             usingLogicalPhysicalMode = false
             val curWide = wideDevice
             if (curWide != null) {
-                configureDualRecordSessions(device, curWide, mainYuvSurface, wideYuvSurface, onStarted, onError)
+                configureDualRecordSessions(device, curWide, mainEncSurface, wideEncSurface, onStarted, onError)
             } else {
                 openSecondaryWideDevice(
                     wideId = wideId,
                     epoch = sessionEpoch.get(),
                     onOpenedAndReady = { openedWide ->
-                        configureDualRecordSessions(device, openedWide, mainYuvSurface, wideYuvSurface, onStarted, onError)
+                        configureDualRecordSessions(device, openedWide, mainEncSurface, wideEncSurface, onStarted, onError)
                     },
                     onOpenFailed = {
-                        // Fall back cleanly to 1x + optional 3.5x on primary sensor
                         disableWideTrackForSingleFallback()
-                        configureDualRecordSessions(device, null, mainYuvSurface, null, onStarted, onError)
+                        configureDualRecordSessions(device, null, mainEncSurface, null, onStarted, onError)
                     }
                 )
             }
@@ -1462,12 +1641,13 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
         // Last resort: single-sensor 1x (+ optional 3.5x) recording instead of aborting
         disableWideTrackForSingleFallback()
-        configureDualRecordSessions(device, null, mainYuvSurface, null, onStarted, onError)
+        configureDualRecordSessions(device, null, mainEncSurface, null, onStarted, onError)
     }
 
     private fun disableWideTrackForSingleFallback() {
         isMainOnlyFallback = true
         wideHasLiveFrame = false
+        wideMirrorActive = false
         val enc = wideGlEncoder
         val file = wideTempFile
         wideGlEncoder = null
@@ -1488,9 +1668,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
         onStarted: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        val mainPreview = mainPreviewSurface?.takeIf { it.isValid }
+        // 1 surface on main device when EGL mirror is active (guarantees lowest HAL load + 100% WYSIWYG)
         val mainTargets = buildList {
-            if (mainPreview != null) add(mainPreview)
+            if (!mainMirrorActive) {
+                mainPreviewSurface?.takeIf { it.isValid }?.let { add(it) }
+            }
             add(mainYuvSurface)
         }
         runCatching {
@@ -1511,7 +1693,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
                                 applyLiveControlsToBuilder(this, isMain = true)
-                                applyDigitalZoom(this, currentZoomRatio)
+                                applyDigitalZoom(this, 1.0f)
                             }
                             mainRequestBuilder = req
                             isRecordingFlag.set(true)
@@ -1548,9 +1730,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     @Suppress("DEPRECATION")
     private fun startSecondaryWideRecordSession(wDevice: CameraDevice, wideYuvSurface: Surface) {
-        val widePreview = widePreviewSurface?.takeIf { it.isValid }
+        // 1 surface on secondary ultra-wide device when EGL mirror is active
         val targets = buildList {
-            if (widePreview != null) add(widePreview)
+            if (!wideMirrorActive) {
+                widePreviewSurface?.takeIf { it.isValid }?.let { add(it) }
+            }
             add(wideYuvSurface)
         }
         runCatching {
@@ -1629,9 +1813,9 @@ class SpecialVideoSessionEngine(private val context: Context) {
             teleTempFile = null
 
             scope.launch {
-                // Keep repeating requests alive briefly (~120ms, matching Camera Pro's paired drain window)
-                // so in-flight pre-cutoff sensor frames finish arriving before Camera2 stops repeating.
-                delay(120L)
+                // Keep repeating requests alive briefly (~160ms) so in-flight pre-cutoff frames from
+                // BOTH main and ultra-wide sensors finish arriving before Camera2 stops repeating.
+                delay(160L)
                 timeline.completeCameraDrain()
 
                 val stopDone = CompletableDeferred<Unit>()
@@ -1669,6 +1853,24 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 // Restore live preview immediately while final MP4 mux runs in background
                 h.post {
                     usingThreeStreamLogicalFallback = false
+                    mainMirrorActive = false
+                    wideMirrorActive = false
+                    mainPreviewTexture?.let { tex ->
+                        runCatching {
+                            mainPreviewSurface?.release()
+                            mainPreviewSurface = Surface(tex).takeIf { it.isValid }
+                        }
+                    }
+                    widePreviewTexture?.let { tex ->
+                        runCatching {
+                            widePreviewSurface?.release()
+                            widePreviewSurface = Surface(tex).takeIf { it.isValid }
+                        }
+                    }
+                    mainHandler.post {
+                        mainPreviewView?.let { applyTextureTransform(it, recordSize, mainSensorOrientation) }
+                        widePreviewView?.let { applyTextureTransform(it, recordSize, wideSensorOrientation) }
+                    }
                     val pair = activePair
                     val dev = mainDevice
                     if (isStartedFlag.get() && pair != null && dev != null) {
@@ -1825,6 +2027,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
         wideGlEncoder?.stopAndRelease()
         mainGlEncoder = null
         wideGlEncoder = null
+        mainMirrorActive = false
+        wideMirrorActive = false
         isRecordingFlag.set(false)
     }
 
@@ -2685,7 +2889,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "SpecialVideoEngine"
-        private const val ORIGIN_WAIT_TIMEOUT_MS = 1_500L
+        private const val ORIGIN_WAIT_TIMEOUT_MS = 2_500L
 
         /**
          * Fast bulk row copy from any Android Camera2 `YUV_420_888` Image into tightly packed I420.

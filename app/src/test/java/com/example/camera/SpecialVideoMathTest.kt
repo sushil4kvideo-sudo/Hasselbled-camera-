@@ -250,4 +250,122 @@ class SpecialVideoMathTest {
         assertEquals(1_000_000_000L, mainOff)
         assertEquals(5_000_000_000L, wideOff)
     }
+
+    @Test
+    fun encoderOutputGeometry_bakesUprightOrientationWithZeroMetadata() {
+        val portrait = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = 1920,
+            cameraHeight = 1080,
+            orientationHintDeg = 90,
+            bakeUpright = true,
+        )
+        assertEquals(1080, portrait.outWidth)
+        assertEquals(1920, portrait.outHeight)
+        assertEquals(90, portrait.glRotationDeg)
+        assertEquals(0, portrait.muxerOrientationHint)
+
+        val portraitInverted = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = 1920,
+            cameraHeight = 1080,
+            orientationHintDeg = 270,
+            bakeUpright = true,
+        )
+        assertEquals(1080, portraitInverted.outWidth)
+        assertEquals(1920, portraitInverted.outHeight)
+        assertEquals(270, portraitInverted.glRotationDeg)
+        assertEquals(0, portraitInverted.muxerOrientationHint)
+
+        val landscape = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = 1920,
+            cameraHeight = 1080,
+            orientationHintDeg = 0,
+            bakeUpright = true,
+        )
+        assertEquals(1920, landscape.outWidth)
+        assertEquals(1080, landscape.outHeight)
+        assertEquals(0, landscape.glRotationDeg)
+        assertEquals(0, landscape.muxerOrientationHint)
+
+        val landscapeFlipped = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = 1920,
+            cameraHeight = 1080,
+            orientationHintDeg = 180,
+            bakeUpright = true,
+        )
+        assertEquals(1920, landscapeFlipped.outWidth)
+        assertEquals(1080, landscapeFlipped.outHeight)
+        assertEquals(180, landscapeFlipped.glRotationDeg)
+        assertEquals(0, landscapeFlipped.muxerOrientationHint)
+
+        val fallback = SpecialVideoMath.computeEncoderOutputGeometry(
+            cameraWidth = 1920,
+            cameraHeight = 1080,
+            orientationHintDeg = 90,
+            bakeUpright = false,
+        )
+        assertEquals(1920, fallback.outWidth)
+        assertEquals(1080, fallback.outHeight)
+        assertEquals(0, fallback.glRotationDeg)
+        assertEquals(90, fallback.muxerOrientationHint)
+    }
+
+    @Test
+    fun shaderCropScale_preventsDoubleRotationAndStretchAcrossQuarterTurns() {
+        // Baked portrait 1080x1920 from landscape 1920x1080 buffer (standard unrotated texMatrix)
+        val portrait = SpecialVideoMath.computeShaderCropScale(
+            srcWidth = 1920,
+            srcHeight = 1080,
+            dstWidth = 1080,
+            dstHeight = 1920,
+            rotationDeg = 90,
+            texMatrixHasQuarterTurn = false,
+            cropZoom = 1f,
+        )
+        assertEquals(90, portrait.rotationDeg)
+        assertEquals(1f, portrait.cropScaleX, 0.002f)
+        assertEquals(1f, portrait.cropScaleY, 0.002f)
+
+        // When uTexMatrix already applies a 90 deg turn, suppress second rotation and keep 1:1 crop
+        val preRotated = SpecialVideoMath.computeShaderCropScale(
+            srcWidth = 1920,
+            srcHeight = 1080,
+            dstWidth = 1080,
+            dstHeight = 1920,
+            rotationDeg = 90,
+            texMatrixHasQuarterTurn = true,
+            cropZoom = 1f,
+        )
+        assertEquals(0, preRotated.rotationDeg)
+        assertEquals(1f, preRotated.cropScaleX, 0.002f)
+        assertEquals(1f, preRotated.cropScaleY, 0.002f)
+
+        // 4:3 buffer (1440x1080) rotated 90 deg into portrait 16:9 (1080x1920):
+        // effective upright source is 1080x1440 (0.75), target is 0.5625 -> display X cropped to 0.75
+        val crop4x3 = SpecialVideoMath.computeShaderCropScale(
+            srcWidth = 1440,
+            srcHeight = 1080,
+            dstWidth = 1080,
+            dstHeight = 1920,
+            rotationDeg = 90,
+            texMatrixHasQuarterTurn = false,
+            cropZoom = 1f,
+        )
+        assertEquals(90, crop4x3.rotationDeg)
+        assertEquals(0.75f, crop4x3.cropScaleX, 0.002f)
+        assertEquals(1f, crop4x3.cropScaleY, 0.002f)
+
+        // Tall 20:9 preview (1080x2400) from 1920x1080 buffer with quarter-turned texMatrix
+        val tallMirror = SpecialVideoMath.computeMirrorPreviewTransform(
+            srcWidth = 1920,
+            srcHeight = 1080,
+            viewWidth = 1080,
+            viewHeight = 2400,
+            sensorOrientationDeg = 90,
+            displayRotationDeg = 0,
+            texMatrixHasQuarterTurn = true,
+        )
+        assertEquals(0, tallMirror.rotationDeg)
+        assertEquals(0.8f, tallMirror.cropScaleX, 0.002f)
+        assertEquals(1f, tallMirror.cropScaleY, 0.002f)
+    }
 }

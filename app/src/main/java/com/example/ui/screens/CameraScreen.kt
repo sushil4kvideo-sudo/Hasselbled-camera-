@@ -196,8 +196,8 @@ import com.example.camera.TopOffPresetController
 import com.example.data.FlashMode
 import com.example.data.VideoResolution
 import com.example.ui.components.PositionLockShortcutButton
+import com.example.ui.components.SpecialVideoLensSwitcher
 import com.example.ui.components.SpecialVideoPreviewLayer
-import com.example.ui.components.SpecialVideoSideLensRail
 import com.example.ui.components.TopOffZoomOverlay
 import com.example.ui.gallery.GalleryScreen
 import com.example.ui.gallery.GalleryViewModel
@@ -2738,28 +2738,7 @@ private fun CameraMainViewport(
                     )
                 }
 
-                // Always-visible Camera Pro-style three-lens side selector for Special Video
-                // (remains visible during BOTH preview and active recording).
-                if (state.specialVideoEnabled && isVideo && !isMoreSheet && !isVideoQualityOpen) {
-                    SpecialVideoSideLensRail(
-                        activeLensZoom = state.specialVideoActiveLensZoom,
-                        wideAvailable = specialWideAvailable,
-                        teleAvailable = specialTeleAvailable,
-                        isRecording = state.isRecording,
-                        onSelectLensZoom = { zoom ->
-                            val lens = when {
-                                zoom < 0.9f -> SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
-                                zoom >= 2.5f -> SpecialVideoSessionEngine.ActiveLens.TELEPHOTO
-                                else -> SpecialVideoSessionEngine.ActiveLens.MAIN
-                            }
-                            specialVideoEngine.setActiveLens(lens)
-                            viewModel.setSpecialVideoActiveLensZoom(lens.zoomRatio)
-                        },
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = 10.dp),
-                    )
-                }
+                // Special Video keeps the normal Hasselbled bottom lens selector (no side rail).
 
                 // Hardware info popover (PRO mode) matching reference open/close curves
                 androidx.compose.animation.AnimatedVisibility(
@@ -3010,8 +2989,22 @@ private fun CameraMainViewport(
                                         }
 
                                         if (state.specialVideoEnabled && isVideo) {
-                                            // Primary 3-lens selector lives in the always-visible right-side rail
-                                            // so all three lenses remain accessible during both preview and recording.
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                SpecialVideoLensSwitcher(
+                                                    activeLensZoom = state.specialVideoActiveLensZoom,
+                                                    virtualTelephotoEnabled = specialTeleAvailable,
+                                                    onSelectLensZoom = { zoom ->
+                                                        val lens = when {
+                                                            zoom < 0.9f -> SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
+                                                            zoom >= 2.5f -> SpecialVideoSessionEngine.ActiveLens.TELEPHOTO
+                                                            else -> SpecialVideoSessionEngine.ActiveLens.MAIN
+                                                        }
+                                                        specialVideoEngine.setActiveLens(lens)
+                                                        viewModel.setSpecialVideoActiveLensZoom(lens.zoomRatio)
+                                                    },
+                                                    modifier = Modifier.align(Alignment.Center),
+                                                )
+                                            }
                                         } else {
                                             if (
                                                 state.topOffZoomEnabled &&

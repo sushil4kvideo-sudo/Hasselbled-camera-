@@ -3,6 +3,7 @@ package com.example.camera
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.opengl.EGL14
@@ -63,16 +64,22 @@ internal class SpecialVideoGlEncoder(
     private val teleCropZoom: Float = 3.5f,
     private val mirrorPreviewSurface: Surface? = null,
     private val extraRotationDeg: Int = 0,
+    private val cameraWidth: Int = width,
+    private val cameraHeight: Int = height,
+    private val isAcceptingRecordingFrames: (() -> Boolean)? = null,
     private val mirrorSensorOrientationDeg: Int = 90,
     private val mirrorDisplayRotationProvider: () -> Int = { 0 },
     private val onFirstFrameRendered: (() -> Unit)? = null,
 ) {
+    private val camW = (cameraWidth / 2) * 2
+    private val camH = (cameraHeight / 2) * 2
     private val encW = (width / 2) * 2
     private val encH = (height / 2) * 2
     private val tEncW = (teleWidth / 2) * 2
     private val tEncH = (teleHeight / 2) * 2
     private val hasTeleEncoder = teleOutputFile != null && tEncW >= 64 && tEncH >= 64
     private val normalizedExtraRotationDeg = SpecialVideoMath.normalizeQuarterTurn(extraRotationDeg)
+    private var secondaryAnchorOffsetUs: Long? = null
 
     private val glThread = HandlerThread("SpecialGlEnc_${streamId.logName}").apply { start() }
     private val glHandler = Handler(glThread.looper)
@@ -144,7 +151,8 @@ internal class SpecialVideoGlEncoder(
                 oesTextureId = createOesTexture()
 
                 val st = SurfaceTexture(oesTextureId)
-                st.setDefaultBufferSize(encW, encH)
+                // Always keep Camera2's SurfaceTexture at the raw sensor/stream landscape dimensions.
+                st.setDefaultBufferSize(camW, camH)
                 st.setOnFrameAvailableListener({ onFrameAvailable() }, glHandler)
                 surfaceTexture = st
                 createdSurface = Surface(st)
@@ -272,7 +280,7 @@ internal class SpecialVideoGlEncoder(
 
         val texHasQuarterTurn = SpecialVideoMath.detectQuarterTurnFromTexMatrix(texMatrix)
 
-        // Optional live GPU preview mirror (3-stream logical fallback where widePreviewSurface wasn't sent to Camera2)
+        // Optional live GPU preview mirror (2-surface logical / dual-device mode: 100% WYSIWYG with MP4!)
         if (mirrorEglSurface !== EGL14.EGL_NO_SURFACE) {
             val swapped = runCatching {
                 EGL14.eglMakeCurrent(eglDisplay, mirrorEglSurface, mirrorEglSurface, eglContext)
@@ -283,21 +291,18 @@ internal class SpecialVideoGlEncoder(
                 val vpW = surfW[0].takeIf { it > 0 } ?: encW
                 val vpH = surfH[0].takeIf { it > 0 } ?: encH
                 val mirrorTx = SpecialVideoMath.computeMirrorPreviewTransform(
-                    srcWidth = encW,
-                    srcHeight = encH,
+                    srcWidth = camW,
+                    srcHeight = camH,
                     viewWidth = vpW,
                     viewHeight = vpH,
                     sensorOrientationDeg = mirrorSensorOrientationDeg,
                     displayRotationDeg = mirrorDisplayRotationProvider(),
                     texMatrixHasQuarterTurn = texHasQuarterTurn,
                 )
-                val rotSwapped = mirrorTx.rotationDeg == 90 || mirrorTx.rotationDeg == 270
-                val dispScaleX = if (rotSwapped) mirrorTx.cropScaleY else mirrorTx.cropScaleX
-                val dispScaleY = if (rotSwapped) mirrorTx.cropScaleX else mirrorTx.cropScaleY
                 GLES20.glViewport(0, 0, vpW, vpH)
                 drawQuad(
-                    cropScaleX = dispScaleX,
-                    cropScaleY = dispScaleY,
+                    cropScaleX = mirrorTx.cropScaleX,
+                    cropScaleY = mirrorTx.cropScaleY,
                     rotationDeg = mirrorTx.rotationDeg,
                 )
                 EGL14.eglSwapBuffers(eglDisplay, mirrorEglSurface)
@@ -308,7 +313,9 @@ internal class SpecialVideoGlEncoder(
             }
         }
 
-        if (!recordingStarted.get() && isDrainCompleted()) return
+        val acceptingNow = isAcceptingRecordingFrames?.invoke()
+            ?: (recordingStarted.get() && !isDrainCompleted())
+        if (!acceptingNow) return
         if (cutoffReached.get()) return
 
         val rawTsNs = st.timestamp
@@ -328,22 +335,33 @@ internal class SpecialVideoGlEncoder(
         }
 
         val originUs = resolveOriginUs(isPrimaryMainStream) ?: return
-        if (ptsUs < originUs) return
-
-        val relPtsUsRaw = (ptsUs - originUs).coerceAtLeast(0L)
+        val relPtsUsRaw = if (ptsUs < originUs) {
+            if (!isPrimaryMainStream && (originUs - ptsUs) > 300_000L) {
+                // Secondary sensor clock lagged/diverged from forced origin: anchor cleanly instead of
+                // dropping 100% of ultra-wide frames.
+                val anchor = secondaryAnchorOffsetUs ?: (originUs - ptsUs).also {
+                    secondaryAnchorOffsetUs = it
+                    Log.w(TAG, "Re-anchored ${streamId.logName} PTS delta=+${it}us after clock mismatch")
+                }
+                (ptsUs + anchor - originUs).coerceAtLeast(0L)
+            } else {
+                return
+            }
+        } else {
+            val anchor = secondaryAnchorOffsetUs ?: 0L
+            (ptsUs + anchor - originUs).coerceAtLeast(0L)
+        }
         val stepUs = 1_000_000L / fps.coerceAtLeast(1)
 
-        val extraRotSwapped = normalizedExtraRotationDeg == 90 || normalizedExtraRotationDeg == 270
-        val primaryCrop = SpecialVideoMath.computeFillCenterCropScale(
-            srcWidth = encW,
-            srcHeight = encH,
+        val primaryTx = SpecialVideoMath.computeShaderCropScale(
+            srcWidth = camW,
+            srcHeight = camH,
             dstWidth = encW,
             dstHeight = encH,
             rotationDeg = normalizedExtraRotationDeg,
+            texMatrixHasQuarterTurn = texHasQuarterTurn,
             cropZoom = 1.0f,
         )
-        val primaryDispScaleX = if (extraRotSwapped) primaryCrop.scaleY else primaryCrop.scaleX
-        val primaryDispScaleY = if (extraRotSwapped) primaryCrop.scaleX else primaryCrop.scaleY
 
         // Primary track (1× or 0.5×)
         primarySink?.let { pSink ->
@@ -353,9 +371,9 @@ internal class SpecialVideoGlEncoder(
                     EGL14.eglMakeCurrent(eglDisplay, primaryEglSurface, primaryEglSurface, eglContext)
                     GLES20.glViewport(0, 0, encW, encH)
                     drawQuad(
-                        cropScaleX = primaryDispScaleX,
-                        cropScaleY = primaryDispScaleY,
-                        rotationDeg = normalizedExtraRotationDeg,
+                        cropScaleX = primaryTx.cropScaleX,
+                        cropScaleY = primaryTx.cropScaleY,
+                        rotationDeg = primaryTx.rotationDeg,
                     )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, primaryEglSurface, monotonicPts * 1_000L)
                     EGL14.eglSwapBuffers(eglDisplay, primaryEglSurface)
@@ -372,23 +390,22 @@ internal class SpecialVideoGlEncoder(
         teleSink?.let { tSink ->
             if (teleEglSurface !== EGL14.EGL_NO_SURFACE) {
                 val monotonicPts = tSink.nextMonotonicPtsUs(relPtsUsRaw, stepUs)
-                val teleCrop = SpecialVideoMath.computeFillCenterCropScale(
-                    srcWidth = encW,
-                    srcHeight = encH,
+                val teleTx = SpecialVideoMath.computeShaderCropScale(
+                    srcWidth = camW,
+                    srcHeight = camH,
                     dstWidth = tEncW,
                     dstHeight = tEncH,
                     rotationDeg = normalizedExtraRotationDeg,
+                    texMatrixHasQuarterTurn = texHasQuarterTurn,
                     cropZoom = teleCropZoom,
                 )
-                val teleDispScaleX = if (extraRotSwapped) teleCrop.scaleY else teleCrop.scaleX
-                val teleDispScaleY = if (extraRotSwapped) teleCrop.scaleX else teleCrop.scaleY
                 runCatching {
                     EGL14.eglMakeCurrent(eglDisplay, teleEglSurface, teleEglSurface, eglContext)
                     GLES20.glViewport(0, 0, tEncW, tEncH)
                     drawQuad(
-                        cropScaleX = teleDispScaleX,
-                        cropScaleY = teleDispScaleY,
-                        rotationDeg = normalizedExtraRotationDeg,
+                        cropScaleX = teleTx.cropScaleX,
+                        cropScaleY = teleTx.cropScaleY,
+                        rotationDeg = teleTx.rotationDeg,
                     )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, teleEglSurface, monotonicPts * 1_000L)
                     EGL14.eglSwapBuffers(eglDisplay, teleEglSurface)
@@ -916,6 +933,26 @@ internal class SpecialVideoGlEncoder(
     companion object {
         private const val TAG = "SpecialVideoGlEnc"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+
+        /** Returns true if a device hardware/platform H.264 encoder supports `width × height`. */
+        fun supportsAvcSize(width: Int, height: Int): Boolean {
+            val w = (width / 2) * 2
+            val h = (height / 2) * 2
+            if (w < 64 || h < 64) return false
+            return runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                list.codecInfos.any { info ->
+                    if (!info.isEncoder) return@any false
+                    if (info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
+                        return@any false
+                    }
+                    val caps = runCatching {
+                        info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                    }.getOrNull() ?: return@any false
+                    caps.isSizeSupported(w, h)
+                }
+            }.getOrDefault(false)
+        }
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;

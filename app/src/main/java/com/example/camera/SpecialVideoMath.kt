@@ -22,6 +22,28 @@ object SpecialVideoMath {
 
     data class CropScale(val scaleX: Float, val scaleY: Float)
 
+    /**
+     * Final MediaCodec encoder dimensions, GL vertex rotation, and MediaMuxer orientation hint.
+     * When [muxerOrientationHint] is `0`, the upright orientation is baked directly into the
+     * encoded pixels so every gallery/player displays the video upright with zero metadata drift.
+     */
+    data class EncoderGeometry(
+        val outWidth: Int,
+        val outHeight: Int,
+        val glRotationDeg: Int,
+        val muxerOrientationHint: Int,
+    )
+
+    /**
+     * Display-space `uCropScale` and `rotationDeg` ready to pass directly into the
+     * `SpecialVideoGlEncoder` vertex shader without any extra axis swapping.
+     */
+    data class ShaderFrameTransform(
+        val cropScaleX: Float,
+        val cropScaleY: Float,
+        val rotationDeg: Int,
+    )
+
     data class MirrorTransform(
         val cropScaleX: Float,
         val cropScaleY: Float,
@@ -60,6 +82,48 @@ object SpecialVideoMath {
     }
 
     /**
+     * Computes encoder output dimensions and metadata rotation from the camera's landscape buffer
+     * size (`cameraWidth × cameraHeight`) and raw-to-upright orientation hint (`0/90/180/270`).
+     *
+     * When [bakeUpright] is true (preferred), portrait recordings are encoded directly at
+     * `short × long` (e.g. `1080×1920`) with `muxerOrientationHint = 0`, eliminating double-rotation
+     * and stretched playback across all Android galleries and third-party players.
+     */
+    fun computeEncoderOutputGeometry(
+        cameraWidth: Int,
+        cameraHeight: Int,
+        orientationHintDeg: Int,
+        bakeUpright: Boolean,
+    ): EncoderGeometry {
+        val normHint = normalizeQuarterTurn(orientationHintDeg)
+        val longSide = maxOf(cameraWidth, cameraHeight).coerceAtLeast(64) and 1.inv()
+        val shortSide = minOf(cameraWidth, cameraHeight).coerceAtLeast(64) and 1.inv()
+        if (!bakeUpright) {
+            return EncoderGeometry(
+                outWidth = (cameraWidth.coerceAtLeast(64)) and 1.inv(),
+                outHeight = (cameraHeight.coerceAtLeast(64)) and 1.inv(),
+                glRotationDeg = 0,
+                muxerOrientationHint = normHint,
+            )
+        }
+        return if (normHint == 90 || normHint == 270) {
+            EncoderGeometry(
+                outWidth = shortSide,
+                outHeight = longSide,
+                glRotationDeg = normHint,
+                muxerOrientationHint = 0,
+            )
+        } else {
+            EncoderGeometry(
+                outWidth = longSide,
+                outHeight = shortSide,
+                glRotationDeg = normHint,
+                muxerOrientationHint = 0,
+            )
+        }
+    }
+
+    /**
      * Computes the relative quarter-turn rotation needed to align a secondary sensor buffer
      * (e.g. `0.5×` ultra-wide) to the primary `1×` sensor's encoded orientation.
      */
@@ -84,12 +148,8 @@ object SpecialVideoMath {
     }
 
     /**
-     * Computes centered UV crop scale `(scaleX, scaleY)` in `(0..1]` for fill-center rendering
-     * from a source texture `(srcWidth × srcHeight)` to a destination viewport `(dstWidth × dstHeight)`
-     * with an extra rotation `rotationDeg` and optional zoom magnification `cropZoom >= 1.0`.
-     *
-     * Never stretches: if the source aspect (after accounting for quarter-turn rotation) differs
-     * from the destination aspect, the excess axis is center-cropped symmetrically.
+     * Computes centered UV crop scale `(scaleX, scaleY)` in `(0..1]` in **source texture axes**
+     * for fill-center rendering from `(srcWidth × srcHeight)` to `(dstWidth × dstHeight)`.
      */
     fun computeFillCenterCropScale(
         srcWidth: Int,
@@ -99,15 +159,58 @@ object SpecialVideoMath {
         rotationDeg: Int = 0,
         cropZoom: Float = 1.0f,
     ): CropScale {
+        val shader = computeShaderCropScale(
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            dstWidth = dstWidth,
+            dstHeight = dstHeight,
+            rotationDeg = rotationDeg,
+            texMatrixHasQuarterTurn = false,
+            cropZoom = cropZoom,
+        )
+        val rotNorm = normalizeQuarterTurn(shader.rotationDeg)
+        val swapped = (rotNorm == 90 || rotNorm == 270)
+        // Convert display-space crop axes back to source texture UV axes when quarter-turned.
+        return if (swapped) {
+            CropScale(scaleX = shader.cropScaleY, scaleY = shader.cropScaleX)
+        } else {
+            CropScale(scaleX = shader.cropScaleX, scaleY = shader.cropScaleY)
+        }
+    }
+
+    /**
+     * Computes **display-space** `uCropScale` and `rotationDeg` for `SpecialVideoGlEncoder`'s
+     * vertex shader (`d = (aTexCoord - 0.5) * uCropScale; r = rot(d) + 0.5; v = uTexMatrix * r`).
+     *
+     * Handles both unrotated camera buffers and `SurfaceTexture.getTransformMatrix()` matrices
+     * that already contain a 90°/270° quarter-turn so the image is NEVER double-rotated or stretched.
+     */
+    fun computeShaderCropScale(
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int,
+        rotationDeg: Int = 0,
+        texMatrixHasQuarterTurn: Boolean = false,
+        cropZoom: Float = 1.0f,
+    ): ShaderFrameTransform {
         val sw = srcWidth.coerceAtLeast(1).toFloat()
         val sh = srcHeight.coerceAtLeast(1).toFloat()
         val dw = dstWidth.coerceAtLeast(1).toFloat()
         val dh = dstHeight.coerceAtLeast(1).toFloat()
         val rotNorm = normalizeQuarterTurn(rotationDeg)
-        val swapped = (rotNorm == 90 || rotNorm == 270)
 
-        val effSrcW = if (swapped) sh else sw
-        val effSrcH = if (swapped) sw else sh
+        // If uTexMatrix already applies a 90°/270° rotation, do not rotate a second time and
+        // treat the pre-uTexMatrix source axes as already quarter-turned.
+        val appliedRot = if (texMatrixHasQuarterTurn && (rotNorm == 90 || rotNorm == 270)) {
+            0
+        } else {
+            rotNorm
+        }
+        val sourceSwapped = texMatrixHasQuarterTurn xor (appliedRot == 90 || appliedRot == 270)
+
+        val effSrcW = if (sourceSwapped) sh else sw
+        val effSrcH = if (sourceSwapped) sw else sh
         val srcAspect = effSrcW / effSrcH
         val dstAspect = dw / dh
 
@@ -125,18 +228,16 @@ object SpecialVideoMath {
         dispScaleX *= invZoom
         dispScaleY *= invZoom
 
-        // Map display-space crop axes back to source texture UV axes when quarter-turned.
-        return if (swapped) {
-            CropScale(scaleX = dispScaleY, scaleY = dispScaleX)
-        } else {
-            CropScale(scaleX = dispScaleX, scaleY = dispScaleY)
-        }
+        return ShaderFrameTransform(
+            cropScaleX = dispScaleX,
+            cropScaleY = dispScaleY,
+            rotationDeg = appliedRot,
+        )
     }
 
     /**
-     * Computes exact crop + rotation for the 3-stream fallback live mirror preview TextureView
-     * so a raw landscape sensor SurfaceTexture (`srcWidth × srcHeight`) renders upright and
-     * fill-center on a portrait or landscape TextureView (`viewWidth × viewHeight`).
+     * Computes exact **display-space** crop + rotation for EGL live mirror previews rendering
+     * straight into a `TextureView` with an identity View matrix.
      */
     fun computeMirrorPreviewTransform(
         srcWidth: Int,
@@ -152,18 +253,19 @@ object SpecialVideoMath {
         } else {
             normalizeQuarterTurn(sensorOrientationDeg - normalizeQuarterTurn(displayRotationDeg))
         }
-        val crop = computeFillCenterCropScale(
+        val shader = computeShaderCropScale(
             srcWidth = srcWidth,
             srcHeight = srcHeight,
             dstWidth = viewWidth,
             dstHeight = viewHeight,
             rotationDeg = neededRot,
+            texMatrixHasQuarterTurn = texMatrixHasQuarterTurn,
             cropZoom = 1f,
         )
         return MirrorTransform(
-            cropScaleX = crop.scaleX,
-            cropScaleY = crop.scaleY,
-            rotationDeg = neededRot,
+            cropScaleX = shader.cropScaleX,
+            cropScaleY = shader.cropScaleY,
+            rotationDeg = shader.rotationDeg,
         )
     }
 
