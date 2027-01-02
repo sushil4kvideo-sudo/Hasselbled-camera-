@@ -254,14 +254,14 @@ internal class CandidateReadinessGate(
 
     companion object {
         const val DEFAULT_MIN_VALID_FRAMES_COLD = 2
-        const val DEFAULT_MIN_METADATA_SAMPLES_COLD = 3
+        const val DEFAULT_MIN_METADATA_SAMPLES_COLD = 2
         const val DEFAULT_MIN_VALID_FRAMES_PREWARMED = 1
         const val DEFAULT_MIN_METADATA_SAMPLES_PREWARMED = 1
-        const val DEFAULT_MAX_FALLBACK_WAIT_MS = 650L
-        const val DEFAULT_PREWARMED_FALLBACK_WAIT_MS = 280L
+        const val DEFAULT_MAX_FALLBACK_WAIT_MS = 260L
+        const val DEFAULT_PREWARMED_FALLBACK_WAIT_MS = 140L
         const val DEFAULT_MAX_METADATA_AGE_NS = 500_000_000L
-        const val DEFAULT_MAX_EXPOSURE_DRIFT_RATIO = 0.08
-        const val DEFAULT_MAX_WB_DRIFT_RATIO = 0.045f
+        const val DEFAULT_MAX_EXPOSURE_DRIFT_RATIO = 0.12
+        const val DEFAULT_MAX_WB_DRIFT_RATIO = 0.07f
     }
 }
 

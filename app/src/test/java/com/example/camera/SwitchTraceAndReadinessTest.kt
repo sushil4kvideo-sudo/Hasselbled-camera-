@@ -69,7 +69,7 @@ class SwitchTraceAndReadinessTest {
         assertFalse(d1.isReady)
         assertEquals(CandidateReadinessStatus.WAIT_3A_CONVERGENCE, d1.status)
 
-        // Frame #2 arrives, still only 1 searching metadata sample -> wait for 3 samples
+        // Frame #2 arrives, still only 1 searching metadata sample -> wait for 2nd sample
         assertFalse(gate.onValidYuvFrame(t0 + 33_000_000L))
         val (first1, ae1, awb1) = gate.onCaptureResult(make3A(wallNs = t0 + 33_000_000L, sampleCount = 1))
         assertTrue(first1)
@@ -77,24 +77,20 @@ class SwitchTraceAndReadinessTest {
         assertFalse(awb1)
         assertEquals(CandidateReadinessStatus.WAIT_METADATA, gate.evaluate(t0 + 34_000_000L).status)
 
-        // Second sample still searching
-        val (first2, _, _) = gate.onCaptureResult(make3A(wallNs = t0 + 66_000_000L, expNs = 10_200_000L, sampleCount = 2))
-        assertFalse(first2)
-        assertEquals(CandidateReadinessStatus.WAIT_METADATA, gate.evaluate(t0 + 67_000_000L).status)
-
-        // Third sample reports AE/AWB converged -> commits cleanly!
-        val (_, ae3, awb3) = gate.onCaptureResult(
+        // Second sample reports AE/AWB converged -> commits quickly and cleanly!
+        val (first2, ae2, awb2) = gate.onCaptureResult(
             make3A(
-                wallNs = t0 + 100_000_000L,
-                expNs = 10_300_000L,
+                wallNs = t0 + 66_000_000L,
+                expNs = 10_200_000L,
                 aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED,
                 awbState = CaptureResult.CONTROL_AWB_STATE_CONVERGED,
-                sampleCount = 3
+                sampleCount = 2
             )
         )
-        assertTrue(ae3)
-        assertTrue(awb3)
-        val dReady = gate.evaluate(t0 + 105_000_000L)
+        assertFalse(first2)
+        assertTrue(ae2)
+        assertTrue(awb2)
+        val dReady = gate.evaluate(t0 + 70_000_000L)
         assertTrue(dReady.isReady)
         assertEquals(CandidateReadinessStatus.READY_CONVERGED, dReady.status)
     }
@@ -113,15 +109,14 @@ class SwitchTraceAndReadinessTest {
         assertTrue(dStable.isReady)
         assertEquals(CandidateReadinessStatus.READY_STABLE, dStable.status)
 
-        // Wildly oscillating exposure with no convergence MUST still commit at bounded timeout
+        // Wildly oscillating exposure with no convergence MUST still commit at bounded timeout (260ms)
         val gateOsc = CandidateReadinessGate(targetLensKey = "uw")
         gateOsc.onValidYuvFrame(t0)
         gateOsc.onValidYuvFrame(t0 + 33_000_000L)
         gateOsc.onCaptureResult(make3A(wallNs = t0 + 100_000_000L, expNs = 5_000_000L, sampleCount = 1))
-        gateOsc.onCaptureResult(make3A(wallNs = t0 + 200_000_000L, expNs = 20_000_000L, sampleCount = 2))
-        gateOsc.onCaptureResult(make3A(wallNs = t0 + 300_000_000L, expNs = 6_000_000L, sampleCount = 3))
-        assertFalse(gateOsc.evaluate(t0 + 350_000_000L).isReady)
-        val dFallback = gateOsc.evaluate(t0 + 700_000_000L)
+        gateOsc.onCaptureResult(make3A(wallNs = t0 + 180_000_000L, expNs = 20_000_000L, sampleCount = 2))
+        assertFalse(gateOsc.evaluate(t0 + 200_000_000L).isReady)
+        val dFallback = gateOsc.evaluate(t0 + 280_000_000L)
         assertTrue(dFallback.isReady)
         assertEquals(CandidateReadinessStatus.READY_BOUNDED_FALLBACK, dFallback.status)
     }
@@ -233,5 +228,47 @@ class SwitchTraceAndReadinessTest {
         assertTrue(pipeline.contains("activeSwitchTrace?.markGpuHandoffStart("))
         assertTrue(pipeline.contains("activeSwitchTrace?.markFirstIncomingEncodedFrame("))
         assertTrue(pipeline.contains("activeSwitchTrace?.markGpuHandoffComplete("))
+        assertTrue(screen.contains("if (preWarmCrossingDesc.isUltraWide && startGlobal <= mainEq + 0.01f)"))
+    }
+
+    @Test
+    fun oneXToUltraWide_after450msHold_playsFullSmoothZoomOutWithoutTeleportOrExtraFreeze() {
+        val uw = ZoomLensDescriptor(index = 0, isUltraWide = true, isTelephoto = false, isLogicalMultiCam = false, zoomEquivalent = 0.7f, hardwareMaxLocalZoom = 10f)
+        val main = ZoomLensDescriptor(index = 1, isUltraWide = false, isTelephoto = false, isLogicalMultiCam = false, zoomEquivalent = 1.0f, hardwareMaxLocalZoom = 10f)
+        val lenses = listOf(uw, main)
+        val frame = ZoomTransitionFrame()
+
+        // Case A: Direct 1x -> 0.7x tap holds unanchored for 450ms while UW opens, then starts immediately
+        val unanchored = UnifiedZoomController(durationMs = 500L)
+        val genA = unanchored.startTransition(1.0f, 0.7f, nowNs = 0L, anchorOnFirstFrame = true)
+        unanchored.holdTimeline(genA, 16_000_000L)
+        unanchored.holdTimeline(genA, 200_000_000L)
+        unanchored.resumeTimeline(genA, 450_000_000L)
+
+        // First post-commit sample anchors t=0 at 466ms; 100ms later it MUST already be zooming out (no extra 450ms freeze!)
+        assertTrue(unanchored.sample(genA, 466_000_000L, uw, lenses, 0.7f, frame))
+        assertEquals(1.0f, frame.logicalGlobalZoom, 0.001f)
+        assertTrue(unanchored.sample(genA, 566_000_000L, uw, lenses, 0.7f, frame))
+        assertTrue("1x->UW must animate smoothly without extra freeze pause, got ${frame.logicalGlobalZoom}", frame.logicalGlobalZoom in 0.90f..0.99f)
+
+        // Case B: Already-anchored curve held for 450ms at crossing MUST NOT teleport straight to 0.70x!
+        val anchored = UnifiedZoomController(durationMs = 500L)
+        val genB = anchored.startTransition(1.0f, 0.7f, nowNs = 0L, anchorOnFirstFrame = false)
+        assertTrue(anchored.sample(genB, 16_000_000L, main, lenses, 0.7f, frame))
+        val heldAt = frame.logicalGlobalZoom
+        assertTrue(heldAt > 0.99f)
+        anchored.holdTimeline(genB, 16_000_000L)
+        anchored.resumeTimeline(genB, 466_000_000L)
+
+        assertTrue(anchored.sample(genB, 482_000_000L, uw, lenses, 0.7f, frame))
+        assertTrue(
+            "After 450ms hold, resume MUST continue smoothly near 1.0x instead of teleporting to 0.7x (got ${frame.logicalGlobalZoom})",
+            frame.logicalGlobalZoom > 0.97f && !frame.finished
+        )
+        assertTrue(anchored.sample(genB, 700_000_000L, uw, lenses, 0.7f, frame))
+        assertTrue("Mid-curve must smoothly sit between 0.72x and 0.95x (got ${frame.logicalGlobalZoom})", frame.logicalGlobalZoom in 0.72f..0.95f)
+        assertTrue(anchored.sample(genB, 980_000_000L, uw, lenses, 0.7f, frame))
+        assertEquals(0.7f, frame.logicalGlobalZoom, 0.001f)
+        assertTrue(frame.finished)
     }
 }

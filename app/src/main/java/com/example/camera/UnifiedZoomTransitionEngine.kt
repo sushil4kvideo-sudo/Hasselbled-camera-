@@ -368,6 +368,9 @@ internal class UnifiedZoomController(
      */
     fun holdTimeline(expectedGeneration: Long, nowNs: Long) = synchronized(lock) {
         if (expectedGeneration != generation || !isAnimating) return@synchronized
+        // Before the first sample() anchors startTimeNs, do not accumulate hold time or the
+        // animation will freeze at progress=0 for an extra paused duration after commit.
+        if (!clockAnchored) return@synchronized
         if (holdStartNs == 0L) {
             holdStartNs = nowNs
         }
@@ -376,6 +379,10 @@ internal class UnifiedZoomController(
     /** Resumes the curve clock seamlessly from the exact held zoom position. */
     fun resumeTimeline(expectedGeneration: Long, nowNs: Long) = synchronized(lock) {
         if (expectedGeneration != generation || holdStartNs == 0L) return@synchronized
+        if (!clockAnchored) {
+            holdStartNs = 0L
+            return@synchronized
+        }
         val paused = (nowNs - holdStartNs).coerceIn(0L, MAX_TIMELINE_HOLD_NS)
         accumulatedHoldNs += paused
         lastPausedTotalNs = accumulatedHoldNs
@@ -456,6 +463,8 @@ internal class UnifiedZoomController(
 
         if (!clockAnchored) {
             startTimeNs = nowNs
+            holdStartNs = 0L
+            accumulatedHoldNs = 0L
             clockAnchored = true
         }
 
@@ -583,7 +592,7 @@ internal class UnifiedZoomController(
     }
 
     companion object {
-        /** Safety bound so holding for cold camera IO can never stall the transition indefinitely. */
-        const val MAX_TIMELINE_HOLD_NS: Long = 120_000_000L
+        /** Safety bound so holding for cold camera IO never crushes a 500 ms zoom-out animation into a jump, yet never stalls indefinitely. */
+        const val MAX_TIMELINE_HOLD_NS: Long = 1_500_000_000L
     }
 }

@@ -2087,6 +2087,13 @@ private fun CameraMainViewport(
                 }
                 if (accepted) {
                     preWarmActive.set(true)
+                    // On direct 1x -> UW tap, Main cannot zoom below 1.0x: open the crossing gate at
+                    // t=0ms (saves a full Choreographer frame) and keep the unanchored timeline held at
+                    // 1.0x until UW commits so the full smooth 500ms zoom-out plays on live UW frames.
+                    if (preWarmCrossingDesc.isUltraWide && startGlobal <= mainEq + 0.01f) {
+                        crossingReached.set(true)
+                        recordingSwitchInFlightGeneration = gen
+                    }
                 }
             }
         }
