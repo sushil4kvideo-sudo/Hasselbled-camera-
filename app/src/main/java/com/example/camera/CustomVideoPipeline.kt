@@ -317,12 +317,44 @@ class MonotonicPtsTracker(private val minStepNs: Long = 1_000_000L) {
         lastPtsNs = -1L
     }
 
+    fun lastPtsNs(): Long = lastPtsNs
+
     fun nextPtsNs(rawTimestampNs: Long, fallbackNowNs: Long): Long {
         val ts = if (rawTimestampNs > 0L) rawTimestampNs else fallbackNowNs
         if (anchorNs < 0L) anchorNs = ts
         var rel = (ts - anchorNs).coerceAtLeast(0L)
         if (rel <= lastPtsNs) {
             rel = lastPtsNs + minStepNs
+        }
+        lastPtsNs = rel
+        return rel
+    }
+
+    /**
+     * Guards presentation timestamps across a sensor switch between physical cameras that may
+     * use different clock domains (e.g. `UNKNOWN` vs `REALTIME`). If [rawTimestampNs] jumps
+     * backward or forward beyond [maxJumpNs] relative to the previous frame plus [fallbackStepNs],
+     * re-anchors cleanly so the MP4 remains monotonic and audio-synced without stalling or skipping.
+     */
+    fun nextPtsNsWithEpochGuard(
+        rawTimestampNs: Long,
+        fallbackNowNs: Long,
+        maxJumpNs: Long = 1_500_000_000L,
+        fallbackStepNs: Long = 33_333_333L
+    ): Long {
+        val ts = if (rawTimestampNs > 0L) rawTimestampNs else fallbackNowNs
+        if (anchorNs < 0L || lastPtsNs < 0L) {
+            return nextPtsNs(rawTimestampNs, fallbackNowNs)
+        }
+        val expectedRel = lastPtsNs + fallbackStepNs.coerceAtLeast(minStepNs)
+        val rawRel = ts - anchorNs
+        val deltaFromExpected = rawRel - expectedRel
+        if (deltaFromExpected < -maxJumpNs || deltaFromExpected > maxJumpNs) {
+            anchorNs = ts - expectedRel
+        }
+        var rel = (ts - anchorNs).coerceAtLeast(0L)
+        if (rel <= lastPtsNs) {
+            rel = lastPtsNs + fallbackStepNs.coerceAtLeast(minStepNs)
         }
         lastPtsNs = rel
         return rel
@@ -848,6 +880,10 @@ class CustomVideoPipeline(private val context: Context) {
     @Volatile private var switchWindowFramesRemaining: Int = 0
     @Volatile private var switchStaleDrops: Long = 0L
     @Volatile private var switchWindowDrops: Long = 0L
+    @Volatile var onNextPreviewFrameRendered: (() -> Unit)? = null
+    @Volatile private var notifyNextPreviewFrameRendered: Boolean = false
+    @Volatile private var pendingPtsEpochCheckLensGen: Long = -1L
+    private val pendingPtsEpochCheck = AtomicBoolean(false)
     val eisDiagnostics = EisDiagnosticsHolder()
     private val pendingEisReset = AtomicBoolean(false)
     private val lookaheadSlots = ArrayDeque<YuvFrameSlot>()
@@ -1398,6 +1434,9 @@ class CustomVideoPipeline(private val context: Context) {
         bokehHalfWidth = 0
         bokehHalfHeight = 0
         ptsTracker.reset()
+        pendingPtsEpochCheck.set(false)
+        pendingPtsEpochCheckLensGen = -1L
+        notifyNextPreviewFrameRendered = false
         metricsTracker.reset()
         processedFrames.set(0L)
         droppedFrames.set(0L)
@@ -2021,6 +2060,107 @@ class CustomVideoPipeline(private val context: Context) {
                 recycledSlotQueue.addLast(lookaheadSlots.removeFirst())
             }
         }
+    }
+
+    /**
+     * Single-shot, non-destructive recording lens switch for `Instant Switch = OFF`.
+     * Updates active lens identity, optical calibration, and per-lens EIS+ context ONCE without
+     * wiping [dualLensEisCoordinator] or scheduling a delayed [pendingEisReset] after frame #1.
+     */
+    internal fun switchRecordingLensSmooth(
+        cameraId: String,
+        physicalId: String?,
+        isFrontCamera: Boolean,
+        focalLengthPx: Float,
+        sensorOrientationDegrees: Int,
+        isTimestampSourceRealtime: Boolean,
+        zoomRatio: Float,
+        fromEquivalentZoom: Float = 1.0f,
+        toEquivalentZoom: Float = 1.0f,
+        lensOptics: AdaptiveLensOptics? = null
+    ) {
+        val prevKey = currentLensKey()
+        lastSwitchedFromLensKey = prevKey
+        val nextGen = activeLensGeneration.incrementAndGet()
+        cachedUvLayoutKey = ""
+        cachedUvW = -1
+        switchCommitWallNs = System.nanoTime()
+        awaitingFirstPostSwitchFrame = true
+        lastSwitchFirstFrameGapMs = 0f
+        lastSwitchPeakGpuMs = 0f
+        switchWindowFramesRemaining = 15
+        switchStaleDrops = 0L
+        switchWindowDrops = 0L
+        pendingPtsEpochCheckLensGen = nextGen
+        pendingPtsEpochCheck.set(true)
+        notifyNextPreviewFrameRendered = true
+        updateActiveLens(cameraId, physicalId, isFrontCamera)
+        val nextKey = currentLensKey()
+
+        synchronized(slotLock) {
+            val stalePending = pendingSlot
+            if (stalePending != null) {
+                pendingSlot = null
+                recycledSlotQueue.addLast(stalePending)
+                switchStaleDrops++
+            }
+            while (lookaheadSlots.isNotEmpty()) {
+                recycledSlotQueue.addLast(lookaheadSlots.removeFirst())
+            }
+        }
+
+        // Clear any lingering delayed EIS reset from an unrelated prior call so frame #1
+        // from the incoming sensor is NEVER wiped right after it arrives on the GL thread.
+        pendingEisReset.set(false)
+
+        eisFocalLengthPx = focalLengthPx.coerceAtLeast(1f)
+        eisSensorOrientationDeg = PreviewTransformMath.normalizeDegrees(sensorOrientationDegrees)
+        activeIsFrontCamera = isFrontCamera
+        activeClockSourceRealtime = isTimestampSourceRealtime
+        eisZoomRatio = if (zoomRatio.isFinite() && zoomRatio > 0f) zoomRatio.coerceAtLeast(1.0f) else eisZoomRatio
+        eisClockSync.setTimestampSourceRealtime(isTimestampSourceRealtime)
+        adaptiveSharpnessController.snapForLensSwitch(
+            optics = lensOptics ?: AdaptiveLensOptics.fromFocalLength(
+                eqFocalLength35mm = null,
+                isFrontCamera = isFrontCamera,
+                isUltraWideHint = !isFrontCamera && toEquivalentZoom in 0.1f..0.85f,
+                isTelephotoHint = false
+            ),
+            zoomRatio = eisZoomRatio,
+            width = encoderWidth.coerceAtLeast(16),
+            height = encoderHeight.coerceAtLeast(16)
+        )
+
+        val posLock = positionLockEnabled
+        val targetCal = PerLensEisCalibration(
+            lensKey = nextKey,
+            focalLengthPx = eisFocalLengthPx,
+            sensorOrientationDeg = eisSensorOrientationDeg,
+            isFrontCamera = isFrontCamera,
+            isTimestampSourceRealtime = isTimestampSourceRealtime,
+            width = encoderWidth.coerceAtLeast(16),
+            height = encoderHeight.coerceAtLeast(16),
+            zoomRatio = eisZoomRatio,
+            baseCropZoom = if (posLock) positionLockCropZoom else EisConfig.DEFAULT_BASE_CROP_ZOOM,
+            maxCropZoom = if (posLock) kotlin.math.max(EisConfig.DEFAULT_MAX_CROP_ZOOM, positionLockCropZoom) else EisConfig.DEFAULT_MAX_CROP_ZOOM,
+            positionLockEnabled = posLock,
+            maxRollRadians = if (posLock) EisConfig.POSITION_LOCK_MAX_ROLL_RADIANS else EisConfig.DEFAULT_MAX_ROLL_RADIANS
+        )
+        val isWarm = dualLensEisCoordinator.switchActiveLens(targetCal)
+        prewarmedSwitchActive = isWarm
+        transitionEngine.trigger(
+            fromEquivalentZoom = fromEquivalentZoom,
+            toEquivalentZoom = toEquivalentZoom,
+            fromTiming = null,
+            toTiming = null,
+            animateScale = false,
+            awaitFirstFrame = true
+        )
+        Log.i(
+            "[EIS+]",
+            "Smooth non-instant recording switch $prevKey -> $nextKey gen=$nextGen warm=$isWarm " +
+                "zoom=${"%.2f".format(Locale.US, eisZoomRatio)}x"
+        )
     }
 
     /** Updates gyro EIS+ enabled state live without recreating the camera or GL session. */
@@ -3833,7 +3973,18 @@ class CustomVideoPipeline(private val context: Context) {
         val nextFrameIdx = processedFrames.get() + 1L
         val checkErr = shouldCheckGlError(nextFrameIdx)
         try {
-            val relativePtsNs = ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
+            val relativePtsNs = if (frame.lensGeneration == pendingPtsEpochCheckLensGen &&
+                pendingPtsEpochCheck.compareAndSet(true, false)
+            ) {
+                val frameStepNs = (1_000_000_000L / targetFps.coerceAtLeast(1))
+                ptsTracker.nextPtsNsWithEpochGuard(
+                    rawTimestampNs = frame.timestampNs,
+                    fallbackNowNs = frameStartNs,
+                    fallbackStepNs = frameStepNs
+                )
+            } else {
+                ptsTracker.nextPtsNs(frame.timestampNs, frameStartNs)
+            }
             val nativeMatch = frame.width == encoderWidth && frame.height == encoderHeight
             val eis = precomputedEis ?: calculateEisTransform(
                 motionTimestampNs = frame.motionTimestampNs,
@@ -4158,6 +4309,10 @@ class CustomVideoPipeline(private val context: Context) {
                             drawFusedYuvPass(frame, transforms.preview, eis = eis, checkErr = false)
                         }
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
+                        if (notifyNextPreviewFrameRendered && frame.lensGeneration == activeLensGeneration.get()) {
+                            notifyNextPreviewFrameRendered = false
+                            onNextPreviewFrameRendered?.invoke()
+                        }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                             "eglMakeCurrent(encoder) restore failed"
                         }
@@ -4242,6 +4397,10 @@ class CustomVideoPipeline(private val context: Context) {
                         }
                         drawBlitPass(transforms.preview, eis = eis, checkErr = false)
                         check(EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) { "preview eglSwapBuffers failed" }
+                        if (notifyNextPreviewFrameRendered && frame.lensGeneration == activeLensGeneration.get()) {
+                            notifyNextPreviewFrameRendered = false
+                            onNextPreviewFrameRendered?.invoke()
+                        }
                         check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                             "eglMakeCurrent(encoder) restore failed"
                         }

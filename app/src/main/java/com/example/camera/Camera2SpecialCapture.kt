@@ -1440,6 +1440,15 @@ class Camera2SpecialCapture(private val context: Context) {
      * Returns `false` synchronously if the active session cannot be reconfigured in place (caller
      * should fall back to [stopNativeYuvVideoSessionAndAwaitClose] + [startNativeYuvVideoSession]).
      */
+    private fun drainReaderBuffers(reader: ImageReader) {
+        runCatching {
+            while (true) {
+                val stale = reader.acquireNextImage() ?: break
+                stale.close()
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun reconfigureActiveYuvRecordingLens(
         lens: DetectedLensInfo,
@@ -1451,6 +1460,10 @@ class Camera2SpecialCapture(private val context: Context) {
         videoStabilizationEnabled: Boolean,
         eisPlusActive: Boolean,
         initialZoomRatio: Float,
+        initialEvIndex: Int? = null,
+        initialTorchOn: Boolean? = null,
+        initialAwbLock: Boolean? = null,
+        onSessionReadyBeforeFirstFrame: (() -> Unit)? = null,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: () -> Unit,
         onStarted: () -> Unit,
@@ -1470,7 +1483,6 @@ class Camera2SpecialCapture(private val context: Context) {
         val handler: Handler
         val imageHandler: Handler
         val existingReader: ImageReader?
-        val oldSession: CameraCaptureSession?
         val chars: CameraCharacteristics?
         val rotHint: Int
         val lensVideoKey: String
@@ -1478,6 +1490,12 @@ class Camera2SpecialCapture(private val context: Context) {
         val maxZoom: Float
         val reuseReader: Boolean
         val targetReader: ImageReader
+        val evIndex: Int
+        val torchOn: Boolean
+        val awbLock: Boolean
+        val afRegion: android.hardware.camera2.params.MeteringRectangle?
+        val aeRegion: android.hardware.camera2.params.MeteringRectangle?
+        val autoAeRegions: Array<android.hardware.camera2.params.MeteringRectangle>?
 
         synchronized(sessionLock) {
             if (yuvStandbyLens != null) return false
@@ -1491,7 +1509,12 @@ class Camera2SpecialCapture(private val context: Context) {
             handler = activeHandler
             imageHandler = activeImgHandler
             existingReader = yuvReader
-            oldSession = yuvSession
+            evIndex = initialEvIndex ?: lastNativeEvIndex
+            torchOn = initialTorchOn ?: lastNativeTorchOn
+            awbLock = initialAwbLock ?: lastNativeAwbLock
+            afRegion = lastNativeAfRegion
+            aeRegion = lastNativeAeRegion
+            autoAeRegions = lastAutoAeRegions
             chars = runCatching {
                 cameraManager.getCameraCharacteristics(if (usePhysicalRouting) lens.physicalId!! else targetOpenCameraId)
             }.getOrNull()
@@ -1511,65 +1534,11 @@ class Camera2SpecialCapture(private val context: Context) {
                 val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 6 else 5
                 ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, maxImages)
             }
-
-            // Update active session state so new frames immediately match the incoming lens.
-            yuvReader = targetReader
-            yuvSession = null
-            yuvPrimarySession = null
-            yuvLens = lens
-            activeYuvInputIdentity = lens.identityKey
-            yuvPrimaryRotHint = rotHint
-            activeYuvRotHint = rotHint
-            yuvPrimaryVideoLensKey = lensVideoKey
-            yuvPrimaryMaxAeRegions = maxAe
-            yuvPrimaryHwMaxZoom = maxZoom
-            yuvTargetFps = targetFps
-            yuvFirstFrameNotified = false
-            nativeYuvIncludeYuvInRepeatingRequest = true
-            nativeYuvUseRecordTemplate = true
-            nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
-            nativeYuvEisPlusActive = eisPlusActive
-            lastNativeDisplayRotationDegrees = displayRotationDegrees
-            lastLoggedStabKey = ""
-            lastNativeZoomRatio = initialZoomRatio
-            lastPrimaryAppliedZoomRatio = initialZoomRatio
-            lastPrimaryRenderedZoomRatio = 0f
-            activeYuvPipeline = pipeline
         }
 
-        // Discard queued frames from the outgoing lens before creating the new repeating stream.
-        targetReader.setOnImageAvailableListener(null, imageHandler)
-        if (!reuseReader) {
-            existingReader?.setOnImageAvailableListener(null, imageHandler)
-        }
-        clearFrameTiming()
-        runCatching { oldSession?.stopRepeating() }
-
-        targetReader.setOnImageAvailableListener({ rdr ->
-            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
-            val selected = activeYuvInputIdentity == lens.identityKey
-            val pipe = activeYuvPipeline
-            if (selected && pipe != null) {
-                val notifyFirst = synchronized(sessionLock) {
-                    if (!yuvFirstFrameNotified) {
-                        yuvFirstFrameNotified = true
-                        true
-                    } else false
-                }
-                val imgTs = img.timestamp
-                pipe.submitYuvImage(
-                    img,
-                    rotHint,
-                    exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
-                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
-                    sourceLensKey = lensVideoKey
-                )
-                if (notifyFirst) onFirstFrame()
-            } else {
-                img.close()
-            }
-        }, imageHandler)
-
+        // Keep outgoing session & metadata intact while createCaptureSession negotiates with HAL
+        // so frames keep flowing smoothly and onConfigureFailed never leaves corrupted state.
+        val firstFrameFlag = java.util.concurrent.atomic.AtomicBoolean(false)
         val executor = Executor { cmd -> handler.post(cmd) }
         val outputConfigs = listOf(
             OutputConfiguration(targetReader.surface).apply {
@@ -1593,13 +1562,69 @@ class Camera2SpecialCapture(private val context: Context) {
                             if (!reuseReader) runCatching { targetReader.close() }
                             return
                         }
-                        if (!reuseReader) {
+                        if (reuseReader) {
+                            drainReaderBuffers(targetReader)
+                        } else {
+                            existingReader?.setOnImageAvailableListener(null, imageHandler)
                             runCatching { existingReader?.close() }
                         }
+                        clearFrameTiming()
+                        // Switch pipeline lens/EIS+/calibration atomically ONCE right before the new
+                        // sensor begins emitting frames (no premature frame drops during configure).
+                        onSessionReadyBeforeFirstFrame?.invoke()
                         synchronized(sessionLock) {
+                            yuvReader = targetReader
                             yuvSession = session
                             yuvPrimarySession = session
+                            yuvLens = lens
+                            activeYuvInputIdentity = lens.identityKey
+                            yuvPrimaryRotHint = rotHint
+                            activeYuvRotHint = rotHint
+                            yuvPrimaryVideoLensKey = lensVideoKey
+                            yuvPrimaryMaxAeRegions = maxAe
+                            yuvPrimaryHwMaxZoom = maxZoom
+                            yuvTargetFps = targetFps
+                            yuvFirstFrameNotified = false
+                            nativeYuvIncludeYuvInRepeatingRequest = true
+                            nativeYuvUseRecordTemplate = true
+                            nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
+                            nativeYuvEisPlusActive = eisPlusActive
+                            lastNativeDisplayRotationDegrees = displayRotationDegrees
+                            lastLoggedStabKey = ""
+                            lastNativeEvIndex = evIndex
+                            lastNativeTorchOn = torchOn
+                            lastNativeAwbLock = awbLock
+                            lastNativeZoomRatio = initialZoomRatio
+                            lastPrimaryAppliedZoomRatio = initialZoomRatio
+                            lastPrimaryAppliedEvIndex = evIndex
+                            lastPrimaryAppliedTorch = torchOn
+                            lastPrimaryAppliedStabEnabled = videoStabilizationEnabled
+                            lastPrimaryAppliedEisPlusActive = eisPlusActive
+                            lastPrimaryRenderedZoomRatio = 0f
+                            activeYuvPipeline = pipeline
                         }
+                        targetReader.setOnImageAvailableListener({ rdr ->
+                            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+                            val selected = activeYuvInputIdentity == lens.identityKey
+                            val pipe = activeYuvPipeline
+                            if (selected && pipe != null) {
+                                val notifyFirst = firstFrameFlag.compareAndSet(false, true)
+                                if (notifyFirst) {
+                                    synchronized(sessionLock) { yuvFirstFrameNotified = true }
+                                }
+                                val imgTs = img.timestamp
+                                pipe.submitYuvImage(
+                                    img,
+                                    rotHint,
+                                    exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
+                                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
+                                    sourceLensKey = lensVideoKey
+                                )
+                                if (notifyFirst) onFirstFrame()
+                            } else {
+                                img.close()
+                            }
+                        }, imageHandler)
                         try {
                             val req = createCaptureRequestForLens(
                                 device,
@@ -1609,6 +1634,13 @@ class Camera2SpecialCapture(private val context: Context) {
                                 addTarget(targetReader.surface)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                                afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+                                when {
+                                    aeRegion != null -> set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(aeRegion))
+                                    autoAeRegions != null && autoAeRegions.isNotEmpty() ->
+                                        set(CaptureRequest.CONTROL_AE_REGIONS, autoAeRegions)
+                                }
                                 applyVideoRecordRequestOptions(
                                     this,
                                     lens,
@@ -1617,6 +1649,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                     logMismatch = true
                                 )
                                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AWB_LOCK, awbLock)
                                 applyStabilizationToRequest(
                                     builder = this,
                                     device = device,
@@ -1626,6 +1659,10 @@ class Camera2SpecialCapture(private val context: Context) {
                                     eisPlusActive = eisPlusActive
                                 )
                                 applyZoomToRequest(this, lens, initialZoomRatio)
+                                set(
+                                    CaptureRequest.FLASH_MODE,
+                                    if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                                )
                             }
                             val repeatingCallback = buildRepeatingCaptureCallback(
                                 lens = lens,
@@ -1672,6 +1709,392 @@ class Camera2SpecialCapture(private val context: Context) {
     }
 
     /**
+     * Make-before-break Camera2 device switch for non-instant recording lens changes when the
+     * destination lens uses a DIFFERENT [CameraDevice] ID (e.g. standalone public `"2"` <-> `"0"`).
+     *
+     * Keeps the outgoing session actively streaming into [pipeline] while the destination device
+     * opens and configures its session, then swaps atomically on `onConfigured` and tears down the
+     * old device asynchronously. If the HAL refuses concurrent opening (`ERROR_MAX_CAMERAS_IN_USE`
+     * / `ERROR_CAMERA_IN_USE` / `onConfigureFailed`), only the failed candidate is cleaned up and
+     * the outgoing session remains untouched so the caller can fall back cleanly.
+     */
+    @SuppressLint("MissingPermission")
+    fun switchNativeYuvDeviceMakeBeforeBreak(
+        lens: DetectedLensInfo,
+        yuvWidth: Int,
+        yuvHeight: Int,
+        targetFps: Int,
+        displayRotationDegrees: Int,
+        pipeline: CustomVideoPipeline,
+        videoStabilizationEnabled: Boolean,
+        eisPlusActive: Boolean,
+        initialZoomRatio: Float,
+        initialEvIndex: Int? = null,
+        initialTorchOn: Boolean? = null,
+        initialAwbLock: Boolean? = null,
+        onSessionReadyBeforeFirstFrame: (() -> Unit)? = null,
+        onActivePhysicalId: (String) -> Unit,
+        onFirstFrame: () -> Unit,
+        onStarted: () -> Unit,
+        onError: (error: String, errorCode: Int) -> Unit
+    ) {
+        val openCameraId = if (lens.physicalId != null && lens.isStandalonePublic) {
+            lens.physicalId
+        } else {
+            lens.cameraId
+        }
+        val usePhysicalRouting = lens.physicalId != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            !lens.isStandalonePublic
+
+        val chars = runCatching {
+            cameraManager.getCameraCharacteristics(if (usePhysicalRouting) lens.physicalId!! else openCameraId)
+        }.getOrNull()
+        val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val rotHint = computeJpegOrientation(sensorOrientation, displayRotationDegrees, lens.isFront)
+        val lensVideoKey = PortraitMaskMath.videoLensKey(lens.cameraId, lens.physicalId, lens.isFront)
+        val maxAe = chars?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val maxZoom = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            ?.coerceAtLeast(1.0f) ?: 10.0f
+
+        val (evIndex, torchOn, awbLock, afRegion, aeRegion, autoAeRegions) = synchronized(sessionLock) {
+            val ev = initialEvIndex ?: lastNativeEvIndex
+            val torch = initialTorchOn ?: lastNativeTorchOn
+            val awb = initialAwbLock ?: lastNativeAwbLock
+            arrayOf<Any?>(ev, torch, awb, lastNativeAfRegion, lastNativeAeRegion, lastAutoAeRegions)
+        }.let { arr ->
+            @Suppress("UNCHECKED_CAST")
+            Tuple6(
+                arr[0] as Int,
+                arr[1] as Boolean,
+                arr[2] as Boolean,
+                arr[3] as android.hardware.camera2.params.MeteringRectangle?,
+                arr[4] as android.hardware.camera2.params.MeteringRectangle?,
+                arr[5] as Array<android.hardware.camera2.params.MeteringRectangle>?
+            )
+        }
+
+        val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 6 else 5
+        val newReader = ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, maxImages)
+        val newThread = HandlerThread("ProCamCam2YuvVideo", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        val newHandler = Handler(newThread.looper)
+        val newExecutor = Executor { cmd -> newHandler.post(cmd) }
+        val newImageThread = HandlerThread("ProCamCam2YuvIngest", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        val newImageHandler = Handler(newImageThread.looper)
+        val newClosedSignal = CompletableDeferred<Unit>()
+
+        val committed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstFrameFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val candidateDevice = java.util.concurrent.atomic.AtomicReference<CameraDevice?>(null)
+
+        fun cleanupCandidate(closeDevice: Boolean = true) {
+            newReader.setOnImageAvailableListener(null, newImageHandler)
+            runCatching { newReader.close() }
+            if (closeDevice) {
+                runCatching { candidateDevice.getAndSet(null)?.close() }
+            }
+            runCatching { newImageThread.quitSafely() }
+            runCatching { newThread.quitSafely() }
+        }
+
+        fun failCandidate(message: String, code: Int) {
+            if (committed.get() || !failed.compareAndSet(false, true)) return
+            cleanupCandidate(closeDevice = true)
+            onError(message, code)
+        }
+
+        newReader.setOnImageAvailableListener({ rdr ->
+            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val isActive = committed.get() && activeYuvInputIdentity == lens.identityKey
+            val pipe = activeYuvPipeline
+            if (isActive && pipe != null) {
+                val notifyFirst = firstFrameFlag.compareAndSet(false, true)
+                if (notifyFirst) {
+                    synchronized(sessionLock) { yuvFirstFrameNotified = true }
+                }
+                val imgTs = img.timestamp
+                pipe.submitYuvImage(
+                    img,
+                    rotHint,
+                    exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
+                    rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
+                    sourceLensKey = lensVideoKey
+                )
+                if (notifyFirst) onFirstFrame()
+            } else {
+                img.close()
+            }
+        }, newImageHandler)
+
+        try {
+            Log.i(
+                yuvTag,
+                "Make-before-break Camera2 open: targetOpenId=$openCameraId phys=${lens.physicalId} " +
+                    "yuv=${yuvWidth}x${yuvHeight}@${targetFps}fps"
+            )
+            cameraManager.openCamera(
+                openCameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onClosed(device: CameraDevice) {
+                        newClosedSignal.complete(Unit)
+                    }
+
+                    override fun onOpened(device: CameraDevice) {
+                        candidateDevice.set(device)
+                        if (failed.get()) {
+                            runCatching { device.close() }
+                            newClosedSignal.complete(Unit)
+                            return
+                        }
+                        val sessionCb = object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                if (failed.get() || !committed.compareAndSet(false, true)) {
+                                    runCatching { session.close() }
+                                    return
+                                }
+                                clearFrameTiming()
+                                // Atomically switch pipeline identity & EIS+ context ONCE before
+                                // starting the new repeating request.
+                                onSessionReadyBeforeFirstFrame?.invoke()
+
+                                val oldSessions: List<CameraCaptureSession>
+                                val oldDevice: CameraDevice?
+                                val oldStandbyDevice: CameraDevice?
+                                val oldReader: ImageReader?
+                                val oldStandbyReader: ImageReader?
+                                val oldJpegReader: ImageReader?
+                                val oldStandbyJpegReader: ImageReader?
+                                val oldThread: HandlerThread?
+                                val oldStandbyThread: HandlerThread?
+                                val oldImageThread: HandlerThread?
+                                val oldStandbyImageThread: HandlerThread?
+                                synchronized(sessionLock) {
+                                    oldSessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
+                                    oldDevice = yuvDevice
+                                    oldStandbyDevice = yuvStandbyDevice
+                                    oldReader = yuvReader
+                                    oldStandbyReader = yuvStandbyReader
+                                    oldJpegReader = yuvJpegReader
+                                    oldStandbyJpegReader = yuvStandbyJpegReader
+                                    oldThread = yuvThread
+                                    oldStandbyThread = yuvStandbyThread
+                                    oldImageThread = yuvImageThread
+                                    oldStandbyImageThread = yuvStandbyImageThread
+
+                                    yuvThread = newThread
+                                    yuvHandler = newHandler
+                                    yuvImageThread = newImageThread
+                                    yuvImageHandler = newImageHandler
+                                    yuvStandbyImageThread = null
+                                    yuvStandbyImageHandler = null
+                                    yuvImageThreadTid = -1
+                                    yuvStandbyImageThreadTid = -1
+                                    yuvStandbyThreadTid = -1
+                                    yuvDevice = device
+                                    yuvActiveDevice = device
+                                    yuvStandbyDevice = null
+                                    yuvSession = session
+                                    yuvPrimarySession = session
+                                    yuvStandbySession = null
+                                    yuvOpenCameraId = openCameraId
+                                    yuvDeviceClosedSignal = newClosedSignal
+                                    yuvReader = newReader
+                                    yuvStandbyReader = null
+                                    yuvJpegReader = null
+                                    yuvStandbyJpegReader = null
+                                    yuvPreviewSurface = null
+                                    yuvStandbyPreviewSurface = null
+                                    yuvLens = lens
+                                    yuvStandbyLens = null
+                                    yuvStandbyUsesSeparateDevice = false
+                                    yuvStandbyFirstFrameReceived = false
+                                    activeYuvInputIdentity = lens.identityKey
+                                    yuvPrimaryRotHint = rotHint
+                                    activeYuvRotHint = rotHint
+                                    yuvPrimaryVideoLensKey = lensVideoKey
+                                    yuvPrimaryMaxAeRegions = maxAe
+                                    yuvPrimaryHwMaxZoom = maxZoom
+                                    yuvTargetFps = targetFps
+                                    yuvFirstFrameNotified = false
+                                    nativeYuvIncludeYuvInRepeatingRequest = true
+                                    nativeYuvUseRecordTemplate = true
+                                    nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
+                                    nativeYuvEisPlusActive = eisPlusActive
+                                    lastNativeDisplayRotationDegrees = displayRotationDegrees
+                                    lastLoggedStabKey = ""
+                                    lastNativeEvIndex = evIndex
+                                    lastNativeTorchOn = torchOn
+                                    lastNativeAwbLock = awbLock
+                                    lastNativeZoomRatio = initialZoomRatio
+                                    lastPrimaryAppliedZoomRatio = initialZoomRatio
+                                    lastPrimaryAppliedEvIndex = evIndex
+                                    lastPrimaryAppliedTorch = torchOn
+                                    lastPrimaryAppliedStabEnabled = videoStabilizationEnabled
+                                    lastPrimaryAppliedEisPlusActive = eisPlusActive
+                                    lastPrimaryRenderedZoomRatio = 0f
+                                    activeYuvPipeline = pipeline
+                                }
+
+                                try {
+                                    val req = createCaptureRequestForLens(
+                                        device,
+                                        lens,
+                                        CameraDevice.TEMPLATE_RECORD
+                                    ).apply {
+                                        addTarget(newReader.surface)
+                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                                        afRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+                                        when {
+                                            aeRegion != null -> set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(aeRegion))
+                                            autoAeRegions != null && autoAeRegions.isNotEmpty() ->
+                                                set(CaptureRequest.CONTROL_AE_REGIONS, autoAeRegions)
+                                        }
+                                        applyVideoRecordRequestOptions(
+                                            this,
+                                            lens,
+                                            targetFps,
+                                            isHighRes = yuvWidth >= 3200 || yuvHeight >= 1800,
+                                            logMismatch = true
+                                        )
+                                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                        set(CaptureRequest.CONTROL_AWB_LOCK, awbLock)
+                                        applyStabilizationToRequest(
+                                            builder = this,
+                                            device = device,
+                                            lens = lens,
+                                            isVideoMode = true,
+                                            stabilizationEnabled = videoStabilizationEnabled || eisPlusActive,
+                                            eisPlusActive = eisPlusActive
+                                        )
+                                        applyZoomToRequest(this, lens, initialZoomRatio)
+                                        set(
+                                            CaptureRequest.FLASH_MODE,
+                                            if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                                        )
+                                    }
+                                    val repeatingCallback = buildRepeatingCaptureCallback(
+                                        lens = lens,
+                                        useRecordTemplate = true,
+                                        targetFps = targetFps,
+                                        requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
+                                        eisPlusActiveProvider = { synchronized(sessionLock) { nativeYuvEisPlusActive } },
+                                        onActivePhysicalId = onActivePhysicalId
+                                    )
+                                    activeRepeatingCaptureCallback = repeatingCallback
+                                    primaryRepeatingCallback = repeatingCallback
+                                    onStarted()
+                                    session.setRepeatingRequest(req.build(), repeatingCallback, newHandler)
+                                    activeYuvPipeline?.maxAeRegionsForAutoMetering = maxAe
+                                } catch (t: Throwable) {
+                                    Log.e(yuvTag, "Make-before-break repeating request failed (${lens.identityKey})", t)
+                                    onError(t.localizedMessage ?: "Make-before-break repeating request failed", 0)
+                                } finally {
+                                    // Close the outgoing camera asynchronously so closing never stalls
+                                    // the incoming repeating stream or first-frame delivery.
+                                    Thread({
+                                        oldSessions.forEach { s ->
+                                            runCatching { s.stopRepeating() }
+                                            runCatching { s.close() }
+                                        }
+                                        runCatching { oldDevice?.close() }
+                                        runCatching { oldStandbyDevice?.close() }
+                                        runCatching { oldReader?.close() }
+                                        runCatching { oldStandbyReader?.close() }
+                                        runCatching { oldJpegReader?.close() }
+                                        runCatching { oldStandbyJpegReader?.close() }
+                                        runCatching { oldStandbyImageThread?.quitSafely() }
+                                        runCatching { oldImageThread?.quitSafely() }
+                                        runCatching { oldStandbyThread?.quitSafely() }
+                                        runCatching { oldThread?.quitSafely() }
+                                    }, "ProCamCam2OldClose").apply {
+                                        isDaemon = true
+                                        start()
+                                    }
+                                }
+                            }
+
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                failCandidate("Make-before-break configureFailed for ${lens.identityKey}", 0)
+                            }
+                        }
+
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                val outputCfg = OutputConfiguration(newReader.surface).apply {
+                                    if (usePhysicalRouting && lens.physicalId != null) {
+                                        setPhysicalCameraId(lens.physicalId)
+                                    }
+                                }
+                                device.createCaptureSession(
+                                    SessionConfiguration(
+                                        SessionConfiguration.SESSION_REGULAR,
+                                        listOf(outputCfg),
+                                        newExecutor,
+                                        sessionCb
+                                    )
+                                )
+                            } else {
+                                @Suppress("DEPRECATION")
+                                device.createCaptureSession(listOf(newReader.surface), sessionCb, newHandler)
+                            }
+                        } catch (t: Throwable) {
+                            failCandidate(t.localizedMessage ?: "Make-before-break createCaptureSession failed", 0)
+                        }
+                    }
+
+                    override fun onDisconnected(device: CameraDevice) {
+                        candidateDevice.set(device)
+                        if (!committed.get()) {
+                            failCandidate("Make-before-break device disconnected ($openCameraId)", 0)
+                            newClosedSignal.complete(Unit)
+                        } else {
+                            val isCurrent = synchronized(sessionLock) { yuvThread === newThread }
+                            if (isCurrent) {
+                                stopNativeYuvVideoSession()
+                            } else {
+                                runCatching { device.close() }
+                                newClosedSignal.complete(Unit)
+                            }
+                        }
+                    }
+
+                    override fun onError(device: CameraDevice, error: Int) {
+                        candidateDevice.set(device)
+                        if (!committed.get()) {
+                            failCandidate("Make-before-break openCamera error=$error ($openCameraId)", error)
+                            newClosedSignal.complete(Unit)
+                        } else {
+                            val isCurrent = synchronized(sessionLock) { yuvThread === newThread }
+                            if (isCurrent) {
+                                lastNativeOpenErrorCode = error
+                                stopNativeYuvVideoSession()
+                            } else {
+                                runCatching { device.close() }
+                                newClosedSignal.complete(Unit)
+                            }
+                        }
+                    }
+                },
+                newHandler
+            )
+        } catch (t: Throwable) {
+            failCandidate(t.localizedMessage ?: "Make-before-break openCamera threw", 0)
+        }
+    }
+
+    private data class Tuple6<A, B, C, D, E, F>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D,
+        val fifth: E,
+        val sixth: F
+    )
+
+    /**
      * Stops any active native Camera2 YUV session and awaits [CameraDevice.StateCallback.onClosed]
      * (bounded by [timeoutMs]) so a subsequent `openCamera` on the same ID won't hit
      * `ERROR_CAMERA_IN_USE` or stall the HAL. Must NOT be called on the main UI thread.
@@ -1705,6 +2128,10 @@ class Camera2SpecialCapture(private val context: Context) {
         videoStabilizationEnabled: Boolean = false,
         eisPlusActive: Boolean = false,
         initialZoomRatio: Float = 1.0f,
+        initialEvIndex: Int = 0,
+        initialTorchOn: Boolean = false,
+        initialAwbLock: Boolean = false,
+        onSessionReadyBeforeFirstFrame: (() -> Unit)? = null,
         standbyLens: DetectedLensInfo? = null,
         standbyYuvWidth: Int? = null,
         standbyYuvHeight: Int? = null,
@@ -1875,15 +2302,15 @@ class Camera2SpecialCapture(private val context: Context) {
             nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
             nativeYuvEisPlusActive = eisPlusActive
             lastLoggedStabKey = ""
-            lastNativeEvIndex = 0
-            lastNativeTorchOn = false
-            lastNativeAwbLock = false
+            lastNativeEvIndex = initialEvIndex
+            lastNativeTorchOn = initialTorchOn
+            lastNativeAwbLock = initialAwbLock
             lastNativeZoomRatio = initialZoomRatio
             lastPrimaryAppliedZoomRatio = initialZoomRatio
             lastStandbyAppliedZoomRatio = 1.0f
-            lastPrimaryAppliedEvIndex = 0
+            lastPrimaryAppliedEvIndex = initialEvIndex
             lastStandbyAppliedEvIndex = 0
-            lastPrimaryAppliedTorch = false
+            lastPrimaryAppliedTorch = initialTorchOn
             lastStandbyAppliedTorch = false
             inactiveSyncScheduled = false
             pendingInactiveTargetGlobalZoom = null
@@ -2056,6 +2483,10 @@ class Camera2SpecialCapture(private val context: Context) {
                         videoStabilizationEnabled = videoStabilizationEnabled,
                         eisPlusActive = eisPlusActive,
                         initialZoomRatio = initialZoomRatio,
+                        initialEvIndex = initialEvIndex,
+                        initialTorchOn = initialTorchOn,
+                        initialAwbLock = initialAwbLock,
+                        onSessionReadyBeforeFirstFrame = onSessionReadyBeforeFirstFrame,
                         standbyLens = null,
                         standbyYuvWidth = null,
                         standbyYuvHeight = null,
@@ -2164,7 +2595,11 @@ class Camera2SpecialCapture(private val context: Context) {
                                         onActivePhysicalId = onActivePhysicalId,
                                         onStarted = primarySessionStarted,
                                         onError = onError,
-                                        onDualLogicalConfigureFailed = retryWithoutLogicalStandby
+                                        onDualLogicalConfigureFailed = retryWithoutLogicalStandby,
+                                        initialEvIndex = initialEvIndex,
+                                        initialTorchOn = initialTorchOn,
+                                        initialAwbLock = initialAwbLock,
+                                        onSessionReadyBeforeFirstFrame = onSessionReadyBeforeFirstFrame
                                     )
                                 )
                                 device.createCaptureSession(sessCfg)
@@ -2198,7 +2633,11 @@ class Camera2SpecialCapture(private val context: Context) {
                                         onActivePhysicalId = onActivePhysicalId,
                                         onStarted = primarySessionStarted,
                                         onError = onError,
-                                        onDualLogicalConfigureFailed = retryWithoutLogicalStandby
+                                        onDualLogicalConfigureFailed = retryWithoutLogicalStandby,
+                                        initialEvIndex = initialEvIndex,
+                                        initialTorchOn = initialTorchOn,
+                                        initialAwbLock = initialAwbLock,
+                                        onSessionReadyBeforeFirstFrame = onSessionReadyBeforeFirstFrame
                                     ),
                                     handler
                                 )
@@ -3172,7 +3611,11 @@ class Camera2SpecialCapture(private val context: Context) {
         onActivePhysicalId: (String) -> Unit,
         onStarted: () -> Unit,
         onError: (String) -> Unit,
-        onDualLogicalConfigureFailed: ((String) -> Unit)? = null
+        onDualLogicalConfigureFailed: ((String) -> Unit)? = null,
+        initialEvIndex: Int = 0,
+        initialTorchOn: Boolean = false,
+        initialAwbLock: Boolean = false,
+        onSessionReadyBeforeFirstFrame: (() -> Unit)? = null
     ) = object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
             synchronized(sessionLock) {
@@ -3230,6 +3673,9 @@ class Camera2SpecialCapture(private val context: Context) {
                         else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                     )
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    if (initialEvIndex != 0) {
+                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, initialEvIndex)
+                    }
                     if (useRecordTemplate) {
                         val sessionIsHighRes = synchronized(sessionLock) {
                             yuvReader?.let { it.width >= 3200 || it.height >= 1800 } == true
@@ -3243,6 +3689,9 @@ class Camera2SpecialCapture(private val context: Context) {
                         )
                     }
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    if (initialAwbLock) {
+                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    }
                     val initialStab = applyStabilizationToRequest(
                         builder = this,
                         device = device,
@@ -3261,7 +3710,11 @@ class Camera2SpecialCapture(private val context: Context) {
                     // during handoff: the destination sensor must hold the old field of view
                     // until Compose starts the post-ready zoom animation.
                     applyZoomToRequest(this, lens, initialZoomRatio)
+                    if (initialTorchOn) {
+                        set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                    }
                 }
+                onSessionReadyBeforeFirstFrame?.invoke()
                 val repeatingCallback = buildRepeatingCaptureCallback(
                     lens = lens,
                     useRecordTemplate = useRecordTemplate,

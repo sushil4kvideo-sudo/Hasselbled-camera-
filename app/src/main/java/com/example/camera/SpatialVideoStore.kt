@@ -176,7 +176,9 @@ object SpatialVideoStore {
             val map = resolveLensTrackMap(extractor) ?: return emptyList()
             buildList {
                 readTrackSummary(extractor, map.main, "1× Main", 1f)?.let(::add)
-                readTrackSummary(extractor, map.ultraWide, "0.5× Ultra-Wide", 0.5f)?.let(::add)
+                if (map.ultraWide >= 0) {
+                    readTrackSummary(extractor, map.ultraWide, "0.5× Ultra-Wide", 0.5f)?.let(::add)
+                }
                 if (map.telephoto >= 0) {
                     readTrackSummary(extractor, map.telephoto, "3.5× Telephoto", 3.5f)?.let(::add)
                 }
@@ -268,7 +270,7 @@ object SpatialVideoStore {
             val map = resolveLensTrackMap(extractor)
             if (map != null) {
                 val audioTrack = firstTrack(extractor, "audio/")
-                if (!wideReady && isVideoTrack(extractor, map.ultraWide)) {
+                if (!wideReady && map.ultraWide >= 0 && isVideoTrack(extractor, map.ultraWide)) {
                     wideReady = (extractVideoTrackWithAudio(
                         context = context,
                         primaryVideoUri = primaryVideoUri,
@@ -318,7 +320,7 @@ object SpatialVideoStore {
      */
     fun muxSpecialVideoToFile(
         primaryFile: File,
-        ultraWideFile: File,
+        ultraWideFile: File? = null,
         telephotoFile: File? = null,
         outputFile: File,
         maxEndPtsUs: Long? = null,
@@ -345,44 +347,55 @@ object SpatialVideoStore {
 
     private fun muxSpecialVideoToFileInternal(
         primaryFile: File,
-        ultraWideFile: File,
+        ultraWideFile: File?,
         telephotoFile: File?,
         outputFile: File,
         maxEndPtsUs: Long?,
         includeLensMapTrack: Boolean,
     ): Boolean {
-        if (!isUsableVideoFile(primaryFile) || !isUsableVideoFile(ultraWideFile)) return false
+        val wideFileUsable = ultraWideFile?.takeIf { isUsableVideoFile(it) }
+        val teleFileUsable = telephotoFile?.takeIf { isUsableVideoFile(it) }
+        if (!isUsableVideoFile(primaryFile)) return false
+        if (wideFileUsable == null && teleFileUsable == null) return false
+
         val primaryExtractor = MediaExtractor()
-        val wideExtractor = MediaExtractor()
+        var wideExtractor: MediaExtractor? = null
         var teleExtractor: MediaExtractor? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
         return try {
             primaryExtractor.setDataSource(primaryFile.absolutePath)
-            wideExtractor.setDataSource(ultraWideFile.absolutePath)
-
             val mainVideoTrack = firstTrack(primaryExtractor, "video/") ?: return false
-            val wideVideoTrack = firstTrack(wideExtractor, "video/") ?: return false
             val audioTrack = firstTrack(primaryExtractor, "audio/")
 
-            val teleFileUsable = telephotoFile?.takeIf { isUsableVideoFile(it) }
+            val wideVideoTrack = if (wideFileUsable != null) {
+                wideExtractor = MediaExtractor().apply { setDataSource(wideFileUsable.absolutePath) }
+                firstTrack(wideExtractor, "video/")
+            } else null
             val teleVideoTrack = if (teleFileUsable != null) {
                 teleExtractor = MediaExtractor().apply { setDataSource(teleFileUsable.absolutePath) }
                 firstTrack(teleExtractor, "video/")
             } else null
 
-            val rotationDeg = readRotationDegreesFromFile(primaryFile)
+            if (wideVideoTrack == null && teleVideoTrack == null) return false
+
+            val mainFormat = primaryExtractor.getTrackFormat(mainVideoTrack)
+            // Read rotation once (prefer track MediaFormat KEY_ROTATION, fallback to retriever).
+            val rotationDeg = readTrackOrFileRotationDegrees(mainFormat, primaryFile)
             outputFile.parentFile?.mkdirs()
             if (outputFile.exists()) outputFile.delete()
             val muxerInstance = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = muxerInstance
-            if (rotationDeg != 0) muxerInstance.setOrientationHint(rotationDeg)
+            // Set rotation metadata ONCE on the container (normalized to 0/90/180/270).
+            muxerInstance.setOrientationHint(rotationDeg)
 
-            val mainOut = muxerInstance.addTrack(primaryExtractor.getTrackFormat(mainVideoTrack))
-            val wideOut = muxerInstance.addTrack(wideExtractor.getTrackFormat(wideVideoTrack))
+            val mainOut = muxerInstance.addTrack(stripRotationKeyForMuxer(mainFormat))
+            val wideOut = if (wideVideoTrack != null && wideExtractor != null) {
+                muxerInstance.addTrack(stripRotationKeyForMuxer(wideExtractor.getTrackFormat(wideVideoTrack)))
+            } else -1
             val teleOut = if (teleVideoTrack != null && teleExtractor != null) {
-                muxerInstance.addTrack(teleExtractor.getTrackFormat(teleVideoTrack))
+                muxerInstance.addTrack(stripRotationKeyForMuxer(teleExtractor.getTrackFormat(teleVideoTrack)))
             } else -1
             val audioOut = if (audioTrack != null) {
                 muxerInstance.addTrack(primaryExtractor.getTrackFormat(audioTrack))
@@ -401,13 +414,15 @@ object SpatialVideoStore {
             val sources = mutableListOf(
                 TrackCopySource(
                     primaryExtractor, mainVideoTrack, mainOut,
-                    ByteBuffer.allocateDirect(maxBufferSize(primaryExtractor.getTrackFormat(mainVideoTrack))),
-                ),
-                TrackCopySource(
-                    wideExtractor, wideVideoTrack, wideOut,
-                    ByteBuffer.allocateDirect(maxBufferSize(wideExtractor.getTrackFormat(wideVideoTrack))),
+                    ByteBuffer.allocateDirect(maxBufferSize(mainFormat)),
                 ),
             )
+            if (wideVideoTrack != null && wideExtractor != null && wideOut >= 0) {
+                sources += TrackCopySource(
+                    wideExtractor, wideVideoTrack, wideOut,
+                    ByteBuffer.allocateDirect(maxBufferSize(wideExtractor.getTrackFormat(wideVideoTrack))),
+                )
+            }
             if (teleVideoTrack != null && teleExtractor != null && teleOut >= 0) {
                 sources += TrackCopySource(
                     teleExtractor, teleVideoTrack, teleOut,
@@ -434,6 +449,7 @@ object SpatialVideoStore {
                     append("main=").append(mainOut).append('\n')
                     append("ultraWide=").append(wideOut).append('\n')
                     append("telephoto=").append(teleOut).append('\n')
+                    append("rotation=").append(rotationDeg).append('\n')
                 }
                 val bytes = mapText.toByteArray(Charsets.UTF_8)
                 val metaBuf = ByteBuffer.allocateDirect(bytes.size).apply {
@@ -449,7 +465,7 @@ object SpatialVideoStore {
             muxerInstance.release()
             muxer = null
 
-            val expectedVideoCount = if (teleOut >= 0) 3 else 2
+            val expectedVideoCount = 1 + (if (wideOut >= 0) 1 else 0) + (if (teleOut >= 0) 1 else 0)
             val valid = validateMuxedOutput(outputFile, expectedVideoCount)
             if (!valid) {
                 Log.e(TAG, "Muxed Special Video failed validation (expected $expectedVideoCount video tracks, includeMeta=$includeLensMapTrack)")
@@ -466,7 +482,7 @@ object SpatialVideoStore {
                 runCatching { muxer.release() }
             }
             runCatching { primaryExtractor.release() }
-            runCatching { wideExtractor.release() }
+            runCatching { wideExtractor?.release() }
             runCatching { teleExtractor?.release() }
         }
     }
@@ -527,13 +543,17 @@ object SpatialVideoStore {
         var muxerStarted = false
         return try {
             setExtractorDataSource(context, extractor, primaryVideoUri)
-            val rotationDeg = readRotationDegrees(context, primaryVideoUri)
+            val vFormat = extractor.getTrackFormat(videoTrackIndex)
+            val rotationDeg = if (vFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                SpecialVideoMath.normalizeQuarterTurn(vFormat.optInt(MediaFormat.KEY_ROTATION, 0))
+            } else {
+                SpecialVideoMath.normalizeQuarterTurn(readRotationDegrees(context, primaryVideoUri))
+            }
             val m = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = m
-            if (rotationDeg != 0) m.setOrientationHint(rotationDeg)
+            m.setOrientationHint(rotationDeg)
 
-            val vFormat = extractor.getTrackFormat(videoTrackIndex)
-            val vOut = m.addTrack(vFormat)
+            val vOut = m.addTrack(stripRotationKeyForMuxer(vFormat))
             val aOut = if (audioTrackIndex != null && audioTrackIndex >= 0) {
                 m.addTrack(extractor.getTrackFormat(audioTrackIndex))
             } else -1
@@ -709,6 +729,40 @@ object SpatialVideoStore {
         }
     }
 
+    private fun readTrackOrFileRotationDegrees(format: MediaFormat, file: File): Int {
+        val fromFormat = if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+            runCatching { format.getInteger(MediaFormat.KEY_ROTATION) }.getOrNull()
+        } else null
+        val raw = fromFormat ?: readRotationDegreesFromFile(file)
+        return SpecialVideoMath.normalizeQuarterTurn(raw)
+    }
+
+    /**
+     * Removes KEY_ROTATION before passing a source MediaFormat to MediaMuxer when we explicitly
+     * apply `muxer.setOrientationHint(rotationDeg)` so OEM muxers never double-rotate tracks.
+     */
+    private fun stripRotationKeyForMuxer(source: MediaFormat): MediaFormat {
+        if (!source.containsKey(MediaFormat.KEY_ROTATION)) return source
+        val copy = MediaFormat()
+        val mime = source.getString(MediaFormat.KEY_MIME) ?: return source
+        copy.setString(MediaFormat.KEY_MIME, mime)
+        if (source.containsKey(MediaFormat.KEY_WIDTH)) copy.setInteger(MediaFormat.KEY_WIDTH, source.getInteger(MediaFormat.KEY_WIDTH))
+        if (source.containsKey(MediaFormat.KEY_HEIGHT)) copy.setInteger(MediaFormat.KEY_HEIGHT, source.getInteger(MediaFormat.KEY_HEIGHT))
+        if (source.containsKey(MediaFormat.KEY_FRAME_RATE)) copy.setInteger(MediaFormat.KEY_FRAME_RATE, source.getInteger(MediaFormat.KEY_FRAME_RATE))
+        if (source.containsKey(MediaFormat.KEY_BIT_RATE)) copy.setInteger(MediaFormat.KEY_BIT_RATE, source.getInteger(MediaFormat.KEY_BIT_RATE))
+        if (source.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) copy.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, source.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+        if (source.containsKey(MediaFormat.KEY_COLOR_STANDARD)) copy.setInteger(MediaFormat.KEY_COLOR_STANDARD, source.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+        if (source.containsKey(MediaFormat.KEY_COLOR_RANGE)) copy.setInteger(MediaFormat.KEY_COLOR_RANGE, source.getInteger(MediaFormat.KEY_COLOR_RANGE))
+        if (source.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) copy.setInteger(MediaFormat.KEY_COLOR_TRANSFER, source.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+        if (source.containsKey(MediaFormat.KEY_DURATION)) copy.setLong(MediaFormat.KEY_DURATION, source.getLong(MediaFormat.KEY_DURATION))
+        if (source.containsKey("csd-0")) source.getByteBuffer("csd-0")?.let { copy.setByteBuffer("csd-0", it.duplicate()) }
+        if (source.containsKey("csd-1")) source.getByteBuffer("csd-1")?.let { copy.setByteBuffer("csd-1", it.duplicate()) }
+        if (source.containsKey("csd-2")) source.getByteBuffer("csd-2")?.let { copy.setByteBuffer("csd-2", it.duplicate()) }
+        if (source.containsKey("profile")) runCatching { copy.setInteger("profile", source.getInteger("profile")) }
+        if (source.containsKey("level")) runCatching { copy.setInteger("level", source.getInteger("level")) }
+        return copy
+    }
+
     private fun readRotationDegreesFromFile(file: File): Int {
         val retriever = MediaMetadataRetriever()
         return try {
@@ -753,8 +807,9 @@ object SpatialVideoStore {
         val stored = readLensTrackMap(extractor)
         if (stored != null &&
             isVideoTrack(extractor, stored.main) &&
-            isVideoTrack(extractor, stored.ultraWide) &&
-            (stored.telephoto < 0 || isVideoTrack(extractor, stored.telephoto))
+            (stored.ultraWide < 0 || isVideoTrack(extractor, stored.ultraWide)) &&
+            (stored.telephoto < 0 || isVideoTrack(extractor, stored.telephoto)) &&
+            (stored.ultraWide >= 0 || stored.telephoto >= 0)
         ) {
             return stored
         }

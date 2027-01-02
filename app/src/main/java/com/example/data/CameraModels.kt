@@ -221,7 +221,7 @@ data class CameraSettings(
     // Real-ESRGAN General-x4v3 4x AI super-resolution for zoomed photos
     val aiZoomEnhanceEnabled: Boolean = false,
     // Special Video (multi-lens simultaneous capture) virtual telephoto track setting
-    val specialVideoVirtualTelephoto: Boolean = false,
+    val specialVideoVirtualTelephoto: Boolean = true,
     // Top-Off Zoom persisted defaults matching Camera Pro
     val topOffZoomFactor: Float = 2.0f,
     val topOffJoystickSpeed: Float = 1.0f,

@@ -255,10 +255,14 @@ class InstantSwitchOptimizationTest {
         assertTrue(engine.contains("OnThermalStatusChangedListener"))
         assertTrue(Regex("yuvVideoPipeline\\.switchToPrewarmedLens\\(").findAll(engine).count() >= 2)
         assertEquals(
-            "Only non-instant session reopen may call updateEisLensMetadata",
-            1,
+            "Non-instant recording lens handoff now uses switchRecordingLensSmooth instead of resetting EIS+",
+            0,
             Regex("yuvVideoPipeline\\.updateEisLensMetadata\\(").findAll(engine).count()
         )
+        assertTrue(pipeline.contains("fun switchRecordingLensSmooth("))
+        assertTrue(engine.contains("yuvVideoPipeline.switchRecordingLensSmooth("))
+        assertTrue(capture.contains("fun switchNativeYuvDeviceMakeBeforeBreak("))
+        assertTrue(engine.contains("specialCapture.switchNativeYuvDeviceMakeBeforeBreak("))
 
         // InstantLensPreviewView keeps BOTH TextureViews VISIBLE so Camera2 BufferQueues never stall
         assertTrue(preview.contains("inactive.visibility = VISIBLE"))

@@ -36,6 +36,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Display
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -89,6 +90,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
         val resolutionLabel: String = "1080p",
         val statusMessage: String? = null,
         val pair: SpatialVideoPhysicalCameraPair? = null,
+        val wideAvailable: Boolean = false,
+        val teleAvailable: Boolean = false,
+        val wideHasLiveFrame: Boolean = false,
+        val mainPreviewScale: Float = 1.0f,
+        val fps: Int = 30,
+        val stabilizationActive: Boolean = false,
+        val recordedLensCount: Int = 0,
+        val stateSequence: Long = 0L,
     )
 
     private data class CopiedYuvFrame(
@@ -150,15 +159,33 @@ class SpecialVideoSessionEngine(private val context: Context) {
     private var currentOrientationHint: Int = 90
     private var activeLens: ActiveLens = ActiveLens.MAIN
     private var mainActiveArray: Rect? = null
+    private var mainMinZoomRatio: Float = 1f
     private var mainMaxDigitalZoom: Float = 8f
+    private var mainSupportsEis: Boolean = false
+    private var mainSupportsOis: Boolean = false
+    private var wideSupportsEis: Boolean = false
+    private var wideSupportsOis: Boolean = false
+    private var mainAeCompRange: Range<Int>? = null
+    private var mainAeCompStep: Float = 1f / 3f
+    private var wideAeCompRange: Range<Int>? = null
+    private var stabilizationEnabled: Boolean = true
+    private var evCompensationStops: Float = 0f
+    private var torchEnabled: Boolean = false
     private var usingLogicalPhysicalMode: Boolean = false
     private var usingThreeStreamLogicalFallback: Boolean = false
     private var isMainOnlyFallback: Boolean = false
+    private var wideHasLiveFrame: Boolean = false
+    private var currentPreviewScale: Float = 1.0f
+    private var lastRecordedLensCount: Int = 0
+    private var orientationListener: OrientationEventListener? = null
+    @Volatile private var hasPhysicalOrientation: Boolean = false
+    @Volatile private var physicalDeviceRotationDeg: Int = 0
 
     private val isRecordingFlag = AtomicBoolean(false)
     private val isFinalizingFlag = AtomicBoolean(false)
     private val isStartedFlag = AtomicBoolean(false)
     private val sessionEpoch = AtomicLong(0L)
+    private val stateSequenceCounter = AtomicLong(0L)
     private val firstAcceptedFrameWallMs = AtomicLong(0L)
     private val lastWideBlitTimeMs = AtomicLong(0L)
     private var wideBlitBitmap: Bitmap? = null
@@ -182,6 +209,13 @@ class SpecialVideoSessionEngine(private val context: Context) {
     }
 
     private fun emitState(message: String? = null) {
+        val wideAvail = !isMainOnlyFallback && (
+            usingLogicalPhysicalMode ||
+                wideDevice != null ||
+                fallbackPublicWideCameraId != null ||
+                mainMinZoomRatio < 0.92f
+            )
+        val seq = stateSequenceCounter.incrementAndGet()
         val snapshot = SessionState(
             isActive = isStartedFlag.get(),
             isRecording = isRecordingFlag.get(),
@@ -192,6 +226,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
             resolutionLabel = "${recordSize.height}p",
             statusMessage = message,
             pair = activePair,
+            wideAvailable = wideAvail,
+            teleAvailable = virtualTeleEnabled,
+            wideHasLiveFrame = wideHasLiveFrame || (usingLogicalPhysicalMode && widePreviewSurface?.isValid == true),
+            mainPreviewScale = currentPreviewScale,
+            fps = targetFps,
+            stabilizationActive = stabilizationEnabled && (mainSupportsEis || mainSupportsOis),
+            recordedLensCount = lastRecordedLensCount,
+            stateSequence = seq,
         )
         val listener = onStateChanged ?: return
         mainHandler.post { listener(snapshot) }
@@ -233,8 +275,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 targetFps = fps.coerceIn(24, 30)
                 activeLens = ActiveLens.MAIN
                 currentZoomRatio = 1f
+                currentPreviewScale = 1f
                 usingThreeStreamLogicalFallback = false
                 isMainOnlyFallback = false
+                wideHasLiveFrame = false
+                lastRecordedLensCount = 0
 
                 val parentChars = runCatching {
                     cameraManager.getCameraCharacteristics(pair.mainCameraId)
@@ -269,17 +314,40 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 }.getOrNull() ?: mainChars
 
                 mainActiveArray = mainChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                mainMinZoomRatio = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    (parentChars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower
+                        ?: mainChars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower
+                        ?: 1f).coerceIn(0.4f, 1f)
+                } else 1f
                 mainMaxDigitalZoom = (mainChars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 8f)
                     .coerceAtLeast(1f)
+                mainSupportsEis = mainChars?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                mainSupportsOis = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+                wideSupportsEis = wideChars?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                wideSupportsOis = wideChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+                mainAeCompRange = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                mainAeCompStep = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()
+                    ?.takeIf { it > 0f } ?: (1f / 3f)
+                wideAeCompRange = wideChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
                 mainSensorOrientation = mainChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
                 wideSensorOrientation = wideChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: mainSensorOrientation
                 mainTimestampRealtime = mainChars?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
                     CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
                 wideTimestampRealtime = wideChars?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
                     CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-                mainAeFpsRange = pickSupportedFpsRange(mainChars, targetFps)
-                wideAeFpsRange = pickSupportedFpsRange(wideChars, targetFps)
+                val mainRawRanges = mainChars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    ?.map { SpecialVideoMath.FpsRange(it.lower, it.upper) }.orEmpty()
+                val wideRawRanges = wideChars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    ?.map { SpecialVideoMath.FpsRange(it.lower, it.upper) }.orEmpty()
+                val commonRange = SpecialVideoMath.intersectAeFpsRanges(mainRawRanges, wideRawRanges, targetFps)
+                mainAeFpsRange = Range(commonRange.lower, commonRange.upper)
+                wideAeFpsRange = Range(commonRange.lower, commonRange.upper)
                 recordSize = resolveCompatibleVideoSize(pair, preferredSize)
+                startOrientationListener()
 
                 val mainTex = mainTextureView.surfaceTexture
                 if (mainTex == null) {
@@ -376,6 +444,99 @@ class SpecialVideoSessionEngine(private val context: Context) {
             runCatching { displayManager?.unregisterDisplayListener(dl) }
         }
         displayListener = null
+    }
+
+    private fun startOrientationListener() {
+        mainHandler.post {
+            if (orientationListener != null) return@post
+            val listener = object : OrientationEventListener(context) {
+                override fun onOrientationChanged(orientation: Int) {
+                    if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return
+                    val deg = DeviceOrientationMath.sensorAngleToDisplayRotationDegrees(
+                        sensorAngleDeg = orientation,
+                        previousDisplayRotDeg = physicalDeviceRotationDeg,
+                    )
+                    physicalDeviceRotationDeg = deg
+                    hasPhysicalOrientation = true
+                }
+            }
+            if (listener.canDetectOrientation()) {
+                runCatching { listener.enable() }
+                orientationListener = listener
+            }
+        }
+    }
+
+    private fun stopOrientationListener() {
+        val listener = orientationListener ?: return
+        orientationListener = null
+        mainHandler.post { runCatching { listener.disable() } }
+    }
+
+    private fun currentDisplayRotationDegrees(): Int {
+        if (hasPhysicalOrientation) return physicalDeviceRotationDeg
+        val rot = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        return when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
+    /** Called by Compose when the 0.5× TextureView SurfaceTexture becomes available after startPreview(). */
+    fun onWideSurfaceAvailable(wideView: TextureView) {
+        val h = handler ?: return
+        h.post {
+            if (!isStartedFlag.get()) return@post
+            val tex = wideView.surfaceTexture ?: return@post
+            if (widePreviewTexture === tex && widePreviewSurface?.isValid == true) {
+                mainHandler.post { applyTextureTransform(wideView, recordSize, wideSensorOrientation) }
+                return@post
+            }
+            runCatching {
+                tex.setDefaultBufferSize(recordSize.width, recordSize.height)
+                widePreviewSurface?.release()
+                widePreviewTexture = tex
+                widePreviewView = wideView
+                val surf = Surface(tex).takeIf { it.isValid }
+                widePreviewSurface = surf
+                mainHandler.post { applyTextureTransform(wideView, recordSize, wideSensorOrientation) }
+                if (surf != null) {
+                    if (usingThreeStreamLogicalFallback) {
+                        wideGlEncoder?.attachMirrorPreviewSurface(surf)
+                    } else if (!isRecordingFlag.get() && !isFinalizingFlag.get()) {
+                        val pair = activePair
+                        val mDev = mainDevice
+                        val wDev = wideDevice
+                        if (usingLogicalPhysicalMode && pair != null && mDev != null) {
+                            configureLogicalPreviewSession(mDev, pair)
+                        } else if (wDev != null) {
+                            configureSinglePreviewSession(wDev, isMain = false, targetSurface = surf)
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "onWideSurfaceAvailable failed: ${err.message}")
+            }
+        }
+    }
+
+    fun onPreviewSurfaceSizeChanged(view: TextureView, isMain: Boolean) {
+        val orient = if (isMain) mainSensorOrientation else wideSensorOrientation
+        mainHandler.post { applyTextureTransform(view, recordSize, orient) }
+    }
+
+    fun onWideSurfaceDestroyed() {
+        val h = handler ?: return
+        h.post {
+            wideGlEncoder?.detachMirrorPreviewSurface()
+            wideHasLiveFrame = false
+            runCatching { widePreviewSurface?.release() }
+            widePreviewSurface = null
+            widePreviewTexture = null
+            emitState()
+        }
     }
 
     /**
@@ -572,12 +733,18 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                 addTarget(mainSurf)
                                 widePreviewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
+                                applyLiveControlsToBuilder(this, isMain = true)
                                 applyDigitalZoom(this, currentZoomRatio)
                             }
                             mainRequestBuilder = req
                             session.setRepeatingRequest(req.build(), null, handler)
+                            if (widePreviewSurface?.isValid == true) {
+                                wideHasLiveFrame = true
+                            }
                             emitState("Special Video ready (0.5× + 1×${if (virtualTeleEnabled) " + 3.5×" else ""})")
                         }.onFailure { err ->
                             Log.e(TAG, "Logical preview request failed", err)
@@ -644,8 +811,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         runCatching {
                             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                 addTarget(surf)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, if (isMain) mainAeFpsRange else wideAeFpsRange)
+                                applyLiveControlsToBuilder(this, isMain = isMain)
                                 if (isMain) applyDigitalZoom(this, currentZoomRatio)
                             }
                             if (isMain) {
@@ -655,6 +825,8 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             } else {
                                 wideSession = session
                                 wideRequestBuilder = req
+                                wideHasLiveFrame = true
+                                emitState("Special Video ready (0.5× + 1×${if (virtualTeleEnabled) " + 3.5×" else ""})")
                             }
                             session.setRepeatingRequest(req.build(), null, handler)
                         }.onFailure { err ->
@@ -681,13 +853,122 @@ class SpecialVideoSessionEngine(private val context: Context) {
     }
 
     fun setActiveLens(lens: ActiveLens) {
+        val h = handler
+        val hasLiveWide = wideHasLiveFrame ||
+            (usingLogicalPhysicalMode && widePreviewSurface?.isValid == true) ||
+            (wideSession != null && widePreviewSurface?.isValid == true)
+        val decision = SpecialVideoMath.resolveLensRouting(
+            requestedZoom = lens.zoomRatio,
+            hasLiveWideStream = hasLiveWide,
+            mainMinZoomRatio = mainMinZoomRatio,
+            mainMaxZoomRatio = mainMaxDigitalZoom,
+            isRecording = isRecordingFlag.get(),
+        )
         activeLens = lens
-        // Keep the physical 1× sensor stream uncropped (1.0f) so both the saved 1× MP4 track
-        // and the 3.5× virtual telephoto center-crop encoder stay undistorted while the UI
-        // preview smoothly animates to 3.5× (matches Camera Pro's Special Video).
-        currentZoomRatio = 1f
-        applyZoomInternal(1f)
+        currentZoomRatio = decision.mainDigitalZoomRatio
+        currentPreviewScale = decision.mainPreviewScale
+        if (h != null) {
+            h.post { applyZoomInternal(decision.mainDigitalZoomRatio) }
+        } else {
+            applyZoomInternal(decision.mainDigitalZoomRatio)
+        }
         emitState()
+    }
+
+    fun setStabilizationEnabled(enabled: Boolean) {
+        stabilizationEnabled = enabled
+        reapplyLiveControls()
+        emitState()
+    }
+
+    fun setExposureCompensation(evStops: Float) {
+        evCompensationStops = evStops.coerceIn(-3f, 3f)
+        reapplyLiveControls()
+    }
+
+    fun setTorchEnabled(enabled: Boolean) {
+        torchEnabled = enabled
+        reapplyLiveControls()
+    }
+
+    fun focusAt(normX: Float, normY: Float) {
+        val h = handler ?: return
+        val nx = normX.coerceIn(0.05f, 0.95f)
+        val ny = normY.coerceIn(0.05f, 0.95f)
+        h.post {
+            val session = mainSession ?: return@post
+            val builder = mainRequestBuilder ?: return@post
+            val active = mainActiveArray ?: return@post
+            val rx = (active.width() * 0.14f).toInt().coerceAtLeast(32)
+            val ry = (active.height() * 0.14f).toInt().coerceAtLeast(32)
+            val cx = active.left + (active.width() * ny).toInt()
+            val cy = active.top + (active.height() * (1f - nx)).toInt()
+            val rect = Rect(
+                (cx - rx / 2).coerceIn(active.left, active.right - 2),
+                (cy - ry / 2).coerceIn(active.top, active.bottom - 2),
+                (cx + rx / 2).coerceIn(active.left + 2, active.right),
+                (cy + ry / 2).coerceIn(active.top + 2, active.bottom),
+            )
+            runCatching {
+                val meter = arrayOf(android.hardware.camera2.params.MeteringRectangle(rect, 900))
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, meter)
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, meter)
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                session.capture(builder.build(), null, h)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                session.setRepeatingRequest(builder.build(), null, h)
+            }
+        }
+    }
+
+    private fun reapplyLiveControls() {
+        val h = handler ?: return
+        h.post {
+            mainSession?.let { sess ->
+                mainRequestBuilder?.let { b ->
+                    applyLiveControlsToBuilder(b, isMain = true)
+                    runCatching { sess.setRepeatingRequest(b.build(), null, h) }
+                }
+            }
+            wideSession?.let { sess ->
+                wideRequestBuilder?.let { b ->
+                    applyLiveControlsToBuilder(b, isMain = false)
+                    runCatching { sess.setRepeatingRequest(b.build(), null, h) }
+                }
+            }
+        }
+    }
+
+    private fun applyLiveControlsToBuilder(builder: CaptureRequest.Builder, isMain: Boolean) {
+        val eisSupported = if (isMain) mainSupportsEis else wideSupportsEis
+        val oisSupported = if (isMain) mainSupportsOis else wideSupportsOis
+        if (eisSupported) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (stabilizationEnabled) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+            )
+        }
+        if (oisSupported) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (stabilizationEnabled) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+            )
+        }
+        val range = if (isMain) mainAeCompRange else wideAeCompRange
+        if (range != null && mainAeCompStep > 0f) {
+            val steps = (evCompensationStops / mainAeCompStep).toInt().coerceIn(range.lower, range.upper)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
+        }
+        if (isMain) {
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
+            )
+        }
     }
 
     /**
@@ -746,13 +1027,14 @@ class SpecialVideoSessionEngine(private val context: Context) {
     }
 
     private fun applyDigitalZoom(builder: CaptureRequest.Builder, zoom: Float) {
-        val ratio = zoom.coerceIn(1f, mainMaxDigitalZoom)
+        val ratio = zoom.coerceIn(mainMinZoomRatio, mainMaxDigitalZoom)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
         } else {
             val active = mainActiveArray ?: return
-            val cropW = (active.width() / ratio).toInt().coerceAtLeast(2)
-            val cropH = (active.height() / ratio).toInt().coerceAtLeast(2)
+            val cropRatio = ratio.coerceAtLeast(1f)
+            val cropW = (active.width() / cropRatio).toInt().coerceAtLeast(2)
+            val cropH = (active.height() / cropRatio).toInt().coerceAtLeast(2)
             val left = active.left + (active.width() - cropW) / 2
             val top = active.top + (active.height() - cropH) / 2
             builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
@@ -815,7 +1097,9 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     bitrate = resolveBitrate(recordSize, targetFps),
                     orientationHint = currentOrientationHint,
                     timeline = timeline,
-                    timestampToBoottimeUs = { rawNs -> mapToBoottimeUs(rawNs, mainTimestampRealtime) },
+                    timestampToBoottimeUs = { rawNs ->
+                        mapToBoottimeUs(rawNs, mainTimestampRealtime, SpecialVideoRecordingTimeline.StreamId.MAIN)
+                    },
                     resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
                     isPrimaryMainStream = true,
                     isSingleFallbackActive = { isMainOnlyFallback },
@@ -840,9 +1124,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
                 val hasWideSource = usingLogicalPhysicalMode || wideDevice != null || fallbackPublicWideCameraId != null
                 isMainOnlyFallback = !hasWideSource
-                val wideCameraIdForOrient = pair.ultraWidePhysicalId ?: fallbackPublicWideCameraId ?: pair.mainCameraId
-                val wideOrientationHint = computeOrientationHint(wideCameraIdForOrient)
-                val wideDeltaRotationDeg = ((wideOrientationHint - currentOrientationHint) + 360) % 360
+                val wideDeltaRotationDeg = SpecialVideoMath.computeRelativeSensorRotationDeg(
+                    mainSensorOrientationDeg = mainSensorOrientation,
+                    secondarySensorOrientationDeg = wideSensorOrientation,
+                )
                 val wGl = if (hasWideSource) {
                     runCatching {
                         SpecialVideoGlEncoder(
@@ -854,12 +1139,26 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             bitrate = resolveBitrate(recordSize, targetFps),
                             orientationHint = currentOrientationHint,
                             timeline = timeline,
-                            timestampToBoottimeUs = { rawNs -> mapToBoottimeUs(rawNs, wideTimestampRealtime) },
+                            timestampToBoottimeUs = { rawNs ->
+                                mapToBoottimeUs(
+                                    rawNs,
+                                    wideTimestampRealtime,
+                                    SpecialVideoRecordingTimeline.StreamId.ULTRA_WIDE,
+                                )
+                            },
                             resolveOriginUs = { isMain -> resolveOrUnlockOriginUs(isMain) },
                             isPrimaryMainStream = false,
                             isSingleFallbackActive = { isMainOnlyFallback },
                             isDrainCompleted = { timeline.isCameraDrainCompleted() },
                             extraRotationDeg = wideDeltaRotationDeg,
+                            mirrorSensorOrientationDeg = wideSensorOrientation,
+                            mirrorDisplayRotationProvider = { currentDisplayRotationDegrees() },
+                            onFirstFrameRendered = {
+                                if (!wideHasLiveFrame) {
+                                    wideHasLiveFrame = true
+                                    emitState()
+                                }
+                            },
                         ).also { it.start() }
                     }.onFailure { err ->
                         Log.w(TAG, "Ultra-wide GL encoder unavailable; continuing 1x only: ${err.message}")
@@ -879,6 +1178,33 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         onStarted = onStarted,
                         onError = onError,
                     )
+                } else if (wideDevice == null && fallbackPublicWideCameraId != null && wideInputSurface != null) {
+                    val wideId = fallbackPublicWideCameraId!!
+                    openSecondaryWideDevice(
+                        wideId = wideId,
+                        epoch = sessionEpoch.get(),
+                        onOpenedAndReady = { openedWide ->
+                            configureDualRecordSessions(
+                                mDevice = mDevice,
+                                wDevice = openedWide,
+                                mainYuvSurface = mainInputSurface,
+                                wideYuvSurface = wideInputSurface,
+                                onStarted = onStarted,
+                                onError = onError,
+                            )
+                        },
+                        onOpenFailed = {
+                            disableWideTrackForSingleFallback()
+                            configureDualRecordSessions(
+                                mDevice = mDevice,
+                                wDevice = null,
+                                mainYuvSurface = mainInputSurface,
+                                wideYuvSurface = null,
+                                onStarted = onStarted,
+                                onError = onError,
+                            )
+                        },
+                    )
                 } else {
                     configureDualRecordSessions(
                         mDevice = mDevice,
@@ -897,12 +1223,16 @@ class SpecialVideoSessionEngine(private val context: Context) {
         }
     }
 
-    private fun mapToBoottimeUs(rawTimestampNs: Long, isRealtime: Boolean): Long {
+    private fun mapToBoottimeUs(
+        rawTimestampNs: Long,
+        isRealtime: Boolean,
+        streamId: SpecialVideoRecordingTimeline.StreamId = SpecialVideoRecordingTimeline.StreamId.MAIN,
+    ): Long {
         val nowBootNs = SystemClock.elapsedRealtimeNanos()
         val boottimeNs = if (isRealtime) {
             rawTimestampNs
         } else {
-            rawTimestampNs + timeline.resolveCameraTimestampOffsetNs(nowBootNs - rawTimestampNs)
+            rawTimestampNs + timeline.resolveStreamTimestampOffsetNs(streamId, nowBootNs - rawTimestampNs)
         }
         return boottimeNs / 1_000L
     }
@@ -1050,8 +1380,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
                             addTarget(mainYuvSurface)
                             if (widePreview != null) addTarget(widePreview)
                             addTarget(wideYuvSurface)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
+                            applyLiveControlsToBuilder(this, isMain = true)
                             applyDigitalZoom(this, currentZoomRatio)
                         }
                         mainRequestBuilder = req
@@ -1134,10 +1467,16 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     private fun disableWideTrackForSingleFallback() {
         isMainOnlyFallback = true
-        wideGlEncoder?.stopAndRelease()
+        wideHasLiveFrame = false
+        val enc = wideGlEncoder
+        val file = wideTempFile
         wideGlEncoder = null
-        wideTempFile?.let { runCatching { it.delete() } }
         wideTempFile = null
+        scope.launch(Dispatchers.IO) {
+            runCatching { enc?.stopAndRelease() }
+            file?.let { runCatching { it.delete() } }
+        }
+        emitState()
     }
 
     @Suppress("DEPRECATION")
@@ -1167,8 +1506,11 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         try {
                             val req = mDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 mainTargets.forEach { addTarget(it) }
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, mainAeFpsRange)
+                                applyLiveControlsToBuilder(this, isMain = true)
                                 applyDigitalZoom(this, currentZoomRatio)
                             }
                             mainRequestBuilder = req
@@ -1224,12 +1566,16 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         runCatching {
                             val req = wDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 targets.forEach { addTarget(it) }
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, wideAeFpsRange)
+                                applyLiveControlsToBuilder(this, isMain = false)
                             }
                             wideRequestBuilder = req
                             wideGlEncoder?.setRecordingActive(true)
                             session.setRepeatingRequest(req.build(), null, handler)
+                            emitState()
                         }.onFailure { err ->
                             Log.w(TAG, "Secondary 0.5x record start failed; continuing on 1x", err)
                             disableWideTrackForSingleFallback()
@@ -1329,7 +1675,10 @@ class SpecialVideoSessionEngine(private val context: Context) {
                         if (usingLogicalPhysicalMode) configureLogicalPreviewSession(dev, pair)
                         else {
                             configureSinglePreviewSession(dev, isMain = true, targetSurface = mainPreviewSurface)
-                            wideDevice?.let { configureSinglePreviewSession(it, isMain = false, targetSurface = widePreviewSurface) }
+                            val wSurf = widePreviewSurface?.takeIf { it.isValid }
+                            wideDevice?.let { wDev ->
+                                if (wSurf != null) configureSinglePreviewSession(wDev, isMain = false, targetSurface = wSurf)
+                            }
                         }
                     }
                 }
@@ -1337,19 +1686,21 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 // Mux local temp files FIRST into a single validated MP4, then publish ONCE to MediaStore.
                 // This avoids Android 10-15 double-write IS_PENDING/"rwt" corruption.
                 var muxedFile: File? = null
+                var recordedCount = 0
                 val savedUri = try {
                     if (mainOk && mFile != null && SpatialVideoStore.isUsableVideoFile(mFile)) {
                         val wideUsable = wideOk && wFile != null && SpatialVideoStore.isUsableVideoFile(wFile)
                         val teleUsable = teleOk && tFile != null && SpatialVideoStore.isUsableVideoFile(tFile)
+                        recordedCount = 1 + (if (wideUsable) 1 else 0) + (if (teleUsable) 1 else 0)
 
                         var fileToPublish: File = mFile
                         var muxSucceeded = false
-                        if (wideUsable && wFile != null) {
+                        if (wideUsable || teleUsable) {
                             val candidate = File(mFile.parentFile, "sp_mux_${System.currentTimeMillis()}.mp4")
                             muxedFile = candidate
                             muxSucceeded = SpatialVideoStore.muxSpecialVideoToFile(
                                 primaryFile = mFile,
-                                ultraWideFile = wFile,
+                                ultraWideFile = wFile?.takeIf { wideUsable },
                                 telephotoFile = tFile?.takeIf { teleUsable },
                                 outputFile = candidate,
                                 maxEndPtsUs = commonEndUs,
@@ -1387,11 +1738,18 @@ class SpecialVideoSessionEngine(private val context: Context) {
                     runCatching { muxedFile?.delete() }
                 }
 
+                lastRecordedLensCount = recordedCount
+
                 isFinalizingFlag.set(false)
                 withContext(Dispatchers.Main) {
                     if (savedUri != null) {
+                        val label = when (recordedCount) {
+                            3 -> "Special Video saved (3 lenses)"
+                            2 -> "Special Video saved (2 lenses)"
+                            else -> "Special Video saved (1×)"
+                        }
                         emitState(null)
-                        onSaved(savedUri, "Special Video saved")
+                        onSaved(savedUri, label)
                     } else {
                         emitState(null)
                         onError("Could not finalize Special Video recording.")
@@ -1415,22 +1773,16 @@ class SpecialVideoSessionEngine(private val context: Context) {
         preferred: Size,
     ): Size {
         val mainSizes = queryStreamSizes(pair.mainPhysicalId ?: pair.mainCameraId)
-        val wideSizes = queryStreamSizes(pair.ultraWidePhysicalId ?: pair.ultraWideCameraId)
-        val common = if (wideSizes.isNotEmpty()) {
-            mainSizes.filter { ms -> wideSizes.any { it.width == ms.width && it.height == ms.height } }
-        } else mainSizes
-        val pool = common.ifEmpty { mainSizes }.ifEmpty { listOf(Size(1920, 1080)) }
-        val targetRatio = preferred.width.toFloat() / preferred.height.coerceAtLeast(1)
-        return pool
-            .filter { it.width in 1280..1920 && it.height in 720..1080 }
-            .minByOrNull { s ->
-                val ratioErr = abs(s.width.toFloat() / s.height.coerceAtLeast(1) - targetRatio)
-                ratioErr * 10_000f - (s.width * s.height) / 1000f
-            }
-            ?: pool.minByOrNull { s ->
-                abs(s.width - preferred.width) + abs(s.height - preferred.height)
-            }
-            ?: Size(1920, 1080)
+            .map { SpecialVideoMath.VideoDims(it.width, it.height) }
+        val wideSizes = queryStreamSizes(
+            pair.ultraWidePhysicalId ?: fallbackPublicWideCameraId ?: pair.ultraWideCameraId
+        ).map { SpecialVideoMath.VideoDims(it.width, it.height) }
+        val selected = SpecialVideoMath.selectCommonVideoSize(
+            mainSizes = mainSizes,
+            wideSizes = wideSizes,
+            preferred = SpecialVideoMath.VideoDims(preferred.width, preferred.height),
+        )
+        return Size(selected.width, selected.height)
     }
 
     private fun queryStreamSizes(cameraId: String): List<Size> = runCatching {
@@ -1451,13 +1803,19 @@ class SpecialVideoSessionEngine(private val context: Context) {
                 .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         }.getOrDefault(90)
         val displayRot = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
-        val displayDeg = when (displayRot) {
+        val fallbackDisplayDeg = when (displayRot) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        return (sensorOrient - displayDeg + 360) % 360
+        return SpecialVideoMath.computeRecordingOrientationHint(
+            sensorOrientationDeg = sensorOrient,
+            physicalDeviceRotationDeg = physicalDeviceRotationDeg,
+            hasPhysicalOrientation = hasPhysicalOrientation,
+            fallbackDisplayRotationDeg = fallbackDisplayDeg,
+            isFront = false,
+        )
     }
 
     private fun cleanupRecorders() {
@@ -1482,6 +1840,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     private fun closeDevicesAndSessions() {
         cleanupRecorders()
+        stopOrientationListener()
         detachPreviewLayoutAndDisplayListeners()
         runCatching { mainSession?.stopRepeating() }
         runCatching { wideSession?.stopRepeating() }
@@ -2326,7 +2685,7 @@ class SpecialVideoSessionEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "SpecialVideoEngine"
-        private const val ORIGIN_WAIT_TIMEOUT_MS = 600L
+        private const val ORIGIN_WAIT_TIMEOUT_MS = 1_500L
 
         /**
          * Fast bulk row copy from any Android Camera2 `YUV_420_888` Image into tightly packed I420.

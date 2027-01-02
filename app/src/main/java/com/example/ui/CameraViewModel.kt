@@ -1237,11 +1237,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (current.specialVideoEnabled == enabled) return
         _uiState.update {
             if (enabled) {
-                val defaultRes = if (it.settings.specialVideoVirtualTelephoto) {
-                    VideoResolution.RES_720P
-                } else {
-                    VideoResolution.RES_1080P
-                }
+                val defaultRes = VideoResolution.RES_1080P
                 it.copy(
                     specialVideoEnabled = true,
                     specialVideoActiveLensZoom = 1.0f,
@@ -1277,7 +1273,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         updateSettings { it.copy(specialVideoVirtualTelephoto = enabled) }
         if (current.specialVideoEnabled) {
-            val defaultRes = if (enabled) VideoResolution.RES_720P else VideoResolution.RES_1080P
+            val defaultRes = VideoResolution.RES_1080P
             _uiState.update {
                 it.copy(
                     videoResolution = defaultRes,

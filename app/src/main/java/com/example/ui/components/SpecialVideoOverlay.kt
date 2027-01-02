@@ -82,9 +82,12 @@ fun SpecialVideoPreviewLayer(
     wideTextureView: TextureView,
     activeLensZoom: Float,
     modifier: Modifier = Modifier,
+    wideFrameAvailable: Boolean = true,
+    previewScaleOverride: Float? = null,
 ) {
-    val showWideFullScreen = activeLensZoom < 0.9f
-    val digitalScaleTarget = if (activeLensZoom >= 3.0f) 3.5f else 1.0f
+    // Never fade main to 0f unless the ultra-wide layer actually has live frames (prevents black screen).
+    val showWideFullScreen = activeLensZoom < 0.9f && wideFrameAvailable
+    val digitalScaleTarget = previewScaleOverride ?: if (activeLensZoom >= 2.5f) 3.5f else 1.0f
     val animatedScale by animateFloatAsState(
         targetValue = digitalScaleTarget,
         animationSpec = tween(
@@ -257,6 +260,141 @@ fun SpecialVideoLensSwitcher(
         testTag = "special_video_lens_switcher",
         modifier = modifier,
     )
+}
+
+/**
+ * Camera Pro-style vertical side lens selector for Special Video mode.
+ *
+ * Always remains visible during BOTH preview and active recording, displaying all three
+ * lens stops (`0.5`, `1`, `3.5`) with clear active highlight, full `48.dp` touch targets,
+ * and subtle availability dot when a secondary lens is running live or zoomed logically.
+ */
+@Composable
+fun SpecialVideoSideLensRail(
+    activeLensZoom: Float,
+    wideAvailable: Boolean,
+    teleAvailable: Boolean,
+    isRecording: Boolean,
+    onSelectLensZoom: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    wideLabel: String = "0.5",
+    mainLabel: String = "1",
+    teleLabel: String = "3.5",
+    testTag: String = "special_video_side_lens_rail",
+) {
+    data class RailStop(
+        val zoomRatio: Float,
+        val idleLabel: String,
+        val activeLabel: String,
+        val isSelected: Boolean,
+        val isLive: Boolean,
+    )
+
+    val stops = remember(activeLensZoom, wideAvailable, teleAvailable, wideLabel, mainLabel, teleLabel) {
+        listOf(
+            RailStop(
+                zoomRatio = 3.5f,
+                idleLabel = teleLabel,
+                activeLabel = "${teleLabel}×",
+                isSelected = activeLensZoom >= 2.5f,
+                isLive = teleAvailable,
+            ),
+            RailStop(
+                zoomRatio = 1.0f,
+                idleLabel = mainLabel,
+                activeLabel = "${mainLabel}×",
+                isSelected = activeLensZoom in 0.9f..2.5f,
+                isLive = true,
+            ),
+            RailStop(
+                zoomRatio = 0.5f,
+                idleLabel = wideLabel,
+                activeLabel = "${wideLabel}×",
+                isSelected = activeLensZoom < 0.9f,
+                isLive = wideAvailable,
+            ),
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(28.dp))
+            .background(Color(0x8814161A))
+            .border(width = 0.75.dp, color = Color(0x33FFFFFF), shape = RoundedCornerShape(28.dp))
+            .padding(vertical = 4.dp, horizontal = 2.dp)
+            .testTag(testTag),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        stops.forEach { stop ->
+            val pillSize by animateDpAsState(
+                targetValue = if (stop.isSelected) 38.dp else 32.dp,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                label = "special_side_rail_pill_size",
+            )
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        role = Role.Button,
+                        onClickLabel = "Switch to ${stop.activeLabel} lens",
+                    ) { onSelectLensZoom(stop.zoomRatio) }
+                    .testTag("${testTag}_${stop.idleLabel}"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(pillSize)
+                        .clip(CircleShape)
+                        .background(
+                            if (stop.isSelected) Color(0xCC565A62)
+                            else Color(0x33000000),
+                        )
+                        .border(
+                            width = if (stop.isSelected) 1.dp else 0.5.dp,
+                            color = if (stop.isSelected) AccentOrange else Color(0x28FFFFFF),
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = if (stop.isSelected) stop.activeLabel else stop.idleLabel,
+                            fontFamily = InterFontFamily,
+                            fontWeight = if (stop.isSelected) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = if (stop.isSelected) 11.5.sp else 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = when {
+                                stop.isSelected -> AccentOrange
+                                stop.isLive -> PrimaryWhite
+                                else -> PrimaryWhite.copy(alpha = 0.72f)
+                            },
+                            style = TextStyle(
+                                shadow = Shadow(
+                                    color = Color(0x99000000),
+                                    offset = Offset(0f, 1f),
+                                    blurRadius = 3f,
+                                ),
+                            ),
+                        )
+                    }
+                    if (isRecording && stop.isLive) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 3.dp)
+                                .size(3.5.dp)
+                                .clip(CircleShape)
+                                .background(if (stop.isSelected) AccentOrange else Color(0xFF4ADE80)),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**

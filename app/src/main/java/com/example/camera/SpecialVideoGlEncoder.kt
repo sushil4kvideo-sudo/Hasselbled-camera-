@@ -63,12 +63,16 @@ internal class SpecialVideoGlEncoder(
     private val teleCropZoom: Float = 3.5f,
     private val mirrorPreviewSurface: Surface? = null,
     private val extraRotationDeg: Int = 0,
+    private val mirrorSensorOrientationDeg: Int = 90,
+    private val mirrorDisplayRotationProvider: () -> Int = { 0 },
+    private val onFirstFrameRendered: (() -> Unit)? = null,
 ) {
     private val encW = (width / 2) * 2
     private val encH = (height / 2) * 2
     private val tEncW = (teleWidth / 2) * 2
     private val tEncH = (teleHeight / 2) * 2
     private val hasTeleEncoder = teleOutputFile != null && tEncW >= 64 && tEncH >= 64
+    private val normalizedExtraRotationDeg = SpecialVideoMath.normalizeQuarterTurn(extraRotationDeg)
 
     private val glThread = HandlerThread("SpecialGlEnc_${streamId.logName}").apply { start() }
     private val glHandler = Handler(glThread.looper)
@@ -86,6 +90,7 @@ internal class SpecialVideoGlEncoder(
     private var aTexCoordLoc = -1
     private var uTexMatrixLoc = -1
     private var uCropScaleLoc = -1
+    private var uRotTrigLoc = -1
     private var oesTextureId = 0
 
     private var surfaceTexture: SurfaceTexture? = null
@@ -97,6 +102,7 @@ internal class SpecialVideoGlEncoder(
     private val recordingStarted = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private val cutoffReached = AtomicBoolean(false)
+    private val firstFrameNotified = AtomicBoolean(false)
 
     private var primarySink: HardwareAvcSink? = null
     private var teleSink: HardwareAvcSink? = null
@@ -121,13 +127,7 @@ internal class SpecialVideoGlEncoder(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            val coords = when (((extraRotationDeg % 360) + 360) % 360) {
-                90 -> floatArrayOf(1f, 0f, 1f, 1f, 0f, 0f, 0f, 1f)
-                180 -> floatArrayOf(1f, 1f, 0f, 1f, 1f, 0f, 0f, 0f)
-                270 -> floatArrayOf(0f, 1f, 0f, 0f, 1f, 1f, 1f, 0f)
-                else -> floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
-            }
-            put(coords)
+            put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
             position(0)
         }
 
@@ -226,12 +226,28 @@ internal class SpecialVideoGlEncoder(
         if (stopped.get() || surface == null || !surface.isValid) return
         glHandler.post {
             if (stopped.get() || eglDisplay === EGL14.EGL_NO_DISPLAY) return@post
-            if (mirrorEglSurface !== EGL14.EGL_NO_SURFACE) return@post
+            if (mirrorEglSurface !== EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(eglDisplay, mirrorEglSurface) }
+                mirrorEglSurface = EGL14.EGL_NO_SURFACE
+            }
             runCatching {
                 EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
                 mirrorEglSurface = createWindowSurface(surface)
             }.onFailure { err ->
                 Log.w(TAG, "Unable to attach mirror preview surface: ${err.message}")
+                mirrorEglSurface = EGL14.EGL_NO_SURFACE
+            }
+        }
+    }
+
+    /** Cleanly detaches any GPU preview mirror surface when the TextureView is destroyed. */
+    fun detachMirrorPreviewSurface() {
+        glHandler.post {
+            if (eglDisplay !== EGL14.EGL_NO_DISPLAY && mirrorEglSurface !== EGL14.EGL_NO_SURFACE) {
+                runCatching {
+                    EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
+                    EGL14.eglDestroySurface(eglDisplay, mirrorEglSurface)
+                }
                 mirrorEglSurface = EGL14.EGL_NO_SURFACE
             }
         }
@@ -250,9 +266,15 @@ internal class SpecialVideoGlEncoder(
             return
         }
 
+        if (firstFrameNotified.compareAndSet(false, true)) {
+            onFirstFrameRendered?.invoke()
+        }
+
+        val texHasQuarterTurn = SpecialVideoMath.detectQuarterTurnFromTexMatrix(texMatrix)
+
         // Optional live GPU preview mirror (3-stream logical fallback where widePreviewSurface wasn't sent to Camera2)
         if (mirrorEglSurface !== EGL14.EGL_NO_SURFACE) {
-            runCatching {
+            val swapped = runCatching {
                 EGL14.eglMakeCurrent(eglDisplay, mirrorEglSurface, mirrorEglSurface, eglContext)
                 val surfW = IntArray(1)
                 val surfH = IntArray(1)
@@ -260,9 +282,29 @@ internal class SpecialVideoGlEncoder(
                 EGL14.eglQuerySurface(eglDisplay, mirrorEglSurface, EGL14.EGL_HEIGHT, surfH, 0)
                 val vpW = surfW[0].takeIf { it > 0 } ?: encW
                 val vpH = surfH[0].takeIf { it > 0 } ?: encH
+                val mirrorTx = SpecialVideoMath.computeMirrorPreviewTransform(
+                    srcWidth = encW,
+                    srcHeight = encH,
+                    viewWidth = vpW,
+                    viewHeight = vpH,
+                    sensorOrientationDeg = mirrorSensorOrientationDeg,
+                    displayRotationDeg = mirrorDisplayRotationProvider(),
+                    texMatrixHasQuarterTurn = texHasQuarterTurn,
+                )
+                val rotSwapped = mirrorTx.rotationDeg == 90 || mirrorTx.rotationDeg == 270
+                val dispScaleX = if (rotSwapped) mirrorTx.cropScaleY else mirrorTx.cropScaleX
+                val dispScaleY = if (rotSwapped) mirrorTx.cropScaleX else mirrorTx.cropScaleY
                 GLES20.glViewport(0, 0, vpW, vpH)
-                drawQuad(cropScaleX = 1f, cropScaleY = 1f)
+                drawQuad(
+                    cropScaleX = dispScaleX,
+                    cropScaleY = dispScaleY,
+                    rotationDeg = mirrorTx.rotationDeg,
+                )
                 EGL14.eglSwapBuffers(eglDisplay, mirrorEglSurface)
+            }.getOrDefault(false)
+            if (!swapped) {
+                runCatching { EGL14.eglDestroySurface(eglDisplay, mirrorEglSurface) }
+                mirrorEglSurface = EGL14.EGL_NO_SURFACE
             }
         }
 
@@ -291,6 +333,18 @@ internal class SpecialVideoGlEncoder(
         val relPtsUsRaw = (ptsUs - originUs).coerceAtLeast(0L)
         val stepUs = 1_000_000L / fps.coerceAtLeast(1)
 
+        val extraRotSwapped = normalizedExtraRotationDeg == 90 || normalizedExtraRotationDeg == 270
+        val primaryCrop = SpecialVideoMath.computeFillCenterCropScale(
+            srcWidth = encW,
+            srcHeight = encH,
+            dstWidth = encW,
+            dstHeight = encH,
+            rotationDeg = normalizedExtraRotationDeg,
+            cropZoom = 1.0f,
+        )
+        val primaryDispScaleX = if (extraRotSwapped) primaryCrop.scaleY else primaryCrop.scaleX
+        val primaryDispScaleY = if (extraRotSwapped) primaryCrop.scaleX else primaryCrop.scaleY
+
         // Primary track (1× or 0.5×)
         primarySink?.let { pSink ->
             if (primaryEglSurface !== EGL14.EGL_NO_SURFACE) {
@@ -298,7 +352,11 @@ internal class SpecialVideoGlEncoder(
                 runCatching {
                     EGL14.eglMakeCurrent(eglDisplay, primaryEglSurface, primaryEglSurface, eglContext)
                     GLES20.glViewport(0, 0, encW, encH)
-                    drawQuad(cropScaleX = 1f, cropScaleY = 1f)
+                    drawQuad(
+                        cropScaleX = primaryDispScaleX,
+                        cropScaleY = primaryDispScaleY,
+                        rotationDeg = normalizedExtraRotationDeg,
+                    )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, primaryEglSurface, monotonicPts * 1_000L)
                     EGL14.eglSwapBuffers(eglDisplay, primaryEglSurface)
                     primaryEncodedFrames++
@@ -314,11 +372,24 @@ internal class SpecialVideoGlEncoder(
         teleSink?.let { tSink ->
             if (teleEglSurface !== EGL14.EGL_NO_SURFACE) {
                 val monotonicPts = tSink.nextMonotonicPtsUs(relPtsUsRaw, stepUs)
-                val invCrop = (1f / teleCropZoom.coerceAtLeast(1f)).coerceIn(0.1f, 1f)
+                val teleCrop = SpecialVideoMath.computeFillCenterCropScale(
+                    srcWidth = encW,
+                    srcHeight = encH,
+                    dstWidth = tEncW,
+                    dstHeight = tEncH,
+                    rotationDeg = normalizedExtraRotationDeg,
+                    cropZoom = teleCropZoom,
+                )
+                val teleDispScaleX = if (extraRotSwapped) teleCrop.scaleY else teleCrop.scaleX
+                val teleDispScaleY = if (extraRotSwapped) teleCrop.scaleX else teleCrop.scaleY
                 runCatching {
                     EGL14.eglMakeCurrent(eglDisplay, teleEglSurface, teleEglSurface, eglContext)
                     GLES20.glViewport(0, 0, tEncW, tEncH)
-                    drawQuad(cropScaleX = invCrop, cropScaleY = invCrop)
+                    drawQuad(
+                        cropScaleX = teleDispScaleX,
+                        cropScaleY = teleDispScaleY,
+                        rotationDeg = normalizedExtraRotationDeg,
+                    )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, teleEglSurface, monotonicPts * 1_000L)
                     EGL14.eglSwapBuffers(eglDisplay, teleEglSurface)
                     teleEncodedFrames++
@@ -465,6 +536,7 @@ internal class SpecialVideoGlEncoder(
         aTexCoordLoc = GLES20.glGetAttribLocation(prog, "aTexCoord")
         uTexMatrixLoc = GLES20.glGetUniformLocation(prog, "uTexMatrix")
         uCropScaleLoc = GLES20.glGetUniformLocation(prog, "uCropScale")
+        uRotTrigLoc = GLES20.glGetUniformLocation(prog, "uRotTrig")
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -492,12 +564,19 @@ internal class SpecialVideoGlEncoder(
         return tex[0]
     }
 
-    private fun drawQuad(cropScaleX: Float, cropScaleY: Float) {
+    private fun drawQuad(cropScaleX: Float, cropScaleY: Float, rotationDeg: Int) {
+        val (cosR, sinR) = when (SpecialVideoMath.normalizeQuarterTurn(rotationDeg)) {
+            90 -> 0f to 1f
+            180 -> -1f to 0f
+            270 -> 0f to -1f
+            else -> 1f to 0f
+        }
         GLES20.glUseProgram(glProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
         GLES20.glUniform2f(uCropScaleLoc, cropScaleX, cropScaleY)
+        GLES20.glUniform2f(uRotTrigLoc, cosR, sinR)
 
         quadVertices.position(0)
         GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -581,14 +660,7 @@ internal class SpecialVideoGlEncoder(
             private set
 
         fun start() {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val c = configureAvcEncoderWithFallback()
             inputSurface = c.createInputSurface()
             c.start()
 
@@ -801,6 +873,44 @@ internal class SpecialVideoGlEncoder(
             Log.i(TAG, "HardwareAvcSink finalized ($tagName): muxedSamples=$muxedVideoSamples, ok=$ok, bytes=${file.length()}")
             return ok
         }
+
+        private fun configureAvcEncoderWithFallback(): MediaCodec {
+            fun baseFormat(includeColorTags: Boolean, includeOperatingRate: Boolean): MediaFormat =
+                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    if (includeColorTags) {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                        }
+                    }
+                    if (includeOperatingRate) {
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                    }
+                }
+
+            val attempts = listOf(
+                baseFormat(includeColorTags = true, includeOperatingRate = true),
+                baseFormat(includeColorTags = true, includeOperatingRate = false),
+                baseFormat(includeColorTags = false, includeOperatingRate = false),
+            )
+            var lastError: Throwable? = null
+            for (fmt in attempts) {
+                val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                try {
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    return codec
+                } catch (t: Throwable) {
+                    lastError = t
+                    runCatching { codec.release() }
+                }
+            }
+            throw (lastError ?: IllegalStateException("Unable to configure AVC encoder ($tagName)"))
+        }
     }
 
     companion object {
@@ -812,11 +922,13 @@ internal class SpecialVideoGlEncoder(
             attribute vec2 aTexCoord;
             uniform mat4 uTexMatrix;
             uniform vec2 uCropScale;
+            uniform vec2 uRotTrig;
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = aPosition;
-                vec2 centered = (aTexCoord - 0.5) * uCropScale + 0.5;
-                vTexCoord = (uTexMatrix * vec4(centered, 0.0, 1.0)).xy;
+                vec2 d = (aTexCoord - 0.5) * uCropScale;
+                vec2 r = vec2(d.x * uRotTrig.x - d.y * uRotTrig.y, d.x * uRotTrig.y + d.y * uRotTrig.x) + 0.5;
+                vTexCoord = (uTexMatrix * vec4(r, 0.0, 1.0)).xy;
             }
         """
 

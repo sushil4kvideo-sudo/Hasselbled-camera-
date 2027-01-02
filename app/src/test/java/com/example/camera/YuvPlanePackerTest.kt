@@ -225,6 +225,37 @@ class YuvPlanePackerTest {
     }
 
     @Test
+    fun monotonicPtsTracker_epochGuardReanchorsContinuouslyAcrossLensSwitches() {
+        val frameStepNs = 33_333_333L
+        val tracker = MonotonicPtsTracker(minStepNs = 1_000_000L)
+        val p1 = tracker.nextPtsNs(rawTimestampNs = 10_000_000_000L, fallbackNowNs = 0L)
+        val p2 = tracker.nextPtsNs(rawTimestampNs = 10_033_333_333L, fallbackNowNs = 0L)
+        org.junit.Assert.assertEquals(0L, p1)
+        org.junit.Assert.assertEquals(frameStepNs, p2)
+
+        // Forward clock-epoch jump (e.g. UNKNOWN -> REALTIME) of +50s
+        val p3 = tracker.nextPtsNsWithEpochGuard(
+            rawTimestampNs = 60_066_666_666L,
+            fallbackNowNs = 0L,
+            fallbackStepNs = frameStepNs
+        )
+        org.junit.Assert.assertEquals(p2 + frameStepNs, p3)
+        // Subsequent frames from the new lens advance normally from the new anchor
+        val p4 = tracker.nextPtsNs(rawTimestampNs = 60_099_999_999L, fallbackNowNs = 0L)
+        org.junit.Assert.assertEquals(p3 + frameStepNs, p4)
+
+        // Backward clock-epoch jump (e.g. REALTIME -> UNKNOWN) of -55s
+        val p5 = tracker.nextPtsNsWithEpochGuard(
+            rawTimestampNs = 5_000_000_000L,
+            fallbackNowNs = 0L,
+            fallbackStepNs = frameStepNs
+        )
+        org.junit.Assert.assertEquals(p4 + frameStepNs, p5)
+        val p6 = tracker.nextPtsNs(rawTimestampNs = 5_033_333_333L, fallbackNowNs = 0L)
+        org.junit.Assert.assertEquals(p5 + frameStepNs, p6)
+    }
+
+    @Test
     fun pipelineStatsSummary_reportsMismatchAndMp4MetadataHonestly() {
         val stats = YuvPipelineStats(
             formatName = "YUV_420_888",

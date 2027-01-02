@@ -27,6 +27,8 @@ class SpecialVideoRecordingTimeline {
     private var firstTelephotoFramePtsUs: Long = UNSET
     private var includeTelephoto: Boolean = false
     private var sharedCameraTimestampOffsetNs: Long = UNSET
+    private var mainCameraTimestampOffsetNs: Long = UNSET
+    private var wideCameraTimestampOffsetNs: Long = UNSET
     private var mainEndReported: Boolean = false
     private var ultraWideEndReported: Boolean = false
     private var telephotoEndReported: Boolean = false
@@ -102,6 +104,35 @@ class SpecialVideoRecordingTimeline {
             sharedCameraTimestampOffsetNs = candidateOffsetNs
         }
         return sharedCameraTimestampOffsetNs
+    }
+
+    /**
+     * Resolves a BOOTTIME offset per sensor stream so heterogeneous multi-camera setups
+     * (e.g. main = REALTIME, ultra-wide = UNKNOWN) stay aligned without cross-sensor drift.
+     */
+    @Synchronized
+    fun resolveStreamTimestampOffsetNs(streamId: StreamId, candidateOffsetNs: Long): Long {
+        return when (streamId) {
+            StreamId.MAIN, StreamId.TELEPHOTO -> {
+                if (mainCameraTimestampOffsetNs == UNSET) {
+                    mainCameraTimestampOffsetNs = if (sharedCameraTimestampOffsetNs != UNSET) {
+                        sharedCameraTimestampOffsetNs
+                    } else {
+                        candidateOffsetNs
+                    }
+                    if (sharedCameraTimestampOffsetNs == UNSET) {
+                        sharedCameraTimestampOffsetNs = mainCameraTimestampOffsetNs
+                    }
+                }
+                mainCameraTimestampOffsetNs
+            }
+            StreamId.ULTRA_WIDE, StreamId.SECONDARY -> {
+                if (wideCameraTimestampOffsetNs == UNSET) {
+                    wideCameraTimestampOffsetNs = candidateOffsetNs
+                }
+                wideCameraTimestampOffsetNs
+            }
+        }
     }
 
     @Synchronized
@@ -194,6 +225,8 @@ class SpecialVideoRecordingTimeline {
         firstTelephotoFramePtsUs = UNSET
         this.includeTelephoto = includeTelephoto
         sharedCameraTimestampOffsetNs = UNSET
+        mainCameraTimestampOffsetNs = UNSET
+        wideCameraTimestampOffsetNs = UNSET
         mainEndReported = false
         ultraWideEndReported = false
         telephotoEndReported = false

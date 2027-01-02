@@ -80,6 +80,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -191,10 +193,11 @@ import com.example.camera.SpecialVideoSessionEngine
 import com.example.camera.TopOffPanPreset
 import com.example.camera.TopOffPanPresetCodec
 import com.example.camera.TopOffPresetController
+import com.example.data.FlashMode
 import com.example.data.VideoResolution
 import com.example.ui.components.PositionLockShortcutButton
-import com.example.ui.components.SpecialVideoLensSwitcher
 import com.example.ui.components.SpecialVideoPreviewLayer
+import com.example.ui.components.SpecialVideoSideLensRail
 import com.example.ui.components.TopOffZoomOverlay
 import com.example.ui.gallery.GalleryScreen
 import com.example.ui.gallery.GalleryViewModel
@@ -223,6 +226,11 @@ fun CameraScreen(
     val topOffController = remember { TopOffPresetController(context.applicationContext) }
     val galleryViewModel: GalleryViewModel = viewModel()
     var specialSurfaceReady by remember { mutableStateOf(false) }
+    var specialWideFrameAvailable by remember { mutableStateOf(false) }
+    var specialWideAvailable by remember { mutableStateOf(true) }
+    var specialTeleAvailable by remember { mutableStateOf(state.settings.specialVideoVirtualTelephoto) }
+    var specialPreviewScale by remember { mutableFloatStateOf(1.0f) }
+    var specialLastStateSeq by remember { mutableLongStateOf(0L) }
     var specialSessionReleased by remember { mutableStateOf(true) }
     val specialMainTextureView = remember {
         TextureView(context).apply {
@@ -230,7 +238,9 @@ fun CameraScreen(
                 override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
                     specialSurfaceReady = true
                 }
-                override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) = Unit
+                override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                    specialVideoEngine.onPreviewSurfaceSizeChanged(this@apply, isMain = true)
+                }
                 override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
                     specialSurfaceReady = false
                     // Stop Camera2 before returning true so the HAL never writes into an abandoned BufferQueue.
@@ -241,7 +251,24 @@ fun CameraScreen(
             }
         }
     }
-    val specialWideTextureView = remember { TextureView(context) }
+    val specialWideTextureView = remember {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                    specialVideoEngine.onWideSurfaceAvailable(this@apply)
+                }
+                override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                    specialVideoEngine.onPreviewSurfaceSizeChanged(this@apply, isMain = false)
+                }
+                override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+                    specialWideFrameAvailable = false
+                    specialVideoEngine.onWideSurfaceDestroyed()
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) = Unit
+            }
+        }
+    }
     val instantPhotoPreviewActive by cameraEngine.instantPhotoPreviewActive.collectAsStateWithLifecycle()
     val instantNativePreviewVisible by cameraEngine.instantNativePreviewVisible.collectAsStateWithLifecycle()
     val instantNativePreviewIsUltraWide by cameraEngine.instantNativePreviewIsUltraWide.collectAsStateWithLifecycle()
@@ -621,6 +648,12 @@ fun CameraScreen(
                 fps = fps,
                 virtualTelephoto = state.settings.specialVideoVirtualTelephoto,
                 stateListener = { sessionState ->
+                    if (sessionState.stateSequence < specialLastStateSeq) return@startPreview
+                    specialLastStateSeq = sessionState.stateSequence
+                    specialWideAvailable = sessionState.wideAvailable
+                    specialTeleAvailable = sessionState.teleAvailable
+                    specialWideFrameAvailable = sessionState.wideHasLiveFrame
+                    specialPreviewScale = sessionState.mainPreviewScale
                     viewModel.setSpecialVideoStatus(null)
                     viewModel.setSpecialVideoActiveLensZoom(sessionState.activeLens.zoomRatio)
                     viewModel.setSpecialVideoFinalizing(sessionState.isFinalizing, null)
@@ -633,6 +666,8 @@ fun CameraScreen(
             !state.isRecording && !state.specialVideoFinalizing
         ) {
             specialVideoEngine.stopPreviewAndAwait()
+            specialWideFrameAvailable = false
+            specialPreviewScale = 1.0f
             viewModel.setSpecialVideoStatus(null)
             specialSessionReleased = true
         }
@@ -815,6 +850,21 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(
+        state.specialVideoEnabled,
+        state.settings.videoStabilization,
+        state.evValue,
+        state.flashMode,
+    ) {
+        if (state.specialVideoEnabled) {
+            specialVideoEngine.setStabilizationEnabled(state.settings.videoStabilization)
+            specialVideoEngine.setExposureCompensation(state.evValue)
+            specialVideoEngine.setTorchEnabled(
+                state.flashMode == FlashMode.ALWAYS_ON || state.flashMode == FlashMode.ON
+            )
+        }
+    }
+
     val triggerCapture: () -> Unit = {
         val s = latestState
         if (!hasCameraPermission) {
@@ -827,9 +877,9 @@ fun CameraScreen(
                     viewModel.onRecordingStopped()
                     viewModel.setSpecialVideoFinalizing(true, null)
                     specialVideoEngine.stopRecording(
-                        onSaved = { uri, _ ->
+                        onSaved = { uri, msg ->
                             viewModel.setSpecialVideoFinalizing(false, null)
-                            viewModel.onMediaSaved(uri, "Special Video saved")
+                            viewModel.onMediaSaved(uri, msg)
                         },
                         onError = { err ->
                             viewModel.setSpecialVideoFinalizing(false, null)
@@ -982,6 +1032,7 @@ fun CameraScreen(
                     specialWideTextureView = specialWideTextureView,
                     topOffController = topOffController,
                     cameraReadyEpoch = cameraReadyEpoch,
+                    onRecordingPreviewFrameRendered = { cameraReadyEpoch += 1 },
                     previewView = previewView,
                     glLutPreviewView = glLutPreviewView,
                     yuvPreviewView = yuvPreviewView,
@@ -998,19 +1049,30 @@ fun CameraScreen(
                         cubeLutPickerLauncher.launch(arrayOf("*/*"))
                     },
                     onFocusTap = { x, y ->
-                        if (hasCameraPermission && !state.specialVideoEnabled) {
-                            cameraEngine.focusAt(
-                                previewView = previewView,
-                                x = x,
-                                y = y,
-                                activeView = if (state.useGlLutPreview) glLutPreviewView else null
-                            )
-                            viewModel.showFocusPoint(x, y)
-                            if (state.settings.touchToCapture && !state.isVideoActive && state.activePanel == ActivePanel.NONE) {
-                                triggerCapture()
+                        if (hasCameraPermission) {
+                            if (state.specialVideoEnabled) {
+                                val vw = specialMainTextureView.width.coerceAtLeast(1).toFloat()
+                                val vh = specialMainTextureView.height.coerceAtLeast(1).toFloat()
+                                specialVideoEngine.focusAt(x / vw, y / vh)
+                                viewModel.showFocusPoint(x, y)
+                            } else {
+                                cameraEngine.focusAt(
+                                    previewView = previewView,
+                                    x = x,
+                                    y = y,
+                                    activeView = if (state.useGlLutPreview) glLutPreviewView else null
+                                )
+                                viewModel.showFocusPoint(x, y)
+                                if (state.settings.touchToCapture && !state.isVideoActive && state.activePanel == ActivePanel.NONE) {
+                                    triggerCapture()
+                                }
                             }
                         }
                     },
+                    specialWideFrameAvailable = specialWideFrameAvailable,
+                    specialWideAvailable = specialWideAvailable,
+                    specialTeleAvailable = specialTeleAvailable,
+                    specialPreviewScale = specialPreviewScale,
                     onShutterClick = triggerCapture,
                     onGalleryClick = {
                         if (!state.isRecording && !state.specialVideoFinalizing) {
@@ -1045,6 +1107,7 @@ private fun CameraMainViewport(
     specialWideTextureView: TextureView,
     topOffController: TopOffPresetController,
     cameraReadyEpoch: Int,
+    onRecordingPreviewFrameRendered: () -> Unit = {},
     previewView: PreviewView,
     glLutPreviewView: GlLutPreviewView?,
     yuvPreviewView: YuvPreviewView?,
@@ -1063,7 +1126,11 @@ private fun CameraMainViewport(
     onGalleryClick: () -> Unit,
     quickInlinePickerResetToken: Int = 0,
     onQuickInlinePickerExpandedChanged: (Boolean) -> Unit = {},
-    onTopOffJoystickDragStateChanged: (Boolean) -> Unit = {}
+    onTopOffJoystickDragStateChanged: (Boolean) -> Unit = {},
+    specialWideFrameAvailable: Boolean = true,
+    specialWideAvailable: Boolean = true,
+    specialTeleAvailable: Boolean = true,
+    specialPreviewScale: Float = 1.0f,
 ) {
     val isVideo = state.isVideoActive
     val isPano = state.activeMoreSubMode == MoreSubMode.PANO
@@ -1631,6 +1698,15 @@ private fun CameraMainViewport(
             // Reopen only the sensor input (or reconfigure in place on the same CameraDevice);
             // the live encoder and MP4 muxer stay active with zero interruption.
             retainCurrentPreviewFrame()
+            val snapshotEpochAtStart = lensHandoffSnapshotRequestedEpoch
+            // Wait until the first post-switch frame is actually drawn and swapped onto
+            // yuvPreviewView before fading out the snapshot (eliminates the 1-3 frame flash).
+            cameraEngine.setOnNextPreviewFrameRendered {
+                cameraEngine.setOnNextPreviewFrameRendered(null)
+                lensTransitionScope.launch {
+                    onRecordingPreviewFrameRendered()
+                }
+            }
             val handoffAccepted = cameraEngine.switchRearLensWhileRecording(
                 index = index,
                 initialZoomRatio = safeSwitchZoom
@@ -1639,10 +1715,20 @@ private fun CameraMainViewport(
                     recordingSwitchInFlightGeneration = null
                 }
                 unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
-                lensHandoffSnapshotVisible = false
-                lensHandoffSnapshot = null
-                lensHandoffSnapshotRequestedEpoch = null
                 if (switched) {
+                    // Safety fallback: if the preview surface never swaps (e.g. detached),
+                    // still release the snapshot promptly once the switch has committed.
+                    if (snapshotEpochAtStart != null) {
+                        lensTransitionScope.launch {
+                            delay(350L)
+                            if (lensHandoffSnapshotRequestedEpoch == snapshotEpochAtStart &&
+                                cameraReadyEpoch <= snapshotEpochAtStart
+                            ) {
+                                cameraEngine.setOnNextPreviewFrameRendered(null)
+                                onRecordingPreviewFrameRendered()
+                            }
+                        }
+                    }
                     val liveGlobal = unifiedZoomController.currentLogicalZoom
                     val desc = ZoomLensDescriptor.fromRearLensOption(option)
                     val postZoom = if (unifiedZoomController.generation == timelineGen && continueTimelineOnInstant) {
@@ -1663,12 +1749,24 @@ private fun CameraMainViewport(
                     }
                     startPreviewHandoffPulse()
                 } else {
+                    cameraEngine.setOnNextPreviewFrameRendered(null)
+                    lensTransitionScope.launch {
+                        if (lensHandoffSnapshotRequestedEpoch == snapshotEpochAtStart) {
+                            lensHandoffSnapshotVisible = false
+                            delay(180L)
+                            if (lensHandoffSnapshotRequestedEpoch == snapshotEpochAtStart) {
+                                lensHandoffSnapshot = null
+                                lensHandoffSnapshotRequestedEpoch = null
+                            }
+                        }
+                    }
                     viewModel.showToast(
                         "Lens switch failed — recording continued on the previous camera"
                     )
                 }
             }
             if (!handoffAccepted) {
+                cameraEngine.setOnNextPreviewFrameRendered(null)
                 if (recordingSwitchInFlightGeneration == timelineGen) {
                     recordingSwitchInFlightGeneration = null
                 }
@@ -2337,6 +2435,8 @@ private fun CameraMainViewport(
                             mainTextureView = specialMainTextureView,
                             wideTextureView = specialWideTextureView,
                             activeLensZoom = state.specialVideoActiveLensZoom,
+                            wideFrameAvailable = specialWideFrameAvailable,
+                            previewScaleOverride = specialPreviewScale,
                             modifier = Modifier.fillMaxSize()
                         )
                     } else if ((state.isVideoActive || instantPhotoPreviewActive) && yuvPreviewView != null) {
@@ -2638,6 +2738,29 @@ private fun CameraMainViewport(
                     )
                 }
 
+                // Always-visible Camera Pro-style three-lens side selector for Special Video
+                // (remains visible during BOTH preview and active recording).
+                if (state.specialVideoEnabled && isVideo && !isMoreSheet && !isVideoQualityOpen) {
+                    SpecialVideoSideLensRail(
+                        activeLensZoom = state.specialVideoActiveLensZoom,
+                        wideAvailable = specialWideAvailable,
+                        teleAvailable = specialTeleAvailable,
+                        isRecording = state.isRecording,
+                        onSelectLensZoom = { zoom ->
+                            val lens = when {
+                                zoom < 0.9f -> SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
+                                zoom >= 2.5f -> SpecialVideoSessionEngine.ActiveLens.TELEPHOTO
+                                else -> SpecialVideoSessionEngine.ActiveLens.MAIN
+                            }
+                            specialVideoEngine.setActiveLens(lens)
+                            viewModel.setSpecialVideoActiveLensZoom(lens.zoomRatio)
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 10.dp),
+                    )
+                }
+
                 // Hardware info popover (PRO mode) matching reference open/close curves
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.activePanel == ActivePanel.INFO_OVERLAY,
@@ -2887,20 +3010,8 @@ private fun CameraMainViewport(
                                         }
 
                                         if (state.specialVideoEnabled && isVideo) {
-                                            SpecialVideoLensSwitcher(
-                                                activeLensZoom = state.specialVideoActiveLensZoom,
-                                                virtualTelephotoEnabled = state.settings.specialVideoVirtualTelephoto,
-                                                onSelectLensZoom = { zoom ->
-                                                    val lens = when {
-                                                        zoom < 0.9f -> SpecialVideoSessionEngine.ActiveLens.ULTRA_WIDE
-                                                        zoom >= 3.0f -> SpecialVideoSessionEngine.ActiveLens.TELEPHOTO
-                                                        else -> SpecialVideoSessionEngine.ActiveLens.MAIN
-                                                    }
-                                                    specialVideoEngine.setActiveLens(lens)
-                                                    viewModel.setSpecialVideoActiveLensZoom(lens.zoomRatio)
-                                                },
-                                                modifier = Modifier.padding(bottom = 10.dp)
-                                            )
+                                            // Primary 3-lens selector lives in the always-visible right-side rail
+                                            // so all three lenses remain accessible during both preview and recording.
                                         } else {
                                             if (
                                                 state.topOffZoomEnabled &&

@@ -1563,6 +1563,14 @@ class CameraEngine(private val context: Context) {
     }
 
     /**
+     * Registers a lightweight one-shot/active callback invoked right after a post-switch frame
+     * has actually been swapped onto the visible `yuvPreviewView` EGL surface.
+     */
+    fun setOnNextPreviewFrameRendered(callback: (() -> Unit)?) {
+        yuvVideoPipeline.onNextPreviewFrameRendered = callback
+    }
+
+    /**
      * Reopens only the Camera2 sensor input while keeping the existing GPU encoder and MP4
      * muxer alive. This is the non-instant fallback for rear optical lens changes during
      * ordinary video recording when a pre-warmed standby sensor is not available.
@@ -1620,6 +1628,13 @@ class CameraEngine(private val context: Context) {
         val halStabForLens: (DetectedLensInfo) -> Boolean = { l ->
             !posLockActive && state.settings.videoStabilization && !gyroTracker.isActive && l.supportsVideoStabilization
         }
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val initialEvIndex = (effectiveEvValue(state) / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val initialTorchOn = state.flashMode == FlashMode.ALWAYS_ON ||
+            (state.isVideoActive && state.flashMode == FlashMode.ON)
+        val initialAwbLock = lastAppliedAwbLock
+        val previousZoomRatio = (lastAppliedZoomRatio ?: state.zoomRatio).coerceAtLeast(1.0f)
         val generation = recordingLensSwitchGeneration + 1L
         recordingLensSwitchGeneration = generation
         recordingLensSwitchPending = true
@@ -1630,10 +1645,47 @@ class CameraEngine(private val context: Context) {
             var rollbackSucceeded = false
             val displayRotation = latestYuvPreviewDisplayRotation
 
+            fun switchPipelineForLens(
+                lens: DetectedLensInfo,
+                config: SupportedVideoConfig,
+                zoomRatio: Float,
+                fromLens: DetectedLensInfo,
+                fromZoom: Float
+            ) {
+                val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
+                    lens,
+                    config.width,
+                    config.height
+                )
+                val fromEq = (fromLens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
+                    ?: fromLens.zoomEquivalent).coerceAtLeast(0.4f) * fromZoom.coerceAtLeast(1.0f)
+                val toEq = (lens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
+                    ?: lens.zoomEquivalent).coerceAtLeast(0.4f) * zoomRatio.coerceAtLeast(1.0f)
+                yuvVideoPipeline.switchRecordingLensSmooth(
+                    cameraId = lens.cameraId,
+                    physicalId = lens.physicalId,
+                    isFrontCamera = false,
+                    focalLengthPx = focalLengthPx,
+                    sensorOrientationDegrees = lens.sensorOrientation,
+                    isTimestampSourceRealtime = lens.isTimestampSourceRealtime,
+                    zoomRatio = zoomRatio,
+                    fromEquivalentZoom = fromEq,
+                    toEquivalentZoom = toEq,
+                    lensOptics = AdaptiveLensOptics.fromFocalLength(
+                        eqFocalLength35mm = lens.focalLength35mmEquiv,
+                        isFrontCamera = false,
+                        isUltraWideHint = lens.lensType == LensType.ULTRA_WIDE,
+                        isTelephotoHint = lens.lensType == LensType.TELEPHOTO
+                    )
+                )
+            }
+
             suspend fun tryReconfigureInPlace(
                 lens: DetectedLensInfo,
                 config: SupportedVideoConfig,
-                zoomRatio: Float
+                zoomRatio: Float,
+                fromLens: DetectedLensInfo,
+                fromZoom: Float
             ): Boolean {
                 val targetOpenId = if (lens.physicalId != null && lens.isStandalonePublic) {
                     lens.physicalId
@@ -1644,7 +1696,6 @@ class CameraEngine(private val context: Context) {
                     return false
                 }
                 val firstFrame = CompletableDeferred<Boolean>()
-                yuvVideoPipeline.prepareForRecordingLensSwitch(lens.cameraId, lens.physicalId, isFrontCamera = false)
                 val accepted = specialCapture.reconfigureActiveYuvRecordingLens(
                     lens = lens,
                     yuvWidth = config.width,
@@ -1655,6 +1706,12 @@ class CameraEngine(private val context: Context) {
                     videoStabilizationEnabled = halStabForLens(lens),
                     eisPlusActive = eisPlusActive,
                     initialZoomRatio = zoomRatio,
+                    initialEvIndex = initialEvIndex,
+                    initialTorchOn = initialTorchOn,
+                    initialAwbLock = initialAwbLock,
+                    onSessionReadyBeforeFirstFrame = {
+                        switchPipelineForLens(lens, config, zoomRatio, fromLens, fromZoom)
+                    },
                     onActivePhysicalId = { physicalId ->
                         if (recordingLensSwitchGeneration == generation) {
                             activePhysicalIdVerified = physicalId
@@ -1679,13 +1736,75 @@ class CameraEngine(private val context: Context) {
                 return withTimeoutOrNull(3_000L) { firstFrame.await() } == true
             }
 
+            suspend fun tryMakeBeforeBreak(
+                lens: DetectedLensInfo,
+                config: SupportedVideoConfig,
+                zoomRatio: Float,
+                fromLens: DetectedLensInfo,
+                fromZoom: Float
+            ): Boolean {
+                if (!usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive()) {
+                    return false
+                }
+                val firstFrame = CompletableDeferred<Boolean>()
+                var errCode = 0
+                specialCapture.switchNativeYuvDeviceMakeBeforeBreak(
+                    lens = lens,
+                    yuvWidth = config.width,
+                    yuvHeight = config.height,
+                    targetFps = recordingFps,
+                    displayRotationDegrees = displayRotation,
+                    pipeline = yuvVideoPipeline,
+                    videoStabilizationEnabled = halStabForLens(lens),
+                    eisPlusActive = eisPlusActive,
+                    initialZoomRatio = zoomRatio,
+                    initialEvIndex = initialEvIndex,
+                    initialTorchOn = initialTorchOn,
+                    initialAwbLock = initialAwbLock,
+                    onSessionReadyBeforeFirstFrame = {
+                        switchPipelineForLens(lens, config, zoomRatio, fromLens, fromZoom)
+                    },
+                    onActivePhysicalId = { physicalId ->
+                        if (recordingLensSwitchGeneration == generation) {
+                            activePhysicalIdVerified = physicalId
+                        }
+                    },
+                    onFirstFrame = {
+                        if (!firstFrame.isCompleted) firstFrame.complete(true)
+                    },
+                    onStarted = {
+                        Log.i(
+                            lensTag,
+                            "Make-before-break recording lens started: ${lens.identityKey} " +
+                                "YUV=${config.width}x${config.height} output=${outputWidth}x${outputHeight}"
+                        )
+                    },
+                    onError = { error, code ->
+                        errCode = code
+                        Log.w(lensTag, "Make-before-break lens switch unavailable (${lens.identityKey}, err=$code): $error")
+                        if (!firstFrame.isCompleted) firstFrame.complete(false)
+                    }
+                )
+                val ok = withTimeoutOrNull(3_000L) { firstFrame.await() } == true
+                if (!ok && errCode != 0) {
+                    Log.i(lensTag, "Falling back to close-then-open for ${lens.identityKey} after errCode=$errCode")
+                }
+                return ok
+            }
+
             suspend fun openRecordingInput(
                 lens: DetectedLensInfo,
                 config: SupportedVideoConfig,
                 zoomRatio: Float,
-                allowInPlace: Boolean = true
+                fromLens: DetectedLensInfo,
+                fromZoom: Float,
+                allowInPlace: Boolean = true,
+                allowMakeBeforeBreak: Boolean = true
             ): Boolean {
-                if (allowInPlace && tryReconfigureInPlace(lens, config, zoomRatio)) {
+                if (allowInPlace && tryReconfigureInPlace(lens, config, zoomRatio, fromLens, fromZoom)) {
+                    return true
+                }
+                if (allowMakeBeforeBreak && tryMakeBeforeBreak(lens, config, zoomRatio, fromLens, fromZoom)) {
                     return true
                 }
                 // Wait for the previous CameraDevice to fully finish onClosed() on IO before opening
@@ -1696,11 +1815,6 @@ class CameraEngine(private val context: Context) {
                     if (generation != recordingLensSwitchGeneration || !yuvVideoPipeline.isActive) {
                         return false
                     }
-                    yuvVideoPipeline.prepareForRecordingLensSwitch(
-                        lens.cameraId,
-                        lens.physicalId,
-                        isFrontCamera = false
-                    )
                     val firstFrame = CompletableDeferred<Boolean>()
                     specialCapture.startNativeYuvVideoSession(
                         lens = lens,
@@ -1718,6 +1832,12 @@ class CameraEngine(private val context: Context) {
                         videoStabilizationEnabled = halStabForLens(lens),
                         eisPlusActive = eisPlusActive,
                         initialZoomRatio = zoomRatio,
+                        initialEvIndex = initialEvIndex,
+                        initialTorchOn = initialTorchOn,
+                        initialAwbLock = initialAwbLock,
+                        onSessionReadyBeforeFirstFrame = {
+                            switchPipelineForLens(lens, config, zoomRatio, fromLens, fromZoom)
+                        },
                         onActivePhysicalId = { physicalId ->
                             if (recordingLensSwitchGeneration == generation) {
                                 activePhysicalIdVerified = physicalId
@@ -1773,40 +1893,12 @@ class CameraEngine(private val context: Context) {
                 boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
                 lastLensSwitchError = null
                 lastAppliedZoomRatio = zoom
-
-                val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
-                    lens,
-                    config.width,
-                    config.height
-                )
-                yuvVideoPipeline.updateActiveLens(
-                    cameraId = lens.cameraId,
-                    physicalId = lens.physicalId,
-                    isFrontCamera = false
-                )
-                yuvVideoPipeline.updateEisLensMetadata(
-                    focalLengthPx = focalLengthPx,
-                    sensorOrientationDegrees = lens.sensorOrientation,
-                    isFrontCamera = false,
-                    isTimestampSourceRealtime = lens.isTimestampSourceRealtime
-                )
-                yuvVideoPipeline.updateEisZoomRatio(zoom)
-                yuvVideoPipeline.updateAdaptiveLensOptics(
-                    AdaptiveLensOptics.fromFocalLength(
-                        eqFocalLength35mm = lens.focalLength35mmEquiv,
-                        isFrontCamera = false,
-                        isUltraWideHint = lens.lensType == LensType.ULTRA_WIDE,
-                        isTelephotoHint = lens.lensType == LensType.TELEPHOTO
-                    )
-                )
-                val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
-                val evIndex = (state.evValue / evStep).roundToInt()
-                    .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
-                val torchOn = state.flashMode == FlashMode.ALWAYS_ON ||
-                    (state.isVideoActive && state.flashMode == FlashMode.ON)
-                if (!specialCapture.applyNativeControls(evIndex, torchOn, zoom)) {
-                    Log.w(lensTag, "Live EV/torch/zoom controls were not accepted after lens handoff")
-                }
+                lastAppliedZoomLensKey = boundLensKey
+                lastAppliedEvIdx = initialEvIndex
+                // Initial EV/torch/AWB-lock/zoom were already embedded in the session's very first
+                // repeating CaptureRequest. Suppress Compose's immediate echo so no redundant
+                // second setRepeatingRequest stalls the HAL.
+                skipNextVideoNativeLiveControls = true
                 Log.i(
                     lensTag,
                     "Recording lens handoff committed: ${lens.identityKey}; " +
@@ -1847,7 +1939,13 @@ class CameraEngine(private val context: Context) {
                     !yuvVideoPipeline.isActive
                 ) return@launch
 
-                switched = openRecordingInput(targetLens, targetConfig, startZoom)
+                switched = openRecordingInput(
+                    lens = targetLens,
+                    config = targetConfig,
+                    zoomRatio = startZoom,
+                    fromLens = currentLens,
+                    fromZoom = previousZoomRatio
+                )
                 if (!switched) {
                     // A rejected destination must never leave the muxer attached to a dead
                     // sensor. Reopen the original source and continue the same recording.
@@ -1855,13 +1953,16 @@ class CameraEngine(private val context: Context) {
                     usingNativeCam2Session = false
                     activeNativeRearLens = null
                     rollbackSucceeded = openRecordingInput(
-                        currentLens,
-                        currentConfig,
-                        state.zoomRatio.coerceAtLeast(1.0f),
-                        allowInPlace = false
+                        lens = currentLens,
+                        config = currentConfig,
+                        zoomRatio = previousZoomRatio,
+                        fromLens = currentLens,
+                        fromZoom = previousZoomRatio,
+                        allowInPlace = false,
+                        allowMakeBeforeBreak = false
                     )
                     if (rollbackSucceeded) {
-                        commitRecordingLens(currentLens, currentConfig, state.zoomRatio.coerceAtLeast(1.0f))
+                        commitRecordingLens(currentLens, currentConfig, previousZoomRatio)
                         lastLensSwitchError = "Target lens unavailable; restored ${currentLens.identityKey}"
                     } else {
                         lastLensSwitchError =
@@ -1871,11 +1972,24 @@ class CameraEngine(private val context: Context) {
                     }
                 } else {
                     commitRecordingLens(targetLens, targetConfig, startZoom)
-                    val newCaps = queryHardwareCapsNative(targetLens)
                     lastVideoPipelineStatus =
                         "Recording lens changed · ${targetLens.identityKey} · encoder ${outputWidth}x${outputHeight}@${recordingFps}fps"
-                    withContext(Dispatchers.Main) {
-                        runCatching { onCapsCallback?.invoke(newCaps) }
+                    // Use cached caps immediately so zero Binder IPC blocks onComplete(true).
+                    val cachedCaps = nativeHardwareCapsCache[targetLens.identityKey]
+                    if (cachedCaps != null) {
+                        withContext(Dispatchers.Main) {
+                            runCatching { onCapsCallback?.invoke(cachedCaps) }
+                        }
+                    } else {
+                        scope.launch(Dispatchers.IO) {
+                            val newCaps = queryHardwareCapsNative(targetLens)
+                            nativeHardwareCapsCache[targetLens.identityKey] = newCaps
+                            if (activeNativeRearLens?.identityKey == targetLens.identityKey) {
+                                withContext(Dispatchers.Main) {
+                                    runCatching { onCapsCallback?.invoke(newCaps) }
+                                }
+                            }
+                        }
                     }
                 }
             } catch (error: Throwable) {
@@ -1885,14 +1999,17 @@ class CameraEngine(private val context: Context) {
                 activeNativeRearLens = null
                 rollbackSucceeded = runCatching {
                     openRecordingInput(
-                        currentLens,
-                        currentConfig,
-                        state.zoomRatio.coerceAtLeast(1.0f),
-                        allowInPlace = false
+                        lens = currentLens,
+                        config = currentConfig,
+                        zoomRatio = previousZoomRatio,
+                        fromLens = currentLens,
+                        fromZoom = previousZoomRatio,
+                        allowInPlace = false,
+                        allowMakeBeforeBreak = false
                     )
                 }.getOrDefault(false)
                 if (rollbackSucceeded) {
-                    commitRecordingLens(currentLens, currentConfig, state.zoomRatio.coerceAtLeast(1.0f))
+                    commitRecordingLens(currentLens, currentConfig, previousZoomRatio)
                 } else {
                     lastLensSwitchError = error.localizedMessage ?: "Recording lens handoff failed"
                 }
