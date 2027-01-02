@@ -269,6 +269,23 @@ class InstantSwitchOptimizationTest {
     }
 
     @Test
+    fun instantVideoHandoff_holdsUnifiedZoomTimelineWhileRecording() {
+        val screen = readScreenSource("CameraScreen.kt")
+        val start = screen.indexOf("fun attemptInstantSwitch(")
+        val end = screen.indexOf("fun handleRecordingLensSwitch()", start)
+        assertTrue("Instant handoff function must exist", start >= 0 && end > start)
+        val handoff = screen.substring(start, end)
+        assertTrue(
+            "The unified zoom timeline must pause until the first verified target frame, including during recording",
+            handoff.contains("photoSwitchInFlightGeneration = timelineGen")
+        )
+        assertFalse(
+            "Recording must not bypass the instant handoff frame gate",
+            handoff.contains("if (!latestState.isRecording)")
+        )
+    }
+
+    @Test
     fun photoPreviewHandoff_hasOneOwnerAndArmsFreshFrameBeforePublishingSelection() {
         val engine = readCameraSource("CameraEngine.kt")
         val screen = readScreenSource("CameraScreen.kt")
