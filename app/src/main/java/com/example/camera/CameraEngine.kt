@@ -1465,24 +1465,18 @@ class CameraEngine(private val context: Context) {
                 ) {
                     lastAppliedZoomRatio ?: zoom
                 } else zoom
-                val alreadyMatched = specialCapture.isLensZoomMatchedForHandoff(
-                    lens = target,
-                    expectedLocalZoom = effectiveZoom,
-                    evIndex = evIndex,
-                    torchOn = torchOn,
-                    toleranceLog = 0.008f
-                )
-                val requestAccepted = if (alreadyMatched) {
-                    true
-                } else {
-                    runCatching {
-                        specialCapture.applyNativeControls(
-                            evIndex = evIndex,
-                            torchOn = torchOn,
-                            zoomRatio = effectiveZoom
-                        )
-                    }.getOrDefault(false)
-                }
+                // Always submit one explicitly tagged repeating request for this handoff,
+                // even when the standby sensor appears pre-synced. A fresh ImageReader timestamp
+                // alone can still belong to an older in-flight request; the frame gate must wait
+                // for a CaptureResult carrying this exact request generation before revealing it.
+                val requestAccepted = runCatching {
+                    specialCapture.applyNativeControls(
+                        evIndex = evIndex,
+                        torchOn = torchOn,
+                        zoomRatio = effectiveZoom,
+                        handoffRequestGeneration = videoHandoffGateGeneration
+                    )
+                }.getOrDefault(false)
 
                 if (!requestAccepted || activeNativeRearLens?.identityKey != previousLens.identityKey) {
                     specialCapture.cancelInstantVideoHandoffFrameGate(
