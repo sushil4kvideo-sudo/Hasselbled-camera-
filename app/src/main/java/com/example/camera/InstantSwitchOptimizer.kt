@@ -23,6 +23,7 @@ internal class PerLensTimingRing(
     private val wbR = FloatArray(capacity) { 1f }
     private val wbG = FloatArray(capacity) { 1f }
     private val wbB = FloatArray(capacity) { 1f }
+    private val zoomRatios = FloatArray(capacity) { 0f }
     private var writeIdx = 0
 
     @Volatile var lastExposureTimeNs: Long = 0L
@@ -41,6 +42,8 @@ internal class PerLensTimingRing(
         private set
     @Volatile var lastWbBlue: Float = 1f
         private set
+    @Volatile var lastRenderedZoomRatio: Float = 1f
+        private set
     @Volatile var matchCount: Long = 0L
         private set
     @Volatile var fallbackCount: Long = 0L
@@ -53,7 +56,8 @@ internal class PerLensTimingRing(
         iso: Int = 0,
         redGain: Float = 0f,
         greenGain: Float = 0f,
-        blueGain: Float = 0f
+        blueGain: Float = 0f,
+        renderedZoomRatio: Float = 0f
     ) {
         if (expNs > 0L) lastExposureTimeNs = expNs
         if (rollingShutterSkewNs > 0L) lastRollingShutterSkewNs = rollingShutterSkewNs
@@ -79,7 +83,12 @@ internal class PerLensTimingRing(
             lastWbBlue += (blueGain - lastWbBlue) * 0.2f
         }
 
-        if (sensorTsNs > 0L && (expNs > 0L || rollingShutterSkewNs > 0L)) {
+        val validZoom = renderedZoomRatio.isFinite() && renderedZoomRatio >= 1.0f
+        if (validZoom) {
+            lastRenderedZoomRatio = renderedZoomRatio
+        }
+
+        if (sensorTsNs > 0L && (expNs > 0L || rollingShutterSkewNs > 0L || validZoom)) {
             synchronized(lock) {
                 val idx = writeIdx
                 timestamps[idx] = sensorTsNs
@@ -95,6 +104,7 @@ internal class PerLensTimingRing(
                     wbG[idx] = 1f
                     wbB[idx] = 1f
                 }
+                zoomRatios[idx] = if (validZoom) renderedZoomRatio else 0f
                 writeIdx = (idx + 1) % capacity
             }
         }
@@ -128,6 +138,20 @@ internal class PerLensTimingRing(
         return lastRollingShutterSkewNs
     }
 
+    /** Returns the hardware zoom ratio rendered for [imageTimestampNs], or [lastRenderedZoomRatio]. */
+    fun lookupRenderedZoomRatio(imageTimestampNs: Long): Float {
+        if (imageTimestampNs > 0L) {
+            synchronized(lock) {
+                for (i in 0 until capacity) {
+                    if (timestamps[i] == imageTimestampNs && zoomRatios[i] >= 1.0f) {
+                        return zoomRatios[i]
+                    }
+                }
+            }
+        }
+        return lastRenderedZoomRatio
+    }
+
     /** Atomically replaces this ring's entries and latest metadata with [other]'s warmed state. */
     fun replaceFrom(other: PerLensTimingRing) {
         val copyCap = minOf(capacity, other.capacity)
@@ -140,6 +164,7 @@ internal class PerLensTimingRing(
                 wbR.fill(1f)
                 wbG.fill(1f)
                 wbB.fill(1f)
+                zoomRatios.fill(0f)
                 System.arraycopy(other.timestamps, 0, timestamps, 0, copyCap)
                 System.arraycopy(other.exposureNs, 0, exposureNs, 0, copyCap)
                 System.arraycopy(other.skewNs, 0, skewNs, 0, copyCap)
@@ -147,6 +172,7 @@ internal class PerLensTimingRing(
                 System.arraycopy(other.wbR, 0, wbR, 0, copyCap)
                 System.arraycopy(other.wbG, 0, wbG, 0, copyCap)
                 System.arraycopy(other.wbB, 0, wbB, 0, copyCap)
+                System.arraycopy(other.zoomRatios, 0, zoomRatios, 0, copyCap)
                 writeIdx = other.writeIdx % capacity
                 lastExposureTimeNs = other.lastExposureTimeNs
                 lastRollingShutterSkewNs = other.lastRollingShutterSkewNs
@@ -156,6 +182,7 @@ internal class PerLensTimingRing(
                 lastWbRed = other.lastWbRed
                 lastWbGreen = other.lastWbGreen
                 lastWbBlue = other.lastWbBlue
+                lastRenderedZoomRatio = other.lastRenderedZoomRatio
                 matchCount = other.matchCount
                 fallbackCount = other.fallbackCount
             }
@@ -171,6 +198,7 @@ internal class PerLensTimingRing(
         lastWbRed = 1f
         lastWbGreen = 1f
         lastWbBlue = 1f
+        lastRenderedZoomRatio = 1f
         matchCount = 0L
         fallbackCount = 0L
         synchronized(lock) {
@@ -181,6 +209,7 @@ internal class PerLensTimingRing(
             wbR.fill(1f)
             wbG.fill(1f)
             wbB.fill(1f)
+            zoomRatios.fill(0f)
             writeIdx = 0
         }
     }

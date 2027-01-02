@@ -1448,6 +1448,7 @@ private fun CameraMainViewport(
     var recordingSwitchInFlightGeneration by remember { mutableStateOf<Long?>(null) }
     var lensSwitchHoldGeneration by remember { mutableStateOf<Long?>(null) }
     var lensSwitchHoldJob by remember { mutableStateOf<Job?>(null) }
+    var gpuZoomClearJob by remember { mutableStateOf<Job?>(null) }
 
     fun runZoomStopAnimation(startZoom: Float, targetZoom: Float, minZoom: Float, maxZoom: Float) {
         val safeMin = minZoom.coerceAtLeast(0.4f)
@@ -1886,6 +1887,8 @@ private fun CameraMainViewport(
         lensSwitchHoldJob?.cancel()
         lensSwitchHoldJob = null
         lensSwitchHoldGeneration = null
+        gpuZoomClearJob?.cancel()
+        gpuZoomClearJob = null
         pendingLensZoomTransition = null
         photoSwitchInFlightGeneration = null
         recordingSwitchInFlightGeneration = null
@@ -1946,6 +1949,7 @@ private fun CameraMainViewport(
             explicitDesc?.isLogicalMultiCam != true &&
             currentDesc?.isLogicalMultiCam != true &&
             (latestState.isRecording || cameraEngine.canSwitchVideoPreviewOverlapped())
+        val gpuBridgeActive = overlappedVideoReady && cameraEngine.isUsingYuvGpuZoomBridge()
         val crossesUpFromUw = currentDesc?.isUltraWide == true &&
             !currentDesc.isLogicalMultiCam &&
             targetGlobal >= mainEq - UnifiedZoomMath.LOG_EQUALITY_EPSILON
@@ -2017,13 +2021,23 @@ private fun CameraMainViewport(
         if (preWarmCrossingDesc != null) {
             val preWarmOpt = options.getOrNull(preWarmCrossingDesc.index)
             if (preWarmOpt != null) {
-                val preWarmStartZoom = preWarmCrossingDesc.localZoomFor(mainEq, effectiveZoomMin, mainEq)
+                // With the GPU optical zoom bridge active, keep the candidate sensor locked at
+                // 1.0x HAL zoom for fastest first-frame settle and zero HAL zoom lag; the GPU
+                // shader renders the exact crossing/live local zoom on frame #1 atomically.
+                val preWarmStartZoom = if (gpuBridgeActive) {
+                    1.0f
+                } else {
+                    preWarmCrossingDesc.localZoomFor(mainEq, effectiveZoomMin, mainEq)
+                }
                 val destFinalForVm = preWarmCrossingDesc.localZoomFor(targetGlobal, effectiveZoomMin, mainEq)
                 val onPreWarmComplete: (Boolean) -> Unit = { switched ->
                     if (switched) {
                         preWarmCommitted.set(true)
                         val liveG = unifiedZoomController.currentLogicalZoom
                         val postZoom = preWarmCrossingDesc.localZoomFor(liveG, effectiveZoomMin, mainEq)
+                        if (gpuBridgeActive) {
+                            cameraEngine.setRealtimeGpuTargetLocalZoom(postZoom, preWarmCrossingDesc.index)
+                        }
                         viewModel.selectRearLens(
                             preWarmCrossingDesc.index,
                             destFinalForVm,
@@ -2051,6 +2065,7 @@ private fun CameraMainViewport(
                                 mainEq
                             )
                         },
+                        useGpuZoomBridge = gpuBridgeActive,
                         onComplete = onPreWarmComplete
                     )
                 } else {
@@ -2065,6 +2080,7 @@ private fun CameraMainViewport(
                                 mainEq
                             )
                         },
+                        useGpuZoomBridge = gpuBridgeActive,
                         onComplete = onPreWarmComplete
                     )
                 }
@@ -2080,7 +2096,8 @@ private fun CameraMainViewport(
         Log.i(
             "ZoomTransition",
             "[ZOOM_TX] START gen=$gen from=${"%.3f".format(startGlobal)}x to=${"%.3f".format(targetGlobal)}x " +
-                "lens=$currentIdx video=$videoModeSnapshot instantReady=$instantSessionReady preWarm=${preWarmActive.get()}"
+                "lens=$currentIdx video=$videoModeSnapshot instantReady=$instantSessionReady " +
+                "preWarm=${preWarmActive.get()} gpuBridge=$gpuBridgeActive"
         )
         cameraEngine.isUnifiedZoomAnimating = true
         zoomStopJob = lensTransitionScope.launch {
@@ -2262,24 +2279,68 @@ private fun CameraMainViewport(
                         }
                         }
                     } else if (zoomFrameScratch.requiresLensSwitch && activeDesc != null) {
-                        applyZoomFrame(
-                            localZoom = activeDesc.localZoomFor(nextGlobal, effectiveZoomMin, mainEq),
-                            immediate = true,
-                            syncViewModel = false,
-                            cachedLens = activeDesc,
-                            cachedMainEq = mainEq,
-                            cachedUwEq = uwEqSnapshot
-                        )
+                        val srcLocal = activeDesc.localZoomFor(nextGlobal, effectiveZoomMin, mainEq)
+                        if (gpuBridgeActive) {
+                            val safeSrc = UnifiedZoomMath.clampLocalZoomForLens(
+                                localZoom = srcLocal,
+                                lens = activeDesc,
+                                globalMin = effectiveZoomMin,
+                                globalMax = effectiveZoomMax,
+                                isFrontCamera = false,
+                                mainEquivalent = mainEq
+                            )
+                            onDirectZoomDispatched(safeSrc)
+                            cameraEngine.setRealtimeGpuTargetLocalZoom(safeSrc, activeDesc.index)
+                            if (targetGlobal < startGlobal && !activeDesc.isUltraWide) {
+                                cameraEngine.applyLiveZoom(safeSrc, immediate = true)
+                            }
+                        } else {
+                            applyZoomFrame(
+                                localZoom = srcLocal,
+                                immediate = true,
+                                syncViewModel = false,
+                                cachedLens = activeDesc,
+                                cachedMainEq = mainEq,
+                                cachedUwEq = uwEqSnapshot
+                            )
+                        }
                     } else {
                         val targetLensDesc = descriptors.firstOrNull { it.index == zoomFrameScratch.targetLensIndex } ?: activeDesc
-                        applyZoomFrame(
-                            localZoom = zoomFrameScratch.targetLocalZoom,
-                            immediate = true,
-                            syncViewModel = zoomFrameScratch.finished,
-                            cachedLens = targetLensDesc,
-                            cachedMainEq = mainEq,
-                            cachedUwEq = uwEqSnapshot
-                        )
+                        if (gpuBridgeActive) {
+                            val safeLocal = UnifiedZoomMath.clampLocalZoomForLens(
+                                localZoom = zoomFrameScratch.targetLocalZoom,
+                                lens = targetLensDesc,
+                                globalMin = effectiveZoomMin,
+                                globalMax = effectiveZoomMax,
+                                isFrontCamera = false,
+                                mainEquivalent = mainEq
+                            )
+                            onDirectZoomDispatched(safeLocal)
+                            cameraEngine.setRealtimeGpuTargetLocalZoom(safeLocal, targetLensDesc?.index)
+                            if (zoomFrameScratch.finished) {
+                                viewModel.setZoomRatio(safeLocal)
+                                // Commit final zoom to Camera2 HAL while GPU bridge stays armed so the
+                                // exact SENSOR_TIMESTAMP-matched frame drops GPU scale -> 1.0x seamlessly.
+                                cameraEngine.applyLiveZoom(safeLocal, immediate = true)
+                                gpuZoomClearJob = lensTransitionScope.launch {
+                                    delay(600L)
+                                    if (unifiedZoomController.generation == gen) {
+                                        cameraEngine.clearRealtimeGpuTargetLocalZoom()
+                                    }
+                                }
+                            } else if (targetGlobal < startGlobal && targetLensDesc?.isUltraWide != true) {
+                                cameraEngine.applyLiveZoom(safeLocal, immediate = true)
+                            }
+                        } else {
+                            applyZoomFrame(
+                                localZoom = zoomFrameScratch.targetLocalZoom,
+                                immediate = true,
+                                syncViewModel = zoomFrameScratch.finished,
+                                cachedLens = targetLensDesc,
+                                cachedMainEq = mainEq,
+                                cachedUwEq = uwEqSnapshot
+                            )
+                        }
                     }
 
                     if (zoomFrameScratch.finished) {
@@ -2310,6 +2371,9 @@ private fun CameraMainViewport(
     fun applyZoomFromUser(globalZoom: Float) {
         zoomStopJob?.cancel()
         previewHandoffJob?.cancel()
+        gpuZoomClearJob?.cancel()
+        gpuZoomClearJob = null
+        cameraEngine.clearRealtimeGpuTargetLocalZoom()
         cameraEngine.isUnifiedZoomAnimating = false
         pendingLensZoomTransition = null
         photoSwitchInFlightGeneration = null

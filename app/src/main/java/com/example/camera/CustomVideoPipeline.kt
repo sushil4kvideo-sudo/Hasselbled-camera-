@@ -753,6 +753,7 @@ class CustomVideoPipeline(private val context: Context) {
         var vPixelStride: Int = 0
         var exposureTimeNs: Long = 0L
         var rollingShutterSkewNs: Long = 0L
+        var renderedZoomRatio: Float = 0f
         var sequenceId: Long = 0L
         var lensKey: String = ""
         var lensGeneration: Long = 0L
@@ -898,7 +899,27 @@ class CustomVideoPipeline(private val context: Context) {
     private var lastRenderedLensGeneration = -1L
     private var lastRenderedLensFrameTimestampNs = 0L
     private var activeRenderFrameTimestampNs = 0L
+    private var activeRenderFrameHwZoom: Float = 1.0f
+    @Volatile private var realtimeGpuTargetLocalZoom: Float = 0f
+    @Volatile private var realtimeGpuTargetLensKey: String = ""
     @Volatile private var eisLastTransform: EisFrameTransform = EisFrameTransform()
+
+    /**
+     * Drives zero-latency GPU optical zoom bridge scoped to [lensKey] (or current active lens when empty).
+     * Each rendered frame automatically divides by its SENSOR_TIMESTAMP-matched hardware zoom ratio
+     * (`target / frameHwZoom`), eliminating HAL lag during lens switches with zero double-zoom pop.
+     */
+    fun setRealtimeTargetLocalZoom(localZoom: Float, lensKey: String = "") {
+        if (!localZoom.isFinite() || localZoom < 1.0f) return
+        realtimeGpuTargetLensKey = lensKey
+        realtimeGpuTargetLocalZoom = localZoom.coerceIn(1.0f, 8.0f)
+    }
+
+    /** Clears the GPU optical zoom bridge once the camera HAL has settled or manual zoom takes over. */
+    fun clearRealtimeTargetLocalZoom() {
+        realtimeGpuTargetLocalZoom = 0f
+        realtimeGpuTargetLensKey = ""
+    }
 
     fun updateOisTelemetry(telemetry: OisRuntimeTelemetry) {
         eisDiagnostics.updateOisTelemetry(telemetry)
@@ -2080,7 +2101,8 @@ class CustomVideoPipeline(private val context: Context) {
         lensOptics: AdaptiveLensOptics? = null,
         fromTiming: PerLensTimingRing? = null,
         toTiming: PerLensTimingRing? = null,
-        initialScaleCompensation: Float = 1.0f
+        initialScaleCompensation: Float = 1.0f,
+        gpuZoomBridgeTarget: Float = 0f
     ) {
         val prevKey = currentLensKey()
         lastSwitchedFromLensKey = prevKey
@@ -2153,6 +2175,12 @@ class CustomVideoPipeline(private val context: Context) {
         prewarmedSwitchActive = isWarm
         val safeScaleComp = initialScaleCompensation.takeIf { it.isFinite() && it > 0f }
             ?.coerceIn(0.90f, 1.12f) ?: 1.0f
+        if (gpuZoomBridgeTarget.isFinite() && gpuZoomBridgeTarget >= 1.0f) {
+            realtimeGpuTargetLensKey = nextKey
+            realtimeGpuTargetLocalZoom = gpuZoomBridgeTarget.coerceIn(1.0f, 8.0f)
+        } else if (realtimeGpuTargetLensKey.isNotEmpty() && realtimeGpuTargetLensKey != nextKey) {
+            clearRealtimeTargetLocalZoom()
+        }
         transitionEngine.trigger(
             fromEquivalentZoom = fromEquivalentZoom,
             toEquivalentZoom = toEquivalentZoom,
@@ -2948,7 +2976,8 @@ class CustomVideoPipeline(private val context: Context) {
         rotationDegrees: Int,
         exposureTimeNs: Long = 0L,
         rollingShutterSkewNs: Long = 0L,
-        sourceLensKey: String = ""
+        sourceLensKey: String = "",
+        renderedZoomRatio: Float = 0f
     ) {
         try {
             if (!isRecording.get() || isStopping.get() || !glReady.get()) return
@@ -3033,7 +3062,8 @@ class CustomVideoPipeline(private val context: Context) {
                 colorMatrixMode = frameColorMatrixMode,
                 colorRangeLimited = frameColorRangeLimited,
                 sourceLensKey = sourceLensKey,
-                sourceLensGeneration = captureGeneration
+                sourceLensGeneration = captureGeneration,
+                renderedZoomRatio = renderedZoomRatio
             )
         } catch (t: Throwable) {
             droppedFrames.incrementAndGet()
@@ -3057,7 +3087,8 @@ class CustomVideoPipeline(private val context: Context) {
         colorMatrixMode: Int = 0,
         colorRangeLimited: Int = 0,
         sourceLensKey: String = "",
-        sourceLensGeneration: Long = activeLensGeneration.get()
+        sourceLensGeneration: Long = activeLensGeneration.get(),
+        renderedZoomRatio: Float = 0f
     ) {
         val packStartNs = System.nanoTime()
         val mappedMotionTimestampNs = if (!isEisOrPositionLockEnabled()) {
@@ -3195,6 +3226,7 @@ class CustomVideoPipeline(private val context: Context) {
         slot.realtimeAtIngestNs = realtimeAtIngestNs
         slot.exposureTimeNs = exposureTimeNs
         slot.rollingShutterSkewNs = rollingShutterSkewNs
+        slot.renderedZoomRatio = renderedZoomRatio
         slot.rotationDegrees = rotationDegrees
         slot.rawWidth = rawW
         slot.rawHeight = rawH
@@ -3929,7 +3961,16 @@ class CustomVideoPipeline(private val context: Context) {
             outState = transitionScratch,
             frameTimestampNs = activeRenderFrameTimestampNs
         )
-        if (scaleLoc >= 0) GLES20.glUniform1f(scaleLoc, ts.scale)
+        val targetGpu = realtimeGpuTargetLocalZoom
+        val targetLensKey = realtimeGpuTargetLensKey
+        val activeKey = currentLensKey()
+        val gpuScale = if (targetGpu >= 1.0f && (targetLensKey.isEmpty() || targetLensKey == activeKey)) {
+            (targetGpu / activeRenderFrameHwZoom.coerceAtLeast(1.0f)).coerceIn(1.0f, 8.0f)
+        } else {
+            1.0f
+        }
+        val combinedScale = (ts.scale * gpuScale).coerceIn(0.5f, 8.0f)
+        if (scaleLoc >= 0) GLES20.glUniform1f(scaleLoc, combinedScale)
         if (gainLoc >= 0) GLES20.glUniform1f(gainLoc, ts.exposureGain)
         if (rgbGainLoc >= 0) {
             GLES20.glUniform3f(
@@ -3974,6 +4015,7 @@ class CustomVideoPipeline(private val context: Context) {
     ) {
         val frameStartNs = System.nanoTime()
         activeRenderFrameTimestampNs = frame.timestampNs
+        activeRenderFrameHwZoom = frame.renderedZoomRatio.takeIf { it.isFinite() && it >= 1.0f } ?: 1.0f
         lastRenderedLensGeneration = frame.lensGeneration
         if (frame.timestampNs > 0L) lastRenderedLensFrameTimestampNs = frame.timestampNs
         val nextFrameIdx = processedFrames.get() + 1L
@@ -6792,6 +6834,7 @@ class CustomVideoPipeline(private val context: Context) {
             uniform vec2 uEisRot;
             uniform vec2 uFrameSize;
             uniform vec2 uTexelSize;
+            uniform float uTransitionScale;
             uniform float uTransitionGain;
             uniform vec3 uTransitionRgbGain;
             varying vec2 vTexCoord;
@@ -6925,13 +6968,17 @@ class CustomVideoPipeline(private val context: Context) {
             }
 
             void main() {
-                vec3 cleanRgb = texture2D(uTex, vTexCoord).rgb;
+                vec2 zUv = vTexCoord;
+                if (abs(uTransitionScale - 1.0) > 0.001) {
+                    zUv = clamp((vTexCoord - vec2(0.5)) / max(uTransitionScale, 0.5) + vec2(0.5), vec2(0.001), vec2(0.999));
+                }
+                vec3 cleanRgb = texture2D(uTex, zUv).rgb;
                 vec3 workRgb = cleanRgb;
 
                 float rawFgAlpha = 1.0;
                 bool hasBokehActive = (uBokehLevel > 0.05 && uMaskValid > 0.5 && uBokehReady > 0.5 && uMaskConfidence > 0.001);
                 if (hasBokehActive) {
-                    vec2 centerMaskUv = rawFboUvToMaskUv(vTexCoord, uMaskRotationDeg, uMaskMirrorX);
+                    vec2 centerMaskUv = rawFboUvToMaskUv(zUv, uMaskRotationDeg, uMaskMirrorX);
                     rawFgAlpha = texture2D(uMaskTex, centerMaskUv).r;
                 }
 
@@ -6940,10 +6987,10 @@ class CustomVideoPipeline(private val context: Context) {
                     float skinW = skinMaskYCbCr(cleanRgb);
                     if (skinW > 0.02) {
                         vec2 r = uTexelSize * (2.5 + uBeautyLevel * 3.0);
-                        vec3 n1 = texture2D(uTex, vTexCoord + vec2(r.x, 0.0)).rgb;
-                        vec3 n2 = texture2D(uTex, vTexCoord - vec2(r.x, 0.0)).rgb;
-                        vec3 n3 = texture2D(uTex, vTexCoord + vec2(0.0, r.y)).rgb;
-                        vec3 n4 = texture2D(uTex, vTexCoord - vec2(0.0, r.y)).rgb;
+                        vec3 n1 = texture2D(uTex, zUv + vec2(r.x, 0.0)).rgb;
+                        vec3 n2 = texture2D(uTex, zUv - vec2(r.x, 0.0)).rgb;
+                        vec3 n3 = texture2D(uTex, zUv + vec2(0.0, r.y)).rgb;
+                        vec3 n4 = texture2D(uTex, zUv - vec2(0.0, r.y)).rgb;
                         float cL = dot(cleanRgb, vec3(0.299, 0.587, 0.114));
                         float edge = abs(dot(n1 - n2, vec3(0.299, 0.587, 0.114))) +
                                      abs(dot(n3 - n4, vec3(0.299, 0.587, 0.114)));
@@ -6970,12 +7017,12 @@ class CustomVideoPipeline(private val context: Context) {
                 // - Subject core stays 100.0% razor-sharp original texture.
                 // - Background renders smooth, continuous, alias-free optical bokeh.
                 if (hasBokehActive) {
-                    float refinedFg = refineMaskJointBilateral(vTexCoord, cleanRgb, rawFgAlpha);
+                    float refinedFg = refineMaskJointBilateral(zUv, cleanRgb, rawFgAlpha);
                     float edgeLo = mix(0.16, 0.10, uBokehLevel);
                     float edgeHi = mix(0.84, 0.89, uBokehLevel);
                     float bgMask = 1.0 - smoothstep(edgeLo, edgeHi, refinedFg);
                     if (bgMask > 0.005) {
-                        vec4 bokehSample = texture2D(uBokehTex, vTexCoord);
+                        vec4 bokehSample = texture2D(uBokehTex, zUv);
                         float onset = smoothstep(0.05, 0.22, uBokehLevel);
                         float finalBgBlend = clamp(bgMask * bokehSample.a * onset * uMaskConfidence, 0.0, 1.0);
                         workRgb = mix(workRgb, bokehSample.rgb, finalBgBlend);
@@ -7003,14 +7050,14 @@ class CustomVideoPipeline(private val context: Context) {
                         float cL = dot(workRgb, lumaWB);
                         vec3 cCh = workRgb - vec3(cL);
 
-                        vec3 c0 = texture2D(uTex, clamp(vTexCoord + vec2(nrStep.x, 0.0), uvMinB, uvMaxB)).rgb;
-                        vec3 c1 = texture2D(uTex, clamp(vTexCoord - vec2(nrStep.x, 0.0), uvMinB, uvMaxB)).rgb;
-                        vec3 c2 = texture2D(uTex, clamp(vTexCoord + vec2(0.0, nrStep.y), uvMinB, uvMaxB)).rgb;
-                        vec3 c3 = texture2D(uTex, clamp(vTexCoord - vec2(0.0, nrStep.y), uvMinB, uvMaxB)).rgb;
-                        vec3 c4 = texture2D(uTex, clamp(vTexCoord + vec2(nrDiag.x, nrDiag.y), uvMinB, uvMaxB)).rgb;
-                        vec3 c5 = texture2D(uTex, clamp(vTexCoord + vec2(-nrDiag.x, nrDiag.y), uvMinB, uvMaxB)).rgb;
-                        vec3 c6 = texture2D(uTex, clamp(vTexCoord + vec2(nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
-                        vec3 c7 = texture2D(uTex, clamp(vTexCoord + vec2(-nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c0 = texture2D(uTex, clamp(zUv + vec2(nrStep.x, 0.0), uvMinB, uvMaxB)).rgb;
+                        vec3 c1 = texture2D(uTex, clamp(zUv - vec2(nrStep.x, 0.0), uvMinB, uvMaxB)).rgb;
+                        vec3 c2 = texture2D(uTex, clamp(zUv + vec2(0.0, nrStep.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c3 = texture2D(uTex, clamp(zUv - vec2(0.0, nrStep.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c4 = texture2D(uTex, clamp(zUv + vec2(nrDiag.x, nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c5 = texture2D(uTex, clamp(zUv + vec2(-nrDiag.x, nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c6 = texture2D(uTex, clamp(zUv + vec2(nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
+                        vec3 c7 = texture2D(uTex, clamp(zUv + vec2(-nrDiag.x, -nrDiag.y), uvMinB, uvMaxB)).rgb;
 
                         float l0 = dot(c0, lumaWB); float dl0 = l0 - cL; float lw0 = exp2(dl0 * dl0 * negInv2L);
                         float l1 = dot(c1, lumaWB); float dl1 = l1 - cL; float lw1 = exp2(dl1 * dl1 * negInv2L);
@@ -7051,14 +7098,14 @@ class CustomVideoPipeline(private val context: Context) {
                         vec2 shCard = uTexelSize * max(uAdaptCardRadius, 0.5);
                         vec2 shDiag = uTexelSize * max(uAdaptDiagRadius, 0.7);
                         float cL = dot(workRgb, lumaWB);
-                        float nL = dot(texture2D(uTex, clamp(vTexCoord + vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float sL = dot(texture2D(uTex, clamp(vTexCoord - vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float eL = dot(texture2D(uTex, clamp(vTexCoord + vec2(shCard.x, 0.0), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float wL = dot(texture2D(uTex, clamp(vTexCoord - vec2(shCard.x, 0.0), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float neL = dot(texture2D(uTex, clamp(vTexCoord + vec2(shDiag.x, shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float nwL = dot(texture2D(uTex, clamp(vTexCoord + vec2(-shDiag.x, shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float seL = dot(texture2D(uTex, clamp(vTexCoord + vec2(shDiag.x, -shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
-                        float swL = dot(texture2D(uTex, clamp(vTexCoord + vec2(-shDiag.x, -shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float nL = dot(texture2D(uTex, clamp(zUv + vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float sL = dot(texture2D(uTex, clamp(zUv - vec2(0.0, shCard.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float eL = dot(texture2D(uTex, clamp(zUv + vec2(shCard.x, 0.0), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float wL = dot(texture2D(uTex, clamp(zUv - vec2(shCard.x, 0.0), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float neL = dot(texture2D(uTex, clamp(zUv + vec2(shDiag.x, shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float nwL = dot(texture2D(uTex, clamp(zUv + vec2(-shDiag.x, shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float seL = dot(texture2D(uTex, clamp(zUv + vec2(shDiag.x, -shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
+                        float swL = dot(texture2D(uTex, clamp(zUv + vec2(-shDiag.x, -shDiag.y), uvMinB, uvMaxB)).rgb, lumaWB);
                         float avgL = ((nL + sL + eL + wL) * 1.35 + (neL + nwL + seL + swL) * 0.65) * 0.125;
                         float minL = min(cL, min(min(min(nL, sL), min(eL, wL)), min(min(neL, nwL), min(seL, swL))));
                         float maxL = max(cL, max(max(max(nL, sL), max(eL, wL)), max(max(neL, nwL), max(seL, swL))));
@@ -7081,10 +7128,10 @@ class CustomVideoPipeline(private val context: Context) {
                         vec2 eMinB = vec2(0.001);
                         vec2 eMaxB = vec2(0.999);
                         float ecL = dot(workRgb, lumaWB);
-                        float e0 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
-                        float e1 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
-                        float e2 = dot(texture2D(uTex, clamp(vTexCoord + vec2(eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
-                        float e3 = dot(texture2D(uTex, clamp(vTexCoord + vec2(-eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e0 = dot(texture2D(uTex, clamp(zUv + vec2(eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e1 = dot(texture2D(uTex, clamp(zUv + vec2(-eStepB.x, eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e2 = dot(texture2D(uTex, clamp(zUv + vec2(eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
+                        float e3 = dot(texture2D(uTex, clamp(zUv + vec2(-eStepB.x, -eStepB.y), eMinB, eMaxB)).rgb, lumaWB);
                         blitLocalLuma = (ecL * 1.4 + e0 + e1 + e2 + e3) / 5.4;
                     }
                     workRgb = applyVideoEdit(workRgb, blitLocalLuma);

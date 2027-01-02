@@ -210,6 +210,59 @@ class OverlappedLensSwitchTest {
         assertEquals(1.0f, out.exposureGain, 0.0001f)
     }
 
+    @Test
+    fun timingRing_tracksPerFrameRenderedZoomRatio_acrossReplaceAndClear() {
+        val ring = PerLensTimingRing(16)
+        ring.record(1000L, 10_000_000L, 500_000L, iso = 200, renderedZoomRatio = 1.0f)
+        ring.record(2000L, 10_000_000L, 500_000L, iso = 200, renderedZoomRatio = 1.45f)
+        ring.record(3000L, 10_000_000L, 500_000L, iso = 200, renderedZoomRatio = 2.0f)
+
+        // Exact SENSOR_TIMESTAMP lookup returns the exact hardware zoom for that frame.
+        assertEquals(1.0f, ring.lookupRenderedZoomRatio(1000L), 0.0001f)
+        assertEquals(1.45f, ring.lookupRenderedZoomRatio(2000L), 0.0001f)
+        assertEquals(2.0f, ring.lookupRenderedZoomRatio(3000L), 0.0001f)
+        // Unknown timestamp falls back to latest rendered zoom ratio.
+        assertEquals(2.0f, ring.lookupRenderedZoomRatio(9999L), 0.0001f)
+
+        val copy = PerLensTimingRing(16)
+        copy.replaceFrom(ring)
+        assertEquals(1.0f, copy.lookupRenderedZoomRatio(1000L), 0.0001f)
+        assertEquals(2.0f, copy.lookupRenderedZoomRatio(3000L), 0.0001f)
+        assertEquals(2.0f, copy.lastRenderedZoomRatio, 0.0001f)
+
+        copy.clear()
+        assertEquals(1.0f, copy.lastRenderedZoomRatio, 0.0001f)
+        assertEquals(1.0f, copy.lookupRenderedZoomRatio(1000L), 0.0001f)
+    }
+
+    @Test
+    fun gpuZoomBridgeContract_isWiredInBlitAndFusedShadersAndPreventsPostCommitDrop() {
+        val pipeline = locateSource("app/src/main/java/com/example/camera/CustomVideoPipeline.kt").readText()
+        // BLIT_LOG_LUT_FRAGMENT_SHADER must declare and apply uTransitionScale so Portrait/Beauty/2-pass zooms identically.
+        val blitStart = pipeline.indexOf("private const val BLIT_LOG_LUT_FRAGMENT_SHADER")
+        assertTrue(blitStart >= 0)
+        val blitBody = pipeline.substring(blitStart)
+        assertTrue(blitBody.contains("uniform float uTransitionScale;"))
+        assertTrue(blitBody.contains("vec2 zUv = vTexCoord;"))
+        assertTrue(blitBody.contains("texture2D(uTex, zUv)"))
+        // uploadTransitionUniforms must divide targetGpu by SENSOR_TIMESTAMP-matched frame hardware zoom.
+        assertTrue(pipeline.contains("targetGpu / activeRenderFrameHwZoom.coerceAtLeast(1.0f)"))
+        assertTrue(pipeline.contains("realtimeGpuTargetLensKey"))
+
+        val engine = locateSource("app/src/main/java/com/example/camera/CameraEngine.kt").readText()
+        // Post-commit zoom frames must never be silently dropped while finally() runs caps/Main dispatch.
+        assertTrue(engine.contains("if (recordingLensSwitchPending && !overlappedCandidatePreWarming && !postCommitZoomAllowed) return"))
+        assertTrue(engine.contains("postCommitZoomAllowed = true"))
+        assertTrue(engine.contains("fun isUsingYuvGpuZoomBridge()"))
+        assertTrue(engine.contains("fun setRealtimeGpuTargetLocalZoom("))
+
+        val screen = locateSource("app/src/main/java/com/example/ui/screens/CameraScreen.kt").readText()
+        assertTrue(screen.contains("val gpuBridgeActive = overlappedVideoReady && cameraEngine.isUsingYuvGpuZoomBridge()"))
+        assertTrue(screen.contains("useGpuZoomBridge = gpuBridgeActive"))
+        assertTrue(screen.contains("cameraEngine.setRealtimeGpuTargetLocalZoom("))
+        assertTrue(screen.contains("cameraEngine.clearRealtimeGpuTargetLocalZoom()"))
+    }
+
     private fun locateSource(relativePath: String): File {
         val candidates = listOf(File(relativePath), File("..", relativePath))
         return candidates.firstOrNull { it.exists() }

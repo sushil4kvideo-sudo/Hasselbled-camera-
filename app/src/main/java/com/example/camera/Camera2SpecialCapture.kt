@@ -930,10 +930,11 @@ class Camera2SpecialCapture(private val context: Context) {
         iso: Int = 0,
         wbR: Float = 0f,
         wbG: Float = 0f,
-        wbB: Float = 0f
+        wbB: Float = 0f,
+        renderedZoomRatio: Float = 0f
     ) {
         val ring = if (isStandby) standbyTimingRing else primaryTimingRing
-        ring.record(sensorTs, exposureNs, skewNs, iso, wbR, wbG, wbB)
+        ring.record(sensorTs, exposureNs, skewNs, iso, wbR, wbG, wbB, renderedZoomRatio)
     }
 
     private fun lookupExposureTimeNs(imageTimestampNs: Long, isStandby: Boolean = false): Long {
@@ -948,6 +949,14 @@ class Camera2SpecialCapture(private val context: Context) {
         val ring = if (isStandby) standbyTimingRing else primaryTimingRing
         val skew = ring.lookupRollingShutterSkewNs(imageTimestampNs)
         return if (skew > 0L) skew else 0L
+    }
+
+    private fun lookupRenderedZoomRatio(imageTimestampNs: Long, isStandby: Boolean = false): Float {
+        val ring = if (isStandby) standbyTimingRing else primaryTimingRing
+        val matched = ring.lookupRenderedZoomRatio(imageTimestampNs)
+        if (matched.isFinite() && matched >= 1.0f) return matched
+        val fallback = if (isStandby) lastStandbyRenderedZoomRatio else lastPrimaryRenderedZoomRatio
+        return fallback.takeIf { it.isFinite() && it >= 1.0f } ?: 1.0f
     }
 
     private fun clearFrameTiming() {
@@ -1050,7 +1059,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
                 if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
             }
-            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0)) {
+            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0 || renderedZoom > 0f)) {
                 if (candidateTimingRing != null && isUncommittedCandidate) {
                     candidateTimingRing.record(
                         resultTs,
@@ -1059,7 +1068,8 @@ class Camera2SpecialCapture(private val context: Context) {
                         resultIso,
                         wbR,
                         wbG,
-                        wbB
+                        wbB,
+                        renderedZoom
                     )
                 } else {
                     recordFrameTimingForLens(
@@ -1070,7 +1080,8 @@ class Camera2SpecialCapture(private val context: Context) {
                         iso = resultIso,
                         wbR = wbR,
                         wbG = wbG,
-                        wbB = wbB
+                        wbB = wbB,
+                        renderedZoomRatio = renderedZoom
                     )
                 }
             }
@@ -1139,7 +1150,10 @@ class Camera2SpecialCapture(private val context: Context) {
                             val pSkew = physRes.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: resultSkewNs
                             val pIso = physRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
                             val pWb = physRes.get(CaptureResult.COLOR_CORRECTION_GAINS)
-                            if (pTs > 0L && (pExp > 0L || pSkew > 0L || pIso > 0)) {
+                            val pZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                physRes.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 0f
+                            } else 0f
+                            if (pTs > 0L && (pExp > 0L || pSkew > 0L || pIso > 0 || pZoom > 0f)) {
                                 recordFrameTimingForLens(
                                     isStandby = true,
                                     sensorTs = pTs,
@@ -1148,7 +1162,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                     iso = pIso,
                                     wbR = pWb?.red ?: 0f,
                                     wbG = pWb?.let { (it.greenEven + it.greenOdd) * 0.5f } ?: 0f,
-                                    wbB = pWb?.blue ?: 0f
+                                    wbB = pWb?.blue ?: 0f,
+                                    renderedZoomRatio = pZoom
                                 )
                             }
                             val stride = pipe.standbyEisMetadataStride()
@@ -1666,7 +1681,8 @@ class Camera2SpecialCapture(private val context: Context) {
                                     rotHint,
                                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
                                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
-                                    sourceLensKey = lensVideoKey
+                                    sourceLensKey = lensVideoKey,
+                                    renderedZoomRatio = lookupRenderedZoomRatio(imgTs, isStandby = false)
                                 )
                                 if (notifyFirst) onFirstFrame()
                             } else {
@@ -1782,6 +1798,7 @@ class Camera2SpecialCapture(private val context: Context) {
         initialAwbLock: Boolean? = null,
         readyToCommitGate: (() -> Boolean)? = null,
         targetZoomProvider: (() -> Float)? = null,
+        useGpuZoomBridge: Boolean = false,
         onCandidateWarmed: (() -> Unit)? = null,
         onCommitWithMetadata: ((fromTiming: PerLensTimingRing?, toTiming: PerLensTimingRing?, committedZoomRatio: Float, scaleComp: Float) -> Unit)? = null,
         onSessionReadyBeforeFirstFrame: (() -> Unit)? = null,
@@ -2004,7 +2021,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         val desiredZoom = targetZoomProvider?.invoke()
                             ?.takeIf { it.isFinite() && it >= 1.0f }
                             ?: safeWarmZoom
-                        val scaleComp = (desiredZoom / safeWarmZoom).coerceIn(0.90f, 1.12f)
+                        val scaleComp = if (useGpuZoomBridge) 1.0f else (desiredZoom / safeWarmZoom).coerceIn(0.90f, 1.12f)
                         val fromTimingSnapshot = PerLensTimingRing(16)
 
                         synchronized(sessionLock) {
@@ -2079,7 +2096,7 @@ class Camera2SpecialCapture(private val context: Context) {
                             lastNativeEvIndex = evIndex
                             lastNativeTorchOn = torchOn
                             lastNativeAwbLock = awbLock
-                            lastNativeZoomRatio = desiredZoom
+                            lastNativeZoomRatio = if (useGpuZoomBridge) safeWarmZoom else desiredZoom
                             lastPrimaryAppliedZoomRatio = safeWarmZoom
                             lastPrimaryAppliedEvIndex = evIndex
                             lastPrimaryAppliedTorch = torchOn
@@ -2106,7 +2123,7 @@ class Camera2SpecialCapture(private val context: Context) {
                         } else {
                             onSessionReadyBeforeFirstFrame?.invoke()
                         }
-                        if (kotlin.math.abs(desiredZoom - safeWarmZoom) > 0.004f) {
+                        if (!useGpuZoomBridge && kotlin.math.abs(desiredZoom - safeWarmZoom) > 0.004f) {
                             newHandler.post { runCatching { applyNativeZoom(desiredZoom) } }
                         }
                         firstFrameFlag.set(true)
@@ -2115,12 +2132,15 @@ class Camera2SpecialCapture(private val context: Context) {
                             .takeIf { it > 0L } ?: candidateTimingRing.lastExposureTimeNs
                         val skewNs = candidateTimingRing.lookupRollingShutterSkewNs(imgTs)
                             .takeIf { it > 0L } ?: 0L
+                        val hwZoom = candidateTimingRing.lookupRenderedZoomRatio(imgTs)
+                            .takeIf { it >= 1.0f } ?: safeWarmZoom
                         pipeline.submitYuvImage(
                             img,
                             rotHint,
                             exposureTimeNs = expNs,
                             rollingShutterSkewNs = skewNs,
-                            sourceLensKey = lensVideoKey
+                            sourceLensKey = lensVideoKey,
+                            renderedZoomRatio = hwZoom
                         )
                         onFirstFrame()
                         // Immediately release the previous lens strictly after valid handoff.
@@ -2151,7 +2171,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     rotHint,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
-                    sourceLensKey = lensVideoKey
+                    sourceLensKey = lensVideoKey,
+                    renderedZoomRatio = lookupRenderedZoomRatio(imgTs, isStandby = false)
                 )
             } else {
                 img.close()
@@ -2616,7 +2637,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     rotHint,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = false),
                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
-                    sourceLensKey = primaryLensVideoKey
+                    sourceLensKey = primaryLensVideoKey,
+                    renderedZoomRatio = lookupRenderedZoomRatio(imgTs, isStandby = false)
                 )
             } else if (selected && yuvConsumer != null) {
                 yuvConsumer(img, rotHint)
@@ -2646,7 +2668,8 @@ class Camera2SpecialCapture(private val context: Context) {
                     standbyRotation,
                     exposureTimeNs = lookupExposureTimeNs(imgTs, isStandby = true),
                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = true),
-                    sourceLensKey = standbyLensVideoKey
+                    sourceLensKey = standbyLensVideoKey,
+                    renderedZoomRatio = lookupRenderedZoomRatio(imgTs, isStandby = true)
                 )
             } else {
                 // Close immediately with zero 4K CPU copy; standby EIS+ stays warm via CaptureResult metadata!
