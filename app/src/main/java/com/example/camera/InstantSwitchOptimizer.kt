@@ -663,6 +663,53 @@ internal class LensExposureAndColorMatcher {
         }
     }
 
+    /**
+     * Prefers aperture-normalized EV100 and temperature/tint-normalized RGGB WB matching from
+     * prewarmed [Prewarmed3AState] snapshots (with conservative CCM diagonal bias when available),
+     * falling back cleanly to [captureTransitionTrim] when prewarmed 3A states are absent.
+     */
+    fun captureTransitionTrimFrom3A(
+        from3A: Prewarmed3AState?,
+        to3A: Prewarmed3AState?,
+        fromTiming: PerLensTimingRing? = null,
+        toTiming: PerLensTimingRing? = null
+    ): CrossLens3ATrim {
+        if (from3A == null || to3A == null ||
+            from3A.rawExposureProduct <= 1e-7 || to3A.rawExposureProduct <= 1e-7
+        ) {
+            captureTransitionTrim(fromTiming, toTiming)
+            return CrossLens3ATrim(
+                gainOffset = gainOffset,
+                redTrim = redTrim,
+                greenTrim = greenTrim,
+                blueTrim = blueTrim,
+                evDeltaStops = 0f,
+                usedPrewarmed3A = false,
+                usedApertureNormalization = false
+            )
+        }
+        val trim = CrossLens3AMatcher.computeTransitionTrim(from3A, to3A)
+        val ccmBias = CrossLens3AMatcher.computeCcmDiagonalRatio(
+            from3A.colorTransformMatrix,
+            to3A.colorTransformMatrix
+        )
+        gainOffset = trim.gainOffset
+        if (ccmBias != null) {
+            // Apply subtle 30% CCM diagonal alignment so differing sensor color filters match gently.
+            val rBias = 1.0f + (ccmBias[0] - 1.0f) * 0.30f
+            val gBias = 1.0f + (ccmBias[1] - 1.0f) * 0.30f
+            val bBias = 1.0f + (ccmBias[2] - 1.0f) * 0.30f
+            redTrim = (trim.redTrim * rBias).coerceIn(0.84f, 1.19f)
+            greenTrim = (trim.greenTrim * gBias).coerceIn(0.92f, 1.09f)
+            blueTrim = (trim.blueTrim * bBias).coerceIn(0.84f, 1.19f)
+        } else {
+            redTrim = trim.redTrim
+            greenTrim = trim.greenTrim
+            blueTrim = trim.blueTrim
+        }
+        return trim
+    }
+
     /** Returns smoothly decaying exposure gain trim for normalized transition progress [0..1]. */
     fun gainAt(progress: Float): Float {
         val p = progress.coerceIn(0f, 1f)
@@ -740,7 +787,9 @@ internal class SeamlessLensTransitionEngine(
         nowNs: Long = System.nanoTime(),
         animateScale: Boolean = true,
         awaitFirstFrame: Boolean = false,
-        startScaleOverride: Float? = null
+        startScaleOverride: Float? = null,
+        from3A: Prewarmed3AState? = null,
+        to3A: Prewarmed3AState? = null
     ) {
         val zoomingIn = toEquivalentZoom >= fromEquivalentZoom
         lastDirectionZoomIn = zoomingIn
@@ -754,7 +803,11 @@ internal class SeamlessLensTransitionEngine(
             zoomingIn -> 1.032f
             else -> 0.972f
         }
-        matcher.captureTransitionTrim(fromTiming, toTiming)
+        if (from3A != null && to3A != null) {
+            matcher.captureTransitionTrimFrom3A(from3A, to3A, fromTiming, toTiming)
+        } else {
+            matcher.captureTransitionTrim(fromTiming, toTiming)
+        }
         triggerTimeNs = nowNs
         startTimeNs = nowNs
         startFrameTimestampNs = 0L

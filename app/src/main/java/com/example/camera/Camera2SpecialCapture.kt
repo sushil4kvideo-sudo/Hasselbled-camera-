@@ -895,6 +895,488 @@ class Camera2SpecialCapture(private val context: Context) {
 
     @Volatile private var lastPrimaryColorTransform: ColorSpaceTransform? = null
     @Volatile private var lastStandbyColorTransform: ColorSpaceTransform? = null
+    @Volatile private var lastPrimaryAperture: Float = 0f
+    @Volatile private var lastPrimaryAeState: Int = 0
+    @Volatile private var lastPrimaryAwbState: Int = 0
+    @Volatile private var lastPrimaryCaptureWallNs: Long = 0L
+
+    // Ultra-low-resolution background AE/AWB prewarming controller (minimal ISP/CPU/RAM/bandwidth).
+    private val prewarmLock = Any()
+    @Volatile private var prewarmDevice: CameraDevice? = null
+    @Volatile private var prewarmSession: CameraCaptureSession? = null
+    @Volatile private var prewarmReader: ImageReader? = null
+    @Volatile private var prewarmThread: HandlerThread? = null
+    @Volatile private var prewarmHandler: Handler? = null
+    @Volatile private var prewarmLens: DetectedLensInfo? = null
+    @Volatile private var prewarmOpenCameraId: String? = null
+    @Volatile private var prewarmWidth: Int = 0
+    @Volatile private var prewarmHeight: Int = 0
+    @Volatile private var prewarmFpsRange: Range<Int>? = null
+    @Volatile private var prewarmGeneration: Long = 0L
+    @Volatile private var prewarmSampleCount: Long = 0L
+    @Volatile private var prewarmDiscardedFrames: Long = 0L
+    @Volatile private var prewarmLatest3A: Prewarmed3AState? = null
+    @Volatile private var prewarmLastRoute: PrewarmRoute = PrewarmRoute.UNAVAILABLE
+    @Volatile private var prewarmLastStopReason: String? = null
+    @Volatile private var prewarmPromotedCount: Long = 0L
+    @Volatile private var prewarmLastOpenLatencyMs: Long = 0L
+    @Volatile private var prewarmLoggedConvergenceKey: String = ""
+    @Volatile private var prewarmUnavailablePairKey: String? = null
+
+    /** Returns the lowest aperture f-number advertised by [lens], or 0f if unavailable. */
+    private fun queryDefaultAperture(lens: DetectedLensInfo): Float =
+        getCharacteristicsForLens(lens)
+            ?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+            ?.firstOrNull { it.isFinite() && it > 0.5f }
+            ?: 0f
+
+    internal fun getPrewarm3ATelemetry(): Prewarm3ATelemetry {
+        val latest = prewarmLatest3A
+        val range = prewarmFpsRange
+        val running = synchronized(prewarmLock) { prewarmDevice != null && prewarmSession != null }
+        return Prewarm3ATelemetry(
+            active = running,
+            route = prewarmLastRoute,
+            targetLensKey = prewarmLens?.identityKey ?: latest?.lensKey.orEmpty(),
+            width = prewarmWidth,
+            height = prewarmHeight,
+            fpsMin = range?.lower ?: 0,
+            fpsMax = range?.upper ?: 0,
+            sampleCount = prewarmSampleCount,
+            discardedFrames = prewarmDiscardedFrames,
+            aeState = latest?.aeState ?: 0,
+            awbState = latest?.awbState ?: 0,
+            isAeConverged = latest?.isAeConverged == true,
+            isAwbConverged = latest?.isAwbConverged == true,
+            lastEv100 = latest?.ev100 ?: Double.NaN,
+            lastEvDeltaStops = CrossLens3AMatcher.evDeltaStops(snapshotActive3AState(), latest),
+            lastGainTrim = CrossLens3AMatcher.computeTransitionTrim(snapshotActive3AState(), latest).gainOffset,
+            promotedCount = prewarmPromotedCount,
+            lastOpenLatencyMs = prewarmLastOpenLatencyMs,
+            lastStopReason = prewarmLastStopReason
+        )
+    }
+
+    internal fun snapshotActive3AState(): Prewarmed3AState? {
+        val (lens, ring, ccm) = synchronized(sessionLock) {
+            val activeLens = if (yuvStandbyLens != null && activeYuvInputIdentity == yuvStandbyLens?.identityKey) {
+                yuvStandbyLens
+            } else {
+                yuvLens
+            }
+            val activeRing = if (activeLens?.identityKey == yuvStandbyLens?.identityKey) {
+                standbyTimingRing
+            } else {
+                primaryTimingRing
+            }
+            val activeCcm = if (activeLens?.identityKey == yuvStandbyLens?.identityKey) {
+                lastStandbyColorTransform
+            } else {
+                lastPrimaryColorTransform
+            }
+            Triple(activeLens, activeRing, activeCcm)
+        }
+        if (lens == null || ring.lastExposureTimeNs <= 0L || ring.lastIso <= 0) return null
+        val aperture = lastPrimaryAperture.takeIf { it > 0.5f } ?: queryDefaultAperture(lens)
+        return Prewarmed3AState(
+            lensKey = lens.identityKey,
+            cameraId = lens.cameraId,
+            physicalId = lens.physicalId,
+            sensorTimestampNs = ring.lastSensorTimestampNs,
+            captureWallNs = lastPrimaryCaptureWallNs.takeIf { it > 0L } ?: System.nanoTime(),
+            exposureTimeNs = ring.lastExposureTimeNs,
+            rollingShutterSkewNs = ring.lastRollingShutterSkewNs,
+            iso = ring.lastIso,
+            aperture = aperture,
+            aeState = lastPrimaryAeState,
+            awbState = lastPrimaryAwbState,
+            wbRedGain = ring.lastWbRed,
+            wbGreenGain = ring.lastWbGreen,
+            wbBlueGain = ring.lastWbBlue,
+            colorTransformMatrix = Prewarmed3AState.extractMatrix(ccm),
+            sampleCount = ring.matchCount.coerceAtLeast(1L)
+        )
+    }
+
+    internal fun snapshotPrewarmed3AState(targetLensKey: String?): Prewarmed3AState? {
+        if (targetLensKey.isNullOrBlank()) return null
+        val latest = prewarmLatest3A ?: return null
+        return if (latest.lensKey == targetLensKey && latest.isFresh(System.nanoTime())) latest else null
+    }
+
+    /**
+     * Starts an ultra-low-resolution background YUV stream solely for AE/AWB/CCM metering on
+     * [targetLens] while [activeLens] runs full-resolution preview or 4K recording.
+     *
+     * Every YUV frame is closed immediately with ZERO CPU copy, ZERO GPU upload, ZERO EIS,
+     * and ZERO encoding. Gracefully no-ops on logical multi-cam or devices that disallow
+     * concurrent camera access without ever disturbing the active recording session.
+     */
+    @SuppressLint("MissingPermission")
+    internal fun startBackground3APrewarm(
+        activeLens: DetectedLensInfo,
+        targetLens: DetectedLensInfo,
+        onStateChanged: ((Prewarm3ATelemetry) -> Unit)? = null
+    ): Boolean {
+        if (activeLens.identityKey == targetLens.identityKey) return false
+        val activeOpenId = synchronized(sessionLock) {
+            yuvOpenCameraId ?: if (activeLens.physicalId != null && activeLens.isStandalonePublic) {
+                activeLens.physicalId
+            } else {
+                activeLens.cameraId
+            }
+        }
+        val activeIsLogical = getDeviceCharacteristics(activeLens.cameraId)
+            ?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?.let { caps ->
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+            } == true
+        val concurrentSets: List<Set<String>> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { cameraManager.concurrentCameraIds }.getOrDefault(emptySet()).toList()
+        } else emptyList()
+
+        val route = Prewarm3ASelector.resolvePrewarmRoute(
+            activeOpenId = activeOpenId,
+            activeCameraId = activeLens.cameraId,
+            activeIsLogicalMultiCam = activeIsLogical,
+            targetCameraId = targetLens.cameraId,
+            targetPhysicalId = targetLens.physicalId,
+            targetIsStandalonePublic = targetLens.isStandalonePublic,
+            concurrentCameraPairs = concurrentSets,
+            sdkInt = Build.VERSION.SDK_INT
+        )
+        prewarmLastRoute = route
+        val pairKey = "${activeLens.identityKey}->${targetLens.identityKey}"
+        if (route == PrewarmRoute.LOGICAL_PHYSICAL_STREAM) {
+            // Logical multi-cam shares one CameraDevice; do not open a duplicate handle.
+            prewarmLastStopReason = "logical_shared_device"
+            Log.i(yuvTag, "[3A_PREWARM] Skipping extra open for $pairKey (logical multi-cam shared device)")
+            onStateChanged?.invoke(getPrewarm3ATelemetry())
+            return false
+        }
+        if (route == PrewarmRoute.UNAVAILABLE || prewarmUnavailablePairKey == pairKey) {
+            prewarmLastStopReason = if (route == PrewarmRoute.UNAVAILABLE) "route_unavailable" else "hal_concurrent_rejected"
+            return false
+        }
+
+        val alreadyRunningSame = synchronized(prewarmLock) {
+            prewarmLens?.identityKey == targetLens.identityKey && prewarmDevice != null
+        }
+        if (alreadyRunningSame) return true
+
+        stopBackground3APrewarm("switching_target")
+
+        val targetOpenId = if (targetLens.physicalId != null && targetLens.isStandalonePublic) {
+            targetLens.physicalId
+        } else {
+            targetLens.cameraId
+        }
+        val chars = getCharacteristicsForLens(targetLens) ?: return false
+        val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        val yuvSizes = streamMap.getOutputSizes(ImageFormat.YUV_420_888)
+            ?.map { it.width to it.height }
+            ?: emptyList()
+        val chosenSize = Prewarm3ASelector.chooseLowestPracticalYuvSize(yuvSizes) ?: return false
+        val fpsPairs = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower to it.upper }
+            ?: emptyList()
+        val chosenFps = Prewarm3ASelector.chooseLowestPracticalFpsRange(fpsPairs)
+        val fpsRangeObj = chosenFps?.let { Range(it.first, it.second) }
+        val defaultAperture = queryDefaultAperture(targetLens)
+        val availableNr = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        val availableEdge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+
+        val token = synchronized(prewarmLock) {
+            prewarmGeneration += 1L
+            prewarmLens = targetLens
+            prewarmOpenCameraId = targetOpenId
+            prewarmWidth = chosenSize.first
+            prewarmHeight = chosenSize.second
+            prewarmFpsRange = fpsRangeObj
+            prewarmSampleCount = 0L
+            prewarmDiscardedFrames = 0L
+            prewarmLatest3A = null
+            prewarmLoggedConvergenceKey = ""
+            prewarmLastStopReason = null
+            prewarmGeneration
+        }
+
+        val thread = HandlerThread("ProCam3APrewarm", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
+        val handler = Handler(thread.looper)
+        val reader = try {
+            ImageReader.newInstance(chosenSize.first, chosenSize.second, ImageFormat.YUV_420_888, 2)
+        } catch (t: Throwable) {
+            thread.quitSafely()
+            prewarmLastStopReason = "reader_alloc_failed"
+            return false
+        }
+        synchronized(prewarmLock) {
+            if (prewarmGeneration != token) {
+                runCatching { reader.close() }
+                thread.quitSafely()
+                return false
+            }
+            prewarmThread = thread
+            prewarmHandler = handler
+            prewarmReader = reader
+        }
+        // Immediately release every tiny YUV buffer — ZERO CPU copy, ZERO GPU upload, ZERO EIS!
+        reader.setOnImageAvailableListener({ rdr ->
+            val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            img.close()
+            prewarmDiscardedFrames++
+        }, handler)
+
+        val openStartWallMs = android.os.SystemClock.elapsedRealtime()
+        fun isTokenCurrent(): Boolean = synchronized(prewarmLock) { prewarmGeneration == token }
+        fun abortPrewarm(reason: String, markPairUnavailable: Boolean = false) {
+            if (markPairUnavailable) {
+                prewarmUnavailablePairKey = pairKey
+            }
+            if (isTokenCurrent()) {
+                Log.i(yuvTag, "[3A_PREWARM] Stopped $pairKey reason=$reason")
+                stopBackground3APrewarm(reason)
+                onStateChanged?.invoke(getPrewarm3ATelemetry())
+            }
+        }
+
+        try {
+            Log.i(
+                yuvTag,
+                "[3A_PREWARM] START $pairKey openId=$targetOpenId route=$route " +
+                    "size=${chosenSize.first}x${chosenSize.second} fps=${fpsRangeObj ?: "default"}"
+            )
+            cameraManager.openCamera(
+                targetOpenId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (!isTokenCurrent()) {
+                            runCatching { device.close() }
+                            return
+                        }
+                        prewarmLastOpenLatencyMs = (android.os.SystemClock.elapsedRealtime() - openStartWallMs).coerceAtLeast(0L)
+                        synchronized(prewarmLock) { prewarmDevice = device }
+                        val cb = object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                if (!isTokenCurrent()) {
+                                    runCatching { session.close() }
+                                    return
+                                }
+                                synchronized(prewarmLock) { prewarmSession = session }
+                                try {
+                                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                        addTarget(reader.surface)
+                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                        set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                                        set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                                        fpsRangeObj?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                                        if (availableNr != null) {
+                                            when {
+                                                CaptureRequest.NOISE_REDUCTION_MODE_OFF in availableNr ->
+                                                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                                                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in availableNr ->
+                                                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
+                                                CaptureRequest.NOISE_REDUCTION_MODE_FAST in availableNr ->
+                                                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                                            }
+                                        }
+                                        if (availableEdge != null) {
+                                            when {
+                                                CaptureRequest.EDGE_MODE_OFF in availableEdge ->
+                                                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                                                CaptureRequest.EDGE_MODE_FAST in availableEdge ->
+                                                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                                            }
+                                        }
+                                    }
+                                    val meteringCb = object : CameraCaptureSession.CaptureCallback() {
+                                        override fun onCaptureCompleted(
+                                            s: CameraCaptureSession,
+                                            request: CaptureRequest,
+                                            result: TotalCaptureResult
+                                        ) {
+                                            if (!isTokenCurrent()) return
+                                            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                                            val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                                            val skew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+                                            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                                            val aperture = result.get(CaptureResult.LENS_APERTURE)
+                                                ?.takeIf { it.isFinite() && it > 0.5f } ?: defaultAperture
+                                            val aeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
+                                            val awbState = result.get(CaptureResult.CONTROL_AWB_STATE) ?: 0
+                                            val wb = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+                                            val wbR = wb?.red ?: 1f
+                                            val wbG = wb?.let { (it.greenEven + it.greenOdd) * 0.5f } ?: 1f
+                                            val wbB = wb?.blue ?: 1f
+                                            val ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+                                            val count = ++prewarmSampleCount
+                                            val snap = Prewarmed3AState(
+                                                lensKey = targetLens.identityKey,
+                                                cameraId = targetLens.cameraId,
+                                                physicalId = targetLens.physicalId,
+                                                sensorTimestampNs = ts,
+                                                captureWallNs = System.nanoTime(),
+                                                exposureTimeNs = exp,
+                                                rollingShutterSkewNs = skew,
+                                                iso = iso,
+                                                aperture = aperture,
+                                                aeState = aeState,
+                                                awbState = awbState,
+                                                wbRedGain = wbR,
+                                                wbGreenGain = wbG,
+                                                wbBlueGain = wbB,
+                                                colorTransformMatrix = Prewarmed3AState.extractMatrix(ccm),
+                                                sampleCount = count
+                                            )
+                                            prewarmLatest3A = snap
+                                            if ((snap.isAeConverged && snap.isAwbConverged && prewarmLoggedConvergenceKey != targetLens.identityKey) ||
+                                                count == 1L
+                                            ) {
+                                                if (snap.isAeConverged && snap.isAwbConverged) {
+                                                    prewarmLoggedConvergenceKey = targetLens.identityKey
+                                                }
+                                                val tel = getPrewarm3ATelemetry()
+                                                Log.i(
+                                                    yuvTag,
+                                                    "[3A_PREWARM] ${if (count == 1L) "FIRST_RESULT" else "CONVERGED"} " +
+                                                        "lens=${targetLens.identityKey} samples=$count iso=$iso " +
+                                                        "expMs=${"%.2f".format(Locale.US, exp / 1_000_000.0)} " +
+                                                        "f/${"%.1f".format(Locale.US, aperture)} " +
+                                                        "ev100=${"%.2f".format(Locale.US, snap.ev100)} " +
+                                                        "wb=(${"%.2f".format(Locale.US, wbR)},${"%.2f".format(Locale.US, wbG)},${"%.2f".format(Locale.US, wbB)}) " +
+                                                        "bw=~${tel.estimatedBandwidthKBps}KB/s"
+                                                )
+                                                onStateChanged?.invoke(tel)
+                                            }
+                                        }
+                                    }
+                                    session.setRepeatingRequest(req.build(), meteringCb, handler)
+                                    onStateChanged?.invoke(getPrewarm3ATelemetry())
+                                } catch (t: Throwable) {
+                                    abortPrewarm("repeating_failed_${t.javaClass.simpleName}")
+                                }
+                            }
+
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                abortPrewarm("configure_failed", markPairUnavailable = true)
+                            }
+                        }
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                val outCfg = OutputConfiguration(reader.surface)
+                                device.createCaptureSession(
+                                    SessionConfiguration(
+                                        SessionConfiguration.SESSION_REGULAR,
+                                        listOf(outCfg),
+                                        Executor { cmd -> handler.post(cmd) },
+                                        cb
+                                    )
+                                )
+                            } else {
+                                @Suppress("DEPRECATION")
+                                device.createCaptureSession(listOf(reader.surface), cb, handler)
+                            }
+                        } catch (t: Throwable) {
+                            abortPrewarm("session_create_failed_${t.javaClass.simpleName}", markPairUnavailable = true)
+                        }
+                    }
+
+                    override fun onDisconnected(device: CameraDevice) {
+                        abortPrewarm("disconnected")
+                        runCatching { device.close() }
+                    }
+
+                    override fun onError(device: CameraDevice, error: Int) {
+                        val isConcurrencyLimit =
+                            error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ||
+                                error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE
+                        abortPrewarm("open_error_$error", markPairUnavailable = isConcurrencyLimit)
+                        runCatching { device.close() }
+                    }
+                },
+                handler
+            )
+            return true
+        } catch (t: Throwable) {
+            abortPrewarm("open_exception_${t.javaClass.simpleName}", markPairUnavailable = true)
+            return false
+        }
+    }
+
+    /**
+     * Releases the lightweight background AE/AWB prewarm session cleanly without ever
+     * disturbing the active camera device or recording pipeline.
+     */
+    internal fun stopBackground3APrewarm(reason: String = "stopped", keepState: Boolean = false) {
+        val oldSession: CameraCaptureSession?
+        val oldDevice: CameraDevice?
+        val oldReader: ImageReader?
+        val oldThread: HandlerThread?
+        val oldHandler: Handler?
+        synchronized(prewarmLock) {
+            prewarmGeneration += 1L
+            oldSession = prewarmSession; prewarmSession = null
+            oldDevice = prewarmDevice; prewarmDevice = null
+            oldReader = prewarmReader; prewarmReader = null
+            oldThread = prewarmThread; prewarmThread = null
+            oldHandler = prewarmHandler; prewarmHandler = null
+            if (!keepState) {
+                prewarmLatest3A = null
+                prewarmLens = null
+                prewarmOpenCameraId = null
+                prewarmWidth = 0
+                prewarmHeight = 0
+                prewarmFpsRange = null
+                prewarmSampleCount = 0L
+                prewarmDiscardedFrames = 0L
+            }
+            prewarmLastStopReason = reason
+        }
+        oldReader?.setOnImageAvailableListener(null, oldHandler)
+        runCatching { oldSession?.stopRepeating() }
+        runCatching { oldSession?.close() }
+        runCatching { oldReader?.close() }
+        runCatching { oldDevice?.close() }
+        runCatching { oldThread?.quitSafely() }
+    }
+
+    /**
+     * Zero-reopen promotion: detaches an already-open prewarmed [CameraDevice] for [targetLens],
+     * closes only the tiny metering session/ImageReader/thread, and returns the open device plus
+     * its converged [Prewarmed3AState] so full-res switching skips `openCamera()` entirely.
+     */
+    internal fun takePrewarmedDeviceForPromotion(
+        targetLens: DetectedLensInfo
+    ): Pair<CameraDevice, Prewarmed3AState?>? {
+        val device: CameraDevice?
+        val oldSession: CameraCaptureSession?
+        val oldReader: ImageReader?
+        val oldThread: HandlerThread?
+        val oldHandler: Handler?
+        val stateSnapshot: Prewarmed3AState?
+        synchronized(prewarmLock) {
+            if (prewarmLens?.identityKey != targetLens.identityKey || prewarmDevice == null) {
+                return null
+            }
+            prewarmGeneration += 1L
+            device = prewarmDevice; prewarmDevice = null
+            oldSession = prewarmSession; prewarmSession = null
+            oldReader = prewarmReader; prewarmReader = null
+            oldThread = prewarmThread; prewarmThread = null
+            oldHandler = prewarmHandler; prewarmHandler = null
+            stateSnapshot = prewarmLatest3A
+            prewarmPromotedCount += 1L
+            prewarmLastStopReason = "promoted_to_active"
+        }
+        oldReader?.setOnImageAvailableListener(null, oldHandler)
+        runCatching { oldSession?.stopRepeating() }
+        runCatching { oldSession?.close() }
+        runCatching { oldReader?.close() }
+        runCatching { oldThread?.quitSafely() }
+        return if (device != null) device to stateSnapshot else null
+    }
 
     internal fun activeLensWbGains(): Triple<Float, Float, Float> = synchronized(sessionLock) {
         val ring = when (activeYuvInputIdentity) {
@@ -1058,6 +1540,12 @@ class Camera2SpecialCapture(private val context: Context) {
             if (isActiveLens) {
                 if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
                 if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
+                result.get(CaptureResult.LENS_APERTURE)
+                    ?.takeIf { it.isFinite() && it > 0.5f }
+                    ?.let { lastPrimaryAperture = it }
+                lastPrimaryAeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
+                lastPrimaryAwbState = result.get(CaptureResult.CONTROL_AWB_STATE) ?: 0
+                lastPrimaryCaptureWallNs = System.nanoTime()
             }
             if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0 || renderedZoom > 0f)) {
                 if (candidateTimingRing != null && isUncommittedCandidate) {
@@ -1801,6 +2289,14 @@ class Camera2SpecialCapture(private val context: Context) {
         useGpuZoomBridge: Boolean = false,
         onCandidateWarmed: (() -> Unit)? = null,
         onCommitWithMetadata: ((fromTiming: PerLensTimingRing?, toTiming: PerLensTimingRing?, committedZoomRatio: Float, scaleComp: Float) -> Unit)? = null,
+        onCommitWith3AMetadata: ((
+            fromTiming: PerLensTimingRing?,
+            toTiming: PerLensTimingRing?,
+            committedZoomRatio: Float,
+            scaleComp: Float,
+            from3A: Prewarmed3AState?,
+            to3A: Prewarmed3AState?
+        ) -> Unit)? = null,
         onSessionReadyBeforeFirstFrame: (() -> Unit)? = null,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: () -> Unit,
@@ -1846,9 +2342,13 @@ class Camera2SpecialCapture(private val context: Context) {
 
         // Cancel any previous uncommitted overlapped candidate so only ONE target initializes at a time.
         cancelPendingOverlappedSwitch("superseded_by_${lens.identityKey}")
+        val promotedPair = takePrewarmedDeviceForPromotion(lens)
+        val promotedDevice = promotedPair?.first
+        val promoted3A = promotedPair?.second ?: snapshotPrewarmed3AState(lens.identityKey)
         val switchToken = overlappedSwitchGeneration.incrementAndGet()
         val coordGen = overlappedSwitchCoordinator.beginSwitch(currentIdentity, lens.identityKey)
         if (coordGen == null) {
+            runCatching { promotedDevice?.close() }
             onError("Target lens ${lens.identityKey} is already active", 0)
             return
         }
@@ -1863,6 +2363,17 @@ class Camera2SpecialCapture(private val context: Context) {
         val newClosedSignal = CompletableDeferred<Unit>()
         val candidateTimingRing = PerLensTimingRing(16)
         val candidateColorTransform = java.util.concurrent.atomic.AtomicReference<ColorSpaceTransform?>(null)
+        promoted3A?.let { s ->
+            candidateTimingRing.record(
+                sensorTsNs = s.sensorTimestampNs,
+                expNs = s.exposureTimeNs,
+                rollingShutterSkewNs = s.rollingShutterSkewNs,
+                iso = s.iso,
+                redGain = s.wbRedGain,
+                greenGain = s.wbGreenGain,
+                blueGain = s.wbBlueGain
+            )
+        }
 
         val committed = java.util.concurrent.atomic.AtomicBoolean(false)
         val failed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -2023,6 +2534,8 @@ class Camera2SpecialCapture(private val context: Context) {
                             ?: safeWarmZoom
                         val scaleComp = if (useGpuZoomBridge) 1.0f else (desiredZoom / safeWarmZoom).coerceIn(0.90f, 1.12f)
                         val fromTimingSnapshot = PerLensTimingRing(16)
+                        // Snapshot outgoing lens 3A state BEFORE sessionLock swaps yuvLens & timing ring.
+                        val from3ASnapshot = snapshotActive3AState()
 
                         synchronized(sessionLock) {
                             oldSessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
@@ -2113,7 +2626,49 @@ class Camera2SpecialCapture(private val context: Context) {
                         pipeline.maxAeRegionsForAutoMetering = maxAe
                         // Atomically switch pipeline identity, calibration, exposure/WB trim,
                         // and frame-1 FOV compensation right before submitting frame #1.
-                        if (onCommitWithMetadata != null) {
+                        val to3ASnapshot = promoted3A?.takeIf { it.isFresh(System.nanoTime()) } ?: run {
+                            if (candidateTimingRing.lastExposureTimeNs > 0L && candidateTimingRing.lastIso > 0) {
+                                Prewarmed3AState(
+                                    lensKey = lens.identityKey,
+                                    cameraId = lens.cameraId,
+                                    physicalId = lens.physicalId,
+                                    sensorTimestampNs = candidateTimingRing.lastSensorTimestampNs,
+                                    captureWallNs = System.nanoTime(),
+                                    exposureTimeNs = candidateTimingRing.lastExposureTimeNs,
+                                    rollingShutterSkewNs = candidateTimingRing.lastRollingShutterSkewNs,
+                                    iso = candidateTimingRing.lastIso,
+                                    aperture = queryDefaultAperture(lens),
+                                    aeState = 0,
+                                    awbState = 0,
+                                    wbRedGain = candidateTimingRing.lastWbRed,
+                                    wbGreenGain = candidateTimingRing.lastWbGreen,
+                                    wbBlueGain = candidateTimingRing.lastWbBlue,
+                                    colorTransformMatrix = Prewarmed3AState.extractMatrix(candidateColorTransform.get()),
+                                    sampleCount = candidateTimingRing.matchCount.coerceAtLeast(1L)
+                                )
+                            } else null
+                        }
+                        if (from3ASnapshot != null && to3ASnapshot != null) {
+                            val trim = CrossLens3AMatcher.computeTransitionTrim(from3ASnapshot, to3ASnapshot)
+                            Log.i(
+                                yuvTag,
+                                "[3A_PREWARM] HANDOFF promoted=${promotedDevice != null} " +
+                                    "evDelta=${"%.2f".format(Locale.US, trim.evDeltaStops)}st " +
+                                    "gainTrim=${"%.3f".format(Locale.US, trim.gainOffset)} " +
+                                    "rgbTrim=(${"%.3f".format(Locale.US, trim.redTrim)},${"%.3f".format(Locale.US, trim.greenTrim)},${"%.3f".format(Locale.US, trim.blueTrim)}) " +
+                                    "apNorm=${trim.usedApertureNormalization}"
+                            )
+                        }
+                        if (onCommitWith3AMetadata != null) {
+                            onCommitWith3AMetadata.invoke(
+                                fromTimingSnapshot,
+                                candidateTimingRing,
+                                desiredZoom,
+                                scaleComp,
+                                from3ASnapshot,
+                                to3ASnapshot
+                            )
+                        } else if (onCommitWithMetadata != null) {
                             onCommitWithMetadata.invoke(
                                 fromTimingSnapshot,
                                 candidateTimingRing,
@@ -2185,9 +2740,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 "On-demand overlapped Camera2 open: targetOpenId=$openCameraId phys=${lens.physicalId} " +
                     "yuv=${yuvWidth}x${yuvHeight}@${targetFps}fps (keeping outgoing lens live until frame #1)"
             )
-            cameraManager.openCamera(
-                openCameraId,
-                object : CameraDevice.StateCallback() {
+            val openCallback = object : CameraDevice.StateCallback() {
                     override fun onClosed(device: CameraDevice) {
                         newClosedSignal.complete(Unit)
                     }
@@ -2346,9 +2899,17 @@ class Camera2SpecialCapture(private val context: Context) {
                             }
                         }
                     }
-                },
-                newHandler
-            )
+                }
+            if (promotedDevice != null) {
+                Log.i(
+                    yuvTag,
+                    "[3A_PREWARM] PROMOTE openId=$openCameraId lens=${lens.identityKey} " +
+                        "samples=${promoted3A?.sampleCount ?: 0} ev100=${"%.2f".format(Locale.US, promoted3A?.ev100 ?: Double.NaN)}"
+                )
+                newHandler.post { openCallback.onOpened(promotedDevice) }
+            } else {
+                cameraManager.openCamera(openCameraId, openCallback, newHandler)
+            }
         } catch (t: Throwable) {
             failCandidate(t.localizedMessage ?: "Overlapped openCamera threw", 0)
         }
@@ -4071,6 +4632,8 @@ class Camera2SpecialCapture(private val context: Context) {
         val oldImageThread: HandlerThread?
         val oldStandbyImageThread: HandlerThread?
         cancelPendingOverlappedSwitch("session_stopped")
+        stopBackground3APrewarm("session_stopped")
+        prewarmUnavailablePairKey = null
         synchronized(sessionLock) {
             activeYuvPipeline = null
             activeYuvFrameConsumer = null

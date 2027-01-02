@@ -2102,7 +2102,9 @@ class CustomVideoPipeline(private val context: Context) {
         fromTiming: PerLensTimingRing? = null,
         toTiming: PerLensTimingRing? = null,
         initialScaleCompensation: Float = 1.0f,
-        gpuZoomBridgeTarget: Float = 0f
+        gpuZoomBridgeTarget: Float = 0f,
+        from3A: Prewarmed3AState? = null,
+        to3A: Prewarmed3AState? = null
     ) {
         val prevKey = currentLensKey()
         lastSwitchedFromLensKey = prevKey
@@ -2188,7 +2190,9 @@ class CustomVideoPipeline(private val context: Context) {
             toTiming = toTiming,
             animateScale = kotlin.math.abs(safeScaleComp - 1.0f) > 0.002f,
             awaitFirstFrame = true,
-            startScaleOverride = safeScaleComp
+            startScaleOverride = safeScaleComp,
+            from3A = from3A,
+            to3A = to3A
         )
         Log.i(
             "[EIS+]",

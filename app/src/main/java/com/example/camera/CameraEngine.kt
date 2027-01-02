@@ -242,6 +242,11 @@ class CameraEngine(private val context: Context) {
             thermalListenerRegistered = true
             val listener = PowerManager.OnThermalStatusChangedListener { status ->
                 yuvVideoPipeline.updateThermalStatus(status)
+                if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
+                    specialCapture.stopBackground3APrewarm("thermal_severe_$status")
+                } else {
+                    syncBackground3APrewarm(latestCameraUiState)
+                }
             }
             thermalStatusListener = listener
             runCatching { pm.addThermalStatusListener(listener) }
@@ -1598,6 +1603,72 @@ class CameraEngine(private val context: Context) {
         yuvVideoPipeline.clearRealtimeTargetLocalZoom()
     }
 
+    internal fun getBackground3APrewarmTelemetry(): Prewarm3ATelemetry =
+        specialCapture.getPrewarm3ATelemetry()
+
+    private fun resolve3APrewarmSecondaryLens(
+        activeLens: DetectedLensInfo,
+        state: CameraUiState
+    ): DetectedLensInfo? {
+        if (!state.isVideoActive ||
+            state.isFrontCamera ||
+            state.settings.instantLensSwitchEnabled ||
+            isCapturingHiRes ||
+            state.activeMoreSubMode == MoreSubMode.SLO_MO ||
+            state.activeMoreSubMode == MoreSubMode.TIME_LAPSE
+        ) return null
+        val targetType = when (activeLens.lensType) {
+            LensType.ULTRA_WIDE -> LensType.WIDE_MAIN
+            LensType.WIDE_MAIN, LensType.TELEPHOTO -> LensType.ULTRA_WIDE
+            else -> return null
+        }
+        return discoveryReport.rearLenses
+            .filter { it.lensType == targetType && it.identityKey != activeLens.identityKey }
+            .sortedByDescending { candidate ->
+                when {
+                    candidate.cameraId == activeLens.cameraId && candidate.physicalId != null -> 4
+                    candidate.isStandalonePublic -> 3
+                    candidate.physicalId != null -> 2
+                    else -> 1
+                }
+            }
+            .firstOrNull()
+    }
+
+    /**
+     * Keeps an ultra-low-resolution background AE/AWB metering stream running for the secondary
+     * rear lens (preferring Ultra-Wide when Main is active, and Main when Ultra-Wide is active)
+     * so exposure and white balance are pre-converged before switching without hurting 4K 30 FPS.
+     * Automatically releases the background stream whenever it is no longer needed.
+     */
+    fun syncBackground3APrewarm(state: CameraUiState? = latestCameraUiState) {
+        val activeLens = activeNativeRearLens ?: latestYuvPreviewLens
+        if (state == null ||
+            activeLens == null ||
+            !usingNativeCam2Session ||
+            !yuvVideoPipeline.isActive
+        ) {
+            specialCapture.stopBackground3APrewarm("not_eligible")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val status = runCatching { powerManager?.currentThermalStatus ?: 0 }.getOrDefault(0)
+            if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
+                specialCapture.stopBackground3APrewarm("thermal_severe_$status")
+                return
+            }
+        }
+        val secondary = resolve3APrewarmSecondaryLens(activeLens, state)
+        if (secondary == null) {
+            specialCapture.stopBackground3APrewarm("no_eligible_secondary")
+            return
+        }
+        specialCapture.startBackground3APrewarm(
+            activeLens = activeLens,
+            targetLens = secondary
+        )
+    }
+
     fun canSwitchVideoPreviewOverlapped(): Boolean {
         val state = latestCameraUiState ?: return false
         return state.isVideoActive &&
@@ -1705,7 +1776,9 @@ class CameraEngine(private val context: Context) {
                 fromZoom: Float,
                 fromTiming: PerLensTimingRing? = null,
                 toTiming: PerLensTimingRing? = null,
-                scaleComp: Float = 1.0f
+                scaleComp: Float = 1.0f,
+                from3A: Prewarmed3AState? = null,
+                to3A: Prewarmed3AState? = null
             ) {
                 overlappedCandidatePreWarming = false
                 postCommitZoomAllowed = true
@@ -1741,7 +1814,9 @@ class CameraEngine(private val context: Context) {
                     fromTiming = fromTiming,
                     toTiming = toTiming,
                     initialScaleCompensation = scaleComp,
-                    gpuZoomBridgeTarget = bridgeTarget
+                    gpuZoomBridgeTarget = bridgeTarget,
+                    from3A = from3A,
+                    to3A = to3A
                 )
             }
 
@@ -1830,7 +1905,7 @@ class CameraEngine(private val context: Context) {
                     targetZoomProvider = targetZoomProvider,
                     useGpuZoomBridge = useGpuZoomBridge,
                     onCandidateWarmed = onCandidateWarmed,
-                    onCommitWithMetadata = { fromTiming, toTiming, committedZoom, scaleComp ->
+                    onCommitWith3AMetadata = { fromTiming, toTiming, committedZoom, scaleComp, from3A, to3A ->
                         switchPipelineForLens(
                             lens = lens,
                             config = config,
@@ -1839,7 +1914,9 @@ class CameraEngine(private val context: Context) {
                             fromZoom = fromZoom,
                             fromTiming = fromTiming,
                             toTiming = toTiming,
-                            scaleComp = scaleComp
+                            scaleComp = scaleComp,
+                            from3A = from3A,
+                            to3A = to3A
                         )
                     },
                     onSessionReadyBeforeFirstFrame = {
@@ -2109,6 +2186,9 @@ class CameraEngine(private val context: Context) {
                     overlappedCandidatePreWarming = false
                     postCommitZoomAllowed = false
                     recordingLensSwitchPending = false
+                    if (switched) {
+                        syncBackground3APrewarm(latestCameraUiState)
+                    }
                     withContext(Dispatchers.Main) {
                         runCatching { onComplete(switched) }
                     }
@@ -2201,7 +2281,9 @@ class CameraEngine(private val context: Context) {
                     committedZoom: Float,
                     fromTiming: PerLensTimingRing? = null,
                     toTiming: PerLensTimingRing? = null,
-                    scaleComp: Float = 1.0f
+                    scaleComp: Float = 1.0f,
+                    from3A: Prewarmed3AState? = null,
+                    to3A: Prewarmed3AState? = null
                 ) {
                     overlappedCandidatePreWarming = false
                     postCommitZoomAllowed = true
@@ -2235,7 +2317,9 @@ class CameraEngine(private val context: Context) {
                         fromTiming = fromTiming,
                         toTiming = toTiming,
                         initialScaleCompensation = scaleComp,
-                        gpuZoomBridgeTarget = bridgeTarget
+                        gpuZoomBridgeTarget = bridgeTarget,
+                        from3A = from3A,
+                        to3A = to3A
                     )
                 }
 
@@ -2297,8 +2381,8 @@ class CameraEngine(private val context: Context) {
                         targetZoomProvider = targetZoomProvider,
                         useGpuZoomBridge = useGpuZoomBridge,
                         onCandidateWarmed = onCandidateWarmed,
-                        onCommitWithMetadata = { fromTiming, toTiming, committedZoom, scaleComp ->
-                            switchPipeline(committedZoom, fromTiming, toTiming, scaleComp)
+                        onCommitWith3AMetadata = { fromTiming, toTiming, committedZoom, scaleComp, from3A, to3A ->
+                            switchPipeline(committedZoom, fromTiming, toTiming, scaleComp, from3A, to3A)
                         },
                         onSessionReadyBeforeFirstFrame = { switchPipeline(startZoom) },
                         onActivePhysicalId = { physicalId ->
@@ -2372,6 +2456,9 @@ class CameraEngine(private val context: Context) {
                     overlappedCandidatePreWarming = false
                     postCommitZoomAllowed = false
                     recordingLensSwitchPending = false
+                    if (switched) {
+                        syncBackground3APrewarm(latestCameraUiState)
+                    }
                     withContext(Dispatchers.Main) {
                         runCatching { onComplete(switched) }
                     }
@@ -2583,6 +2670,7 @@ class CameraEngine(private val context: Context) {
         // Leave the previous processed preview cleanly before switching lens/mode/quality.
         if (yuvVideoPipeline.isPreviewing) {
             yuvVideoPipeline.clearRealtimeTargetLocalZoom()
+            specialCapture.stopBackground3APrewarm("preview_rebind")
             yuvVideoPipeline.stopPreview {
                 scope.launch {
                     if (specialCapture.isNativePhysicalSessionActive()) {
@@ -3542,6 +3630,7 @@ class CameraEngine(private val context: Context) {
                                 applyLiveControls(liveState)
                                 updatePortraitEffects(liveState)
                                 updateGlLutPreview(latestGlLutPreviewView, liveState)
+                                syncBackground3APrewarm(liveState)
                                 onCapsDiscovered(enrichCapsForActiveMode(buildCapsFromLensConfigs(state.hardwareCaps, lens), lens, liveState))
                                 onCameraReady?.invoke()
                             },
@@ -7243,6 +7332,7 @@ class CameraEngine(private val context: Context) {
             yuvImageAnalysis?.clearAnalyzer()
             portraitImageAnalysis?.clearAnalyzer()
             portraitImageAnalysis = null
+            specialCapture.stopBackground3APrewarm("engine_release")
             if (usingNativeCam2Session || specialCapture.isNativePhysicalSessionActive()) {
                 specialCapture.stopNativeYuvVideoSession()
             }
