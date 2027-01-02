@@ -736,10 +736,16 @@ class CameraEngine(private val context: Context) {
             return
         }
         if (usingNativeCam2Session) {
-            if (recordingLensSwitchPending) return
+            if (recordingLensSwitchPending && !overlappedCandidatePreWarming) return
             val prev = lastAppliedZoomRatio
+            val isUhdStream = isVideo && (latestYuvPreviewConfig?.let {
+                it.width >= 3200 || it.height >= 1800
+            } == true)
+            // Coalesce sub-0.3% zoom micro-steps on 4K streams so 120 Hz display frames
+            // never saturate Camera2 setRepeatingRequest IPC during continuous transitions.
+            val minLogDelta = if (isUhdStream) 0.003f else 0.0008f
             if (!forceSubmit && prev != null && lastAppliedZoomLensKey == currentLensKey &&
-                kotlin.math.abs(ln(prev / safeZoom)) < 0.0008f
+                kotlin.math.abs(ln(prev / safeZoom)) < minLogDelta
             ) return
             val submittedGen = ++instantSwitchZoomGeneration
             lastAppliedZoomRatio = safeZoom
@@ -1570,6 +1576,22 @@ class CameraEngine(private val context: Context) {
         yuvVideoPipeline.onNextPreviewFrameRendered = callback
     }
 
+    @Volatile private var overlappedCandidatePreWarming: Boolean = false
+
+    fun canSwitchVideoPreviewOverlapped(): Boolean {
+        val state = latestCameraUiState ?: return false
+        return state.isVideoActive &&
+            !state.isRecording &&
+            !state.isFrontCamera &&
+            !state.settings.instantLensSwitchEnabled &&
+            usingNativeCam2Session &&
+            specialCapture.isNativePhysicalSessionActive() &&
+            yuvVideoPipeline.isActive &&
+            !isCapturingHiRes &&
+            state.activeMoreSubMode != MoreSubMode.SLO_MO &&
+            state.activeMoreSubMode != MoreSubMode.TIME_LAPSE
+    }
+
     /**
      * Reopens only the Camera2 sensor input while keeping the existing GPU encoder and MP4
      * muxer alive. This is the non-instant fallback for rear optical lens changes during
@@ -1578,6 +1600,10 @@ class CameraEngine(private val context: Context) {
     fun switchRearLensWhileRecording(
         index: Int,
         initialZoomRatio: Float,
+        readyToCommitGate: (() -> Boolean)? = null,
+        targetZoomProvider: (() -> Float)? = null,
+        onCandidateWarmed: (() -> Unit)? = null,
+        onCommittedZoom: ((Float) -> Unit)? = null,
         onComplete: (Boolean) -> Unit
     ): Boolean {
         val state = latestCameraUiState ?: return false
@@ -1638,11 +1664,15 @@ class CameraEngine(private val context: Context) {
         val generation = recordingLensSwitchGeneration + 1L
         recordingLensSwitchGeneration = generation
         recordingLensSwitchPending = true
+        overlappedCandidatePreWarming = readyToCommitGate != null
+        // Pre-warm target resolution texture storage before handoff to avoid mid-switch 4K glTexImage2D stalls.
+        yuvVideoPipeline.prewarmStandbyYuvDimensions(targetConfig.width, targetConfig.height)
 
         // Run Camera2 close/reconfigure/open strictly on Dispatchers.IO so the UI thread NEVER freezes!
         scope.launch(Dispatchers.IO) {
             var switched = false
             var rollbackSucceeded = false
+            var committedZoomValue = startZoom
             val displayRotation = latestYuvPreviewDisplayRotation
 
             fun switchPipelineForLens(
@@ -1650,8 +1680,14 @@ class CameraEngine(private val context: Context) {
                 config: SupportedVideoConfig,
                 zoomRatio: Float,
                 fromLens: DetectedLensInfo,
-                fromZoom: Float
+                fromZoom: Float,
+                fromTiming: PerLensTimingRing? = null,
+                toTiming: PerLensTimingRing? = null,
+                scaleComp: Float = 1.0f
             ) {
+                overlappedCandidatePreWarming = false
+                committedZoomValue = zoomRatio
+                onCommittedZoom?.invoke(zoomRatio)
                 val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
                     lens,
                     config.width,
@@ -1676,7 +1712,10 @@ class CameraEngine(private val context: Context) {
                         isFrontCamera = false,
                         isUltraWideHint = lens.lensType == LensType.ULTRA_WIDE,
                         isTelephotoHint = lens.lensType == LensType.TELEPHOTO
-                    )
+                    ),
+                    fromTiming = fromTiming,
+                    toTiming = toTiming,
+                    initialScaleCompensation = scaleComp
                 )
             }
 
@@ -1761,6 +1800,21 @@ class CameraEngine(private val context: Context) {
                     initialEvIndex = initialEvIndex,
                     initialTorchOn = initialTorchOn,
                     initialAwbLock = initialAwbLock,
+                    readyToCommitGate = readyToCommitGate,
+                    targetZoomProvider = targetZoomProvider,
+                    onCandidateWarmed = onCandidateWarmed,
+                    onCommitWithMetadata = { fromTiming, toTiming, committedZoom, scaleComp ->
+                        switchPipelineForLens(
+                            lens = lens,
+                            config = config,
+                            zoomRatio = committedZoom,
+                            fromLens = fromLens,
+                            fromZoom = fromZoom,
+                            fromTiming = fromTiming,
+                            toTiming = toTiming,
+                            scaleComp = scaleComp
+                        )
+                    },
                     onSessionReadyBeforeFirstFrame = {
                         switchPipelineForLens(lens, config, zoomRatio, fromLens, fromZoom)
                     },
@@ -1785,7 +1839,12 @@ class CameraEngine(private val context: Context) {
                         if (!firstFrame.isCompleted) firstFrame.complete(false)
                     }
                 )
-                val ok = withTimeoutOrNull(OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 700L) {
+                val waitMs = if (readyToCommitGate != null) {
+                    OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 1_500L
+                } else {
+                    OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 700L
+                }
+                val ok = withTimeoutOrNull(waitMs) {
                     firstFrame.await()
                 } == true
                 if (!ok) {
@@ -1976,7 +2035,7 @@ class CameraEngine(private val context: Context) {
                         activeNativeRearLens = null
                     }
                 } else {
-                    commitRecordingLens(targetLens, targetConfig, startZoom)
+                    commitRecordingLens(targetLens, targetConfig, committedZoomValue)
                     lastVideoPipelineStatus =
                         "Recording lens changed · ${targetLens.identityKey} · encoder ${outputWidth}x${outputHeight}@${recordingFps}fps"
                     // Use cached caps immediately so zero Binder IPC blocks onComplete(true).
@@ -2020,6 +2079,7 @@ class CameraEngine(private val context: Context) {
                 }
             } finally {
                 if (recordingLensSwitchGeneration == generation) {
+                    overlappedCandidatePreWarming = false
                     recordingLensSwitchPending = false
                     withContext(Dispatchers.Main) {
                         runCatching { onComplete(switched) }
@@ -2041,16 +2101,14 @@ class CameraEngine(private val context: Context) {
     fun switchRearLensVideoPreviewOverlapped(
         index: Int,
         initialZoomRatio: Float,
+        readyToCommitGate: (() -> Boolean)? = null,
+        targetZoomProvider: (() -> Float)? = null,
+        onCandidateWarmed: (() -> Unit)? = null,
+        onCommittedZoom: ((Float) -> Unit)? = null,
         onComplete: (Boolean) -> Unit
     ): Boolean {
         val state = latestCameraUiState ?: return false
-        if (!state.isVideoActive || state.isRecording || state.isFrontCamera ||
-            state.settings.instantLensSwitchEnabled ||
-            !usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive() ||
-            !yuvVideoPipeline.isActive || isCapturingHiRes ||
-            state.activeMoreSubMode == MoreSubMode.SLO_MO ||
-            state.activeMoreSubMode == MoreSubMode.TIME_LAPSE
-        ) return false
+        if (!canSwitchVideoPreviewOverlapped()) return false
 
         val currentLens = activeNativeRearLens
             ?: latestYuvPreviewLens
@@ -2095,19 +2153,31 @@ class CameraEngine(private val context: Context) {
         val generation = recordingLensSwitchGeneration + 1L
         recordingLensSwitchGeneration = generation
         recordingLensSwitchPending = true
+        overlappedCandidatePreWarming = readyToCommitGate != null
+        // Pre-warm target resolution texture storage before handoff to avoid mid-switch 4K glTexImage2D stalls.
+        yuvVideoPipeline.prewarmStandbyYuvDimensions(targetConfig.width, targetConfig.height)
 
         scope.launch(Dispatchers.IO) {
             var switched = false
+            var committedZoomValue = startZoom
             try {
                 if (generation != recordingLensSwitchGeneration || !yuvVideoPipeline.isActive) {
                     return@launch
                 }
                 val fromEq = (currentLens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
                     ?: currentLens.zoomEquivalent).coerceAtLeast(0.4f) * previousZoomRatio.coerceAtLeast(1.0f)
-                val toEq = (targetLens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
-                    ?: targetLens.zoomEquivalent).coerceAtLeast(0.4f) * startZoom.coerceAtLeast(1.0f)
 
-                fun switchPipeline() {
+                fun switchPipeline(
+                    committedZoom: Float,
+                    fromTiming: PerLensTimingRing? = null,
+                    toTiming: PerLensTimingRing? = null,
+                    scaleComp: Float = 1.0f
+                ) {
+                    overlappedCandidatePreWarming = false
+                    committedZoomValue = committedZoom
+                    onCommittedZoom?.invoke(committedZoom)
+                    val toEq = (targetLens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
+                        ?: targetLens.zoomEquivalent).coerceAtLeast(0.4f) * committedZoom.coerceAtLeast(1.0f)
                     val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
                         targetLens,
                         targetConfig.width,
@@ -2120,7 +2190,7 @@ class CameraEngine(private val context: Context) {
                         focalLengthPx = focalLengthPx,
                         sensorOrientationDegrees = targetLens.sensorOrientation,
                         isTimestampSourceRealtime = targetLens.isTimestampSourceRealtime,
-                        zoomRatio = startZoom,
+                        zoomRatio = committedZoom,
                         fromEquivalentZoom = fromEq,
                         toEquivalentZoom = toEq,
                         lensOptics = AdaptiveLensOptics.fromFocalLength(
@@ -2128,7 +2198,10 @@ class CameraEngine(private val context: Context) {
                             isFrontCamera = false,
                             isUltraWideHint = targetLens.lensType == LensType.ULTRA_WIDE,
                             isTelephotoHint = targetLens.lensType == LensType.TELEPHOTO
-                        )
+                        ),
+                        fromTiming = fromTiming,
+                        toTiming = toTiming,
+                        initialScaleCompensation = scaleComp
                     )
                 }
 
@@ -2152,7 +2225,7 @@ class CameraEngine(private val context: Context) {
                         initialEvIndex = initialEvIndex,
                         initialTorchOn = initialTorchOn,
                         initialAwbLock = initialAwbLock,
-                        onSessionReadyBeforeFirstFrame = { switchPipeline() },
+                        onSessionReadyBeforeFirstFrame = { switchPipeline(startZoom) },
                         onActivePhysicalId = { physicalId ->
                             if (recordingLensSwitchGeneration == generation) {
                                 activePhysicalIdVerified = physicalId
@@ -2186,7 +2259,13 @@ class CameraEngine(private val context: Context) {
                         initialEvIndex = initialEvIndex,
                         initialTorchOn = initialTorchOn,
                         initialAwbLock = initialAwbLock,
-                        onSessionReadyBeforeFirstFrame = { switchPipeline() },
+                        readyToCommitGate = readyToCommitGate,
+                        targetZoomProvider = targetZoomProvider,
+                        onCandidateWarmed = onCandidateWarmed,
+                        onCommitWithMetadata = { fromTiming, toTiming, committedZoom, scaleComp ->
+                            switchPipeline(committedZoom, fromTiming, toTiming, scaleComp)
+                        },
+                        onSessionReadyBeforeFirstFrame = { switchPipeline(startZoom) },
                         onActivePhysicalId = { physicalId ->
                             if (recordingLensSwitchGeneration == generation) {
                                 activePhysicalIdVerified = physicalId
@@ -2203,9 +2282,12 @@ class CameraEngine(private val context: Context) {
                             if (!firstFrame.isCompleted) firstFrame.complete(false)
                         }
                     )
-                    switched = withTimeoutOrNull(
+                    val waitMs = if (readyToCommitGate != null) {
+                        OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 1_500L
+                    } else {
                         OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 700L
-                    ) { firstFrame.await() } == true
+                    }
+                    switched = withTimeoutOrNull(waitMs) { firstFrame.await() } == true
                     if (!switched && recordingLensSwitchGeneration == generation) {
                         specialCapture.cancelPendingOverlappedSwitch("preview_timeout_or_failed")
                     }
@@ -2226,7 +2308,7 @@ class CameraEngine(private val context: Context) {
                     boundLensKey = "rear_${targetLens.identityKey}"
                     boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
                     lastLensSwitchError = null
-                    lastAppliedZoomRatio = startZoom
+                    lastAppliedZoomRatio = committedZoomValue
                     lastAppliedZoomLensKey = boundLensKey
                     lastAppliedEvIdx = initialEvIndex
                     skipNextVideoNativeLiveControls = true
@@ -2252,6 +2334,7 @@ class CameraEngine(private val context: Context) {
                 switched = false
             } finally {
                 if (recordingLensSwitchGeneration == generation) {
+                    overlappedCandidatePreWarming = false
                     recordingLensSwitchPending = false
                     withContext(Dispatchers.Main) {
                         runCatching { onComplete(switched) }

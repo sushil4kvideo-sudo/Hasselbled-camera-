@@ -710,14 +710,21 @@ internal class SeamlessLensTransitionEngine(
         toTiming: PerLensTimingRing? = null,
         nowNs: Long = System.nanoTime(),
         animateScale: Boolean = true,
-        awaitFirstFrame: Boolean = false
+        awaitFirstFrame: Boolean = false,
+        startScaleOverride: Float? = null
     ) {
         val zoomingIn = toEquivalentZoom >= fromEquivalentZoom
         lastDirectionZoomIn = zoomingIn
         // When the unified zoom timeline already drives continuous FOV-matched Camera2 zoom,
-        // keep shader scale locked at 1.0 to eliminate double-zoom bounce while retaining smooth
-        // exposure/WB gain matching across sensors.
-        startScale = if (!animateScale) 1.0f else if (zoomingIn) 1.032f else 0.972f
+        // keep shader scale locked at 1.0 (or apply exact live-zoom compensation when a pre-warmed
+        // candidate commits mid-curve) while retaining smooth exposure/WB gain matching across sensors.
+        startScale = when {
+            startScaleOverride != null && startScaleOverride.isFinite() && startScaleOverride > 0f ->
+                startScaleOverride.coerceIn(0.90f, 1.12f)
+            !animateScale -> 1.0f
+            zoomingIn -> 1.032f
+            else -> 0.972f
+        }
         matcher.captureTransitionTrim(fromTiming, toTiming)
         triggerTimeNs = nowNs
         startTimeNs = nowNs

@@ -163,6 +163,51 @@ class OverlappedLensSwitchTest {
         assertTrue(screen.contains("fun handleVideoPreviewOverlappedSwitch()"))
         assertTrue(screen.contains("handleVideoPreviewOverlappedSwitch()"))
         assertTrue(screen.contains("cameraEngine.switchRearLensInstantly("))
+        // Overlapped video must skip the two-part UW->1x->2x pre-zoom split and pre-open at t=0.
+        assertTrue(screen.contains("val canPreZoomOnSource = crossesUpFromUw && !latestState.isRecording && !overlappedVideoReady"))
+        assertTrue(screen.contains("readyToCommitGate = { crossingReached.get() }"))
+        // 4K overlapped ingest buffer bumped to 8 and exposure/WB snapshot captured before replace.
+        assertTrue(mbbBody.contains("if (yuvWidth >= 3200 || yuvHeight >= 1800) 8 else 6"))
+        assertTrue(mbbBody.contains("fromTimingSnapshot.replaceFrom(primaryTimingRing)"))
+    }
+
+    @Test
+    fun seamlessTransition_appliesExposureWbAndFovScaleCompensation() {
+        val from = PerLensTimingRing(16)
+        val to = PerLensTimingRing(16)
+        from.record(100L, 10_000_000L, 1_000_000L, iso = 400, redGain = 1.9f, greenGain = 1.0f, blueGain = 1.3f)
+        to.record(200L, 8_000_000L, 800_000L, iso = 400, redGain = 1.6f, greenGain = 1.0f, blueGain = 1.6f)
+
+        val snapshot = PerLensTimingRing(16)
+        snapshot.replaceFrom(from)
+        assertEquals(from.lastExposureTimeNs, snapshot.lastExposureTimeNs)
+        assertEquals(from.lastWbRed, snapshot.lastWbRed, 0.0001f)
+        assertEquals(from.lastWbBlue, snapshot.lastWbBlue, 0.0001f)
+
+        val engine = SeamlessLensTransitionEngine(durationMs = 500L)
+        engine.trigger(
+            fromEquivalentZoom = 1.0f,
+            toEquivalentZoom = 1.05f,
+            fromTiming = snapshot,
+            toTiming = to,
+            nowNs = 1_000L,
+            animateScale = true,
+            awaitFirstFrame = true,
+            startScaleOverride = 1.05f
+        )
+        val out = SeamlessTransitionState()
+        engine.sample(out, nowNs = 2_000L, frameTimestampNs = 10_000_000L)
+        assertTrue(out.active)
+        assertEquals(1.05f, out.scale, 0.005f)
+        assertTrue(out.exposureGain > 1.0f)
+        assertTrue(out.rgbR > 1.0f)
+        assertTrue(out.rgbB < 1.0f)
+
+        // End of transition returns cleanly to unity.
+        engine.sample(out, nowNs = 600_000_000L, frameTimestampNs = 600_000_000L)
+        assertFalse(out.active)
+        assertEquals(1.0f, out.scale, 0.0001f)
+        assertEquals(1.0f, out.exposureGain, 0.0001f)
     }
 
     private fun locateSource(relativePath: String): File {

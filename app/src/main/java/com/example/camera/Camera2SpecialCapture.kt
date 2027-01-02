@@ -1767,7 +1767,7 @@ class Camera2SpecialCapture(private val context: Context) {
      * the outgoing session remains untouched so the caller can fall back cleanly.
      */
     @SuppressLint("MissingPermission")
-    fun switchNativeYuvDeviceMakeBeforeBreak(
+    internal fun switchNativeYuvDeviceMakeBeforeBreak(
         lens: DetectedLensInfo,
         yuvWidth: Int,
         yuvHeight: Int,
@@ -1780,6 +1780,10 @@ class Camera2SpecialCapture(private val context: Context) {
         initialEvIndex: Int? = null,
         initialTorchOn: Boolean? = null,
         initialAwbLock: Boolean? = null,
+        readyToCommitGate: (() -> Boolean)? = null,
+        targetZoomProvider: (() -> Float)? = null,
+        onCandidateWarmed: (() -> Unit)? = null,
+        onCommitWithMetadata: ((fromTiming: PerLensTimingRing?, toTiming: PerLensTimingRing?, committedZoomRatio: Float, scaleComp: Float) -> Unit)? = null,
         onSessionReadyBeforeFirstFrame: (() -> Unit)? = null,
         onActivePhysicalId: (String) -> Unit,
         onFirstFrame: () -> Unit,
@@ -1832,7 +1836,7 @@ class Camera2SpecialCapture(private val context: Context) {
             return
         }
 
-        val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 6 else 5
+        val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 8 else 6
         val newReader = ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, maxImages)
         val newThread = HandlerThread("ProCamCam2YuvVideo", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         val newHandler = Handler(newThread.looper)
@@ -1846,6 +1850,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val committed = java.util.concurrent.atomic.AtomicBoolean(false)
         val failed = java.util.concurrent.atomic.AtomicBoolean(false)
         val firstFrameFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val candidateWarmed = java.util.concurrent.atomic.AtomicBoolean(false)
         val candidateDevice = java.util.concurrent.atomic.AtomicReference<CameraDevice?>(null)
         val candidateSession = java.util.concurrent.atomic.AtomicReference<CameraCaptureSession?>(null)
         val candidateCallbackRef = java.util.concurrent.atomic.AtomicReference<CameraCaptureSession.CaptureCallback?>(null)
@@ -1943,10 +1948,22 @@ class Camera2SpecialCapture(private val context: Context) {
                     timestampNs = img.timestamp,
                     planeCount = img.planes.size
                 )
+                if (!OverlappedLensSwitchCoordinator.isValidFrame(frameCandidate)) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                if (candidateWarmed.compareAndSet(false, true)) {
+                    clearWatchdog()
+                    onCandidateWarmed?.invoke()
+                }
+                // If pre-opened at t=0 during a continuous zoom curve, stay warmed with live
+                // AE/AWB metadata while the outgoing lens smoothly finishes zooming to 1.0x.
+                if (readyToCommitGate != null && !readyToCommitGate()) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
                 when (overlappedSwitchCoordinator.tryCommitOnValidFrame(coordGen, frameCandidate)) {
                     OverlappedCommitDecision.IgnoreInvalidFrame -> {
-                        // Target hasn't produced a valid frame yet — drop silently while the
-                        // outgoing lens keeps streaming live preview/recording uninterrupted.
                         img.close()
                         return@setOnImageAvailableListener
                     }
@@ -1983,6 +2000,13 @@ class Camera2SpecialCapture(private val context: Context) {
                         val oldStandbyThread: HandlerThread?
                         val oldImageThread: HandlerThread?
                         val oldStandbyImageThread: HandlerThread?
+                        val safeWarmZoom = initialZoomRatio.takeIf { it.isFinite() && it >= 1.0f } ?: 1.0f
+                        val desiredZoom = targetZoomProvider?.invoke()
+                            ?.takeIf { it.isFinite() && it >= 1.0f }
+                            ?: safeWarmZoom
+                        val scaleComp = (desiredZoom / safeWarmZoom).coerceIn(0.90f, 1.12f)
+                        val fromTimingSnapshot = PerLensTimingRing(16)
+
                         synchronized(sessionLock) {
                             oldSessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
                             oldDevice = yuvDevice
@@ -1996,6 +2020,9 @@ class Camera2SpecialCapture(private val context: Context) {
                             oldImageThread = yuvImageThread
                             oldStandbyImageThread = yuvStandbyImageThread
 
+                            // Snapshot outgoing lens exposure & WB BEFORE swapping so the GPU
+                            // shader eliminates brightness/color flash across UW <-> Main.
+                            fromTimingSnapshot.replaceFrom(primaryTimingRing)
                             // Swap timing ring contents to the candidate's already-warmed metadata.
                             primaryTimingRing.replaceFrom(candidateTimingRing)
                             standbyTimingRing.clear()
@@ -2052,13 +2079,13 @@ class Camera2SpecialCapture(private val context: Context) {
                             lastNativeEvIndex = evIndex
                             lastNativeTorchOn = torchOn
                             lastNativeAwbLock = awbLock
-                            lastNativeZoomRatio = initialZoomRatio
-                            lastPrimaryAppliedZoomRatio = initialZoomRatio
+                            lastNativeZoomRatio = desiredZoom
+                            lastPrimaryAppliedZoomRatio = safeWarmZoom
                             lastPrimaryAppliedEvIndex = evIndex
                             lastPrimaryAppliedTorch = torchOn
                             lastPrimaryAppliedStabEnabled = videoStabilizationEnabled
                             lastPrimaryAppliedEisPlusActive = eisPlusActive
-                            lastPrimaryRenderedZoomRatio = initialZoomRatio
+                            lastPrimaryRenderedZoomRatio = safeWarmZoom
                             candidateCallbackRef.get()?.let { cb ->
                                 activeRepeatingCaptureCallback = cb
                                 primaryRepeatingCallback = cb
@@ -2067,9 +2094,21 @@ class Camera2SpecialCapture(private val context: Context) {
                         }
                         onOisTelemetryUpdated?.invoke(lastOisTelemetry)
                         pipeline.maxAeRegionsForAutoMetering = maxAe
-                        // Atomically switch pipeline identity, calibration, and EIS+ context
-                        // right before submitting the target's exact first valid frame.
-                        onSessionReadyBeforeFirstFrame?.invoke()
+                        // Atomically switch pipeline identity, calibration, exposure/WB trim,
+                        // and frame-1 FOV compensation right before submitting frame #1.
+                        if (onCommitWithMetadata != null) {
+                            onCommitWithMetadata.invoke(
+                                fromTimingSnapshot,
+                                candidateTimingRing,
+                                desiredZoom,
+                                scaleComp
+                            )
+                        } else {
+                            onSessionReadyBeforeFirstFrame?.invoke()
+                        }
+                        if (kotlin.math.abs(desiredZoom - safeWarmZoom) > 0.004f) {
+                            newHandler.post { runCatching { applyNativeZoom(desiredZoom) } }
+                        }
                         firstFrameFlag.set(true)
                         val imgTs = img.timestamp
                         val expNs = candidateTimingRing.lookupExposureTimeNs(imgTs)

@@ -2077,7 +2077,10 @@ class CustomVideoPipeline(private val context: Context) {
         zoomRatio: Float,
         fromEquivalentZoom: Float = 1.0f,
         toEquivalentZoom: Float = 1.0f,
-        lensOptics: AdaptiveLensOptics? = null
+        lensOptics: AdaptiveLensOptics? = null,
+        fromTiming: PerLensTimingRing? = null,
+        toTiming: PerLensTimingRing? = null,
+        initialScaleCompensation: Float = 1.0f
     ) {
         val prevKey = currentLensKey()
         lastSwitchedFromLensKey = prevKey
@@ -2148,13 +2151,16 @@ class CustomVideoPipeline(private val context: Context) {
         )
         val isWarm = dualLensEisCoordinator.switchActiveLens(targetCal)
         prewarmedSwitchActive = isWarm
+        val safeScaleComp = initialScaleCompensation.takeIf { it.isFinite() && it > 0f }
+            ?.coerceIn(0.90f, 1.12f) ?: 1.0f
         transitionEngine.trigger(
             fromEquivalentZoom = fromEquivalentZoom,
             toEquivalentZoom = toEquivalentZoom,
-            fromTiming = null,
-            toTiming = null,
-            animateScale = false,
-            awaitFirstFrame = true
+            fromTiming = fromTiming,
+            toTiming = toTiming,
+            animateScale = kotlin.math.abs(safeScaleComp - 1.0f) > 0.002f,
+            awaitFirstFrame = true,
+            startScaleOverride = safeScaleComp
         )
         Log.i(
             "[EIS+]",

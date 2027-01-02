@@ -1940,10 +1940,16 @@ private fun CameraMainViewport(
         // Non-instant fallback for moving from wider -> narrower (e.g. 0.7x -> 1x/2x without warm standby):
         // smoothly pre-zoom on UW up to 1.0x equivalence first, then reopen Camera2 on Main at target!
         val explicitDesc = explicitLensIndex?.let { idx -> descriptors.firstOrNull { it.index == idx } }
+        val overlappedVideoReady = latestState.isVideoActive &&
+            !latestState.isFrontCamera &&
+            !instantSessionReady &&
+            explicitDesc?.isLogicalMultiCam != true &&
+            currentDesc?.isLogicalMultiCam != true &&
+            (latestState.isRecording || cameraEngine.canSwitchVideoPreviewOverlapped())
         val crossesUpFromUw = currentDesc?.isUltraWide == true &&
             !currentDesc.isLogicalMultiCam &&
             targetGlobal >= mainEq - UnifiedZoomMath.LOG_EQUALITY_EPSILON
-        val canPreZoomOnSource = crossesUpFromUw && !latestState.isRecording
+        val canPreZoomOnSource = crossesUpFromUw && !latestState.isRecording && !overlappedVideoReady
         if (canPreZoomOnSource && !instantSessionReady) {
             val destDesc = explicitDesc ?: descriptors.firstOrNull { !it.isUltraWide && !it.isTelephoto }
             if (destDesc != null && destDesc.index != currentIdx) {
@@ -1990,13 +1996,91 @@ private fun CameraMainViewport(
         // - Zero premature switch to a paused cropped-1x UW frame on 1x -> UW.
         // - Zero intermediate pause at 1x on direct UW <-> 2x / 10x transitions.
         // - Zero wall-clock teleport if a cold Photo Camera2 IO request temporarily pauses the handoff.
+        // When overlapped video switching is available, pre-open the crossing destination lens at
+        // t = 0 so UW -> 1x / UW -> 2x / 2x -> UW animate along ONE unbroken continuous curve with
+        // ZERO pause at 1x and ZERO two-part animation!
+        val preWarmCrossingDesc = if (overlappedVideoReady) {
+            val mainDesc = descriptors.firstOrNull { !it.isUltraWide && !it.isTelephoto }
+            val uwDesc = descriptors.firstOrNull { it.isUltraWide }
+            when {
+                crossesUpFromUw && mainDesc != null && mainDesc.index != currentIdx -> mainDesc
+                currentDesc?.isUltraWide != true &&
+                    targetGlobal < mainEq - UnifiedZoomMath.LOG_EQUALITY_EPSILON &&
+                    uwDesc != null && uwDesc.index != currentIdx -> uwDesc
+                else -> null
+            }
+        } else null
+        val crossingReached = java.util.concurrent.atomic.AtomicBoolean(false)
+        val preWarmActive = java.util.concurrent.atomic.AtomicBoolean(false)
+        val preWarmCommitted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val preWarmFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        if (preWarmCrossingDesc != null) {
+            val preWarmOpt = options.getOrNull(preWarmCrossingDesc.index)
+            if (preWarmOpt != null) {
+                val preWarmStartZoom = preWarmCrossingDesc.localZoomFor(mainEq, effectiveZoomMin, mainEq)
+                val destFinalForVm = preWarmCrossingDesc.localZoomFor(targetGlobal, effectiveZoomMin, mainEq)
+                val onPreWarmComplete: (Boolean) -> Unit = { switched ->
+                    if (switched) {
+                        preWarmCommitted.set(true)
+                        val liveG = unifiedZoomController.currentLogicalZoom
+                        val postZoom = preWarmCrossingDesc.localZoomFor(liveG, effectiveZoomMin, mainEq)
+                        viewModel.selectRearLens(
+                            preWarmCrossingDesc.index,
+                            destFinalForVm,
+                            initialZoomRatio = postZoom,
+                            allowWhileRecording = latestState.isRecording
+                        )
+                        pendingLensZoomTransition = null
+                    } else {
+                        preWarmFailed.set(true)
+                    }
+                    if (recordingSwitchInFlightGeneration == gen) {
+                        recordingSwitchInFlightGeneration = null
+                    }
+                    unifiedZoomController.resumeTimeline(gen, System.nanoTime())
+                }
+                val accepted = if (latestState.isRecording) {
+                    cameraEngine.switchRearLensWhileRecording(
+                        index = preWarmCrossingDesc.index,
+                        initialZoomRatio = preWarmStartZoom,
+                        readyToCommitGate = { crossingReached.get() },
+                        targetZoomProvider = {
+                            preWarmCrossingDesc.localZoomFor(
+                                unifiedZoomController.currentLogicalZoom,
+                                effectiveZoomMin,
+                                mainEq
+                            )
+                        },
+                        onComplete = onPreWarmComplete
+                    )
+                } else {
+                    cameraEngine.switchRearLensVideoPreviewOverlapped(
+                        index = preWarmCrossingDesc.index,
+                        initialZoomRatio = preWarmStartZoom,
+                        readyToCommitGate = { crossingReached.get() },
+                        targetZoomProvider = {
+                            preWarmCrossingDesc.localZoomFor(
+                                unifiedZoomController.currentLogicalZoom,
+                                effectiveZoomMin,
+                                mainEq
+                            )
+                        },
+                        onComplete = onPreWarmComplete
+                    )
+                }
+                if (accepted) {
+                    preWarmActive.set(true)
+                }
+            }
+        }
+
         val uwEqSnapshot = descriptors.firstOrNull { it.isUltraWide }?.minEquivalentZoom ?: 0.7f
         val videoModeSnapshot = latestState.isVideoActive
         val startWallNs = System.nanoTime()
         Log.i(
             "ZoomTransition",
             "[ZOOM_TX] START gen=$gen from=${"%.3f".format(startGlobal)}x to=${"%.3f".format(targetGlobal)}x " +
-                "lens=$currentIdx video=$videoModeSnapshot instantReady=$instantSessionReady"
+                "lens=$currentIdx video=$videoModeSnapshot instantReady=$instantSessionReady preWarm=${preWarmActive.get()}"
         )
         cameraEngine.isUnifiedZoomAnimating = true
         zoomStopJob = lensTransitionScope.launch {
@@ -2008,13 +2092,17 @@ private fun CameraMainViewport(
             try {
                 while (unifiedZoomController.generation == gen) {
                     val frameTimeNs = withFrameNanos { it }
+                    val preWarmWaitingAtCrossing = preWarmActive.get() &&
+                        crossingReached.get() &&
+                        !preWarmCommitted.get() &&
+                        !preWarmFailed.get()
                     val inFlight = photoSwitchInFlightGeneration == gen ||
-                        recordingSwitchInFlightGeneration == gen ||
+                        (recordingSwitchInFlightGeneration == gen && (!preWarmActive.get() || preWarmWaitingAtCrossing)) ||
+                        preWarmWaitingAtCrossing ||
                         lensSwitchHoldGeneration == gen
                     if (inFlight) {
-                        // Pause curve progression cleanly while awaiting cold Photo Camera2 IO
-                        // (bounded by UnifiedZoomController.MAX_TIMELINE_HOLD_NS) so we never skip
-                        // forward or teleport past 1x!
+                        // Pause curve progression ONLY while awaiting a cold switch or if the curve
+                        // already hit 1.0x before the pre-opened target finished its first valid frame.
                         unifiedZoomController.holdTimeline(gen, frameTimeNs)
                         continue
                     } else if (awaitingMainSettleForUw) {
@@ -2032,7 +2120,10 @@ private fun CameraMainViewport(
 
                     // Keep activeIdx synced with actual committed rear lens after an async handoff.
                     val committedIdx = viewModel.uiState.value.selectedRearLensIndex
-                    if (activeSwitchRequestedForIdx != null && committedIdx == activeSwitchRequestedForIdx) {
+                    if (preWarmCommitted.get() && preWarmCrossingDesc != null) {
+                        activeIdx = preWarmCrossingDesc.index
+                        activeSwitchRequestedForIdx = preWarmCrossingDesc.index
+                    } else if (activeSwitchRequestedForIdx != null && committedIdx == activeSwitchRequestedForIdx) {
                         activeIdx = committedIdx
                     }
 
@@ -2057,6 +2148,23 @@ private fun CameraMainViewport(
                     ) {
                         val destIdx = zoomFrameScratch.targetLensIndex
                         val destDesc = descriptors.firstOrNull { it.index == destIdx } ?: continue
+                        // Pre-opened overlapped target: simply open the crossing gate and wait only
+                        // if its first valid frame isn't ready yet — zero zoom reset, zero 1x pause!
+                        if (preWarmActive.get() &&
+                            preWarmCrossingDesc != null &&
+                            destIdx == preWarmCrossingDesc.index &&
+                            !preWarmFailed.get()
+                        ) {
+                            crossingReached.set(true)
+                            if (preWarmCommitted.get()) {
+                                activeIdx = destIdx
+                                activeSwitchRequestedForIdx = destIdx
+                            } else {
+                                recordingSwitchInFlightGeneration = gen
+                                unifiedZoomController.holdTimeline(gen, frameTimeNs)
+                                continue
+                            }
+                        } else {
                         val curState = viewModel.uiState.value
                         val destMax = if (destDesc.isLogicalMultiCam) {
                             maxOf(curState.hardwareCaps.maxZoom, destDesc.hardwareMaxLocalZoom)
@@ -2104,7 +2212,7 @@ private fun CameraMainViewport(
                                 "global=${"%.3f".format(nextGlobal)}x local=${"%.3f".format(zoomFrameScratch.targetLocalZoom)}x " +
                                 "elapsedMs=${(System.nanoTime() - startWallNs) / 1_000_000L} instantReady=$instantReadyNow"
                         )
-                        if (!instantReadyNow && !curState.isRecording) {
+                        if (!instantReadyNow && !curState.isRecording && !overlappedVideoReady) {
                             // Non-instant Camera2 reopen fallback: hand off cleanly at matched FOV
                             // and animate the remaining curve once CameraReady fires.
                             performLensHandoff(
@@ -2151,6 +2259,7 @@ private fun CameraMainViewport(
                                 cachedMainEq = mainEq,
                                 cachedUwEq = uwEqSnapshot
                             )
+                        }
                         }
                     } else if (zoomFrameScratch.requiresLensSwitch && activeDesc != null) {
                         applyZoomFrame(
