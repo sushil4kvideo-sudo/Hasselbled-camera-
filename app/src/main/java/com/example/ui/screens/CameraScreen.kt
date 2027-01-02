@@ -1622,11 +1622,12 @@ private fun CameraMainViewport(
             fallbackStartZoom: Float,
             animateFallbackAfterReady: Boolean
         ): Boolean {
-            // Hold the unified zoom curve for BOTH Photo and Video preview until the first
-            // target-lens frame passes the exact rendered-zoom gate.
-            if (!latestState.isRecording) {
-                photoSwitchInFlightGeneration = timelineGen
-            }
+            // Hold the unified zoom curve for EVERY instant handoff, including while the
+            // video encoder is actively recording. The timeline loop pauses while this generation
+            // is set; otherwise it keeps dispatching source-lens/local zoom after the target
+            // sensor is selected, briefly reapplying the 1x crop on Ultra-Wide before the final
+            // UW zoom step arrives.
+            photoSwitchInFlightGeneration = timelineGen
             if (holdBeforeInstantSwitchMs > 0L) {
                 lensSwitchHoldGeneration = timelineGen
                 lensSwitchHoldJob?.cancel()
