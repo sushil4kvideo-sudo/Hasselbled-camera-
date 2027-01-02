@@ -56,16 +56,19 @@ class InstantSwitchOptimizationTest {
             targetLensKey = "rear_ultra",
             expectedZoomRatio = 1.42f,
             baselineSensorTimestampNs = 1_000L,
+            expectedCaptureRequestGeneration = 77L,
             toleranceLog = 0.02f
         )
-        assertFalse(gate.shouldAcceptFrame("rear_ultra", 999L, 1.0f, true, true, 1.42f))
-        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_033L, 1.0f, true, true, 1.42f))
-        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_066L, 1.42f, true, true, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 999L, 1.0f, true, 77L, true, 1.42f))
+        // A newer timestamp and matching cached applied zoom are still rejected when the result
+        // belongs to the previous repeating request.
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_033L, 1.42f, true, 76L, true, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_066L, 1.42f, true, 77L, true, 1.42f))
         gate.markCommitted()
-        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_099L, 1.0f, true, true, 1.42f))
-        assertTrue(gate.shouldAcceptFrame("rear_ultra", 1_132L, 1.42f, true, true, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_099L, 1.0f, true, 77L, true, 1.42f))
+        assertTrue(gate.shouldAcceptFrame("rear_ultra", 1_132L, 1.42f, true, 77L, true, 1.42f))
         assertTrue("After the first verified frame, normal target frames flow without another gate",
-            gate.shouldAcceptFrame("rear_ultra", 1_165L, 1.0f, true, true, 1.0f))
+            gate.shouldAcceptFrame("rear_ultra", 1_165L, 1.0f, true, 0L, true, 1.0f))
     }
 
     @Test
@@ -73,12 +76,43 @@ class InstantSwitchOptimizationTest {
         val gate = InstantLensFrameHandoffGate(
             targetLensKey = "rear_ultra",
             expectedZoomRatio = 1.42f,
-            baselineSensorTimestampNs = 5_000L
+            baselineSensorTimestampNs = 5_000L,
+            expectedCaptureRequestGeneration = 90L
         )
         gate.markCommitted()
-        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_033L, 0f, false, false, 1.42f))
-        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_066L, 0f, true, false, 1.0f))
-        assertTrue(gate.shouldAcceptFrame("rear_ultra", 5_099L, 0f, true, false, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_033L, 0f, false, 0L, false, 1.42f))
+        // Old tagged request cannot pass just because the destination's cached applied zoom matches.
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_066L, 0f, true, 89L, false, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_082L, 0f, true, 90L, false, 1.0f))
+        assertTrue(gate.shouldAcceptFrame("rear_ultra", 5_099L, 0f, true, 90L, false, 1.42f))
+    }
+
+    @Test
+    fun perLensTimingRing_correlatesCaptureRequestGenerationToExactImageTimestamp() {
+        val ring = PerLensTimingRing(4)
+        ring.record(
+            sensorTsNs = 10_000L,
+            expNs = 8_000_000L,
+            rollingShutterSkewNs = 0L,
+            iso = 200,
+            captureRequestGeneration = 4L
+        )
+        ring.record(
+            sensorTsNs = 20_000L,
+            expNs = 8_000_000L,
+            rollingShutterSkewNs = 0L,
+            iso = 200,
+            captureRequestGeneration = 9L
+        )
+        assertEquals(4L, ring.lookupCaptureRequestGenerationExact(10_000L))
+        assertEquals(9L, ring.lookupCaptureRequestGenerationExact(20_000L))
+        assertEquals(0L, ring.lookupCaptureRequestGenerationExact(30_000L))
+
+        val copy = PerLensTimingRing(4)
+        copy.replaceFrom(ring)
+        assertEquals(9L, copy.lookupCaptureRequestGenerationExact(20_000L))
+        copy.clear()
+        assertEquals(0L, copy.lookupCaptureRequestGenerationExact(20_000L))
     }
 
     @Test
