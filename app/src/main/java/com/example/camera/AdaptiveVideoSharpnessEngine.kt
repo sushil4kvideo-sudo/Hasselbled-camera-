@@ -118,10 +118,10 @@ data class AdaptiveSharpnessParams(
  */
 object AdaptiveVideoSharpnessMath {
 
-    private val ZOOM_KNOTS = floatArrayOf(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f)
-    private val SHARPNESS_KNOTS = floatArrayOf(1.00f, 0.70f, 0.40f, 0.15f, 0.02f, 0.00f)
+    private val ZOOM_KNOTS = floatArrayOf(1.0f, 2.0f, 3.0f, 4.0f, 5.0f)
+    private val SHARPNESS_KNOTS = floatArrayOf(1.00f, 0.68f, 0.36f, 0.12f, 0.00f)
     // Monotone Fritsch-Carlson cubic Hermite tangents guaranteeing C1 continuity & zero overshoot.
-    private val TANGENTS = floatArrayOf(-0.30f, -0.30f, -0.275f, -0.19f, -0.075f, 0.00f)
+    private val TANGENTS = floatArrayOf(-0.32f, -0.32f, -0.28f, -0.18f, 0.00f)
 
     /** Classifies the active video frame dimensions into a dedicated sharpness profile. */
     fun classifyProfile(width: Int, height: Int): VideoSharpnessProfile {
@@ -136,7 +136,7 @@ object AdaptiveVideoSharpnessMath {
 
     /**
      * Smooth C1-continuous, strictly non-increasing sharpness attenuation curve over digital zoom:
-     * 1.0x -> 1.00, 2.0x -> 0.70, 3.0x -> 0.40, 4.0x -> 0.15, 5.0x -> 0.02, >=6.0x -> 0.00.
+     * 1.0x -> 1.00, 2.0x -> 0.68, 3.0x -> 0.36, 4.0x -> 0.12, >=5.0x -> 0.00.
      * Handles every intermediate ratio smoothly with zero hard jumps or reversals.
      */
     fun computeZoomSharpnessCurve(zoomRatio: Float): Float {
@@ -215,8 +215,8 @@ object AdaptiveVideoSharpnessMath {
 
         when (profile) {
             VideoSharpnessProfile.UHD_4K -> {
-                profileEdgeScale = 0.80f
-                baseMicroGain = 0.16f
+                profileEdgeScale = 0.58f
+                baseMicroGain = 0.11f
                 cardRadiusPx = 0.85f
                 diagRadiusPx = 1.25f
                 baseCoring = 0.0070f
@@ -225,8 +225,8 @@ object AdaptiveVideoSharpnessMath {
                 baseNrTextureGuard = 0.62f
             }
             VideoSharpnessProfile.HD_1080P -> {
-                profileEdgeScale = 0.52f
-                baseMicroGain = 0.20f
+                profileEdgeScale = 0.40f
+                baseMicroGain = 0.13f
                 cardRadiusPx = 0.95f
                 diagRadiusPx = 1.35f
                 baseCoring = 0.0085f
@@ -235,8 +235,8 @@ object AdaptiveVideoSharpnessMath {
                 baseNrTextureGuard = 0.72f
             }
             VideoSharpnessProfile.OTHER -> {
-                profileEdgeScale = 0.44f
-                baseMicroGain = 0.16f
+                profileEdgeScale = 0.34f
+                baseMicroGain = 0.11f
                 cardRadiusPx = 1.00f
                 diagRadiusPx = 1.40f
                 baseCoring = 0.0100f
@@ -256,7 +256,7 @@ object AdaptiveVideoSharpnessMath {
             .coerceIn(0f, 1f)
 
         // Micro-texture decays smoothly with zoom too (slightly gentler mid-zoom roll-off so real
-        // captured texture survives at 1.5x–3x while approaching ~0 at 5x+ to block digital noise).
+        // captured texture survives at 1.5x–3x while reaching exact 0 at 5x+ to block digital noise).
         val microZoomWeight = when {
             zoomCurve <= 0f -> 0f
             zoomCurve >= 1f -> 1f

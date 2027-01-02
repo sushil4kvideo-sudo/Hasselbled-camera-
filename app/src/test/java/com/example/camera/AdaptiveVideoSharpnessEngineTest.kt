@@ -22,15 +22,12 @@ class AdaptiveVideoSharpnessEngineTest {
     @Test
     fun zoomCurve_hitsReferenceTargetsAndIsContinuouslyMonotonic() {
         assertEquals(1.00f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(1.0f), 0.005f)
-        assertEquals(0.70f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(2.0f), 0.015f)
-        assertEquals(0.40f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(3.0f), 0.015f)
-        assertEquals(0.15f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(4.0f), 0.015f)
-        assertTrue(
-            "At 5x artificial sharpening should be almost eliminated (got ${AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(5.0f)})",
-            AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(5.0f) in 0.0f..0.04f
-        )
-        assertEquals(0.0f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(6.0f), 0.001f)
-        assertEquals(0.0f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(10.0f), 0.001f)
+        assertEquals(0.68f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(2.0f), 0.015f)
+        assertEquals(0.36f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(3.0f), 0.015f)
+        assertEquals(0.12f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(4.0f), 0.015f)
+        assertEquals(0.0f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(5.0f), 0.0001f)
+        assertEquals(0.0f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(6.0f), 0.0001f)
+        assertEquals(0.0f, AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(10.0f), 0.0001f)
 
         // Check intermediate zoom values are strictly ordered and smooth (no jumps/reversals).
         var prev = AdaptiveVideoSharpnessMath.computeZoomSharpnessCurve(1.0f)
@@ -134,12 +131,19 @@ class AdaptiveVideoSharpnessEngineTest {
         )
         assertTrue("High-contrast silhouette overshoot must be tightly clamped", edgeOut - 0.85f <= params1080.haloLimit + 1e-5f)
 
-        // At 5x zoom, micro-detail boost should be nearly eliminated.
+        // At 5x zoom, all GPU sharpening & micro-detail must be exact 0.0 in both 1080p and 4K.
+        val params5x4k = AdaptiveVideoSharpnessMath.resolveParams(3840, 2160, zoomRatio = 5.0f, userSharpness = 1.0f)
+        assertEquals(0.0f, params5x.edgeScale, 0.0f)
+        assertEquals(0.0f, params5x.microTextureGain, 0.0f)
+        assertEquals(0.0f, params5x.sliderHaloExtra, 0.0f)
+        assertEquals(0.0f, params5x4k.edgeScale, 0.0f)
+        assertEquals(0.0f, params5x4k.microTextureGain, 0.0f)
+        assertEquals(0.0f, params5x4k.sliderHaloExtra, 0.0f)
         val zoom5xOut = AdaptiveVideoSharpnessMath.applyMicroDetailPreviewCpu(
             centerLuma = 0.56f, avgLuma = 0.50f, minLuma = 0.44f, maxLuma = 0.60f,
             params = params5x
         )
-        assertTrue("5x zoom micro-detail boost must be drastically lower than 1x", (zoom5xOut - 0.56f) < (texOut - 0.56f) * 0.25f)
+        assertEquals("5x zoom micro-detail boost must be exact 0", 0.56f, zoom5xOut, 0.0f)
     }
 
     @Test

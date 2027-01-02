@@ -62,7 +62,7 @@ class AeFpsRangeSelectorTest {
             )
         )
         assertEquals(
-            CaptureRequest.EDGE_MODE_FAST,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(
                 intArrayOf(
                     CaptureRequest.EDGE_MODE_FAST,
@@ -72,11 +72,20 @@ class AeFpsRangeSelectorTest {
             )
         )
         assertEquals(
-            CaptureRequest.EDGE_MODE_HIGH_QUALITY,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(
                 intArrayOf(
                     CaptureRequest.EDGE_MODE_OFF,
                     CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                )
+            )
+        )
+        assertEquals(
+            CaptureRequest.EDGE_MODE_FAST,
+            AeFpsRangeSelector.chooseBestVideoEdgeMode(
+                intArrayOf(
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY,
+                    CaptureRequest.EDGE_MODE_FAST
                 )
             )
         )

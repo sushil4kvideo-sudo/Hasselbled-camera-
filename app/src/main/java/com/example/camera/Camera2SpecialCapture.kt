@@ -146,10 +146,10 @@ object AeFpsRangeSelector {
     }
 
     /**
-     * Matches ISP edge enhancement quality with [chooseBestVideoNoiseReductionMode]: prefers
-     * EDGE_MODE_HIGH_QUALITY for 4K/high-res video at <= 30fps so HIGH_QUALITY NR does not
-     * out-smooth FAST edge enhancement and soften fine 4K detail. Keeps FAST at 1080p and 60fps
-     * (and when called with default args) to preserve frame pacing and natural 1080p texture.
+     * Prefers [CaptureRequest.EDGE_MODE_OFF] for video across both 4K and 1080p (and all frame
+     * rates) so the Camera2 ISP does not bake oversharpened ringing halos into the YUV frames.
+     * Any sharpening is handled cleanly by the natural GPU sharpness path, which also scales down
+     * smoothly to 0.0 at 5.0x zoom.
      */
     fun chooseBestVideoEdgeMode(
         availableModes: IntArray?,
@@ -157,21 +157,11 @@ object AeFpsRangeSelector {
         isHighRes: Boolean = false
     ): Int? {
         if (availableModes == null || availableModes.isEmpty()) return null
-        val preferHighQuality = isHighRes && targetFps <= 30
-        return if (preferHighQuality) {
-            when {
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
-                CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
-                else -> availableModes.first()
-            }
-        } else {
-            when {
-                CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
-                else -> availableModes.first()
-            }
+        return when {
+            CaptureRequest.EDGE_MODE_OFF in availableModes -> CaptureRequest.EDGE_MODE_OFF
+            CaptureRequest.EDGE_MODE_FAST in availableModes -> CaptureRequest.EDGE_MODE_FAST
+            CaptureRequest.EDGE_MODE_HIGH_QUALITY in availableModes -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+            else -> availableModes.first()
         }
     }
 

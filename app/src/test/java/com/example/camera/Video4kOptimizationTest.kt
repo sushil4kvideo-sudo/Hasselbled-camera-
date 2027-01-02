@@ -32,39 +32,37 @@ class Video4kOptimizationTest {
             CaptureRequest.EDGE_MODE_FAST,
             CaptureRequest.EDGE_MODE_HIGH_QUALITY
         )
-        // Default args preserve FAST contract
+        // Prefer EDGE_MODE_OFF across both 4K and 1080p (30 & 60 fps) so ISP does not double-sharpen
         assertEquals(
-            CaptureRequest.EDGE_MODE_FAST,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(allModes)
         )
-        // 4K 30fps matches NR HIGH_QUALITY with EDGE HIGH_QUALITY
         assertEquals(
-            CaptureRequest.EDGE_MODE_HIGH_QUALITY,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(allModes, targetFps = 30, isHighRes = true)
         )
+        // 4K 30fps NR policy remains intact
         assertEquals(
             CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
             AeFpsRangeSelector.chooseBestVideoNoiseReductionMode(allModes, targetFps = 30, isHighRes = true)
         )
-        // 4K 60fps keeps FAST for frame pacing
         assertEquals(
-            CaptureRequest.EDGE_MODE_FAST,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(allModes, targetFps = 60, isHighRes = true)
         )
-        // 1080p 30fps / 60fps keep FAST
         assertEquals(
-            CaptureRequest.EDGE_MODE_FAST,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(allModes, targetFps = 30, isHighRes = false)
         )
         assertEquals(
-            CaptureRequest.EDGE_MODE_FAST,
+            CaptureRequest.EDGE_MODE_OFF,
             AeFpsRangeSelector.chooseBestVideoEdgeMode(allModes, targetFps = 60, isHighRes = false)
         )
-        // Fallback when HIGH_QUALITY absent
-        val fastOnly = intArrayOf(CaptureRequest.EDGE_MODE_OFF, CaptureRequest.EDGE_MODE_FAST)
+        // Fallback when OFF absent prefers FAST over HIGH_QUALITY
+        val noOff = intArrayOf(CaptureRequest.EDGE_MODE_HIGH_QUALITY, CaptureRequest.EDGE_MODE_FAST)
         assertEquals(
             CaptureRequest.EDGE_MODE_FAST,
-            AeFpsRangeSelector.chooseBestVideoEdgeMode(fastOnly, targetFps = 30, isHighRes = true)
+            AeFpsRangeSelector.chooseBestVideoEdgeMode(noOff, targetFps = 30, isHighRes = true)
         )
     }
 
