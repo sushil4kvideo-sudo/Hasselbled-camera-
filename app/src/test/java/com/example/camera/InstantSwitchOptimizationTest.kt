@@ -51,6 +51,37 @@ class InstantSwitchOptimizationTest {
     }
 
     @Test
+    fun instantVideoHandoffGate_dropsStaleWrongCropAndUncommittedFrames() {
+        val gate = InstantLensFrameHandoffGate(
+            targetLensKey = "rear_ultra",
+            expectedZoomRatio = 1.42f,
+            baselineSensorTimestampNs = 1_000L,
+            toleranceLog = 0.02f
+        )
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 999L, 1.0f, true, true, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_033L, 1.0f, true, true, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_066L, 1.42f, true, true, 1.42f))
+        gate.markCommitted()
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 1_099L, 1.0f, true, true, 1.42f))
+        assertTrue(gate.shouldAcceptFrame("rear_ultra", 1_132L, 1.42f, true, true, 1.42f))
+        assertTrue("After the first verified frame, normal target frames flow without another gate",
+            gate.shouldAcceptFrame("rear_ultra", 1_165L, 1.0f, true, true, 1.0f))
+    }
+
+    @Test
+    fun instantVideoHandoffGate_usesAppliedZoomOnlyWhenHardwareNeverReportsRenderedZoom() {
+        val gate = InstantLensFrameHandoffGate(
+            targetLensKey = "rear_ultra",
+            expectedZoomRatio = 1.42f,
+            baselineSensorTimestampNs = 5_000L
+        )
+        gate.markCommitted()
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_033L, 0f, false, false, 1.42f))
+        assertFalse(gate.shouldAcceptFrame("rear_ultra", 5_066L, 0f, true, false, 1.0f))
+        assertTrue(gate.shouldAcceptFrame("rear_ultra", 5_099L, 0f, true, false, 1.42f))
+    }
+
+    @Test
     fun dualLensEisCoordinator_prewarmsStandbyAndEliminatesSevenFrameDelay() {
         val coordinator = DualLensEisCoordinator(defaultLookaheadDepth = 7)
         val mainCal = PerLensEisCalibration(
@@ -291,7 +322,12 @@ class InstantSwitchOptimizationTest {
         assertTrue(capture.contains("val hasStandbyOutputTarget = (includeYuvOutput && includeStandbyYuvOutput) ||"))
         assertTrue(capture.contains("retryWithoutLogicalStandby"))
         assertTrue(engine.contains("instantPhotoUnavailableKeys"))
-        assertTrue(engine.contains("if (onComplete != null && state.isVideoActive) {\n            commitTargetLens()"))
+        assertTrue("Video instant switch must arm a per-frame destination zoom gate", engine.contains("armInstantVideoHandoffFrameGate(target, zoom)"))
+        assertTrue("Video instant switch must commit only after Camera2 accepts the target request", engine.contains("commitInstantVideoHandoffFrameGate(videoHandoffGateGeneration)"))
+        assertFalse("Physical video path must not commit before applying its requested zoom",
+            engine.contains("if (isVideoInstantHandoff) {\n            commitTargetLens()"))
+        assertTrue("Both physical-reader paths must reject stale/wrong-crop handoff frames",
+            capture.contains("shouldSubmitInstantVideoHandoffFrame("))
         assertTrue(pipeline.contains("activeLensGeneration.incrementAndGet()"))
         assertTrue(pipeline.contains("cachedUvLayoutKey"))
         assertTrue(pipeline.contains("uvLayoutCache"))

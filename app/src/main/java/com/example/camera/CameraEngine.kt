@@ -359,6 +359,7 @@ class CameraEngine(private val context: Context) {
     private val _instantNativePreviewIsUltraWide = MutableStateFlow(false)
     val instantNativePreviewIsUltraWide: StateFlow<Boolean> = _instantNativePreviewIsUltraWide.asStateFlow()
     @Volatile private var instantPhotoLensSwitchPending = false
+    @Volatile private var instantVideoLensSwitchPending = false
     @Volatile private var skipNextPhotoNativeLiveControls = false
     @Volatile private var skipNextVideoNativeLiveControls = false
     private var boundInstantVideoSwitchEnabled: Boolean? = null
@@ -1285,7 +1286,7 @@ class CameraEngine(private val context: Context) {
         frameBasedPhotoHandoff: Boolean = true
     ): Boolean {
         val state = latestCameraUiState ?: return false
-        if (instantPhotoLensSwitchPending ||
+        if (instantPhotoLensSwitchPending || instantVideoLensSwitchPending ||
             !state.settings.instantLensSwitchEnabled || state.isFrontCamera ||
             !usingNativeCam2Session || !specialCapture.isInstantYuvInputReady()
         ) return false
@@ -1294,7 +1295,6 @@ class CameraEngine(private val context: Context) {
         val previousLens = activeNativeRearLens ?: return false
         val targetIsUltraWide = target.lensType == LensType.ULTRA_WIDE
         if (!state.isVideoActive && latestInstantLensPreviewView?.isFrameReady(targetIsUltraWide) != true) return false
-        if (!specialCapture.switchActiveYuvInput(target)) return false
 
         val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
         val evIndex = (state.evValue / evStep).roundToInt()
@@ -1315,6 +1315,35 @@ class CameraEngine(private val context: Context) {
         }
 
         val prevVideoZoom = lastAppliedZoomRatio ?: state.zoomRatio
+        val isVideoInstantHandoff = onComplete != null && state.isVideoActive && zoom >= 1.0f
+        val videoHandoffCompletionDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val videoHandoffCallback = onComplete
+        fun completeVideoInstantHandoff(success: Boolean) {
+            if (!videoHandoffCompletionDelivered.compareAndSet(false, true)) return
+            scope.launch {
+                instantVideoLensSwitchPending = false
+                runCatching { videoHandoffCallback?.invoke(success) }
+            }
+        }
+        var videoHandoffGateGeneration = 0L
+        if (isVideoInstantHandoff) {
+            instantVideoLensSwitchPending = true
+            videoHandoffGateGeneration = specialCapture.armInstantVideoHandoffFrameGate(target, zoom) {
+                completeVideoInstantHandoff(true)
+            }
+            if (videoHandoffGateGeneration == 0L) {
+                instantVideoLensSwitchPending = false
+                Log.w(lensTag, "Instant Video handoff has no timestamped target stream; use safe fallback")
+                return false
+            }
+        }
+        if (!specialCapture.switchActiveYuvInput(target)) {
+            if (videoHandoffGateGeneration != 0L) {
+                specialCapture.cancelInstantVideoHandoffFrameGate(videoHandoffGateGeneration, "target_input_unavailable")
+            }
+            instantVideoLensSwitchPending = false
+            return false
+        }
 
         fun restorePreviousLens() {
             specialCapture.switchActiveYuvInput(previousLens)
@@ -1424,18 +1453,12 @@ class CameraEngine(private val context: Context) {
             }
         }
 
-        // Video mode swaps Camera2 YUV ingest + GPU EIS+ coordinator atomically right now so
-        // ZERO frames are dropped during the off-main repeating-request zoom/EV update, and the
-        // 500 ms frame-based handoff anchors to the very first valid frame from the new sensor.
-        if (onComplete != null && state.isVideoActive) {
-            commitTargetLens()
+        // Video path: request and validate the destination crop before any target frame is
+        // allowed into the GPU/EIS pipeline. The outgoing rendered preview remains visible until
+        // a fresh, timestamp-matched frame proves that Camera2 has applied this exact local zoom.
+        if (isVideoInstantHandoff) {
             val submittedGen = ++instantSwitchZoomGeneration
             val targetKey = "rear_${target.identityKey}"
-            dispatchCachedOrQueriedCaps()
-            runCatching { onComplete(true) }
-            // Serialize the initial repeating-request sync through the SAME nativeZoomHandler
-            // as continuous animation frames so two threads can NEVER submit out-of-order
-            // Camera2 setRepeatingRequest calls during a lens handoff.
             nativeZoomHandler.post {
                 val effectiveZoom = if (instantSwitchZoomGeneration != submittedGen &&
                     lastAppliedZoomLensKey == targetKey
@@ -1460,11 +1483,92 @@ class CameraEngine(private val context: Context) {
                         )
                     }.getOrDefault(false)
                 }
+
+                if (!requestAccepted || activeNativeRearLens?.identityKey != previousLens.identityKey) {
+                    specialCapture.cancelInstantVideoHandoffFrameGate(
+                        videoHandoffGateGeneration,
+                        "target_request_rejected_or_superseded"
+                    )
+                    specialCapture.switchActiveYuvInput(previousLens)
+                    runCatching {
+                        specialCapture.applyNativeControls(
+                            evIndex = evIndex,
+                            torchOn = torchOn,
+                            zoomRatio = prevVideoZoom
+                        )
+                    }
+                    Log.w(lensTag, "Instant Video repeating request rejected; preserved ${previousLens.identityKey}")
+                    completeVideoInstantHandoff(false)
+                    return@post
+                }
+
+                commitTargetLens()
+                if (!specialCapture.commitInstantVideoHandoffFrameGate(videoHandoffGateGeneration)) {
+                    specialCapture.cancelInstantVideoHandoffFrameGate(
+                        videoHandoffGateGeneration,
+                        "commit_generation_mismatch"
+                    )
+                    restorePreviousLens()
+                    completeVideoInstantHandoff(false)
+                    return@post
+                }
+                dispatchCachedOrQueriedCaps()
+                specialCapture.syncInactiveLensForHandoff(
+                    targetGlobalZoom = mainEq,
+                    mainEquivalent = mainEq
+                )
+
+                // A stalled/unverifiable destination must not leave preview or recording frozen.
+                scope.launch {
+                    delay(1_200L)
+                    if (specialCapture.isInstantVideoHandoffFrameGatePending(videoHandoffGateGeneration) &&
+                        !videoHandoffCompletionDelivered.get()
+                    ) {
+                        specialCapture.cancelInstantVideoHandoffFrameGate(
+                            videoHandoffGateGeneration,
+                            "fresh_zoom_matched_frame_timeout"
+                        )
+                        if (activeNativeRearLens?.identityKey == target.identityKey) {
+                            restorePreviousLens()
+                        }
+                        completeVideoInstantHandoff(false)
+                    }
+                }
+            }
+            return true
+        }
+
+        // Keep the immediate route for sub-1x/logical zooms whose Camera2 zoom coordinate is
+        // not the physical sensor's local crop coordinate.
+        if (onComplete != null && state.isVideoActive) {
+            commitTargetLens()
+            val submittedGen = ++instantSwitchZoomGeneration
+            val targetKey = "rear_${target.identityKey}"
+            dispatchCachedOrQueriedCaps()
+            runCatching { onComplete(true) }
+            nativeZoomHandler.post {
+                val effectiveZoom = if (instantSwitchZoomGeneration != submittedGen &&
+                    lastAppliedZoomLensKey == targetKey
+                ) lastAppliedZoomRatio ?: zoom else zoom
+                val requestAccepted = if (
+                    specialCapture.isLensZoomMatchedForHandoff(
+                        lens = target,
+                        expectedLocalZoom = effectiveZoom,
+                        evIndex = evIndex,
+                        torchOn = torchOn,
+                        toleranceLog = 0.008f
+                    )
+                ) true else runCatching {
+                    specialCapture.applyNativeControls(
+                        evIndex = evIndex,
+                        torchOn = torchOn,
+                        zoomRatio = effectiveZoom
+                    )
+                }.getOrDefault(false)
                 if (!requestAccepted && activeNativeRearLens?.identityKey == target.identityKey) {
                     restorePreviousLens()
-                    Log.w(lensTag, "Instant Video repeating request rejected; rolled back to ${previousLens.identityKey}")
+                    Log.w(lensTag, "Legacy logical Video switch request rejected for ${target.identityKey}")
                 } else if (activeNativeRearLens?.identityKey == target.identityKey) {
-                    // Keep the now-inactive sensor pre-aimed at 1.0x equivalence for rapid switching.
                     specialCapture.syncInactiveLensForHandoff(
                         targetGlobalZoom = mainEq,
                         mainEquivalent = mainEq

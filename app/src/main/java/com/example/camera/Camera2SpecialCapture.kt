@@ -582,6 +582,16 @@ class Camera2SpecialCapture(private val context: Context) {
     // Prevents standby 30fps bursts from evicting or overwriting the primary lens's rolling-shutter skew.
     private val primaryTimingRing = PerLensTimingRing(16)
     private val standbyTimingRing = PerLensTimingRing(16)
+    private data class PendingInstantVideoHandoffGate(
+        val generation: Long,
+        val lensIdentityKey: String,
+        val timingRing: PerLensTimingRing,
+        val frameGate: InstantLensFrameHandoffGate,
+        val onFirstMatchingFrame: () -> Unit
+    )
+    private val instantVideoHandoffGateLock = Any()
+    private var instantVideoHandoffGateGeneration = 0L
+    @Volatile private var pendingInstantVideoHandoffGate: PendingInstantVideoHandoffGate? = null
     private val overlappedSwitchCoordinator = OverlappedLensSwitchCoordinator()
     private val overlappedSwitchGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var candidateAbortAction: (() -> Unit)? = null
@@ -689,6 +699,113 @@ class Camera2SpecialCapture(private val context: Context) {
         val renderedZoom = if (isStandby) lastStandbyRenderedZoomRatio else lastPrimaryRenderedZoomRatio
         if (!renderedZoom.isFinite() || renderedZoom <= 0f) return@synchronized true
         abs(ln(renderedZoom.toDouble() / safeExpected.toDouble())) <= toleranceLog.toDouble()
+    }
+
+    /**
+     * Arms a per-frame guard before an instant Video lens input is selected. The baseline
+     * timestamp prevents already-buffered standby frames from being mistaken for post-switch data.
+     */
+    fun armInstantVideoHandoffFrameGate(
+        lens: DetectedLensInfo,
+        expectedLocalZoom: Float,
+        onFirstMatchingFrame: () -> Unit
+    ): Long {
+        if (!expectedLocalZoom.isFinite() || expectedLocalZoom < 1.0f) return 0L
+        val target = synchronized(sessionLock) {
+            when (lens.identityKey) {
+                yuvLens?.identityKey -> primaryTimingRing
+                yuvStandbyLens?.identityKey -> standbyTimingRing
+                else -> null
+            }
+        } ?: return 0L
+        val frameGate = InstantLensFrameHandoffGate(
+            targetLensKey = lens.identityKey,
+            expectedZoomRatio = expectedLocalZoom,
+            baselineSensorTimestampNs = target.lastSensorTimestampNs
+        )
+        val generation = synchronized(instantVideoHandoffGateLock) {
+            instantVideoHandoffGateGeneration += 1L
+            instantVideoHandoffGateGeneration.also { token ->
+                pendingInstantVideoHandoffGate = PendingInstantVideoHandoffGate(
+                    generation = token,
+                    lensIdentityKey = lens.identityKey,
+                    timingRing = target,
+                    frameGate = frameGate,
+                    onFirstMatchingFrame = onFirstMatchingFrame
+                )
+            }
+        }
+        Log.i(
+            "[LENS_HANDOFF]",
+            "ARMED gen=$generation lens=${lens.identityKey} expectedZoom=${"%.3f".format(Locale.US, expectedLocalZoom)}x " +
+                "baselineTs=${target.lastSensorTimestampNs}"
+        )
+        return generation
+    }
+
+    fun commitInstantVideoHandoffFrameGate(generation: Long): Boolean =
+        synchronized(instantVideoHandoffGateLock) {
+            val pending = pendingInstantVideoHandoffGate ?: return@synchronized false
+            if (pending.generation != generation) return@synchronized false
+            pending.frameGate.markCommitted()
+            true
+        }
+
+    fun cancelInstantVideoHandoffFrameGate(generation: Long, reason: String): Boolean {
+        val cancelled = synchronized(instantVideoHandoffGateLock) {
+            val pending = pendingInstantVideoHandoffGate ?: return@synchronized false
+            if (pending.generation != generation) return@synchronized false
+            pendingInstantVideoHandoffGate = null
+            true
+        }
+        if (cancelled) {
+            Log.w("[LENS_HANDOFF]", "CANCELLED gen=$generation reason=$reason")
+        }
+        return cancelled
+    }
+
+    fun isInstantVideoHandoffFrameGatePending(generation: Long): Boolean =
+        synchronized(instantVideoHandoffGateLock) {
+            pendingInstantVideoHandoffGate?.generation == generation
+        }
+
+    private fun shouldSubmitInstantVideoHandoffFrame(
+        lensIdentityKey: String,
+        imageTimestampNs: Long,
+        isStandby: Boolean
+    ): Boolean {
+        val pending = pendingInstantVideoHandoffGate ?: return true
+        if (pending.lensIdentityKey != lensIdentityKey) return true
+        val ring = pending.timingRing
+        val appliedZoom = if (isStandby) lastStandbyAppliedZoomRatio else lastPrimaryAppliedZoomRatio
+        val exactRenderedZoom = ring.lookupRenderedZoomRatioExact(imageTimestampNs)
+        val accepted = pending.frameGate.shouldAcceptFrame(
+            lensKey = lensIdentityKey,
+            imageTimestampNs = imageTimestampNs,
+            exactRenderedZoomRatio = exactRenderedZoom,
+            hasCaptureResultForTimestamp = ring.hasCaptureResultForTimestamp(imageTimestampNs),
+            zoomMetadataAvailable = ring.renderedZoomSampleCount > 0L,
+            appliedZoomRatio = appliedZoom
+        )
+        if (!accepted) return false
+
+        val cleared = synchronized(instantVideoHandoffGateLock) {
+            if (pendingInstantVideoHandoffGate === pending &&
+                pending.frameGate.isCompleted()
+            ) {
+                pendingInstantVideoHandoffGate = null
+                true
+            } else false
+        }
+        if (cleared) {
+            Log.i(
+                "[LENS_HANDOFF]",
+                "FRAME_READY gen=${pending.generation} lens=$lensIdentityKey ts=$imageTimestampNs " +
+                    "renderedZoom=${"%.3f".format(Locale.US, exactRenderedZoom)}x appliedZoom=${"%.3f".format(Locale.US, appliedZoom)}x"
+            )
+            runCatching { pending.onFirstMatchingFrame() }
+        }
+        return true
     }
 
     /**
@@ -3312,6 +3429,10 @@ class Camera2SpecialCapture(private val context: Context) {
             val yuvConsumer = activeYuvFrameConsumer
             if (selected && pipe != null) {
                 val imgTs = img.timestamp
+                if (!shouldSubmitInstantVideoHandoffFrame(lens.identityKey, imgTs, isStandby = false)) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
                 pipe.submitYuvImage(
                     img,
                     rotHint,
@@ -3343,6 +3464,10 @@ class Camera2SpecialCapture(private val context: Context) {
             val pipe = activeYuvPipeline
             if (selected && pipe != null) {
                 val imgTs = img.timestamp
+                if (!shouldSubmitInstantVideoHandoffFrame(effectiveStandby?.identityKey.orEmpty(), imgTs, isStandby = true)) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
                 pipe.submitYuvImage(
                     img,
                     standbyRotation,

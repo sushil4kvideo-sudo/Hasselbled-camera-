@@ -44,6 +44,8 @@ internal class PerLensTimingRing(
         private set
     @Volatile var lastRenderedZoomRatio: Float = 1f
         private set
+    @Volatile var renderedZoomSampleCount: Long = 0L
+        private set
     @Volatile var matchCount: Long = 0L
         private set
     @Volatile var fallbackCount: Long = 0L
@@ -105,6 +107,7 @@ internal class PerLensTimingRing(
                     wbB[idx] = 1f
                 }
                 zoomRatios[idx] = if (validZoom) renderedZoomRatio else 0f
+                if (validZoom) renderedZoomSampleCount++
                 writeIdx = (idx + 1) % capacity
             }
         }
@@ -136,6 +139,27 @@ internal class PerLensTimingRing(
             }
         }
         return lastRollingShutterSkewNs
+    }
+
+    /** Returns true only when Camera2 supplied a CaptureResult for this exact image timestamp. */
+    fun hasCaptureResultForTimestamp(imageTimestampNs: Long): Boolean {
+        if (imageTimestampNs <= 0L) return false
+        synchronized(lock) {
+            return timestamps.any { it == imageTimestampNs }
+        }
+    }
+
+    /** Returns the exact rendered zoom for this frame, or 0 when no matching result exists. */
+    fun lookupRenderedZoomRatioExact(imageTimestampNs: Long): Float {
+        if (imageTimestampNs <= 0L) return 0f
+        synchronized(lock) {
+            for (i in 0 until capacity) {
+                if (timestamps[i] == imageTimestampNs && zoomRatios[i] >= 1.0f) {
+                    return zoomRatios[i]
+                }
+            }
+        }
+        return 0f
     }
 
     /** Returns the hardware zoom ratio rendered for [imageTimestampNs], or [lastRenderedZoomRatio]. */
@@ -183,6 +207,7 @@ internal class PerLensTimingRing(
                 lastWbGreen = other.lastWbGreen
                 lastWbBlue = other.lastWbBlue
                 lastRenderedZoomRatio = other.lastRenderedZoomRatio
+                renderedZoomSampleCount = other.renderedZoomSampleCount
                 matchCount = other.matchCount
                 fallbackCount = other.fallbackCount
             }
@@ -199,6 +224,7 @@ internal class PerLensTimingRing(
         lastWbGreen = 1f
         lastWbBlue = 1f
         lastRenderedZoomRatio = 1f
+        renderedZoomSampleCount = 0L
         matchCount = 0L
         fallbackCount = 0L
         synchronized(lock) {
@@ -213,6 +239,62 @@ internal class PerLensTimingRing(
             writeIdx = 0
         }
     }
+}
+
+/**
+ * Holds the first frame of an instant video lens handoff until Camera2 confirms that a
+ * post-request frame has the destination lens identity and requested local zoom. The outgoing
+ * preview remains on screen while unverified target frames are discarded.
+ */
+internal class InstantLensFrameHandoffGate(
+    private val targetLensKey: String,
+    private val expectedZoomRatio: Float,
+    private val baselineSensorTimestampNs: Long,
+    private val toleranceLog: Float = 0.02f
+) {
+    private var committed = false
+    private var completed = false
+
+    @Synchronized
+    fun markCommitted() {
+        committed = true
+    }
+
+    @Synchronized
+    fun shouldAcceptFrame(
+        lensKey: String,
+        imageTimestampNs: Long,
+        exactRenderedZoomRatio: Float,
+        hasCaptureResultForTimestamp: Boolean,
+        zoomMetadataAvailable: Boolean,
+        appliedZoomRatio: Float
+    ): Boolean {
+        if (completed || lensKey != targetLensKey) return true
+        if (!committed || imageTimestampNs <= baselineSensorTimestampNs ||
+            !hasCaptureResultForTimestamp
+        ) return false
+
+        // Prefer the result matched to this exact image timestamp. Only use applied zoom when
+        // this sensor has never exposed rendered zoom metadata at all; never substitute a stale
+        // last-rendered value for a frame whose own result is missing.
+        val renderedZoom = when {
+            exactRenderedZoomRatio.isFinite() && exactRenderedZoomRatio >= 1.0f ->
+                exactRenderedZoomRatio
+            !zoomMetadataAvailable -> appliedZoomRatio
+            else -> return false
+        }
+        if (!renderedZoom.isFinite() || renderedZoom < 1.0f ||
+            !expectedZoomRatio.isFinite() || expectedZoomRatio < 1.0f
+        ) return false
+
+        val logError = abs(ln(renderedZoom.toDouble() / expectedZoomRatio.toDouble()))
+        if (logError > toleranceLog.toDouble()) return false
+        completed = true
+        return true
+    }
+
+    @Synchronized
+    fun isCompleted(): Boolean = completed
 }
 
 /**

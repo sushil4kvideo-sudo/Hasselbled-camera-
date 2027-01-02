@@ -1622,7 +1622,9 @@ private fun CameraMainViewport(
             fallbackStartZoom: Float,
             animateFallbackAfterReady: Boolean
         ): Boolean {
-            if (!latestState.isVideoActive) {
+            // Hold the unified zoom curve for BOTH Photo and Video preview until the first
+            // target-lens frame passes the exact rendered-zoom gate.
+            if (!latestState.isRecording) {
                 photoSwitchInFlightGeneration = timelineGen
             }
             if (holdBeforeInstantSwitchMs > 0L) {
