@@ -1692,15 +1692,13 @@ private fun CameraMainViewport(
                 return
             }
 
-            // Pause the unified zoom timeline cleanly while Camera2 reconfigures/reopens on IO
-            // so we never spam destination-lens zoom onto the outgoing sensor.
+            // Pause the unified zoom timeline cleanly while the target lens initializes on IO
+            // so we never spam destination-lens zoom onto the live outgoing sensor.
             recordingSwitchInFlightGeneration = timelineGen
-            // Reopen only the sensor input (or reconfigure in place on the same CameraDevice);
-            // the live encoder and MP4 muxer stay active with zero interruption.
-            retainCurrentPreviewFrame()
-            val snapshotEpochAtStart = lensHandoffSnapshotRequestedEpoch
-            // Wait until the first post-switch frame is actually drawn and swapped onto
-            // yuvPreviewView before fading out the snapshot (eliminates the 1-3 frame flash).
+            // Keep the outgoing lens's LIVE preview completely uninterrupted while the target lens
+            // initializes and produces its first valid frame (no frozen bitmap overlay).
+            // The GPU SeamlessLensTransitionEngine performs the frame-synchronized handoff when
+            // frame #1 arrives, keeping the live encoder and MP4 muxer active with zero interruption.
             cameraEngine.setOnNextPreviewFrameRendered {
                 cameraEngine.setOnNextPreviewFrameRendered(null)
                 lensTransitionScope.launch {
@@ -1716,19 +1714,6 @@ private fun CameraMainViewport(
                 }
                 unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
                 if (switched) {
-                    // Safety fallback: if the preview surface never swaps (e.g. detached),
-                    // still release the snapshot promptly once the switch has committed.
-                    if (snapshotEpochAtStart != null) {
-                        lensTransitionScope.launch {
-                            delay(350L)
-                            if (lensHandoffSnapshotRequestedEpoch == snapshotEpochAtStart &&
-                                cameraReadyEpoch <= snapshotEpochAtStart
-                            ) {
-                                cameraEngine.setOnNextPreviewFrameRendered(null)
-                                onRecordingPreviewFrameRendered()
-                            }
-                        }
-                    }
                     val liveGlobal = unifiedZoomController.currentLogicalZoom
                     val desc = ZoomLensDescriptor.fromRearLensOption(option)
                     val postZoom = if (unifiedZoomController.generation == timelineGen && continueTimelineOnInstant) {
@@ -1750,16 +1735,6 @@ private fun CameraMainViewport(
                     startPreviewHandoffPulse()
                 } else {
                     cameraEngine.setOnNextPreviewFrameRendered(null)
-                    lensTransitionScope.launch {
-                        if (lensHandoffSnapshotRequestedEpoch == snapshotEpochAtStart) {
-                            lensHandoffSnapshotVisible = false
-                            delay(180L)
-                            if (lensHandoffSnapshotRequestedEpoch == snapshotEpochAtStart) {
-                                lensHandoffSnapshot = null
-                                lensHandoffSnapshotRequestedEpoch = null
-                            }
-                        }
-                    }
                     viewModel.showToast(
                         "Lens switch failed — recording continued on the previous camera"
                     )
@@ -1771,13 +1746,63 @@ private fun CameraMainViewport(
                     recordingSwitchInFlightGeneration = null
                 }
                 unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
-                lensHandoffSnapshotVisible = false
-                lensHandoffSnapshot = null
-                lensHandoffSnapshotRequestedEpoch = null
                 viewModel.showToast(
                     "Lens switching is unavailable for this recording mode or video format"
                 )
             }
+        }
+
+        fun handleVideoPreviewOverlappedSwitch(): Boolean {
+            recordingSwitchInFlightGeneration = timelineGen
+            cameraEngine.setOnNextPreviewFrameRendered {
+                cameraEngine.setOnNextPreviewFrameRendered(null)
+                lensTransitionScope.launch {
+                    onRecordingPreviewFrameRendered()
+                }
+            }
+            val accepted = cameraEngine.switchRearLensVideoPreviewOverlapped(
+                index = index,
+                initialZoomRatio = safeSwitchZoom
+            ) { switched ->
+                if (recordingSwitchInFlightGeneration == timelineGen) {
+                    recordingSwitchInFlightGeneration = null
+                }
+                unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
+                if (switched) {
+                    val liveGlobal = unifiedZoomController.currentLogicalZoom
+                    val desc = ZoomLensDescriptor.fromRearLensOption(option)
+                    val postZoom = if (unifiedZoomController.generation == timelineGen && continueTimelineOnInstant) {
+                        desc.localZoomFor(liveGlobal, effectiveZoomMin, mainEq)
+                    } else safeSwitchZoom
+                    viewModel.selectRearLens(
+                        index,
+                        safeTargetFinal,
+                        initialZoomRatio = postZoom
+                    )
+                    pendingLensZoomTransition = null
+                    if (unifiedZoomController.generation == timelineGen && !continueTimelineOnInstant &&
+                        !isInteractiveDrag &&
+                        kotlin.math.abs(kotlin.math.ln(safeTargetFinal / postZoom)) > 0.0008f
+                    ) {
+                        runZoomStopAnimation(postZoom, safeTargetFinal, animationMin, safeMaxLocal)
+                    }
+                    startPreviewHandoffPulse()
+                } else {
+                    cameraEngine.setOnNextPreviewFrameRendered(null)
+                    if (!viewModel.uiState.value.isRecording &&
+                        unifiedZoomController.generation == timelineGen
+                    ) {
+                        bindLensWithHandoff(safeSwitchZoom, animateAfterReady = animateAfterNonInstantReady)
+                    }
+                }
+            }
+            if (!accepted) {
+                cameraEngine.setOnNextPreviewFrameRendered(null)
+                if (recordingSwitchInFlightGeneration == timelineGen) {
+                    recordingSwitchInFlightGeneration = null
+                }
+            }
+            return accepted
         }
 
         val instantSessionReady = latestState.settings.instantLensSwitchEnabled &&
@@ -1802,6 +1827,11 @@ private fun CameraMainViewport(
         }
         if (latestState.isRecording) {
             handleRecordingLensSwitch()
+            return true
+        }
+        if (latestState.isVideoActive && !latestState.isFrontCamera && !isLogicalTarget &&
+            handleVideoPreviewOverlappedSwitch()
+        ) {
             return true
         }
         bindLensWithHandoff(safeSwitchZoom, animateAfterReady = animateFallback)

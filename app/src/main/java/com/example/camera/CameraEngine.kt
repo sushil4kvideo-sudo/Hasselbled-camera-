@@ -1785,9 +1785,14 @@ class CameraEngine(private val context: Context) {
                         if (!firstFrame.isCompleted) firstFrame.complete(false)
                     }
                 )
-                val ok = withTimeoutOrNull(3_000L) { firstFrame.await() } == true
-                if (!ok && errCode != 0) {
-                    Log.i(lensTag, "Falling back to close-then-open for ${lens.identityKey} after errCode=$errCode")
+                val ok = withTimeoutOrNull(OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 700L) {
+                    firstFrame.await()
+                } == true
+                if (!ok) {
+                    specialCapture.cancelPendingOverlappedSwitch("caller_timeout_or_failed")
+                    if (errCode != 0) {
+                        Log.i(lensTag, "Falling back to close-then-open for ${lens.identityKey} after errCode=$errCode")
+                    }
                 }
                 return ok
             }
@@ -2013,6 +2018,238 @@ class CameraEngine(private val context: Context) {
                 } else {
                     lastLensSwitchError = error.localizedMessage ?: "Recording lens handoff failed"
                 }
+            } finally {
+                if (recordingLensSwitchGeneration == generation) {
+                    recordingLensSwitchPending = false
+                    withContext(Dispatchers.Main) {
+                        runCatching { onComplete(switched) }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * On-demand overlapped rear lens switch for NON-RECORDING Video preview (Ultra-wide, Main,
+     * Telephoto) when Instant Switch is OFF.
+     *
+     * Never keeps a permanent background camera session: the target lens opens strictly on tap,
+     * the outgoing lens keeps streaming live preview frames until the target delivers its first
+     * valid frame, then handoff commits atomically and the previous lens closes immediately.
+     */
+    fun switchRearLensVideoPreviewOverlapped(
+        index: Int,
+        initialZoomRatio: Float,
+        onComplete: (Boolean) -> Unit
+    ): Boolean {
+        val state = latestCameraUiState ?: return false
+        if (!state.isVideoActive || state.isRecording || state.isFrontCamera ||
+            state.settings.instantLensSwitchEnabled ||
+            !usingNativeCam2Session || !specialCapture.isNativePhysicalSessionActive() ||
+            !yuvVideoPipeline.isActive || isCapturingHiRes ||
+            state.activeMoreSubMode == MoreSubMode.SLO_MO ||
+            state.activeMoreSubMode == MoreSubMode.TIME_LAPSE
+        ) return false
+
+        val currentLens = activeNativeRearLens
+            ?: latestYuvPreviewLens
+            ?: resolveActiveRearLens(state.selectedRearLensIndex)
+            ?: return false
+        val targetLens = resolveActiveRearLens(index) ?: return false
+        if (targetLens.identityKey == currentLens.identityKey) return false
+
+        val effectiveVideoRes = if (state.activeMoreSubMode == MoreSubMode.PORTRAIT_VIDEO &&
+            targetLens.supportedVideoConfigs.any { it.resolution == VideoResolution.RES_1080P && it.verifiedYuvStream }
+        ) {
+            VideoResolution.RES_1080P
+        } else {
+            state.videoResolution
+        }
+        val targetConfig = resolveVerifiedVideoConfig(targetLens, effectiveVideoRes) ?: return false
+        if (!targetConfig.verifiedYuvStream) return false
+        val previewFps = if (targetConfig.supportedFps.contains(state.videoFrameRate)) {
+            state.videoFrameRate.value
+        } else {
+            targetConfig.supportedFps.firstOrNull()?.value ?: return false
+        }
+
+        val posLockActive = isPositionLockActiveForVideo(state)
+        val startZoom = if (posLockActive) 1.0f else {
+            initialZoomRatio.takeIf { it.isFinite() && it > 0f }?.coerceAtLeast(1.0f) ?: 1.0f
+        }
+        val eisPlusActive = (state.settings.videoStabilization || posLockActive) && gyroTracker.isActive
+        val halStab = !posLockActive && state.settings.videoStabilization && !gyroTracker.isActive &&
+            targetLens.supportsVideoStabilization
+        val evStep = state.hardwareCaps.evStep.takeIf { it > 0f } ?: 0.33f
+        val initialEvIndex = (effectiveEvValue(state) / evStep).roundToInt()
+            .coerceIn(state.hardwareCaps.evMinIndex, state.hardwareCaps.evMaxIndex)
+        val initialTorchOn = state.flashMode == FlashMode.ALWAYS_ON ||
+            (state.isVideoActive && state.flashMode == FlashMode.ON)
+        val initialAwbLock = lastAppliedAwbLock
+        val previousZoomRatio = (lastAppliedZoomRatio ?: state.zoomRatio).coerceAtLeast(1.0f)
+        val displayRotation = latestYuvPreviewDisplayRotation
+
+        // Supersede any earlier uncommitted overlapped preview tap cleanly without stopping the live lens.
+        specialCapture.cancelPendingOverlappedSwitch("superseded_by_preview_tap_${targetLens.identityKey}")
+        val generation = recordingLensSwitchGeneration + 1L
+        recordingLensSwitchGeneration = generation
+        recordingLensSwitchPending = true
+
+        scope.launch(Dispatchers.IO) {
+            var switched = false
+            try {
+                if (generation != recordingLensSwitchGeneration || !yuvVideoPipeline.isActive) {
+                    return@launch
+                }
+                val fromEq = (currentLens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
+                    ?: currentLens.zoomEquivalent).coerceAtLeast(0.4f) * previousZoomRatio.coerceAtLeast(1.0f)
+                val toEq = (targetLens.videoZoomEquivalent.takeIf { it.isFinite() && it > 0.05f }
+                    ?: targetLens.zoomEquivalent).coerceAtLeast(0.4f) * startZoom.coerceAtLeast(1.0f)
+
+                fun switchPipeline() {
+                    val focalLengthPx = OpticalCalibrationMath.computeFocalLengthPx(
+                        targetLens,
+                        targetConfig.width,
+                        targetConfig.height
+                    )
+                    yuvVideoPipeline.switchRecordingLensSmooth(
+                        cameraId = targetLens.cameraId,
+                        physicalId = targetLens.physicalId,
+                        isFrontCamera = false,
+                        focalLengthPx = focalLengthPx,
+                        sensorOrientationDegrees = targetLens.sensorOrientation,
+                        isTimestampSourceRealtime = targetLens.isTimestampSourceRealtime,
+                        zoomRatio = startZoom,
+                        fromEquivalentZoom = fromEq,
+                        toEquivalentZoom = toEq,
+                        lensOptics = AdaptiveLensOptics.fromFocalLength(
+                            eqFocalLength35mm = targetLens.focalLength35mmEquiv,
+                            isFrontCamera = false,
+                            isUltraWideHint = targetLens.lensType == LensType.ULTRA_WIDE,
+                            isTelephotoHint = targetLens.lensType == LensType.TELEPHOTO
+                        )
+                    )
+                }
+
+                val targetOpenId = if (targetLens.physicalId != null && targetLens.isStandalonePublic) {
+                    targetLens.physicalId
+                } else {
+                    targetLens.cameraId
+                }
+                val firstFrame = CompletableDeferred<Boolean>()
+                if (specialCapture.getActiveOpenCameraId() == targetOpenId) {
+                    val accepted = specialCapture.reconfigureActiveYuvRecordingLens(
+                        lens = targetLens,
+                        yuvWidth = targetConfig.width,
+                        yuvHeight = targetConfig.height,
+                        targetFps = previewFps,
+                        displayRotationDegrees = displayRotation,
+                        pipeline = yuvVideoPipeline,
+                        videoStabilizationEnabled = halStab,
+                        eisPlusActive = eisPlusActive,
+                        initialZoomRatio = startZoom,
+                        initialEvIndex = initialEvIndex,
+                        initialTorchOn = initialTorchOn,
+                        initialAwbLock = initialAwbLock,
+                        onSessionReadyBeforeFirstFrame = { switchPipeline() },
+                        onActivePhysicalId = { physicalId ->
+                            if (recordingLensSwitchGeneration == generation) {
+                                activePhysicalIdVerified = physicalId
+                            }
+                        },
+                        onFirstFrame = {
+                            if (!firstFrame.isCompleted) firstFrame.complete(true)
+                        },
+                        onStarted = {
+                            Log.i(lensTag, "Overlapped preview in-place reconfigure started: ${targetLens.identityKey}")
+                        },
+                        onError = { error ->
+                            Log.w(lensTag, "Overlapped preview in-place reconfigure failed: $error")
+                            if (!firstFrame.isCompleted) firstFrame.complete(false)
+                        }
+                    )
+                    switched = accepted && withTimeoutOrNull(
+                        OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 700L
+                    ) { firstFrame.await() } == true
+                } else {
+                    specialCapture.switchNativeYuvDeviceMakeBeforeBreak(
+                        lens = targetLens,
+                        yuvWidth = targetConfig.width,
+                        yuvHeight = targetConfig.height,
+                        targetFps = previewFps,
+                        displayRotationDegrees = displayRotation,
+                        pipeline = yuvVideoPipeline,
+                        videoStabilizationEnabled = halStab,
+                        eisPlusActive = eisPlusActive,
+                        initialZoomRatio = startZoom,
+                        initialEvIndex = initialEvIndex,
+                        initialTorchOn = initialTorchOn,
+                        initialAwbLock = initialAwbLock,
+                        onSessionReadyBeforeFirstFrame = { switchPipeline() },
+                        onActivePhysicalId = { physicalId ->
+                            if (recordingLensSwitchGeneration == generation) {
+                                activePhysicalIdVerified = physicalId
+                            }
+                        },
+                        onFirstFrame = {
+                            if (!firstFrame.isCompleted) firstFrame.complete(true)
+                        },
+                        onStarted = {
+                            Log.i(lensTag, "Overlapped preview lens warming up: ${targetLens.identityKey}")
+                        },
+                        onError = { error, code ->
+                            Log.w(lensTag, "Overlapped preview lens unavailable (${targetLens.identityKey}, err=$code): $error")
+                            if (!firstFrame.isCompleted) firstFrame.complete(false)
+                        }
+                    )
+                    switched = withTimeoutOrNull(
+                        OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS + 700L
+                    ) { firstFrame.await() } == true
+                    if (!switched && recordingLensSwitchGeneration == generation) {
+                        specialCapture.cancelPendingOverlappedSwitch("preview_timeout_or_failed")
+                    }
+                }
+
+                if (switched && recordingLensSwitchGeneration == generation) {
+                    val sensorId = targetLens.physicalId ?: targetLens.cameraId
+                    val orientation = computeOrientationHint(sensorId, false, displayRotation)
+                    usingNativeCam2Session = true
+                    activeNativeRearLens = targetLens
+                    latestYuvPreviewLens = targetLens
+                    latestYuvPreviewConfig = targetConfig
+                    latestYuvPreviewFps = previewFps
+                    latestYuvPreviewOrientationHint = orientation
+                    latestYuvPreviewDisplayRotation = displayRotation
+                    activeLensRouteLabel = "Camera2-Overlapped-Preview ($sensorId)"
+                    activePhysicalIdVerified = targetLens.physicalId
+                    boundLensKey = "rear_${targetLens.identityKey}"
+                    boundInstantVideoSwitchEnabled = state.settings.instantLensSwitchEnabled
+                    lastLensSwitchError = null
+                    lastAppliedZoomRatio = startZoom
+                    lastAppliedZoomLensKey = boundLensKey
+                    lastAppliedEvIdx = initialEvIndex
+                    skipNextVideoNativeLiveControls = true
+                    val cachedCaps = nativeHardwareCapsCache[targetLens.identityKey]
+                    if (cachedCaps != null) {
+                        withContext(Dispatchers.Main) {
+                            runCatching { onCapsCallback?.invoke(cachedCaps) }
+                        }
+                    } else {
+                        scope.launch(Dispatchers.IO) {
+                            val newCaps = queryHardwareCapsNative(targetLens)
+                            nativeHardwareCapsCache[targetLens.identityKey] = newCaps
+                            if (activeNativeRearLens?.identityKey == targetLens.identityKey) {
+                                withContext(Dispatchers.Main) {
+                                    runCatching { onCapsCallback?.invoke(newCaps) }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(lensTag, "Overlapped preview switch threw for ${targetLens.identityKey}: ${t.message}")
+                switched = false
             } finally {
                 if (recordingLensSwitchGeneration == generation) {
                     recordingLensSwitchPending = false

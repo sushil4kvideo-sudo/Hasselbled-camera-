@@ -128,6 +128,40 @@ internal class PerLensTimingRing(
         return lastRollingShutterSkewNs
     }
 
+    /** Atomically replaces this ring's entries and latest metadata with [other]'s warmed state. */
+    fun replaceFrom(other: PerLensTimingRing) {
+        val copyCap = minOf(capacity, other.capacity)
+        synchronized(other.lock) {
+            synchronized(lock) {
+                timestamps.fill(0L)
+                exposureNs.fill(0L)
+                skewNs.fill(0L)
+                isoValues.fill(0)
+                wbR.fill(1f)
+                wbG.fill(1f)
+                wbB.fill(1f)
+                System.arraycopy(other.timestamps, 0, timestamps, 0, copyCap)
+                System.arraycopy(other.exposureNs, 0, exposureNs, 0, copyCap)
+                System.arraycopy(other.skewNs, 0, skewNs, 0, copyCap)
+                System.arraycopy(other.isoValues, 0, isoValues, 0, copyCap)
+                System.arraycopy(other.wbR, 0, wbR, 0, copyCap)
+                System.arraycopy(other.wbG, 0, wbG, 0, copyCap)
+                System.arraycopy(other.wbB, 0, wbB, 0, copyCap)
+                writeIdx = other.writeIdx % capacity
+                lastExposureTimeNs = other.lastExposureTimeNs
+                lastRollingShutterSkewNs = other.lastRollingShutterSkewNs
+                lastIso = other.lastIso
+                lastSensorTimestampNs = other.lastSensorTimestampNs
+                lastExposureProduct = other.lastExposureProduct
+                lastWbRed = other.lastWbRed
+                lastWbGreen = other.lastWbGreen
+                lastWbBlue = other.lastWbBlue
+                matchCount = other.matchCount
+                fallbackCount = other.fallbackCount
+            }
+        }
+    }
+
     fun clear() {
         lastExposureTimeNs = 0L
         lastRollingShutterSkewNs = 0L

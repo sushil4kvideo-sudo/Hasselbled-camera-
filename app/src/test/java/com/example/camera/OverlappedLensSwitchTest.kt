@@ -1,0 +1,173 @@
+package com.example.camera
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class OverlappedLensSwitchTest {
+
+    private val validFrame = OverlappedFrameCandidate(
+        width = 3840,
+        height = 2160,
+        timestampNs = 1_234_567_890L,
+        planeCount = 3
+    )
+
+    @Test
+    fun initialState_hasNoBackgroundSession() {
+        val coord = OverlappedLensSwitchCoordinator(initialActiveLensKey = "rear_main")
+        val snap = coord.snapshot()
+        assertEquals(OverlappedSwitchPhase.IDLE, snap.phase)
+        assertEquals("rear_main", snap.activeLensKey)
+        assertNull(snap.candidateLensKey)
+        assertFalse(coord.hasActiveBackgroundSession)
+    }
+
+    @Test
+    fun beginSwitch_sameLens_returnsNullWithoutOpeningBackground() {
+        val coord = OverlappedLensSwitchCoordinator(initialActiveLensKey = "rear_main")
+        assertNull(coord.beginSwitch("rear_main", "rear_main"))
+        assertFalse(coord.hasActiveBackgroundSession)
+        assertEquals(OverlappedSwitchPhase.IDLE, coord.snapshot().phase)
+    }
+
+    @Test
+    fun invalidCandidateFrames_areIgnoredAndKeepOutgoingLensAlive() {
+        val coord = OverlappedLensSwitchCoordinator(initialActiveLensKey = "rear_main")
+        val gen = coord.beginSwitch("rear_main", "rear_uw")
+        assertNotNull(gen)
+        assertTrue(coord.markTargetSessionConfigured(gen!!))
+        assertEquals(OverlappedSwitchPhase.AWAITING_VALID_FRAME, coord.snapshot().phase)
+        assertEquals("rear_main", coord.snapshot().activeLensKey)
+
+        val invalidSamples = listOf(
+            OverlappedFrameCandidate(0, 2160, 100L, 3),
+            OverlappedFrameCandidate(3840, 0, 100L, 3),
+            OverlappedFrameCandidate(3840, 2160, 0L, 3),
+            OverlappedFrameCandidate(3840, 2160, -5L, 3),
+            OverlappedFrameCandidate(3840, 2160, 100L, 2)
+        )
+        for (sample in invalidSamples) {
+            assertEquals(
+                OverlappedCommitDecision.IgnoreInvalidFrame,
+                coord.tryCommitOnValidFrame(gen, sample)
+            )
+            assertEquals("rear_main", coord.snapshot().activeLensKey)
+            assertEquals(OverlappedSwitchPhase.AWAITING_VALID_FRAME, coord.snapshot().phase)
+        }
+    }
+
+    @Test
+    fun firstValidFrame_commitsOnce_thenReleasesOldLensToIdle() {
+        val coord = OverlappedLensSwitchCoordinator(initialActiveLensKey = "rear_main")
+        val gen = coord.beginSwitch("rear_main", "rear_uw")!!
+        assertTrue(coord.markTargetSessionConfigured(gen))
+
+        val decision = coord.tryCommitOnValidFrame(gen, validFrame)
+        assertTrue(decision is OverlappedCommitDecision.Commit)
+        val commit = decision as OverlappedCommitDecision.Commit
+        assertEquals("rear_main", commit.previousLensKey)
+        assertEquals("rear_uw", commit.targetLensKey)
+        assertEquals("rear_uw", coord.snapshot().activeLensKey)
+        assertEquals(OverlappedSwitchPhase.RELEASING_OLD, coord.snapshot().phase)
+
+        // Second valid frame for same generation must not trigger a duplicate handoff.
+        assertEquals(OverlappedCommitDecision.DropStale, coord.tryCommitOnValidFrame(gen, validFrame))
+
+        // Releasing previous lens returns cleanly to IDLE with no background session.
+        assertTrue(coord.markOldLensReleased(gen))
+        assertEquals(OverlappedSwitchPhase.IDLE, coord.snapshot().phase)
+        assertFalse(coord.hasActiveBackgroundSession)
+        assertNull(coord.snapshot().candidateLensKey)
+    }
+
+    @Test
+    fun failedOrTimedOutCandidate_preservesOutgoingLens() {
+        val coord = OverlappedLensSwitchCoordinator(initialActiveLensKey = "rear_main")
+        val gen = coord.beginSwitch("rear_main", "rear_tele")!!
+        assertTrue(coord.markTargetSessionConfigured(gen))
+
+        assertTrue(coord.cancelOrFail(gen, "timeout_waiting_for_frame"))
+        val snap = coord.snapshot()
+        assertEquals(OverlappedSwitchPhase.FAILED_KEEP_OLD, snap.phase)
+        assertEquals("rear_main", snap.activeLensKey)
+        assertNull(snap.candidateLensKey)
+        assertFalse(coord.hasActiveBackgroundSession)
+
+        // Late frame from the failed candidate must be dropped.
+        assertEquals(OverlappedCommitDecision.DropStale, coord.tryCommitOnValidFrame(gen, validFrame))
+    }
+
+    @Test
+    fun rapidMultiTap_cancelsStaleCandidate_andOnlyLatestLensCommits() {
+        val coord = OverlappedLensSwitchCoordinator(initialActiveLensKey = "rear_main")
+        val genUw = coord.beginSwitch("rear_main", "rear_uw")!!
+        assertTrue(coord.markTargetSessionConfigured(genUw))
+
+        // User taps Telephoto before Ultra-wide produces a valid frame.
+        val genTele = coord.beginSwitch("rear_main", "rear_tele")!!
+        assertTrue(genTele > genUw)
+        assertEquals("rear_main", coord.snapshot().activeLensKey)
+        assertEquals("rear_tele", coord.snapshot().candidateLensKey)
+
+        // Stale frame arriving from Ultra-wide must be dropped without disturbing Main.
+        assertEquals(OverlappedCommitDecision.DropStale, coord.tryCommitOnValidFrame(genUw, validFrame))
+        assertEquals("rear_main", coord.snapshot().activeLensKey)
+
+        // First valid frame from Telephoto commits handoff and signals Main release.
+        assertTrue(coord.markTargetSessionConfigured(genTele))
+        val commit = coord.tryCommitOnValidFrame(genTele, validFrame) as OverlappedCommitDecision.Commit
+        assertEquals("rear_main", commit.previousLensKey)
+        assertEquals("rear_tele", commit.targetLensKey)
+        assertTrue(coord.markOldLensReleased(genTele))
+        assertEquals("rear_tele", coord.snapshot().activeLensKey)
+        assertFalse(coord.hasActiveBackgroundSession)
+    }
+
+    @Test
+    fun camera2AndEngineContract_waitsForValidFrameAndPreservesInstantFallback() {
+        val specialCaptureFile = locateSource("app/src/main/java/com/example/camera/Camera2SpecialCapture.kt")
+        val specialCapture = specialCaptureFile.readText()
+        val mbbStart = specialCapture.indexOf("fun switchNativeYuvDeviceMakeBeforeBreak(")
+        assertTrue(mbbStart >= 0)
+        val mbbEnd = specialCapture.indexOf("private data class Tuple7<", mbbStart)
+        assertTrue(mbbEnd > mbbStart)
+        val mbbBody = specialCapture.substring(mbbStart, mbbEnd)
+
+        assertTrue(mbbBody.contains("overlappedSwitchCoordinator.tryCommitOnValidFrame("))
+        assertTrue(mbbBody.contains("OverlappedCommitDecision.IgnoreInvalidFrame"))
+        assertTrue(mbbBody.contains("OVERLAPPED_FIRST_FRAME_TIMEOUT_MS"))
+        assertFalse(
+            "switchNativeYuvDeviceMakeBeforeBreak must not clear active timing before frame #1",
+            mbbBody.contains("clearFrameTiming()")
+        )
+        // Old camera must only be released strictly inside the Commit branch after valid frame #1.
+        val commitIdx = mbbBody.indexOf("is OverlappedCommitDecision.Commit ->")
+        val releaseIdx = mbbBody.indexOf("releasePreviousResourcesAsync(", commitIdx)
+        val onConfiguredIdx = mbbBody.indexOf("override fun onConfigured(")
+        assertTrue(commitIdx in 0 until releaseIdx)
+        assertTrue(releaseIdx < onConfiguredIdx)
+
+        val engineFile = locateSource("app/src/main/java/com/example/camera/CameraEngine.kt")
+        val engine = engineFile.readText()
+        assertTrue(engine.contains("fun switchRearLensVideoPreviewOverlapped("))
+        assertTrue(engine.contains("fun switchRearLensInstantly("))
+        assertTrue(engine.contains("fun switchRearLensWhileRecording("))
+
+        val screenFile = locateSource("app/src/main/java/com/example/ui/screens/CameraScreen.kt")
+        val screen = screenFile.readText()
+        assertTrue(screen.contains("fun handleVideoPreviewOverlappedSwitch()"))
+        assertTrue(screen.contains("handleVideoPreviewOverlappedSwitch()"))
+        assertTrue(screen.contains("cameraEngine.switchRearLensInstantly("))
+    }
+
+    private fun locateSource(relativePath: String): File {
+        val candidates = listOf(File(relativePath), File("..", relativePath))
+        return candidates.firstOrNull { it.exists() }
+            ?: error("Could not locate $relativePath from ${File(".").absolutePath}")
+    }
+}

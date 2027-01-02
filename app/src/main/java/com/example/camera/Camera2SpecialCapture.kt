@@ -592,6 +592,9 @@ class Camera2SpecialCapture(private val context: Context) {
     // Prevents standby 30fps bursts from evicting or overwriting the primary lens's rolling-shutter skew.
     private val primaryTimingRing = PerLensTimingRing(16)
     private val standbyTimingRing = PerLensTimingRing(16)
+    private val overlappedSwitchCoordinator = OverlappedLensSwitchCoordinator()
+    private val overlappedSwitchGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var candidateAbortAction: (() -> Unit)? = null
     @Volatile private var timingMatchCount: Long = 0L
     @Volatile private var timingFallbackCount: Long = 0L
     @Volatile private var lastOisRejectionDetail: String? = null
@@ -960,13 +963,28 @@ class Camera2SpecialCapture(private val context: Context) {
         onOisTelemetryUpdated?.invoke(lastOisTelemetry)
     }
 
+    /** Cancels any uncommitted on-demand overlapped switch candidate without touching the active lens. */
+    fun cancelPendingOverlappedSwitch(reason: String = "cancelled") {
+        overlappedSwitchGeneration.incrementAndGet()
+        overlappedSwitchCoordinator.cancelAnyPending(reason)
+        val abort = synchronized(sessionLock) {
+            val a = candidateAbortAction
+            candidateAbortAction = null
+            a
+        }
+        abort?.invoke()
+    }
+
     private fun buildRepeatingCaptureCallback(
         lens: DetectedLensInfo,
         useRecordTemplate: Boolean,
         targetFps: Int,
         requestedPhysicalId: String?,
         eisPlusActiveProvider: () -> Boolean,
-        onActivePhysicalId: ((String) -> Unit)? = null
+        onActivePhysicalId: ((String) -> Unit)? = null,
+        candidateTimingRing: PerLensTimingRing? = null,
+        isCandidateCommitted: (() -> Boolean)? = null,
+        onCandidateColorTransform: ((ColorSpaceTransform) -> Unit)? = null
     ): CameraCaptureSession.CaptureCallback = object : CameraCaptureSession.CaptureCallback() {
         private var sensorFrames = 0L
         private var windowStartNs = 0L
@@ -992,8 +1010,11 @@ class Camera2SpecialCapture(private val context: Context) {
             val isStandbyLens = synchronized(sessionLock) {
                 yuvStandbyLens?.identityKey == lens.identityKey
             }
+            val isUncommittedCandidate = isCandidateCommitted != null && !isCandidateCommitted()
             if (ccm != null) {
-                if (isStandbyLens) {
+                if (isUncommittedCandidate) {
+                    onCandidateColorTransform?.invoke(ccm)
+                } else if (isStandbyLens) {
                     lastStandbyColorTransform = ccm
                 } else {
                     lastPrimaryColorTransform = ccm
@@ -1017,29 +1038,44 @@ class Camera2SpecialCapture(private val context: Context) {
                 )
             }
             val renderedZoom = extractRenderedZoomRatio(lens, result)
-            if (renderedZoom > 0f) {
+            if (renderedZoom > 0f && !isUncommittedCandidate) {
                 if (isStandbyLens) {
                     lastStandbyRenderedZoomRatio = renderedZoom
                 } else {
                     lastPrimaryRenderedZoomRatio = renderedZoom
                 }
             }
-            val isActiveLens = activeYuvInputIdentity == lens.identityKey
+            val isActiveLens = !isUncommittedCandidate && activeYuvInputIdentity == lens.identityKey
             if (isActiveLens) {
                 if (resultExpNs > 0L) lastCapturedExposureTimeNs = resultExpNs
                 if (resultSkewNs > 0L) lastCapturedRollingShutterSkewNs = resultSkewNs
             }
             if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0)) {
-                recordFrameTimingForLens(
-                    isStandby = isStandbyLens,
-                    sensorTs = resultTs,
-                    exposureNs = resultExpNs,
-                    skewNs = resultSkewNs,
-                    iso = resultIso,
-                    wbR = wbR,
-                    wbG = wbG,
-                    wbB = wbB
-                )
+                if (candidateTimingRing != null && isUncommittedCandidate) {
+                    candidateTimingRing.record(
+                        resultTs,
+                        resultExpNs,
+                        resultSkewNs,
+                        resultIso,
+                        wbR,
+                        wbG,
+                        wbB
+                    )
+                } else {
+                    recordFrameTimingForLens(
+                        isStandby = isStandbyLens,
+                        sensorTs = resultTs,
+                        exposureNs = resultExpNs,
+                        skewNs = resultSkewNs,
+                        iso = resultIso,
+                        wbR = wbR,
+                        wbG = wbG,
+                        wbB = wbB
+                    )
+                }
+            }
+            if (isUncommittedCandidate) {
+                return
             }
             if (useRecordTemplate) {
                 val pipe = activeYuvPipeline
@@ -1608,6 +1644,18 @@ class Camera2SpecialCapture(private val context: Context) {
                             val selected = activeYuvInputIdentity == lens.identityKey
                             val pipe = activeYuvPipeline
                             if (selected && pipe != null) {
+                                val candidateValid = OverlappedLensSwitchCoordinator.isValidFrame(
+                                    OverlappedFrameCandidate(
+                                        width = img.width,
+                                        height = img.height,
+                                        timestampNs = img.timestamp,
+                                        planeCount = img.planes.size
+                                    )
+                                )
+                                if (!candidateValid) {
+                                    img.close()
+                                    return@setOnImageAvailableListener
+                                }
                                 val notifyFirst = firstFrameFlag.compareAndSet(false, true)
                                 if (notifyFirst) {
                                     synchronized(sessionLock) { yuvFirstFrameNotified = true }
@@ -1757,21 +1805,31 @@ class Camera2SpecialCapture(private val context: Context) {
         val maxZoom = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
             ?.coerceAtLeast(1.0f) ?: 10.0f
 
-        val (evIndex, torchOn, awbLock, afRegion, aeRegion, autoAeRegions) = synchronized(sessionLock) {
+        val (currentIdentity, evIndex, torchOn, awbLock, afRegion, aeRegion, autoAeRegions) = synchronized(sessionLock) {
             val ev = initialEvIndex ?: lastNativeEvIndex
             val torch = initialTorchOn ?: lastNativeTorchOn
             val awb = initialAwbLock ?: lastNativeAwbLock
-            arrayOf<Any?>(ev, torch, awb, lastNativeAfRegion, lastNativeAeRegion, lastAutoAeRegions)
+            arrayOf<Any?>(activeYuvInputIdentity, ev, torch, awb, lastNativeAfRegion, lastNativeAeRegion, lastAutoAeRegions)
         }.let { arr ->
             @Suppress("UNCHECKED_CAST")
-            Tuple6(
-                arr[0] as Int,
-                arr[1] as Boolean,
+            Tuple7(
+                arr[0] as String?,
+                arr[1] as Int,
                 arr[2] as Boolean,
-                arr[3] as android.hardware.camera2.params.MeteringRectangle?,
+                arr[3] as Boolean,
                 arr[4] as android.hardware.camera2.params.MeteringRectangle?,
-                arr[5] as Array<android.hardware.camera2.params.MeteringRectangle>?
+                arr[5] as android.hardware.camera2.params.MeteringRectangle?,
+                arr[6] as Array<android.hardware.camera2.params.MeteringRectangle>?
             )
+        }
+
+        // Cancel any previous uncommitted overlapped candidate so only ONE target initializes at a time.
+        cancelPendingOverlappedSwitch("superseded_by_${lens.identityKey}")
+        val switchToken = overlappedSwitchGeneration.incrementAndGet()
+        val coordGen = overlappedSwitchCoordinator.beginSwitch(currentIdentity, lens.identityKey)
+        if (coordGen == null) {
+            onError("Target lens ${lens.identityKey} is already active", 0)
+            return
         }
 
         val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 6 else 5
@@ -1782,14 +1840,38 @@ class Camera2SpecialCapture(private val context: Context) {
         val newImageThread = HandlerThread("ProCamCam2YuvIngest", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         val newImageHandler = Handler(newImageThread.looper)
         val newClosedSignal = CompletableDeferred<Unit>()
+        val candidateTimingRing = PerLensTimingRing(16)
+        val candidateColorTransform = java.util.concurrent.atomic.AtomicReference<ColorSpaceTransform?>(null)
 
         val committed = java.util.concurrent.atomic.AtomicBoolean(false)
         val failed = java.util.concurrent.atomic.AtomicBoolean(false)
         val firstFrameFlag = java.util.concurrent.atomic.AtomicBoolean(false)
         val candidateDevice = java.util.concurrent.atomic.AtomicReference<CameraDevice?>(null)
+        val candidateSession = java.util.concurrent.atomic.AtomicReference<CameraCaptureSession?>(null)
+        val candidateCallbackRef = java.util.concurrent.atomic.AtomicReference<CameraCaptureSession.CaptureCallback?>(null)
+        val watchdogRunnable = java.util.concurrent.atomic.AtomicReference<Runnable?>(null)
+
+        fun isCandidateStillCurrent(): Boolean =
+            !failed.get() && overlappedSwitchGeneration.get() == switchToken
+
+        fun clearWatchdog() {
+            watchdogRunnable.getAndSet(null)?.let { newHandler.removeCallbacks(it) }
+        }
 
         fun cleanupCandidate(closeDevice: Boolean = true) {
+            clearWatchdog()
+            synchronized(sessionLock) {
+                if (candidateAbortAction != null && overlappedSwitchGeneration.get() == switchToken) {
+                    candidateAbortAction = null
+                }
+            }
             newReader.setOnImageAvailableListener(null, newImageHandler)
+            runCatching {
+                candidateSession.getAndSet(null)?.let { s ->
+                    runCatching { s.stopRepeating() }
+                    runCatching { s.close() }
+                }
+            }
             runCatching { newReader.close() }
             if (closeDevice) {
                 runCatching { candidateDevice.getAndSet(null)?.close() }
@@ -1798,21 +1880,232 @@ class Camera2SpecialCapture(private val context: Context) {
             runCatching { newThread.quitSafely() }
         }
 
-        fun failCandidate(message: String, code: Int) {
+        fun failCandidate(message: String, code: Int, cancelled: Boolean = false) {
             if (committed.get() || !failed.compareAndSet(false, true)) return
+            overlappedSwitchCoordinator.cancelOrFail(coordGen, message, cancelled = cancelled)
             cleanupCandidate(closeDevice = true)
             onError(message, code)
         }
 
+        val abortFn: () -> Unit = {
+            failCandidate("Overlapped switch cancelled for ${lens.identityKey}", 0, cancelled = true)
+        }
+        synchronized(sessionLock) {
+            candidateAbortAction = abortFn
+        }
+
+        fun releasePreviousResourcesAsync(
+            oldSessions: List<CameraCaptureSession>,
+            oldDevice: CameraDevice?,
+            oldStandbyDevice: CameraDevice?,
+            oldReader: ImageReader?,
+            oldStandbyReader: ImageReader?,
+            oldJpegReader: ImageReader?,
+            oldStandbyJpegReader: ImageReader?,
+            oldThread: HandlerThread?,
+            oldStandbyThread: HandlerThread?,
+            oldImageThread: HandlerThread?,
+            oldStandbyImageThread: HandlerThread?
+        ) {
+            Thread({
+                oldSessions.forEach { s ->
+                    runCatching { s.stopRepeating() }
+                    runCatching { s.close() }
+                }
+                runCatching { oldDevice?.close() }
+                runCatching { oldStandbyDevice?.close() }
+                runCatching { oldReader?.close() }
+                runCatching { oldStandbyReader?.close() }
+                runCatching { oldJpegReader?.close() }
+                runCatching { oldStandbyJpegReader?.close() }
+                runCatching { oldStandbyImageThread?.quitSafely() }
+                runCatching { oldImageThread?.quitSafely() }
+                runCatching { oldStandbyThread?.quitSafely() }
+                runCatching { oldThread?.quitSafely() }
+                overlappedSwitchCoordinator.markOldLensReleased(coordGen)
+                Log.i(yuvTag, "Overlapped switch released previous camera after handoff -> ${lens.identityKey}")
+            }, "ProCamCam2OldClose").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
         newReader.setOnImageAvailableListener({ rdr ->
             val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+            if (!committed.get()) {
+                if (!isCandidateStillCurrent()) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                val frameCandidate = OverlappedFrameCandidate(
+                    width = img.width,
+                    height = img.height,
+                    timestampNs = img.timestamp,
+                    planeCount = img.planes.size
+                )
+                when (overlappedSwitchCoordinator.tryCommitOnValidFrame(coordGen, frameCandidate)) {
+                    OverlappedCommitDecision.IgnoreInvalidFrame -> {
+                        // Target hasn't produced a valid frame yet — drop silently while the
+                        // outgoing lens keeps streaming live preview/recording uninterrupted.
+                        img.close()
+                        return@setOnImageAvailableListener
+                    }
+                    OverlappedCommitDecision.DropStale -> {
+                        img.close()
+                        failCandidate("Stale overlapped frame for ${lens.identityKey}", 0, cancelled = true)
+                        return@setOnImageAvailableListener
+                    }
+                    is OverlappedCommitDecision.Commit -> {
+                        val readyDevice = candidateDevice.get()
+                        val readySession = candidateSession.get()
+                        if (readyDevice == null || readySession == null || !isCandidateStillCurrent()) {
+                            img.close()
+                            failCandidate("Overlapped candidate vanished before commit (${lens.identityKey})", 0)
+                            return@setOnImageAvailableListener
+                        }
+                        if (!committed.compareAndSet(false, true)) {
+                            img.close()
+                            return@setOnImageAvailableListener
+                        }
+                        clearWatchdog()
+                        synchronized(sessionLock) {
+                            if (candidateAbortAction === abortFn) candidateAbortAction = null
+                        }
+
+                        val oldSessions: List<CameraCaptureSession>
+                        val oldDevice: CameraDevice?
+                        val oldStandbyDevice: CameraDevice?
+                        val oldReader: ImageReader?
+                        val oldStandbyReader: ImageReader?
+                        val oldJpegReader: ImageReader?
+                        val oldStandbyJpegReader: ImageReader?
+                        val oldThread: HandlerThread?
+                        val oldStandbyThread: HandlerThread?
+                        val oldImageThread: HandlerThread?
+                        val oldStandbyImageThread: HandlerThread?
+                        synchronized(sessionLock) {
+                            oldSessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
+                            oldDevice = yuvDevice
+                            oldStandbyDevice = yuvStandbyDevice
+                            oldReader = yuvReader
+                            oldStandbyReader = yuvStandbyReader
+                            oldJpegReader = yuvJpegReader
+                            oldStandbyJpegReader = yuvStandbyJpegReader
+                            oldThread = yuvThread
+                            oldStandbyThread = yuvStandbyThread
+                            oldImageThread = yuvImageThread
+                            oldStandbyImageThread = yuvStandbyImageThread
+
+                            // Swap timing ring contents to the candidate's already-warmed metadata.
+                            primaryTimingRing.replaceFrom(candidateTimingRing)
+                            standbyTimingRing.clear()
+                            lastCapturedExposureTimeNs = candidateTimingRing.lastExposureTimeNs
+                            lastCapturedRollingShutterSkewNs = candidateTimingRing.lastRollingShutterSkewNs
+                            candidateColorTransform.get()?.let { lastPrimaryColorTransform = it }
+                            standbyMetadataFrameCounter = 0L
+                            lastOisRejectionDetail = null
+                            lastOisTelemetry = OisRuntimeTelemetry()
+                            timingMatchCount = candidateTimingRing.matchCount
+                            timingFallbackCount = candidateTimingRing.fallbackCount
+
+                            yuvThread = newThread
+                            yuvHandler = newHandler
+                            yuvImageThread = newImageThread
+                            yuvImageHandler = newImageHandler
+                            yuvStandbyImageThread = null
+                            yuvStandbyImageHandler = null
+                            yuvImageThreadTid = -1
+                            yuvStandbyImageThreadTid = -1
+                            yuvStandbyThreadTid = -1
+                            yuvDevice = readyDevice
+                            yuvActiveDevice = readyDevice
+                            yuvStandbyDevice = null
+                            yuvSession = readySession
+                            yuvPrimarySession = readySession
+                            yuvStandbySession = null
+                            yuvOpenCameraId = openCameraId
+                            yuvDeviceClosedSignal = newClosedSignal
+                            yuvReader = newReader
+                            yuvStandbyReader = null
+                            yuvJpegReader = null
+                            yuvStandbyJpegReader = null
+                            yuvPreviewSurface = null
+                            yuvStandbyPreviewSurface = null
+                            yuvLens = lens
+                            yuvStandbyLens = null
+                            yuvStandbyUsesSeparateDevice = false
+                            yuvStandbyFirstFrameReceived = false
+                            activeYuvInputIdentity = lens.identityKey
+                            yuvPrimaryRotHint = rotHint
+                            activeYuvRotHint = rotHint
+                            yuvPrimaryVideoLensKey = lensVideoKey
+                            yuvPrimaryMaxAeRegions = maxAe
+                            yuvPrimaryHwMaxZoom = maxZoom
+                            yuvTargetFps = targetFps
+                            yuvFirstFrameNotified = true
+                            nativeYuvIncludeYuvInRepeatingRequest = true
+                            nativeYuvUseRecordTemplate = true
+                            nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
+                            nativeYuvEisPlusActive = eisPlusActive
+                            lastNativeDisplayRotationDegrees = displayRotationDegrees
+                            lastLoggedStabKey = ""
+                            lastNativeEvIndex = evIndex
+                            lastNativeTorchOn = torchOn
+                            lastNativeAwbLock = awbLock
+                            lastNativeZoomRatio = initialZoomRatio
+                            lastPrimaryAppliedZoomRatio = initialZoomRatio
+                            lastPrimaryAppliedEvIndex = evIndex
+                            lastPrimaryAppliedTorch = torchOn
+                            lastPrimaryAppliedStabEnabled = videoStabilizationEnabled
+                            lastPrimaryAppliedEisPlusActive = eisPlusActive
+                            lastPrimaryRenderedZoomRatio = initialZoomRatio
+                            candidateCallbackRef.get()?.let { cb ->
+                                activeRepeatingCaptureCallback = cb
+                                primaryRepeatingCallback = cb
+                            }
+                            activeYuvPipeline = pipeline
+                        }
+                        onOisTelemetryUpdated?.invoke(lastOisTelemetry)
+                        pipeline.maxAeRegionsForAutoMetering = maxAe
+                        // Atomically switch pipeline identity, calibration, and EIS+ context
+                        // right before submitting the target's exact first valid frame.
+                        onSessionReadyBeforeFirstFrame?.invoke()
+                        firstFrameFlag.set(true)
+                        val imgTs = img.timestamp
+                        val expNs = candidateTimingRing.lookupExposureTimeNs(imgTs)
+                            .takeIf { it > 0L } ?: candidateTimingRing.lastExposureTimeNs
+                        val skewNs = candidateTimingRing.lookupRollingShutterSkewNs(imgTs)
+                            .takeIf { it > 0L } ?: 0L
+                        pipeline.submitYuvImage(
+                            img,
+                            rotHint,
+                            exposureTimeNs = expNs,
+                            rollingShutterSkewNs = skewNs,
+                            sourceLensKey = lensVideoKey
+                        )
+                        onFirstFrame()
+                        // Immediately release the previous lens strictly after valid handoff.
+                        releasePreviousResourcesAsync(
+                            oldSessions = oldSessions,
+                            oldDevice = oldDevice,
+                            oldStandbyDevice = oldStandbyDevice,
+                            oldReader = oldReader,
+                            oldStandbyReader = oldStandbyReader,
+                            oldJpegReader = oldJpegReader,
+                            oldStandbyJpegReader = oldStandbyJpegReader,
+                            oldThread = oldThread,
+                            oldStandbyThread = oldStandbyThread,
+                            oldImageThread = oldImageThread,
+                            oldStandbyImageThread = oldStandbyImageThread
+                        )
+                        return@setOnImageAvailableListener
+                    }
+                }
+            }
+
             val isActive = committed.get() && activeYuvInputIdentity == lens.identityKey
             val pipe = activeYuvPipeline
             if (isActive && pipe != null) {
-                val notifyFirst = firstFrameFlag.compareAndSet(false, true)
-                if (notifyFirst) {
-                    synchronized(sessionLock) { yuvFirstFrameNotified = true }
-                }
                 val imgTs = img.timestamp
                 pipe.submitYuvImage(
                     img,
@@ -1821,7 +2114,6 @@ class Camera2SpecialCapture(private val context: Context) {
                     rollingShutterSkewNs = lookupRollingShutterSkewNs(imgTs, isStandby = false),
                     sourceLensKey = lensVideoKey
                 )
-                if (notifyFirst) onFirstFrame()
             } else {
                 img.close()
             }
@@ -1830,8 +2122,8 @@ class Camera2SpecialCapture(private val context: Context) {
         try {
             Log.i(
                 yuvTag,
-                "Make-before-break Camera2 open: targetOpenId=$openCameraId phys=${lens.physicalId} " +
-                    "yuv=${yuvWidth}x${yuvHeight}@${targetFps}fps"
+                "On-demand overlapped Camera2 open: targetOpenId=$openCameraId phys=${lens.physicalId} " +
+                    "yuv=${yuvWidth}x${yuvHeight}@${targetFps}fps (keeping outgoing lens live until frame #1)"
             )
             cameraManager.openCamera(
                 openCameraId,
@@ -1842,100 +2134,19 @@ class Camera2SpecialCapture(private val context: Context) {
 
                     override fun onOpened(device: CameraDevice) {
                         candidateDevice.set(device)
-                        if (failed.get()) {
+                        if (!isCandidateStillCurrent()) {
                             runCatching { device.close() }
                             newClosedSignal.complete(Unit)
                             return
                         }
                         val sessionCb = object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
-                                if (failed.get() || !committed.compareAndSet(false, true)) {
-                                    runCatching { session.close() }
+                                candidateSession.set(session)
+                                if (!isCandidateStillCurrent()) {
+                                    failCandidate("Overlapped switch superseded during configure (${lens.identityKey})", 0, cancelled = true)
                                     return
                                 }
-                                clearFrameTiming()
-                                // Atomically switch pipeline identity & EIS+ context ONCE before
-                                // starting the new repeating request.
-                                onSessionReadyBeforeFirstFrame?.invoke()
-
-                                val oldSessions: List<CameraCaptureSession>
-                                val oldDevice: CameraDevice?
-                                val oldStandbyDevice: CameraDevice?
-                                val oldReader: ImageReader?
-                                val oldStandbyReader: ImageReader?
-                                val oldJpegReader: ImageReader?
-                                val oldStandbyJpegReader: ImageReader?
-                                val oldThread: HandlerThread?
-                                val oldStandbyThread: HandlerThread?
-                                val oldImageThread: HandlerThread?
-                                val oldStandbyImageThread: HandlerThread?
-                                synchronized(sessionLock) {
-                                    oldSessions = listOfNotNull(yuvSession, yuvPrimarySession, yuvStandbySession).distinct()
-                                    oldDevice = yuvDevice
-                                    oldStandbyDevice = yuvStandbyDevice
-                                    oldReader = yuvReader
-                                    oldStandbyReader = yuvStandbyReader
-                                    oldJpegReader = yuvJpegReader
-                                    oldStandbyJpegReader = yuvStandbyJpegReader
-                                    oldThread = yuvThread
-                                    oldStandbyThread = yuvStandbyThread
-                                    oldImageThread = yuvImageThread
-                                    oldStandbyImageThread = yuvStandbyImageThread
-
-                                    yuvThread = newThread
-                                    yuvHandler = newHandler
-                                    yuvImageThread = newImageThread
-                                    yuvImageHandler = newImageHandler
-                                    yuvStandbyImageThread = null
-                                    yuvStandbyImageHandler = null
-                                    yuvImageThreadTid = -1
-                                    yuvStandbyImageThreadTid = -1
-                                    yuvStandbyThreadTid = -1
-                                    yuvDevice = device
-                                    yuvActiveDevice = device
-                                    yuvStandbyDevice = null
-                                    yuvSession = session
-                                    yuvPrimarySession = session
-                                    yuvStandbySession = null
-                                    yuvOpenCameraId = openCameraId
-                                    yuvDeviceClosedSignal = newClosedSignal
-                                    yuvReader = newReader
-                                    yuvStandbyReader = null
-                                    yuvJpegReader = null
-                                    yuvStandbyJpegReader = null
-                                    yuvPreviewSurface = null
-                                    yuvStandbyPreviewSurface = null
-                                    yuvLens = lens
-                                    yuvStandbyLens = null
-                                    yuvStandbyUsesSeparateDevice = false
-                                    yuvStandbyFirstFrameReceived = false
-                                    activeYuvInputIdentity = lens.identityKey
-                                    yuvPrimaryRotHint = rotHint
-                                    activeYuvRotHint = rotHint
-                                    yuvPrimaryVideoLensKey = lensVideoKey
-                                    yuvPrimaryMaxAeRegions = maxAe
-                                    yuvPrimaryHwMaxZoom = maxZoom
-                                    yuvTargetFps = targetFps
-                                    yuvFirstFrameNotified = false
-                                    nativeYuvIncludeYuvInRepeatingRequest = true
-                                    nativeYuvUseRecordTemplate = true
-                                    nativeYuvVideoStabilizationEnabled = videoStabilizationEnabled
-                                    nativeYuvEisPlusActive = eisPlusActive
-                                    lastNativeDisplayRotationDegrees = displayRotationDegrees
-                                    lastLoggedStabKey = ""
-                                    lastNativeEvIndex = evIndex
-                                    lastNativeTorchOn = torchOn
-                                    lastNativeAwbLock = awbLock
-                                    lastNativeZoomRatio = initialZoomRatio
-                                    lastPrimaryAppliedZoomRatio = initialZoomRatio
-                                    lastPrimaryAppliedEvIndex = evIndex
-                                    lastPrimaryAppliedTorch = torchOn
-                                    lastPrimaryAppliedStabEnabled = videoStabilizationEnabled
-                                    lastPrimaryAppliedEisPlusActive = eisPlusActive
-                                    lastPrimaryRenderedZoomRatio = 0f
-                                    activeYuvPipeline = pipeline
-                                }
-
+                                overlappedSwitchCoordinator.markTargetSessionConfigured(coordGen)
                                 try {
                                     val req = createCaptureRequestForLens(
                                         device,
@@ -1980,44 +2191,42 @@ class Camera2SpecialCapture(private val context: Context) {
                                         useRecordTemplate = true,
                                         targetFps = targetFps,
                                         requestedPhysicalId = if (usePhysicalRouting) lens.physicalId else null,
-                                        eisPlusActiveProvider = { synchronized(sessionLock) { nativeYuvEisPlusActive } },
-                                        onActivePhysicalId = onActivePhysicalId
+                                        eisPlusActiveProvider = {
+                                            if (committed.get()) {
+                                                synchronized(sessionLock) { nativeYuvEisPlusActive }
+                                            } else {
+                                                eisPlusActive
+                                            }
+                                        },
+                                        onActivePhysicalId = { physicalId ->
+                                            if (committed.get()) onActivePhysicalId(physicalId)
+                                        },
+                                        candidateTimingRing = candidateTimingRing,
+                                        isCandidateCommitted = { committed.get() },
+                                        onCandidateColorTransform = { ccm -> candidateColorTransform.set(ccm) }
                                     )
-                                    activeRepeatingCaptureCallback = repeatingCallback
-                                    primaryRepeatingCallback = repeatingCallback
-                                    onStarted()
-                                    session.setRepeatingRequest(req.build(), repeatingCallback, newHandler)
-                                    activeYuvPipeline?.maxAeRegionsForAutoMetering = maxAe
-                                } catch (t: Throwable) {
-                                    Log.e(yuvTag, "Make-before-break repeating request failed (${lens.identityKey})", t)
-                                    onError(t.localizedMessage ?: "Make-before-break repeating request failed", 0)
-                                } finally {
-                                    // Close the outgoing camera asynchronously so closing never stalls
-                                    // the incoming repeating stream or first-frame delivery.
-                                    Thread({
-                                        oldSessions.forEach { s ->
-                                            runCatching { s.stopRepeating() }
-                                            runCatching { s.close() }
-                                        }
-                                        runCatching { oldDevice?.close() }
-                                        runCatching { oldStandbyDevice?.close() }
-                                        runCatching { oldReader?.close() }
-                                        runCatching { oldStandbyReader?.close() }
-                                        runCatching { oldJpegReader?.close() }
-                                        runCatching { oldStandbyJpegReader?.close() }
-                                        runCatching { oldStandbyImageThread?.quitSafely() }
-                                        runCatching { oldImageThread?.quitSafely() }
-                                        runCatching { oldStandbyThread?.quitSafely() }
-                                        runCatching { oldThread?.quitSafely() }
-                                    }, "ProCamCam2OldClose").apply {
-                                        isDaemon = true
-                                        start()
+                                    candidateCallbackRef.set(repeatingCallback)
+                                    val timeoutTask = Runnable {
+                                        failCandidate(
+                                            "Overlapped target ${lens.identityKey} timed out waiting for first valid frame",
+                                            0
+                                        )
                                     }
+                                    watchdogRunnable.set(timeoutTask)
+                                    newHandler.postDelayed(
+                                        timeoutTask,
+                                        OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS
+                                    )
+                                    session.setRepeatingRequest(req.build(), repeatingCallback, newHandler)
+                                    onStarted()
+                                } catch (t: Throwable) {
+                                    Log.e(yuvTag, "Overlapped repeating request failed (${lens.identityKey})", t)
+                                    failCandidate(t.localizedMessage ?: "Overlapped repeating request failed", 0)
                                 }
                             }
 
                             override fun onConfigureFailed(session: CameraCaptureSession) {
-                                failCandidate("Make-before-break configureFailed for ${lens.identityKey}", 0)
+                                failCandidate("Overlapped configureFailed for ${lens.identityKey}", 0)
                             }
                         }
 
@@ -2041,14 +2250,14 @@ class Camera2SpecialCapture(private val context: Context) {
                                 device.createCaptureSession(listOf(newReader.surface), sessionCb, newHandler)
                             }
                         } catch (t: Throwable) {
-                            failCandidate(t.localizedMessage ?: "Make-before-break createCaptureSession failed", 0)
+                            failCandidate(t.localizedMessage ?: "Overlapped createCaptureSession failed", 0)
                         }
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
                         candidateDevice.set(device)
                         if (!committed.get()) {
-                            failCandidate("Make-before-break device disconnected ($openCameraId)", 0)
+                            failCandidate("Overlapped device disconnected ($openCameraId)", 0)
                             newClosedSignal.complete(Unit)
                         } else {
                             val isCurrent = synchronized(sessionLock) { yuvThread === newThread }
@@ -2064,7 +2273,7 @@ class Camera2SpecialCapture(private val context: Context) {
                     override fun onError(device: CameraDevice, error: Int) {
                         candidateDevice.set(device)
                         if (!committed.get()) {
-                            failCandidate("Make-before-break openCamera error=$error ($openCameraId)", error)
+                            failCandidate("Overlapped openCamera error=$error ($openCameraId)", error)
                             newClosedSignal.complete(Unit)
                         } else {
                             val isCurrent = synchronized(sessionLock) { yuvThread === newThread }
@@ -2081,17 +2290,18 @@ class Camera2SpecialCapture(private val context: Context) {
                 newHandler
             )
         } catch (t: Throwable) {
-            failCandidate(t.localizedMessage ?: "Make-before-break openCamera threw", 0)
+            failCandidate(t.localizedMessage ?: "Overlapped openCamera threw", 0)
         }
     }
 
-    private data class Tuple6<A, B, C, D, E, F>(
+    private data class Tuple7<A, B, C, D, E, F, G>(
         val first: A,
         val second: B,
         val third: C,
         val fourth: D,
         val fifth: E,
-        val sixth: F
+        val sixth: F,
+        val seventh: G
     )
 
     /**
@@ -3798,6 +4008,7 @@ class Camera2SpecialCapture(private val context: Context) {
         val oldStandbyThread: HandlerThread?
         val oldImageThread: HandlerThread?
         val oldStandbyImageThread: HandlerThread?
+        cancelPendingOverlappedSwitch("session_stopped")
         synchronized(sessionLock) {
             activeYuvPipeline = null
             activeYuvFrameConsumer = null
