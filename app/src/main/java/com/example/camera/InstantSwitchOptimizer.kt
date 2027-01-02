@@ -726,6 +726,11 @@ internal class LensExposureAndColorMatcher {
         outRgb[2] = 1.0f + (blueTrim - 1.0f) * remain
     }
 
+    val currentGainOffset: Float get() = gainOffset
+    val currentRedTrim: Float get() = redTrim
+    val currentGreenTrim: Float get() = greenTrim
+    val currentBlueTrim: Float get() = blueTrim
+
     fun reset() {
         gainOffset = 1.0f
         redTrim = 1.0f
@@ -778,6 +783,10 @@ internal class SeamlessLensTransitionEngine(
     val isActive: Boolean get() = stage != TransitionStage.IDLE
     val currentStage: TransitionStage get() = stage
     val isAwaitingFirstFrame: Boolean get() = stage == TransitionStage.AWAITING_FIRST_FRAME
+    val appliedGainOffset: Float get() = matcher.currentGainOffset
+    val appliedRedTrim: Float get() = matcher.currentRedTrim
+    val appliedGreenTrim: Float get() = matcher.currentGreenTrim
+    val appliedBlueTrim: Float get() = matcher.currentBlueTrim
 
     fun trigger(
         fromEquivalentZoom: Float,
@@ -858,12 +867,19 @@ internal class SeamlessLensTransitionEngine(
             }
         }
 
-        val elapsedNs = if (startFrameTimestampNs > 0L && frameTimestampNs >= startFrameTimestampNs) {
-            (frameTimestampNs - startFrameTimestampNs).coerceAtLeast(0L)
-        } else {
-            (nowNs - startTimeNs).coerceAtLeast(0L)
-        }
         val durationNs = durationMs.coerceAtLeast(1L) * 1_000_000L
+        val wallElapsedNs = (nowNs - startTimeNs).coerceAtLeast(0L)
+        val sensorElapsedNs = if (startFrameTimestampNs > 0L && frameTimestampNs >= startFrameTimestampNs) {
+            frameTimestampNs - startFrameTimestampNs
+        } else {
+            -1L
+        }
+        // Guard against cross-lens clock epoch mismatches snapping the 500 ms curve straight to unity.
+        val elapsedNs = if (sensorElapsedNs in 0L..(durationNs * 4L)) {
+            sensorElapsedNs
+        } else {
+            wallElapsedNs
+        }
         val linearT = (elapsedNs.toDouble() / durationNs.toDouble()).toFloat().coerceIn(0f, 1f)
         if (linearT >= 1f) {
             stage = TransitionStage.IDLE

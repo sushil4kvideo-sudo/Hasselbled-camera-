@@ -876,6 +876,12 @@ class CustomVideoPipeline(private val context: Context) {
     // Lightweight switch-window frame-pacing diagnostics (no quality/FPS side effects)
     @Volatile private var switchCommitWallNs: Long = 0L
     @Volatile private var awaitingFirstPostSwitchFrame: Boolean = false
+    @Volatile private var activeSwitchTrace: SwitchTraceSession? = null
+    @Volatile private var lastEncodedFrameWallNs: Long = 0L
+
+    internal fun attachSwitchTrace(trace: SwitchTraceSession?) {
+        activeSwitchTrace = trace
+    }
     @Volatile private var lastSwitchFirstFrameGapMs: Float = 0f
     @Volatile private var lastSwitchPeakGpuMs: Float = 0f
     @Volatile private var switchWindowFramesRemaining: Int = 0
@@ -2194,6 +2200,13 @@ class CustomVideoPipeline(private val context: Context) {
             from3A = from3A,
             to3A = to3A
         )
+        activeSwitchTrace?.markGpuHandoffStart(
+            warmEis = isWarm,
+            gainTrim = transitionEngine.appliedGainOffset,
+            rTrim = transitionEngine.appliedRedTrim,
+            gTrim = transitionEngine.appliedGreenTrim,
+            bTrim = transitionEngine.appliedBlueTrim
+        )
         Log.i(
             "[EIS+]",
             "Smooth non-instant recording switch $prevKey -> $nextKey gen=$nextGen warm=$isWarm " +
@@ -3394,9 +3407,11 @@ class CustomVideoPipeline(private val context: Context) {
                     recycleSlot(incoming)
                     continue
                 }
-                // Anchor the 500 ms frame-based hand-off curve to the exact first valid frame
-                // delivered by the incoming physical sensor.
-                transitionEngine.onIncomingFramePresented(incoming.timestampNs)
+                // Anchor the 500 ms frame-based hand-off curve strictly to the first valid frame
+                // belonging to the newly committed lens generation.
+                if (incoming.timestampNs > 0L && (awaitingFirstPostSwitchFrame || transitionEngine.isAwaitingFirstFrame)) {
+                    transitionEngine.onIncomingFramePresented(incoming.timestampNs, System.nanoTime())
+                }
 
                 val tracker = gyroTrackerForEis
                 val posLockNow = positionLockEnabled
@@ -3963,6 +3978,7 @@ class CustomVideoPipeline(private val context: Context) {
     ) {
         val ts = transitionEngine.sample(
             outState = transitionScratch,
+            nowNs = System.nanoTime(),
             frameTimestampNs = activeRenderFrameTimestampNs
         )
         val targetGpu = realtimeGpuTargetLocalZoom
@@ -4467,16 +4483,38 @@ class CustomVideoPipeline(private val context: Context) {
             val budgetNs = (1_000_000_000L / targetFps.coerceAtLeast(1))
             metricsTracker.record(frame.packDurationNs, uploadNs, gpuNs, totalNs, budgetNs)
 
+            val frameFinishWallNs = System.nanoTime()
+            val frameIntervalMs = if (lastEncodedFrameWallNs > 0L) {
+                (frameFinishWallNs - lastEncodedFrameWallNs).coerceAtLeast(0L) / 1_000_000f
+            } else 0f
+            lastEncodedFrameWallNs = frameFinishWallNs
             if (awaitingFirstPostSwitchFrame) {
                 awaitingFirstPostSwitchFrame = false
-                val gapNs = (System.nanoTime() - switchCommitWallNs).coerceAtLeast(0L)
+                val gapNs = (frameFinishWallNs - switchCommitWallNs).coerceAtLeast(0L)
                 lastSwitchFirstFrameGapMs = gapNs / 1_000_000f
                 lastSwitchPeakGpuMs = gpuNs / 1_000_000f
+                val queueDepth = synchronized(slotLock) {
+                    (if (pendingSlot != null) 1 else 0) + lookaheadSlots.size
+                }
+                activeSwitchTrace?.markFirstIncomingEncodedFrame(
+                    frameIntervalMs = frameIntervalMs,
+                    gpuMs = gpuNs / 1_000_000f,
+                    totalMs = totalNs / 1_000_000f,
+                    queueDepth = queueDepth,
+                    droppedFrames = droppedFrames.get(),
+                    ptsNs = relativePtsNs
+                )
             } else if (switchWindowFramesRemaining > 0) {
                 val gpuMs = gpuNs / 1_000_000f
                 if (gpuMs > lastSwitchPeakGpuMs) lastSwitchPeakGpuMs = gpuMs
                 switchWindowFramesRemaining--
                 if (switchWindowFramesRemaining == 0) {
+                    activeSwitchTrace?.markGpuHandoffComplete(
+                        peakGpuMs = lastSwitchPeakGpuMs,
+                        staleDrops = switchStaleDrops,
+                        windowDrops = switchWindowDrops
+                    )
+                    activeSwitchTrace = null
                     Log.i(
                         "[SWITCH_PERF]",
                         "res=${encoderWidth}x${encoderHeight}@${targetFps}fps lens=${currentLensKey()} " +

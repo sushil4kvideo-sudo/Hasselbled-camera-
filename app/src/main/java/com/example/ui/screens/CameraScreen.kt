@@ -133,6 +133,7 @@ import com.example.camera.YuvPreviewView
 import com.example.camera.MasterControlMode
 import com.example.camera.UnifiedZoomController
 import com.example.camera.UnifiedZoomMath
+import com.example.camera.ZoomApplyThrottler
 import com.example.camera.ZoomLensDescriptor
 import com.example.camera.ZoomStopAnimationDurationMillis
 import com.example.camera.ZoomStopAnimationEasing
@@ -2100,6 +2101,7 @@ private fun CameraMainViewport(
                 "preWarm=${preWarmActive.get()} gpuBridge=$gpuBridgeActive"
         )
         cameraEngine.isUnifiedZoomAnimating = true
+        val liveZoomThrottler = ZoomApplyThrottler()
         zoomStopJob = lensTransitionScope.launch {
             var activeIdx = currentIdx
             var activeSwitchRequestedForIdx: Int? = null
@@ -2291,7 +2293,9 @@ private fun CameraMainViewport(
                             )
                             onDirectZoomDispatched(safeSrc)
                             cameraEngine.setRealtimeGpuTargetLocalZoom(safeSrc, activeDesc.index)
-                            if (targetGlobal < startGlobal && !activeDesc.isUltraWide) {
+                            if (targetGlobal < startGlobal && !activeDesc.isUltraWide &&
+                                liveZoomThrottler.shouldDispatch(safeSrc, frameTimeNs)
+                            ) {
                                 cameraEngine.applyLiveZoom(safeSrc, immediate = true)
                             }
                         } else {
@@ -2321,6 +2325,7 @@ private fun CameraMainViewport(
                                 viewModel.setZoomRatio(safeLocal)
                                 // Commit final zoom to Camera2 HAL while GPU bridge stays armed so the
                                 // exact SENSOR_TIMESTAMP-matched frame drops GPU scale -> 1.0x seamlessly.
+                                liveZoomThrottler.shouldDispatch(safeLocal, frameTimeNs, isFinal = true)
                                 cameraEngine.applyLiveZoom(safeLocal, immediate = true)
                                 gpuZoomClearJob = lensTransitionScope.launch {
                                     delay(600L)
@@ -2328,7 +2333,9 @@ private fun CameraMainViewport(
                                         cameraEngine.clearRealtimeGpuTargetLocalZoom()
                                     }
                                 }
-                            } else if (targetGlobal < startGlobal && targetLensDesc?.isUltraWide != true) {
+                            } else if (targetGlobal < startGlobal && targetLensDesc?.isUltraWide != true &&
+                                liveZoomThrottler.shouldDispatch(safeLocal, frameTimeNs)
+                            ) {
                                 cameraEngine.applyLiveZoom(safeLocal, immediate = true)
                             }
                         } else {

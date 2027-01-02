@@ -1475,8 +1475,11 @@ class Camera2SpecialCapture(private val context: Context) {
         onActivePhysicalId: ((String) -> Unit)? = null,
         candidateTimingRing: PerLensTimingRing? = null,
         isCandidateCommitted: (() -> Boolean)? = null,
-        onCandidateColorTransform: ((ColorSpaceTransform) -> Unit)? = null
+        onCandidateColorTransform: ((ColorSpaceTransform) -> Unit)? = null,
+        candidateDefaultAperture: Float = 0f,
+        onCandidate3AResult: ((Prewarmed3AState) -> Unit)? = null
     ): CameraCaptureSession.CaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        private var candidateSampleSeq = 0L
         private var sensorFrames = 0L
         private var windowStartNs = 0L
         private var windowFrames = 0L
@@ -1574,6 +1577,33 @@ class Camera2SpecialCapture(private val context: Context) {
                 }
             }
             if (isUncommittedCandidate) {
+                if (onCandidate3AResult != null) {
+                    val aeSt = result.get(CaptureResult.CONTROL_AE_STATE) ?: 0
+                    val awbSt = result.get(CaptureResult.CONTROL_AWB_STATE) ?: 0
+                    val ap = result.get(CaptureResult.LENS_APERTURE)
+                        ?.takeIf { it.isFinite() && it > 0.5f } ?: candidateDefaultAperture
+                    candidateSampleSeq++
+                    onCandidate3AResult.invoke(
+                        Prewarmed3AState(
+                            lensKey = lens.identityKey,
+                            cameraId = lens.cameraId,
+                            physicalId = lens.physicalId,
+                            sensorTimestampNs = resultTs,
+                            captureWallNs = System.nanoTime(),
+                            exposureTimeNs = resultExpNs,
+                            rollingShutterSkewNs = resultSkewNs,
+                            iso = resultIso,
+                            aperture = ap,
+                            aeState = aeSt,
+                            awbState = awbSt,
+                            wbRedGain = wbR,
+                            wbGreenGain = wbG,
+                            wbBlueGain = wbB,
+                            colorTransformMatrix = Prewarmed3AState.extractMatrix(ccm),
+                            sampleCount = candidateSampleSeq
+                        )
+                    )
+                }
                 return
             }
             if (useRecordTemplate) {
@@ -2353,7 +2383,26 @@ class Camera2SpecialCapture(private val context: Context) {
             return
         }
 
-        val maxImages = if (yuvWidth >= 3200 || yuvHeight >= 1800) 8 else 6
+        val maxImages = DualCameraBufferPolicy.candidateMaxImages(
+            width = yuvWidth,
+            height = yuvHeight,
+            isConcurrentOverlap = true,
+            isPromotedFromPrewarm = promotedDevice != null
+        )
+        val switchTrace = SwitchTraceSession(
+            switchId = SwitchTraceSession.nextId(),
+            fromLensKey = currentIdentity ?: "unknown",
+            toLensKey = lens.identityKey,
+            width = yuvWidth,
+            height = yuvHeight,
+            fps = targetFps,
+            promotedFromPrewarm = promotedDevice != null
+        ).also { it.markSwitchRequested() }
+        val candidateDefaultAperture = queryDefaultAperture(lens)
+        val readinessGate = CandidateReadinessGate(
+            targetLensKey = lens.identityKey,
+            prewarmedSeed = promoted3A
+        )
         val newReader = ImageReader.newInstance(yuvWidth, yuvHeight, ImageFormat.YUV_420_888, maxImages)
         val newThread = HandlerThread("ProCamCam2YuvVideo", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         val newHandler = Handler(newThread.looper)
@@ -2415,6 +2464,7 @@ class Camera2SpecialCapture(private val context: Context) {
 
         fun failCandidate(message: String, code: Int, cancelled: Boolean = false) {
             if (committed.get() || !failed.compareAndSet(false, true)) return
+            switchTrace.markFailed(message)
             overlappedSwitchCoordinator.cancelOrFail(coordGen, message, cancelled = cancelled)
             cleanupCandidate(closeDevice = true)
             onError(message, code)
@@ -2456,6 +2506,7 @@ class Camera2SpecialCapture(private val context: Context) {
                 runCatching { oldStandbyThread?.quitSafely() }
                 runCatching { oldThread?.quitSafely() }
                 overlappedSwitchCoordinator.markOldLensReleased(coordGen)
+                switchTrace.markOutgoingReleased()
                 Log.i(yuvTag, "Overlapped switch released previous camera after handoff -> ${lens.identityKey}")
             }, "ProCamCam2OldClose").apply {
                 isDaemon = true
@@ -2480,13 +2531,23 @@ class Camera2SpecialCapture(private val context: Context) {
                     img.close()
                     return@setOnImageAvailableListener
                 }
+                val nowEvalNs = System.nanoTime()
+                if (readinessGate.onValidYuvFrame(nowEvalNs)) {
+                    switchTrace.markFirstValidYuvFrame(frameCandidate.width, frameCandidate.height, frameCandidate.timestampNs)
+                }
                 if (candidateWarmed.compareAndSet(false, true)) {
-                    clearWatchdog()
                     onCandidateWarmed?.invoke()
                 }
-                // If pre-opened at t=0 during a continuous zoom curve, stay warmed with live
-                // AE/AWB metadata while the outgoing lens smoothly finishes zooming to 1.0x.
+                // Stage B readiness gate: keep the outgoing preview uninterrupted until BOTH
+                // (1) the unified zoom curve reaches the handoff crossing AND
+                // (2) consecutive candidate CaptureResult + YUV frames satisfy AE/AWB readiness
+                //     (or the bounded fallback timeout completes cleanly).
                 if (readyToCommitGate != null && !readyToCommitGate()) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                val readinessDecision = readinessGate.evaluate(nowEvalNs)
+                if (!readinessDecision.isReady) {
                     img.close()
                     return@setOnImageAvailableListener
                 }
@@ -2626,7 +2687,9 @@ class Camera2SpecialCapture(private val context: Context) {
                         pipeline.maxAeRegionsForAutoMetering = maxAe
                         // Atomically switch pipeline identity, calibration, exposure/WB trim,
                         // and frame-1 FOV compensation right before submitting frame #1.
-                        val to3ASnapshot = promoted3A?.takeIf { it.isFresh(System.nanoTime()) } ?: run {
+                        val to3ASnapshot = readinessDecision.latest3A?.takeIf {
+                            it.rawExposureProduct > 1e-7
+                        } ?: promoted3A?.takeIf { it.isFresh(System.nanoTime()) } ?: run {
                             if (candidateTimingRing.lastExposureTimeNs > 0L && candidateTimingRing.lastIso > 0) {
                                 Prewarmed3AState(
                                     lensKey = lens.identityKey,
@@ -2637,9 +2700,9 @@ class Camera2SpecialCapture(private val context: Context) {
                                     exposureTimeNs = candidateTimingRing.lastExposureTimeNs,
                                     rollingShutterSkewNs = candidateTimingRing.lastRollingShutterSkewNs,
                                     iso = candidateTimingRing.lastIso,
-                                    aperture = queryDefaultAperture(lens),
-                                    aeState = 0,
-                                    awbState = 0,
+                                    aperture = candidateDefaultAperture,
+                                    aeState = readinessDecision.aeState,
+                                    awbState = readinessDecision.awbState,
                                     wbRedGain = candidateTimingRing.lastWbRed,
                                     wbGreenGain = candidateTimingRing.lastWbGreen,
                                     wbBlueGain = candidateTimingRing.lastWbBlue,
@@ -2648,11 +2711,14 @@ class Camera2SpecialCapture(private val context: Context) {
                                 )
                             } else null
                         }
+                        val evDeltaForTrace = CrossLens3AMatcher.evDeltaStops(from3ASnapshot, to3ASnapshot)
+                        switchTrace.markStableReady(readinessDecision, evDeltaForTrace)
+                        pipeline.attachSwitchTrace(switchTrace)
                         if (from3ASnapshot != null && to3ASnapshot != null) {
                             val trim = CrossLens3AMatcher.computeTransitionTrim(from3ASnapshot, to3ASnapshot)
                             Log.i(
                                 yuvTag,
-                                "[3A_PREWARM] HANDOFF promoted=${promotedDevice != null} " +
+                                "[3A_PREWARM] HANDOFF promoted=${promotedDevice != null} ready=${readinessDecision.status.label} " +
                                     "evDelta=${"%.2f".format(Locale.US, trim.evDeltaStops)}st " +
                                     "gainTrim=${"%.3f".format(Locale.US, trim.gainOffset)} " +
                                     "rgbTrim=(${"%.3f".format(Locale.US, trim.redTrim)},${"%.3f".format(Locale.US, trim.greenTrim)},${"%.3f".format(Locale.US, trim.blueTrim)}) " +
@@ -2752,6 +2818,7 @@ class Camera2SpecialCapture(private val context: Context) {
                             newClosedSignal.complete(Unit)
                             return
                         }
+                        switchTrace.markCandidateOpened(reusedPrewarmedDevice = promotedDevice != null)
                         val sessionCb = object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
                                 candidateSession.set(session)
@@ -2759,6 +2826,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                     failCandidate("Overlapped switch superseded during configure (${lens.identityKey})", 0, cancelled = true)
                                     return
                                 }
+                                switchTrace.markSessionConfigured(maxImages)
                                 overlappedSwitchCoordinator.markTargetSessionConfigured(coordGen)
                                 try {
                                     val req = createCaptureRequestForLens(
@@ -2816,7 +2884,25 @@ class Camera2SpecialCapture(private val context: Context) {
                                         },
                                         candidateTimingRing = candidateTimingRing,
                                         isCandidateCommitted = { committed.get() },
-                                        onCandidateColorTransform = { ccm -> candidateColorTransform.set(ccm) }
+                                        onCandidateColorTransform = { ccm -> candidateColorTransform.set(ccm) },
+                                        candidateDefaultAperture = candidateDefaultAperture,
+                                        onCandidate3AResult = { snap3A ->
+                                            val (isFirst, newlyAe, newlyAwb) = readinessGate.onCaptureResult(snap3A)
+                                            if (isFirst) {
+                                                switchTrace.markFirstCaptureResult(
+                                                    aeState = snap3A.aeState,
+                                                    awbState = snap3A.awbState,
+                                                    expNs = snap3A.exposureTimeNs,
+                                                    iso = snap3A.iso
+                                                )
+                                            }
+                                            if (newlyAe) {
+                                                switchTrace.markAeConverged(snap3A.aeState, snap3A.sampleCount.toInt())
+                                            }
+                                            if (newlyAwb) {
+                                                switchTrace.markAwbConverged(snap3A.awbState, snap3A.sampleCount.toInt())
+                                            }
+                                        }
                                     )
                                     candidateCallbackRef.set(repeatingCallback)
                                     val timeoutTask = Runnable {

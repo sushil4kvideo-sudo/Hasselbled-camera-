@@ -301,7 +301,7 @@ class UnifiedZoomTransitionTest {
         assertTrue(
             "CustomVideoPipeline must anchor transitionEngine on incoming frame timestamp and reject duplicate timestamps",
             pipeline.contains("awaitFirstFrame = true") &&
-                pipeline.contains("transitionEngine.onIncomingFramePresented(incoming.timestampNs)") &&
+                pipeline.contains("transitionEngine.onIncomingFramePresented(incoming.timestampNs, System.nanoTime())") &&
                 pipeline.contains("lastRenderedLensFrameTimestampNs") &&
                 pipeline.contains("frameTimestampNs = activeRenderFrameTimestampNs")
         )

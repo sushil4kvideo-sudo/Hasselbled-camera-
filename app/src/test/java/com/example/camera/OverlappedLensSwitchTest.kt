@@ -166,8 +166,8 @@ class OverlappedLensSwitchTest {
         // Overlapped video must skip the two-part UW->1x->2x pre-zoom split and pre-open at t=0.
         assertTrue(screen.contains("val canPreZoomOnSource = crossesUpFromUw && !latestState.isRecording && !overlappedVideoReady"))
         assertTrue(screen.contains("readyToCommitGate = { crossingReached.get() }"))
-        // 4K overlapped ingest buffer bumped to 8 and exposure/WB snapshot captured before replace.
-        assertTrue(mbbBody.contains("if (yuvWidth >= 3200 || yuvHeight >= 1800) 8 else 6"))
+        // Dual-4K overlapped candidate buffers are right-sized via DualCameraBufferPolicy and exposure/WB snapshot captured before replace.
+        assertTrue(mbbBody.contains("DualCameraBufferPolicy.candidateMaxImages("))
         assertTrue(mbbBody.contains("fromTimingSnapshot.replaceFrom(primaryTimingRing)"))
     }
 
