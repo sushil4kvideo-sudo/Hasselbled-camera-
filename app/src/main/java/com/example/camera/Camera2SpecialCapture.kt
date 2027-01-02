@@ -582,6 +582,8 @@ class Camera2SpecialCapture(private val context: Context) {
     // Prevents standby 30fps bursts from evicting or overwriting the primary lens's rolling-shutter skew.
     private val primaryTimingRing = PerLensTimingRing(16)
     private val standbyTimingRing = PerLensTimingRing(16)
+    private data class InstantVideoHandoffCaptureTag(val generation: Long)
+
     private data class PendingInstantVideoHandoffGate(
         val generation: Long,
         val lensIdentityKey: String,
@@ -718,22 +720,23 @@ class Camera2SpecialCapture(private val context: Context) {
                 else -> null
             }
         } ?: return 0L
-        val frameGate = InstantLensFrameHandoffGate(
-            targetLensKey = lens.identityKey,
-            expectedZoomRatio = expectedLocalZoom,
-            baselineSensorTimestampNs = target.lastSensorTimestampNs
-        )
         val generation = synchronized(instantVideoHandoffGateLock) {
             instantVideoHandoffGateGeneration += 1L
-            instantVideoHandoffGateGeneration.also { token ->
-                pendingInstantVideoHandoffGate = PendingInstantVideoHandoffGate(
-                    generation = token,
-                    lensIdentityKey = lens.identityKey,
-                    timingRing = target,
-                    frameGate = frameGate,
-                    onFirstMatchingFrame = onFirstMatchingFrame
-                )
-            }
+            val token = instantVideoHandoffGateGeneration
+            val frameGate = InstantLensFrameHandoffGate(
+                targetLensKey = lens.identityKey,
+                expectedZoomRatio = expectedLocalZoom,
+                baselineSensorTimestampNs = target.lastSensorTimestampNs,
+                expectedCaptureRequestGeneration = token
+            )
+            pendingInstantVideoHandoffGate = PendingInstantVideoHandoffGate(
+                generation = token,
+                lensIdentityKey = lens.identityKey,
+                timingRing = target,
+                frameGate = frameGate,
+                onFirstMatchingFrame = onFirstMatchingFrame
+            )
+            token
         }
         Log.i(
             "[LENS_HANDOFF]",
@@ -779,11 +782,13 @@ class Camera2SpecialCapture(private val context: Context) {
         val ring = pending.timingRing
         val appliedZoom = if (isStandby) lastStandbyAppliedZoomRatio else lastPrimaryAppliedZoomRatio
         val exactRenderedZoom = ring.lookupRenderedZoomRatioExact(imageTimestampNs)
+        val captureRequestGeneration = ring.lookupCaptureRequestGenerationExact(imageTimestampNs)
         val accepted = pending.frameGate.shouldAcceptFrame(
             lensKey = lensIdentityKey,
             imageTimestampNs = imageTimestampNs,
             exactRenderedZoomRatio = exactRenderedZoom,
             hasCaptureResultForTimestamp = ring.hasCaptureResultForTimestamp(imageTimestampNs),
+            captureRequestGeneration = captureRequestGeneration,
             zoomMetadataAvailable = ring.renderedZoomSampleCount > 0L,
             appliedZoomRatio = appliedZoom
         )
@@ -801,7 +806,8 @@ class Camera2SpecialCapture(private val context: Context) {
             Log.i(
                 "[LENS_HANDOFF]",
                 "FRAME_READY gen=${pending.generation} lens=$lensIdentityKey ts=$imageTimestampNs " +
-                    "renderedZoom=${"%.3f".format(Locale.US, exactRenderedZoom)}x appliedZoom=${"%.3f".format(Locale.US, appliedZoom)}x"
+                    "renderedZoom=${"%.3f".format(Locale.US, exactRenderedZoom)}x appliedZoom=${"%.3f".format(Locale.US, appliedZoom)}x " +
+                    "requestGen=$captureRequestGeneration"
             )
             runCatching { pending.onFirstMatchingFrame() }
         }
@@ -1559,10 +1565,11 @@ class Camera2SpecialCapture(private val context: Context) {
         wbR: Float = 0f,
         wbG: Float = 0f,
         wbB: Float = 0f,
-        renderedZoomRatio: Float = 0f
+        renderedZoomRatio: Float = 0f,
+        captureRequestGeneration: Long = 0L
     ) {
         val ring = if (isStandby) standbyTimingRing else primaryTimingRing
-        ring.record(sensorTs, exposureNs, skewNs, iso, wbR, wbG, wbB, renderedZoomRatio)
+        ring.record(sensorTs, exposureNs, skewNs, iso, wbR, wbG, wbB, renderedZoomRatio, captureRequestGeneration)
     }
 
     private fun lookupExposureTimeNs(imageTimestampNs: Long, isStandby: Boolean = false): Long {
@@ -1639,6 +1646,8 @@ class Camera2SpecialCapture(private val context: Context) {
             result: TotalCaptureResult
         ) {
             val resultTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+            val handoffRequestGeneration =
+                (request.tag as? InstantVideoHandoffCaptureTag)?.generation ?: 0L
             val resultExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val resultSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
             val resultIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
@@ -1696,7 +1705,8 @@ class Camera2SpecialCapture(private val context: Context) {
                 lastPrimaryAwbState = result.get(CaptureResult.CONTROL_AWB_STATE) ?: 0
                 lastPrimaryCaptureWallNs = System.nanoTime()
             }
-            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0 || renderedZoom > 0f)) {
+            if (resultTs > 0L && (resultExpNs > 0L || resultSkewNs > 0L || resultIso > 0 || renderedZoom > 0f ||
+                    handoffRequestGeneration > 0L)) {
                 if (candidateTimingRing != null && isUncommittedCandidate) {
                     candidateTimingRing.record(
                         resultTs,
@@ -1706,7 +1716,8 @@ class Camera2SpecialCapture(private val context: Context) {
                         wbR,
                         wbG,
                         wbB,
-                        renderedZoom
+                        renderedZoom,
+                        handoffRequestGeneration
                     )
                 } else {
                     recordFrameTimingForLens(
@@ -1718,7 +1729,8 @@ class Camera2SpecialCapture(private val context: Context) {
                         wbR = wbR,
                         wbG = wbG,
                         wbB = wbB,
-                        renderedZoomRatio = renderedZoom
+                        renderedZoomRatio = renderedZoom,
+                        captureRequestGeneration = handoffRequestGeneration
                     )
                 }
             }
@@ -4031,7 +4043,8 @@ class Camera2SpecialCapture(private val context: Context) {
         zoomRatio: Float = 1.0f,
         videoStabilizationEnabled: Boolean? = null,
         eisPlusActive: Boolean? = null,
-        awbLock: Boolean? = null
+        awbLock: Boolean? = null,
+        handoffRequestGeneration: Long? = null
     ): Boolean {
         val device: CameraDevice
         val session: CameraCaptureSession
@@ -4099,6 +4112,9 @@ class Camera2SpecialCapture(private val context: Context) {
                 lens,
                 if (useRecordTemplate) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             ).apply {
+                handoffRequestGeneration?.takeIf { it > 0L }?.let {
+                    setTag(InstantVideoHandoffCaptureTag(it))
+                }
                 if (previewSurface != null && previewSurface.isValid) addTarget(previewSurface)
                 standbyPreviewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
                 yuvSurface?.takeIf { it.isValid }?.let { addTarget(it) }
