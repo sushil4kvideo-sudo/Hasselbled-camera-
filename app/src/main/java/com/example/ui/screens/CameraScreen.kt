@@ -1717,7 +1717,7 @@ private fun CameraMainViewport(
                 unifiedZoomController.resumeTimeline(timelineGen, System.nanoTime())
                 if (switched) {
                     val liveGlobal = unifiedZoomController.currentLogicalZoom
-                    val desc = ZoomLensDescriptor.fromRearLensOption(option)
+                    val desc = zoomDescriptorFor(option)
                     val postZoom = if (unifiedZoomController.generation == timelineGen && continueTimelineOnInstant) {
                         desc.localZoomFor(liveGlobal, effectiveZoomMin, mainEq)
                     } else safeSwitchZoom
@@ -1725,7 +1725,8 @@ private fun CameraMainViewport(
                         index,
                         safeTargetFinal,
                         initialZoomRatio = postZoom,
-                        allowWhileRecording = true
+                        allowWhileRecording = true,
+                        maxLocalZoomOverride = desc.maxLocalZoom(mainEq)
                     )
                     pendingLensZoomTransition = null
                     if (unifiedZoomController.generation == timelineGen && !continueTimelineOnInstant &&
@@ -2043,7 +2044,8 @@ private fun CameraMainViewport(
                             preWarmCrossingDesc.index,
                             destFinalForVm,
                             initialZoomRatio = postZoom,
-                            allowWhileRecording = latestState.isRecording
+                            allowWhileRecording = latestState.isRecording,
+                            maxLocalZoomOverride = preWarmCrossingDesc.maxLocalZoom(mainEq)
                         )
                         pendingLensZoomTransition = null
                     } else {

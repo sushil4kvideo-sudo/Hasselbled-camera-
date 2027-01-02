@@ -64,7 +64,8 @@ internal class CandidateReadinessGate(
     private var sawAeConverged: Boolean = prewarmedSeed?.isAeConverged == true
     private var sawAwbConverged: Boolean = prewarmedSeed?.isAwbConverged == true
     private var prewarmedReadyAtStart: Boolean = prewarmedSeed?.let {
-        it.sampleCount >= 2L && it.rawExposureProduct > 1e-7 && it.isAeConverged && it.isAwbConverged
+        it.rawExposureProduct > 1e-7 &&
+            ((it.sampleCount >= 2L && it.isAeConverged && it.isAwbConverged) || it.sampleCount >= 4L)
     } == true
 
     /**
@@ -257,8 +258,8 @@ internal class CandidateReadinessGate(
         const val DEFAULT_MIN_METADATA_SAMPLES_COLD = 2
         const val DEFAULT_MIN_VALID_FRAMES_PREWARMED = 1
         const val DEFAULT_MIN_METADATA_SAMPLES_PREWARMED = 1
-        const val DEFAULT_MAX_FALLBACK_WAIT_MS = 260L
-        const val DEFAULT_PREWARMED_FALLBACK_WAIT_MS = 140L
+        const val DEFAULT_MAX_FALLBACK_WAIT_MS = 120L
+        const val DEFAULT_PREWARMED_FALLBACK_WAIT_MS = 50L
         const val DEFAULT_MAX_METADATA_AGE_NS = 500_000_000L
         const val DEFAULT_MAX_EXPOSURE_DRIFT_RATIO = 0.12
         const val DEFAULT_MAX_WB_DRIFT_RATIO = 0.07f

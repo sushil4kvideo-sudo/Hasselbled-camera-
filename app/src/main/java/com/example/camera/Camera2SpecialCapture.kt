@@ -1332,14 +1332,51 @@ class Camera2SpecialCapture(private val context: Context) {
         runCatching { oldThread?.quitSafely() }
     }
 
+    private data class DeferredPrewarmCleanup(
+        val oldSession: CameraCaptureSession?,
+        val oldReader: ImageReader?,
+        val oldThread: HandlerThread?,
+        val oldHandler: Handler?
+    ) {
+        private val cleaned = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun closeAsync() {
+            if (!cleaned.compareAndSet(false, true)) return
+            oldReader?.setOnImageAvailableListener(null, oldHandler)
+            Thread({
+                runCatching { oldSession?.stopRepeating() }
+                runCatching { oldSession?.close() }
+                runCatching { oldReader?.close() }
+                runCatching { oldThread?.quitSafely() }
+            }, "ProCam3APrewarmClose").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private data class PrewarmedPromotionResult(
+        val device: CameraDevice,
+        val stateSnapshot: Prewarmed3AState?,
+        val cleanup: DeferredPrewarmCleanup
+    )
+
     /**
-     * Zero-reopen promotion: detaches an already-open prewarmed [CameraDevice] for [targetLens],
-     * closes only the tiny metering session/ImageReader/thread, and returns the open device plus
-     * its converged [Prewarmed3AState] so full-res switching skips `openCamera()` entirely.
+     * Zero-reopen promotion: detaches an already-open prewarmed [CameraDevice] for [targetLens]
+     * and returns a [DeferredPrewarmCleanup] so full-res `createCaptureSession` starts immediately
+     * without blocking on a synchronous `oldSession.stopRepeating()`/`close()` binder roundtrip.
      */
     internal fun takePrewarmedDeviceForPromotion(
         targetLens: DetectedLensInfo
     ): Pair<CameraDevice, Prewarmed3AState?>? {
+        val result = takePrewarmedDeviceForPromotionDeferred(targetLens) ?: return null
+        result.cleanup.closeAsync()
+        return result.device to result.stateSnapshot
+    }
+
+    private fun takePrewarmedDeviceForPromotionDeferred(
+        targetLens: DetectedLensInfo
+    ): PrewarmedPromotionResult? {
         val device: CameraDevice?
         val oldSession: CameraCaptureSession?
         val oldReader: ImageReader?
@@ -1361,11 +1398,13 @@ class Camera2SpecialCapture(private val context: Context) {
             prewarmLastStopReason = "promoted_to_active"
         }
         oldReader?.setOnImageAvailableListener(null, oldHandler)
-        runCatching { oldSession?.stopRepeating() }
-        runCatching { oldSession?.close() }
-        runCatching { oldReader?.close() }
-        runCatching { oldThread?.quitSafely() }
-        return if (device != null) device to stateSnapshot else null
+        val cleanup = DeferredPrewarmCleanup(oldSession, oldReader, oldThread, oldHandler)
+        return if (device != null) {
+            PrewarmedPromotionResult(device, stateSnapshot, cleanup)
+        } else {
+            cleanup.closeAsync()
+            null
+        }
     }
 
     internal fun activeLensWbGains(): Triple<Float, Float, Float> = synchronized(sessionLock) {
@@ -2362,12 +2401,14 @@ class Camera2SpecialCapture(private val context: Context) {
 
         // Cancel any previous uncommitted overlapped candidate so only ONE target initializes at a time.
         cancelPendingOverlappedSwitch("superseded_by_${lens.identityKey}")
-        val promotedPair = takePrewarmedDeviceForPromotion(lens)
-        val promotedDevice = promotedPair?.first
-        val promoted3A = promotedPair?.second ?: snapshotPrewarmed3AState(lens.identityKey)
+        val promotedBundle = takePrewarmedDeviceForPromotionDeferred(lens)
+        val promotedDevice = promotedBundle?.device
+        val promoted3A = promotedBundle?.stateSnapshot ?: snapshotPrewarmed3AState(lens.identityKey)
+        val promotedCleanup = promotedBundle?.cleanup
         val switchToken = overlappedSwitchGeneration.incrementAndGet()
         val coordGen = overlappedSwitchCoordinator.beginSwitch(currentIdentity, lens.identityKey)
         if (coordGen == null) {
+            promotedCleanup?.closeAsync()
             runCatching { promotedDevice?.close() }
             onError("Target lens ${lens.identityKey} is already active", 0)
             return
@@ -2448,6 +2489,7 @@ class Camera2SpecialCapture(private val context: Context) {
             if (closeDevice) {
                 runCatching { candidateDevice.getAndSet(null)?.close() }
             }
+            promotedCleanup?.closeAsync()
             runCatching { newImageThread.quitSafely() }
             runCatching { newThread.quitSafely() }
         }
@@ -2907,6 +2949,7 @@ class Camera2SpecialCapture(private val context: Context) {
                                         OverlappedLensSwitchCoordinator.OVERLAPPED_FIRST_FRAME_TIMEOUT_MS
                                     )
                                     session.setRepeatingRequest(req.build(), repeatingCallback, newHandler)
+                                    promotedCleanup?.closeAsync()
                                     onStarted()
                                 } catch (t: Throwable) {
                                     Log.e(yuvTag, "Overlapped repeating request failed (${lens.identityKey})", t)

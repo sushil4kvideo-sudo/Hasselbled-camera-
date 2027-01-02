@@ -326,7 +326,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         index: Int,
         targetZoom: Float,
         initialZoomRatio: Float? = null,
-        allowWhileRecording: Boolean = false
+        allowWhileRecording: Boolean = false,
+        maxLocalZoomOverride: Float? = null
     ) {
         if ((_uiState.value.isRecording && !allowWhileRecording) || _uiState.value.isProcessingCapture) return
         val caps = _uiState.value.hardwareCaps
@@ -341,12 +342,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 isStandaloneOrPhysical -> {
                     val rawMax = targetOpt?.maxZoomRatio?.coerceAtLeast(1.0f)
                         ?: caps.maxZoom.coerceAtLeast(1.0f)
-                    val safeMax = if (targetOpt?.isUltraWide == true) {
-                        com.example.camera.ultraWideMaxLocalZoom(
-                            ultraWideEquivalent = targetOpt.zoomEquivalent,
-                            hardwareMaxZoom = rawMax
-                        )
-                    } else rawMax
+                    val safeMax = maxLocalZoomOverride?.takeIf { it.isFinite() && it >= 1.0f }
+                        ?: if (targetOpt?.isUltraWide == true) {
+                            com.example.camera.ultraWideMaxLocalZoom(
+                                ultraWideEquivalent = targetOpt.zoomEquivalent,
+                                hardwareMaxZoom = rawMax
+                            )
+                        } else rawMax
                     (initialZoomRatio ?: 1.0f).coerceIn(1.0f, safeMax)
                 }
                 // Logical zoom-ratio switching must NOT clamp against stale minZoom from a different camera ID

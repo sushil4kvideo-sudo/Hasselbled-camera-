@@ -109,14 +109,14 @@ class SwitchTraceAndReadinessTest {
         assertTrue(dStable.isReady)
         assertEquals(CandidateReadinessStatus.READY_STABLE, dStable.status)
 
-        // Wildly oscillating exposure with no convergence MUST still commit at bounded timeout (260ms)
+        // Wildly oscillating exposure with no convergence MUST still commit at bounded timeout (120ms)
         val gateOsc = CandidateReadinessGate(targetLensKey = "uw")
         gateOsc.onValidYuvFrame(t0)
         gateOsc.onValidYuvFrame(t0 + 33_000_000L)
-        gateOsc.onCaptureResult(make3A(wallNs = t0 + 100_000_000L, expNs = 5_000_000L, sampleCount = 1))
-        gateOsc.onCaptureResult(make3A(wallNs = t0 + 180_000_000L, expNs = 20_000_000L, sampleCount = 2))
-        assertFalse(gateOsc.evaluate(t0 + 200_000_000L).isReady)
-        val dFallback = gateOsc.evaluate(t0 + 280_000_000L)
+        gateOsc.onCaptureResult(make3A(wallNs = t0 + 50_000_000L, expNs = 5_000_000L, sampleCount = 1))
+        gateOsc.onCaptureResult(make3A(wallNs = t0 + 80_000_000L, expNs = 20_000_000L, sampleCount = 2))
+        assertFalse(gateOsc.evaluate(t0 + 95_000_000L).isReady)
+        val dFallback = gateOsc.evaluate(t0 + 130_000_000L)
         assertTrue(dFallback.isReady)
         assertEquals(CandidateReadinessStatus.READY_BOUNDED_FALLBACK, dFallback.status)
     }
@@ -229,6 +229,13 @@ class SwitchTraceAndReadinessTest {
         assertTrue(pipeline.contains("activeSwitchTrace?.markFirstIncomingEncodedFrame("))
         assertTrue(pipeline.contains("activeSwitchTrace?.markGpuHandoffComplete("))
         assertTrue(screen.contains("if (preWarmCrossingDesc.isUltraWide && startGlobal <= mainEq + 0.01f)"))
+
+        // Fast UW <-> 1x handoff: deferred prewarm teardown + unblocked onComplete before background reopen
+        val engine = readCameraSource("CameraEngine.kt")
+        assertTrue(capture.contains("takePrewarmedDeviceForPromotionDeferred("))
+        assertTrue(capture.contains("promotedCleanup?.closeAsync()"))
+        assertTrue(engine.contains("scheduleDeferredBackground3APrewarm()"))
+        assertTrue(screen.contains("maxLocalZoomOverride = preWarmCrossingDesc.maxLocalZoom(mainEq)"))
     }
 
     @Test

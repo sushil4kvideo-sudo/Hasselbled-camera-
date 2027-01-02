@@ -70,7 +70,9 @@ import com.example.data.VideoResolution
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -1635,6 +1637,23 @@ class CameraEngine(private val context: Context) {
             .firstOrNull()
     }
 
+    @Volatile private var deferredPrewarmJob: Job? = null
+
+    private fun scheduleDeferredBackground3APrewarm(delayMs: Long = 650L) {
+        deferredPrewarmJob?.cancel()
+        deferredPrewarmJob = scope.launch(Dispatchers.IO) {
+            delay(delayMs)
+            var retries = 0
+            while ((recordingLensSwitchPending || isUnifiedZoomAnimating) && retries < 4) {
+                delay(200L)
+                retries++
+            }
+            if (!recordingLensSwitchPending && !isUnifiedZoomAnimating) {
+                syncBackground3APrewarm(latestCameraUiState)
+            }
+        }
+    }
+
     /**
      * Keeps an ultra-low-resolution background AE/AWB metering stream running for the secondary
      * rear lens (preferring Ultra-Wide when Main is active, and Main when Ultra-Wide is active)
@@ -1648,6 +1667,7 @@ class CameraEngine(private val context: Context) {
             !usingNativeCam2Session ||
             !yuvVideoPipeline.isActive
         ) {
+            deferredPrewarmJob?.cancel()
             specialCapture.stopBackground3APrewarm("not_eligible")
             return
         }
@@ -1753,6 +1773,7 @@ class CameraEngine(private val context: Context) {
             (state.isVideoActive && state.flashMode == FlashMode.ON)
         val initialAwbLock = lastAppliedAwbLock
         val previousZoomRatio = (lastAppliedZoomRatio ?: state.zoomRatio).coerceAtLeast(1.0f)
+        deferredPrewarmJob?.cancel()
         val generation = recordingLensSwitchGeneration + 1L
         recordingLensSwitchGeneration = generation
         recordingLensSwitchPending = true
@@ -2186,11 +2207,11 @@ class CameraEngine(private val context: Context) {
                     overlappedCandidatePreWarming = false
                     postCommitZoomAllowed = false
                     recordingLensSwitchPending = false
-                    if (switched) {
-                        syncBackground3APrewarm(latestCameraUiState)
-                    }
                     withContext(Dispatchers.Main) {
                         runCatching { onComplete(switched) }
+                    }
+                    if (switched) {
+                        scheduleDeferredBackground3APrewarm()
                     }
                 }
             }
@@ -2258,6 +2279,7 @@ class CameraEngine(private val context: Context) {
         val displayRotation = latestYuvPreviewDisplayRotation
 
         // Supersede any earlier uncommitted overlapped preview tap cleanly without stopping the live lens.
+        deferredPrewarmJob?.cancel()
         specialCapture.cancelPendingOverlappedSwitch("superseded_by_preview_tap_${targetLens.identityKey}")
         val generation = recordingLensSwitchGeneration + 1L
         recordingLensSwitchGeneration = generation
@@ -2456,11 +2478,11 @@ class CameraEngine(private val context: Context) {
                     overlappedCandidatePreWarming = false
                     postCommitZoomAllowed = false
                     recordingLensSwitchPending = false
-                    if (switched) {
-                        syncBackground3APrewarm(latestCameraUiState)
-                    }
                     withContext(Dispatchers.Main) {
                         runCatching { onComplete(switched) }
+                    }
+                    if (switched) {
+                        scheduleDeferredBackground3APrewarm()
                     }
                 }
             }
